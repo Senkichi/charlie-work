@@ -33,6 +33,7 @@ from charlie_work import instrumentation, layout
 from charlie_work.foreman import items as f_items
 from charlie_work.foreman import limits as flimits
 from charlie_work.foreman import pass_run
+from charlie_work.foreman import turn as fturn
 from charlie_work.foreman.state import read_state_snapshot
 
 
@@ -121,9 +122,7 @@ def test_failed_turn_still_notifies_items(
         decide_launch=FakeDecideLauncher([RunResult(returncode=1, stdout="", stderr="boom")])
     )
     calls: list[Path] = []
-    monkeypatch.setattr(
-        pass_run, "notify_unnotified_items", lambda root, *a, **k: calls.append(root)
-    )
+    monkeypatch.setattr(fturn, "notify_unnotified_items", lambda root, *a, **k: calls.append(root))
 
     _run(world)
 

@@ -32,6 +32,7 @@ from typing import Generic, TypeVar
 
 __all__ = [
     "FOREMAN_STATES",
+    "ForemanPassOutcome",
     "Result",
     "display_action_outcome",
     "display_state",
@@ -55,6 +56,17 @@ class Result(Generic[T]):
     @property
     def ok(self) -> bool:
         return self.error is None
+
+
+@dataclass(frozen=True)
+class ForemanPassOutcome:
+    """What one foreman did this pass — a value, never an exception."""
+
+    name: str
+    outcome: str  # "turn" | "idle" | "deferred" | "skipped" | "failed" | "dry_run"
+    reason: str | None = None  # deferral reason or skip reason
+    turn_id: str | None = None
+    detail: str | None = None
 
 
 #: The foreman lifecycle states (design §10). ``done`` is terminal: the
