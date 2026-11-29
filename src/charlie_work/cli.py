@@ -38,6 +38,10 @@ from .experiment_report_command import (
     register_experiment_report_subparser,
     run_experiment_report_command,
 )
+from .issue_contract_lint_command import (
+    register_lint_issue_subparser,
+    run_lint_issue_command,
+)
 from .config import ConfigError, OrchestratorConfig, find_config_path
 from .doctor import DoctorCheck, run_doctor
 from .fleet_dispatch import (
@@ -66,6 +70,12 @@ from .dashboard_command import (
     DASHBOARD_COMMAND,
     register_dashboard_subparsers,
     run_dashboard_command,
+)
+from .gang_command import GANG_COMMAND, register_gang_subparsers, run_gang_command
+from .scheme_command import (
+    SCHEME_COMMAND,
+    register_scheme_subparsers,
+    run_scheme_command,
 )
 from .fleet_registry import _load_registry, _select_repos, touch_repo, count_fleet_runners
 from .fleet_status import (  # noqa: F401  (deliberate re-export)
@@ -138,7 +148,7 @@ from .command_result import CommandResult
 from .workflow import OrchestratorApp
 
 
-def _add_dry_run(parser: argparse.ArgumentParser) -> None:
+def _add_dry_run(parser: argparse.ArgumentParser, *, help: str | None = None) -> None:
     """Add a subcommand-level ``--dry-run`` that does not clobber the global one.
 
     ``--dry-run`` also exists on the top-level parser, so an operator may write it
@@ -155,7 +165,7 @@ def _add_dry_run(parser: argparse.ArgumentParser) -> None:
     keeps its ``False`` default, so ``args.dry_run`` always exists. Route every new
     subcommand-level flag through here rather than repeating the idiom.
     """
-    parser.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS)
+    parser.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help=help)
 
 
 def _add_no_cache_arg(parser: argparse.ArgumentParser) -> None:
@@ -204,6 +214,8 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     register_dashboard_subparsers(subparsers)
+    register_gang_subparsers(subparsers)
+    register_scheme_subparsers(subparsers)
     subparsers.add_parser("bootstrap-labels")
     subparsers.add_parser("intake")
 
@@ -611,6 +623,7 @@ def build_parser() -> argparse.ArgumentParser:
     register_junit_recorded_check_subparser(subparsers)
     register_experiment_report_subparser(subparsers)
     register_wait_pr_subparser(subparsers)
+    register_lint_issue_subparser(subparsers)
 
     migrate_parser = subparsers.add_parser(
         "migrate-state-dir",
@@ -2672,6 +2685,10 @@ def main(argv: list[str] | None = None) -> int:
                 )
         elif args.command == DASHBOARD_COMMAND:
             result = run_dashboard_command(args)
+        elif args.command == GANG_COMMAND:
+            result = run_gang_command(args)
+        elif args.command == SCHEME_COMMAND:
+            result = run_scheme_command(args)
         elif args.command == "worktree-clean":
             result = run_worktree_clean_command(args)
         elif args.command == "migrate-state-dir":
@@ -2692,6 +2709,8 @@ def main(argv: list[str] | None = None) -> int:
             result = run_experiment_report_command(args)
         elif args.command == "wait-pr":
             result = run_wait_pr_command(args)
+        elif args.command == "lint-issue":
+            result = run_lint_issue_command(args)
         else:
             app = build_app(args)
             result = run_command(app, args)
@@ -2897,6 +2916,11 @@ def main(argv: list[str] | None = None) -> int:
                         print(f"    {error}")
     elif args.command == "wait-pr" and not args.json_output:
         print(result.message)
+    elif args.command == "lint-issue" and not args.json_output:
+        # Issue #3115: the command's stdout contract is exactly one JSON
+        # document -- the {ok, ready_label, results} payload the caller
+        # consumes -- so the generic message+data rendering does not apply.
+        print(json.dumps(result.data, indent=2, sort_keys=True, default=str))
     else:
         print_result(result, json_output=args.json_output)
 

@@ -612,7 +612,12 @@ def test_valid_issue_statuses_covers_every_assigned_status_literal() -> None:
 
     pattern = re.compile(
         r'["\']status["\']\s*(?::|\]\s*=)\s*["\']([a-z_]+)["\']'  # dict key / subscript
-        r"|\bstatus\s*=\s*[\"']([a-z_]+)[\"']"  # bare local later stored under "status"
+        # bare local later stored under "status", or the lanes' ``restored_status=``
+        # keyword: since issue #3099 both dispatch lanes hand the failed-launch
+        # status literal to ``worker_launch_outcome.record_failed_launch`` as
+        # ``restored_status=``, and the module stores it on the issue record.
+        # (``previous_status=`` is only an Event payload value, never stored.)
+        r"|\b(?:restored_)?status\s*=\s*[\"']([a-z_]+)[\"']"
     )
     found: set[str] = set()
     # rglob, not glob: since Track 2 Phase B the status-assigning code paths
@@ -643,6 +648,11 @@ def test_valid_issue_statuses_covers_every_assigned_status_literal() -> None:
         # to the REST workflow-run key of the same name: a field-name mapping,
         # not an assigned workflow status.
         "status",
+        # Issue #3121: a foreman *item* status (foremen/*/items.json's
+        # open/snoozed/answered/dismissed domain) -- the dashboard's read side
+        # (now_read_foremen) decodes an absent/unknown item status to it, and it
+        # never lands on issues[n]["status"].
+        "open",
     }
 
     unclassified = found - VALID_ISSUE_STATUSES - pr_or_event_only

@@ -19,6 +19,7 @@ from .claude_code import (
 )
 from .api_worker import launch_api_worker  # noqa: F401  (deliberate re-export; see review_launch)
 from .devin_shell import launch_devin_session  # noqa: F401  (deliberate re-export; see review_launch)
+from .opencode_worker import launch_opencode_worker  # noqa: F401  (deliberate re-export; see review_launch)
 from .checks import (
     summarize_checks,
 )
@@ -173,6 +174,7 @@ from .state import (
     mark_reviewer_quota_alerted,
     operator_claimed_issues,
     operator_queue_impact_baseline,  # noqa: F401  (deliberate re-export; issue #1768, used by moved L01 b3 delegates via _wf.)
+    read_state_snapshot,  # noqa: F401  (deliberate re-export; the sanctioned lock-free reader, issue #3141)
     record_operator_queue_impact_signature,  # noqa: F401  (deliberate re-export; issue #1768, used by moved L01 b3 delegates via _wf.)
     release_operator_claimed,  # noqa: F401  (deliberate re-export; used by moved L01 b4 delegates via _wf.)
     save_state,
@@ -348,7 +350,6 @@ from .verdict_parsing import (  # noqa: F401  (deliberate re-export)
     _REVIEW_FALLBACK_MAX_CANDIDATES,
     _DEFAULT_REVIEW_SESSION_LIMIT_MARKERS,
     _EXTRACTED_VERDICT_SOURCES,
-    _REVIEW_THROTTLE_TAIL_CHARS,
     _RESULT_EVENT_CAUSE_FIELDS,
     _validate_review_verdict,
     _extract_verdict_from_text,
@@ -358,7 +359,6 @@ from .verdict_parsing import (  # noqa: F401  (deliberate re-export)
     _parse_review_verdict_from_files,
     _session_mtime_cutoff,
     _reviewer_session_metrics,
-    _log_tail_throttled,
     _extract_terminating_cause,
     _extract_review_session_summary,
     REVIEW_SESSION_FAILED_HEADING,
@@ -366,6 +366,15 @@ from .verdict_parsing import (  # noqa: F401  (deliberate re-export)
     body_has_crash_signature,
     is_extracted_verdict_source,
     provenance_caveat_for,
+)
+
+# The reviewer-log throttle-tail helpers moved to verdict_log_extraction.py
+# (verdict_parsing.py's file-size ratchet mark); re-exported here so
+# `charlie_work.workflow.<name>` keeps resolving unchanged.
+from .verdict_log_extraction import (  # noqa: F401  (deliberate re-export)
+    _REVIEW_THROTTLE_TAIL_CHARS,
+    _log_died_on_provider_error,
+    _log_tail_throttled,
 )
 
 # LOAD-BEARING RE-EXPORT — NOT AN UNUSED IMPORT. Do not delete; the `noqa`
@@ -722,22 +731,6 @@ def _dispatch_failure_reason(result: SessionDispatchResult) -> str:
     if result.failure_kind:
         return f"dispatch failed: {result.failure_kind}"
     return "dispatch failed"
-
-
-def _label_error_reason(label_error: dict[str, Any]) -> str:
-    """Format a persisted label_error dict into a short, human-readable reason."""
-    edge = label_error.get("edge", "unknown")
-    outcome = label_error.get("outcome", "unknown")
-    add_failures = label_error.get("add_failures") or []
-    remove_failures = label_error.get("remove_failures") or []
-    add_labels = [label for _issue, label in add_failures]
-    remove_labels = [label for _issue, label in remove_failures]
-    parts = [f"label transition '{edge}' {outcome}"]
-    if add_labels:
-        parts.append(f"add failures: {add_labels}")
-    if remove_labels:
-        parts.append(f"remove failures: {remove_labels}")
-    return "; ".join(parts)
 
 
 def _recent_dispatch_failed_attempts(
@@ -2077,6 +2070,24 @@ class OrchestratorApp:
         if use_cache and (cached := status_snapshot.read_status_snapshot(self)) is not None:
             return cached
         issues = self.gh.issue_list(self.config.labels.ready)
+        # Issue #3118 (ADR-0010): the status snapshot is the foreman layer's
+        # only issue source, and a foreman-owned issue is not always Ready —
+        # a filed-but-unarmed issue carries only its ``foreman:<name>``
+        # ownership label. Include every open issue carrying a
+        # foreman-prefix label in the snapshot's ``issues`` list so a
+        # foreman's Collect step sees its full owned set. The prefix comes
+        # from LabelConfig; the foreman package is deliberately never
+        # imported here (the import-direction test enforces that boundary).
+        foreman_prefix = self.config.labels.foreman_prefix
+        foreman_owned: list[dict[str, Any]] = []
+        if foreman_prefix:
+            ready_numbers = {issue.get("number") for issue in issues}
+            foreman_owned = [
+                issue
+                for issue in self.gh.issue_list()
+                if issue.get("number") not in ready_numbers
+                and any(name.startswith(foreman_prefix) for name in label_names(issue))
+            ]
         prs = self.gh.pr_list()
         state = load_state_locked(self.paths.state_file)
         operator_claimed = operator_claimed_issues(state)
@@ -2092,7 +2103,7 @@ class OrchestratorApp:
         # before the serial per-issue lookups below run. See
         # _prefetch_blocker_data's docstring and issue #870: this is what
         # turns O(N) serial `gh` calls into one parallel batch.
-        self._prefetch_blocker_data(issues)
+        self._prefetch_blocker_data(issues + foreman_owned)
 
         # Check for blocked issues (dependency gate)
         truly_available, blocked_issues, _open_blockers_by_issue = self._filter_blocked_issues(
@@ -2177,7 +2188,7 @@ class OrchestratorApp:
             "open_linked_pr_count": len(linked_prs),
             "state_file": str(self.paths.state_file),
             "auto_merge_enabled": self.config.auto_merge.enabled,
-            "issues": [self._summarize_issue(issue) for issue in issues],
+            "issues": [self._summarize_issue(issue) for issue in issues + foreman_owned],
             "prs": linked_prs,
             "unlinked_prs": unlinked_prs,
             "unlinked_pr_count": len(unlinked_prs),
@@ -3505,6 +3516,12 @@ class OrchestratorApp:
             _max_touched_lines, self.config.review_dispatch
         )
         pr_json["review_turn_cap_max_touched_lines"] = _max_touched_lines
+        # Issue #3182: stamp the build time so the same-head packet skip can
+        # tell "packet predates the verdict-voiding unescalation" from
+        # "packet already rebuilt after it". A body drift on a packet that
+        # postdates the void is an unrelated edit and rebuilds nothing;
+        # the same drift on a pre-void packet must reach the fresh review.
+        pr_json["packet_built_at"] = utc_now()
         self._write_json(pr_dir / "pr.json", pr_json)
         self._write_json(pr_dir / "checks.json", checks)
         diff_path = pr_dir / "diff.patch"
@@ -5051,6 +5068,8 @@ class OrchestratorApp:
                     head_sha=head_sha,
                     repo_root=self.repo_root,
                     reviews_dir=reviews_dir,
+                    review_checkouts=self._layout.review_checkouts,
+                    legacy_review_checkouts=self._layout.legacy_review_checkouts,
                     config=role_cfg,
                     worker_env=reviewer_adapter_settings.worker_env,
                     materialize_dirs=self.config.dispatch.materialize_dirs,

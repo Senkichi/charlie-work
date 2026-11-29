@@ -10,7 +10,16 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from .clock import Clock, RealClock
-from .launch import RealReviewLauncher, RealWorkerLauncher, ReviewLauncher, WorkerLauncher
+from .launch import (
+    DecideLauncher,
+    ForemanPassLauncher,
+    RealDecideLauncher,
+    RealForemanPassLauncher,
+    RealReviewLauncher,
+    RealWorkerLauncher,
+    ReviewLauncher,
+    WorkerLauncher,
+)
 from .liveness import ProcessProbe, RealProcessProbe
 from .sessions import RealSessionCounter, SessionCounter
 
@@ -22,6 +31,8 @@ class HostPorts:
     sessions: SessionCounter
     launch: ReviewLauncher
     worker_launch: WorkerLauncher
+    decide_launch: DecideLauncher
+    foreman_pass_launch: ForemanPassLauncher
 
 
 REAL = HostPorts(
@@ -30,6 +41,8 @@ REAL = HostPorts(
     sessions=RealSessionCounter(),
     launch=RealReviewLauncher(),
     worker_launch=RealWorkerLauncher(),
+    decide_launch=RealDecideLauncher(),
+    foreman_pass_launch=RealForemanPassLauncher(),
 )
 
 _ACTIVE: HostPorts = REAL

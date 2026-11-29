@@ -507,7 +507,8 @@ def _scan_event_kinds(root: Path) -> tuple[set[str], list[_UnresolvedKindSite]]:
     used: set[str] = set()
     unresolved: list[_UnresolvedKindSite] = []
     for path in source_files(root):
-        if not any(name in source_text(path) for name in _EMIT_NAMES):
+        text = source_text(path)
+        if not any(name in text for name in _EMIT_NAMES):
             continue
         try:
             tree = parsed(path)
@@ -719,6 +720,18 @@ _ALLOWED_UNRESOLVED_KIND_SITES: tuple[_UnresolvedKindSite, ...] = (
             "Issue #2226: the site moved verbatim from "
             "reconcile.py/apply_fixes into reconcile_salvage.py when the "
             "salvage lane was extracted for the file-size ratchet."
+        ),
+    ),
+    _UnresolvedKindSite(
+        path="foreman/limits.py",
+        scope="_emit",
+        source="kind",
+        reason=(
+            "foreman.limits._emit forwards its own `kind` parameter to "
+            "log_event. Every _emit call site in limits.py passes one of "
+            "the module's EVENT_* literals, each registered under "
+            "event_levels/ (issue #3123; same pass-through shape as "
+            "append_event above)."
         ),
     ),
 )
