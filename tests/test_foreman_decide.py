@@ -20,6 +20,7 @@ import pytest
 from charlie_work import role_quota_ledger
 from charlie_work.config import ClaudeCodeConfig, OrchestratorConfig
 from charlie_work.foreman import paths
+from charlie_work.foreman.actions import TURN_OUTPUT_SCHEMA
 from charlie_work.foreman.decide import DecideForeman, DecideResult, decide
 from charlie_work.foreman_config import FOREMAN_DEFAULT_MODEL, ForemanConfig
 from charlie_work.host.fakes import FakeDecideLauncher
@@ -297,6 +298,60 @@ def test_decide_unsupported_harness_is_a_config_error(tmp_path: Path, fake_host)
     assert not result.ok and not result.deferred
     assert "claude-code only" in (result.error or "")
     assert launcher.calls == []
+
+
+def test_decide_strips_the_schema_dialect_key_from_the_argv(tmp_path: Path, fake_host) -> None:
+    """Issue #3233: the CLI's --json-schema validator knows no 2020-12
+    meta-schema and exits 1 on a top-level ``$schema``. decide() strips it
+    at the argv seam, so the launched value is TURN_OUTPUT_SCHEMA minus
+    that one key."""
+    launcher = FakeDecideLauncher([RunResult(returncode=0, stdout=_envelope(), stderr="")])
+    fake_host(decide_launch=launcher)
+    foreman = _foreman(tmp_path)
+
+    result = decide(foreman, _BRIEFING, TURN_OUTPUT_SCHEMA, _turn_dir(foreman))
+    assert result.ok, result.error
+
+    argv, *_ = _call(launcher)
+    (schema_arg,) = [argv[i + 1] for i, token in enumerate(argv) if token == "--json-schema"]
+    sent = json.loads(schema_arg)
+    assert "$schema" not in sent
+    assert sent == {k: v for k, v in TURN_OUTPUT_SCHEMA.items() if k != "$schema"}
+
+
+def test_turn_output_schema_keeps_its_dialect_declaration() -> None:
+    """The strip is at the decide() seam, not in the constant (issue #3233):
+    the in-process validator and the schema's readers keep the dialect
+    declaration."""
+    assert TURN_OUTPUT_SCHEMA["$schema"] == "https://json-schema.org/draft/2020-12/schema"
+
+
+def test_decide_failed_exit_error_is_short_and_names_the_stderr_tail(
+    tmp_path: Path, fake_host
+) -> None:
+    """Issue #3233: a non-zero exit's error names the binary, the exit
+    status, and the last stderr line -- never the full argv (the ~3.5k-char
+    schema stays in decide.log, which already records it)."""
+    launcher = FakeDecideLauncher(
+        [
+            RunResult(
+                returncode=1,
+                stdout="",
+                stderr="early noise on stderr\nError: model backend unreachable\n",
+            )
+        ]
+    )
+    fake_host(decide_launch=launcher)
+    foreman = _foreman(tmp_path)
+
+    result = decide(foreman, _BRIEFING, SCHEMA, _turn_dir(foreman))
+
+    assert not result.ok
+    error = result.error or ""
+    assert "Error: model backend unreachable" in error
+    assert "early noise" not in error  # only the last non-empty line
+    assert len(error) < 500
+    assert "--json-schema" not in error
 
 
 def test_decide_missing_tree_is_an_error_value(tmp_path: Path, fake_host) -> None:
