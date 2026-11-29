@@ -23,9 +23,12 @@ resumes it at Apply and never asks the model again. ``dry-*`` directories are
 
 Failure accounting (design §10): a failed Collect/Decide/Apply increments
 ``consecutive_failures`` and writes ``foreman_turn_failed``; three in a row
-move the foreman to ``faulted`` and raise a report item. A deferred Decide
-(provider throttle/quota, chain exhausted) is a ``foreman_wake_deferred``
-instead — nothing increments. A successful Turn resets the counter.
+move the foreman to ``faulted`` and raise a report item. A failed
+``--dry-run`` Turn still writes ``foreman_turn_failed`` but counts nothing —
+no counter, no state change, no item, no notify (issue #3234). A deferred
+Decide (provider throttle/quota, chain exhausted) is a
+``foreman_wake_deferred`` instead — nothing increments. A successful Turn
+resets the counter.
 
 The Turn machinery itself lives in ``turn.py`` and the wake predicate in
 ``wake.py`` — both were split out under the file-size ratchet (#3123, #3124
