@@ -63,6 +63,7 @@ from .rescue_capture_exclusions import (  # noqa: F401  (deliberate re-export)
     _filter_redundant_add_exclusions,
     _is_glob_pathspec,
 )
+from .reserved_name_files import remove_reserved_name_strays, untracked_reserved_name_paths
 from .base_branch import resolve_base_branch_name  # noqa: F401  (deliberate re-export)
 from .non_worker_product import (  # noqa: F401  (deliberate re-export)
     _LAUNCHER_OWNED_PR_BODY_RE,
@@ -222,6 +223,12 @@ class RescueCapture:
     Callers must treat capture failure as a hard refusal — the reset must NOT
     proceed if the work could not be preserved.
 
+    ``excluded_reserved_paths`` names the untracked paths the capture's
+    ``git add`` was told to skip because their final component is a
+    Windows-reserved device name (issue #3226): git can list such a file
+    but can never index it, so it can never be part of the captured tree.
+    Empty off Windows and whenever no strays existed.
+
     When the worktree directory is gone (issue #2904) there is no tree to
     capture, so ``ref_name`` instead names the REMOTE ref that holds the branch
     tip (``refs/heads/salvage/<branch>``, or a branch / PR head that already
@@ -231,6 +238,7 @@ class RescueCapture:
     ref_name: str | None
     commit_sha: str | None
     error: str | None = None
+    excluded_reserved_paths: tuple[str, ...] = ()
 
 
 class LiveWorkerRedispatchError(RuntimeError):
@@ -2039,12 +2047,26 @@ def _capture_worktree_work_to_rescue_ref(
     as values). A capture failure returns a ``RescueCapture`` with ``error``
     set — the caller must refuse the reset in that case, exactly as today.
     """
+    # Issue #3226: a Windows-reserved device-name stray (``nul`` and
+    # friends, typically an MSYS redirect target) can be listed but never
+    # indexed — one in the tree fails the whole ``git add`` at the
+    # write-tree stage. Enumerate before staging so each gets a literal
+    # exclude pathspec, and record them on the result so the rescue event
+    # can say what it skipped. POSIX skips enumeration: the same name is
+    # an ordinary, indexable file there and must be captured like any
+    # other untracked work.
+    reserved_name_paths = untracked_reserved_name_paths(worktree_path) if os.name == "nt" else []
     # Build exclusion pathspecs (see _build_rescue_capture_exclusions):
     # ``.venv``, launcher-owned directories, PR-body scratch files, and
     # declared scaffolding paths — pruned of any literal exclusion that
     # would trip git's ignored-file advice/error (see
     # _filter_redundant_add_exclusions).
-    exclusions = _build_rescue_capture_exclusions(worktree_path, injected_paths, materialize_dirs)
+    exclusions = _build_rescue_capture_exclusions(
+        worktree_path,
+        injected_paths,
+        materialize_dirs,
+        reserved_name_paths=reserved_name_paths,
+    )
 
     add_result = run_captured(
         ["git", "add", "-A", "--", ".", *exclusions],
@@ -2142,7 +2164,11 @@ def _capture_worktree_work_to_rescue_ref(
             error=f"capture failed at update-ref: {update_result.error or update_result.stderr}",
         )
 
-    return RescueCapture(ref_name=ref_name, commit_sha=commit_sha)
+    return RescueCapture(
+        ref_name=ref_name,
+        commit_sha=commit_sha,
+        excluded_reserved_paths=tuple(reserved_name_paths),
+    )
 
 
 def _worktree_refuse_to_reset_reason(
@@ -3241,6 +3267,7 @@ def create_worktree(
                     "commit_sha": capture.commit_sha,
                     "worktree_path": str(wt_path),
                     "reason": unsafe_reason,
+                    "reserved_name_paths": list(capture.excluded_reserved_paths),
                 },
             )
         except Exception:  # noqa: BLE001 — instrumentation is best-effort
@@ -3296,7 +3323,30 @@ def create_worktree(
             _clean_captured_worktree(check_path, capture_injected)
             return
         if capture.error:
-            raise WorktreeUnsafeError(f"{unsafe_reason}; rescue capture failed: {capture.error}")
+            # Issue #3226: a stray created between the dirty check and this
+            # add — or an earlier stray the first sweep could not unlink —
+            # fails ``git add`` on exactly the reserved names. One bounded
+            # retry after another sweep keeps a failure caused only by
+            # unindexable strays from becoming a permanent refusal (and the
+            # escalation it feeds); any other failure still refuses.
+            remove_reserved_name_strays(
+                check_path, state_file=state_file, issue_number=issue_number
+            )
+            retry = _capture_worktree_work_to_rescue_ref(
+                repo_root,
+                check_path,
+                issue_number,
+                capture_injected,
+                materialize_dirs,
+            )
+            if retry.error is None and retry.ref_name is not None:
+                rescue_capture = retry
+                _emit_rescue_event(retry, unsafe_reason, check_path)
+                _clean_captured_worktree(check_path, capture_injected)
+                return
+            raise WorktreeUnsafeError(
+                f"{unsafe_reason}; rescue capture failed: {retry.error or capture.error}"
+            )
         raise WorktreeUnsafeError(unsafe_reason)
 
     def _clean_captured_worktree(wt_path: Path, clean_injected: tuple[str, ...]) -> None:
@@ -3313,6 +3363,13 @@ def create_worktree(
         still-dirty tree is a hazardous state that must surface, not be
         silently left for the next worker to commit.
         """
+        # Issue #3226: ``git clean`` cannot unlink a Windows-reserved-name
+        # stray either ("failed to remove nul: Permission denied"), so a
+        # stray surviving the capture fails the clean just as it would have
+        # failed the add. Sweep strays via the extended-length form first,
+        # and exclude whatever the sweep could not delete so one undeletable
+        # file does not abort the clean of everything around it.
+        remove_reserved_name_strays(wt_path, state_file=state_file, issue_number=issue_number)
         reset_result = run_captured(
             ["git", "reset", "--hard", "HEAD"],
             cwd=wt_path,
@@ -3328,6 +3385,10 @@ def create_worktree(
             normalized = str(p).replace("\\", "/").strip("/")
             if normalized:
                 exclusions.append(f":(exclude){normalized}")
+        if os.name == "nt":
+            # Re-enumerate after the sweep: only strays that resisted
+            # deletion still need an exclude pathspec here.
+            exclusions.extend(f":(exclude){p}" for p in untracked_reserved_name_paths(wt_path))
         clean_result = run_captured(
             ["git", "clean", "-fd", "--", ".", *exclusions],
             cwd=wt_path,
@@ -3342,6 +3403,12 @@ def create_worktree(
     def _raise_if_unsafe_to_reset(target_path: Path | None = None) -> None:
         """Hard-refuse to reset if the worktree/branch contains local work."""
         check_path = target_path or worktree_path
+        # Issue #3226: a Windows-reserved-name stray both reads as dirt to
+        # the check below and wedges every tree-touching git command the
+        # refusal path runs (``git add`` in capture, ``git clean`` and
+        # ``git worktree remove`` in teardown). Delete it before the
+        # worktree is judged.
+        remove_reserved_name_strays(check_path, state_file=state_file, issue_number=issue_number)
         reason = _worktree_refuse_to_reset_reason(
             repo_root,
             branch,
@@ -3616,6 +3683,13 @@ def create_worktree(
 
                 # Worktree exists on the correct branch: check if it has commits beyond the merge-base
                 wt_path = Path(existing_wt["worktree"])
+                # Issue #3226: sweep reserved-name strays before judging
+                # dirt — a stray is never the dead worker's work, and an
+                # unswept one would force this worktree down the rework
+                # path (where its capture then fails) on every requeue.
+                remove_reserved_name_strays(
+                    wt_path, state_file=state_file, issue_number=issue_number
+                )
                 # Check for dirty working tree, ignoring orchestrator-injected files.
                 try:
                     has_dirty = _worker_authored_dirty(wt_path, injected_paths, materialize_dirs)
@@ -3800,6 +3874,14 @@ def create_worktree(
                 venv_link = worktree_path / ".venv"
                 if is_junction(venv_link):
                     dirty_injected = injected_paths + (".venv",)
+                if not foreign_adopted:
+                    # Issue #3226: sweep reserved-name strays before judging
+                    # dirt. A foreign checkout's files are its owner's — the
+                    # sweep never runs there, the same rule the capture and
+                    # clean below already follow.
+                    remove_reserved_name_strays(
+                        worktree_path, state_file=state_file, issue_number=issue_number
+                    )
                 dirty_reason = _worktree_dirty_reason(
                     worktree_path, dirty_injected, materialize_dirs
                 )
@@ -4241,6 +4323,27 @@ def remove_worktree(
     # rmtree touch it.  This is the single point of enforcement for reparse
     # point safety during worktree teardown (issue #462).
     _unlink_worktree_reparse_points(worktree_path)
+
+    if force:
+        # Issue #3226: a Windows-reserved-name stray defeats both
+        # ``git worktree remove`` ("Directory not empty") and the rmtree
+        # fallback below (WinError 5 — an ordinary unlink addresses the
+        # device, not the file), so one leftover makes the worktree
+        # unremovable. Under force the caller already authorized
+        # destruction, so sweep the strays via the extended-length form
+        # first. Without force the sweep is skipped: a stray counting as
+        # "something to keep" is the same refusal git applies to any
+        # untracked file, and deleting it would quietly turn that refusal
+        # into a removal.
+        swept = remove_reserved_name_strays(worktree_path)
+        if swept.removed or swept.failed:
+            logger.warning(
+                "worktree %s held Windows-reserved-name strays (issue #3226): "
+                "removed %s, failed to remove %s",
+                worktree_path,
+                list(swept.removed),
+                list(swept.failed),
+            )
 
     args = ["git", "worktree", "remove", str(worktree_path)]
     if force:

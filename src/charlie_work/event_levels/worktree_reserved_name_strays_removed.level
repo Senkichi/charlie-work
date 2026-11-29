@@ -1,0 +1,8 @@
+warning
+# Issue #3226: a Windows-reserved device-name stray (``nul`` and friends,
+# typically an MSYS redirect target) cannot be indexed, cleaned, or
+# tree-removed by git — one left behind makes every later launch on the
+# worktree fail. Warning level because the stray itself is handled, but
+# its presence means a worker's shell redirect silently materialized a
+# file, and ``failed_paths`` in the payload means one resisted deletion
+# and may still wedge the capture/clean it was swept ahead of.
