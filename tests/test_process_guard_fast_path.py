@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import psutil
 import pytest
@@ -18,6 +19,7 @@ from _process_guard import (
     _THIS_PID,
     FAST_GUARDS_ENV,
     descendant_snapshot,
+    job_member_snapshot,
     job_process_ids,
     leak_guard,
     reap_pid,
@@ -281,3 +283,108 @@ def test_real_process_scope_leaves_an_unpatched_psutil_alone() -> None:
     with _process_guard._real_process_class():
         assert psutil.Process is real
     assert psutil.Process is real
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+@pytest.mark.parametrize(
+    "stand_in",
+    [SimpleNamespace(), SimpleNamespace(cext=SimpleNamespace()), None],
+    ids=["namespace", "namespace_with_cext", "none"],
+)
+def test_leak_guard_exits_cleanly_under_a_patched_psplatform(
+    monkeypatch: pytest.MonkeyPatch, switch: str, stand_in: object
+) -> None:
+    """Issue #3228: a ``psutil._psplatform`` stand-in still installed at guard
+    exit must not crash the guard's own psutil reads.
+
+    ``Process.__init__`` reads ``_psplatform.cext.check_pid_range`` at call
+    time; under a stand-in that is ``AttributeError``, which the
+    ``except psutil.Error`` around the job-member read does not catch. The
+    bystander keeps a second member in the job — and a live descendant for
+    the walk — so the teardown must read psutil at all.
+    """
+    monkeypatch.setenv(FAST_GUARDS_ENV, switch)
+    bystander = _spawn_sleeper()
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            with leak_guard(grace=0.2):
+                patch.setattr(psutil, "_psplatform", stand_in, raising=False)
+            # The guard borrowed the real platform module for its own reads
+            # and put the test's stand-in back.
+            assert psutil._psplatform is stand_in
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=10)
+
+
+@pytest.mark.parametrize("switch", ["on", "off"])
+def test_leak_guard_exits_cleanly_with_psplatform_deleted(
+    monkeypatch: pytest.MonkeyPatch, switch: str
+) -> None:
+    """Same hole through ``delattr``: the guard pins the real module for its
+    own reads and restores the absence afterwards."""
+    monkeypatch.setenv(FAST_GUARDS_ENV, switch)
+    bystander = _spawn_sleeper()
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            with leak_guard(grace=0.2):
+                patch.delattr(psutil, "_psplatform", raising=False)
+            assert not hasattr(psutil, "_psplatform")
+    finally:
+        bystander.kill()
+        bystander.wait(timeout=10)
+
+
+def test_job_member_snapshot_reads_real_create_times_under_a_patched_psplatform(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #3228, deterministic leg: force the job's member list to name a
+    live sibling so ``job_member_snapshot`` constructs a real ``Process``
+    while a stand-in platform module is installed."""
+    child = _spawn_sleeper()
+    try:
+        real_create_time = _process_guard._REAL_PROCESS(child.pid).create_time()
+        fake_platform = SimpleNamespace()
+        monkeypatch.setattr(
+            _process_guard,
+            "job_process_ids",
+            lambda: frozenset({_THIS_PID, child.pid}),
+        )
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(psutil, "_psplatform", fake_platform, raising=False)
+            assert job_member_snapshot() == {child.pid: real_create_time}
+            assert psutil._psplatform is fake_platform
+    finally:
+        child.kill()
+        child.wait(timeout=10)
+
+
+def test_real_psplatform_scope_restores_the_tests_fake_when_the_body_raises() -> None:
+    """Every exit of the scope puts the test's own ``_psplatform`` back."""
+    fake_platform = SimpleNamespace()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(psutil, "_psplatform", fake_platform, raising=False)
+        with pytest.raises(RuntimeError, match="boom"):
+            with _process_guard._real_psplatform():
+                assert psutil._psplatform is _process_guard._REAL_PSPLATFORM
+                raise RuntimeError("boom")
+        assert psutil._psplatform is fake_platform
+
+
+def test_real_psplatform_scope_restores_a_deleted_psplatform() -> None:
+    """A ``delattr`` stand-in: the scope installs the real module inside and
+    re-deletes it on exit, rather than leaving a module the test removed."""
+    with pytest.MonkeyPatch.context() as patch:
+        patch.delattr(psutil, "_psplatform", raising=False)
+        with _process_guard._real_psplatform():
+            assert psutil._psplatform is _process_guard._REAL_PSPLATFORM
+        assert not hasattr(psutil, "_psplatform")
+    assert psutil._psplatform is _process_guard._REAL_PSPLATFORM
+
+
+def test_real_psplatform_scope_leaves_an_unpatched_psutil_alone() -> None:
+    assert psutil._psplatform is _process_guard._REAL_PSPLATFORM, (
+        "positive control: nothing patched it"
+    )
+    with _process_guard._real_psplatform():
+        assert psutil._psplatform is _process_guard._REAL_PSPLATFORM
