@@ -1,0 +1,2 @@
+info
+# ci-fleet: summary of one standalone `ci-fleet keepalive` run, emitted every run so a quiet run is distinguishable from a dead scheduled task.
