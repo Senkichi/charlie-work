@@ -58,6 +58,7 @@ from .labels import TransitionOutcome, apply_issue_labels, transition
 from .local_lane import synthesize_open_pr
 from .local_work_park import publishes_pull_requests
 from .merge_finalize import _merged_issue_fields
+from .merge_path.gather import persisted_from
 from .merge_path.model import MERGEQUEUE_DWELL_FIELDS, MERGEQUEUE_WEDGED_REVOKE
 from .paths import resolved_layout, runtime_paths
 from .process_utils import kill_process_tree
@@ -83,6 +84,7 @@ from .worktree import (
     inspect_worktree_state,
     remove_review_checkout,
     resolve_base_branch_name,
+    review_checkout_kwargs,
 )
 
 logger = logging.getLogger(__name__)
@@ -539,9 +541,12 @@ def _mergequeue_requeue_capped(
     try:
         paths = runtime_paths(repo_root, config.runtime.state_dir)
         entry = load_state_locked(paths.state_file).get("prs", {}).get(str(pr_number), {})
-        if not isinstance(entry, dict) or entry.get("mergequeue_requeues_head_sha") != head_sha:
+        if not isinstance(entry, dict):
             return False
-        return int(entry.get("consecutive_mergequeue_requeues") or 0) >= cap
+        persisted = persisted_from(entry)
+        if persisted.mergequeue_requeues_head_sha != head_sha:
+            return False
+        return int(persisted.mergequeue_requeues or 0) >= cap
     except (OSError, TypeError, ValueError, KeyError):
         return False
 
@@ -2784,9 +2789,16 @@ def apply_fixes(
                 new_prs[pr_key] = new_pr_state
 
                 if repo_root is not None:
-                    reviews_dir = resolved_layout(config, repo_root).reviews_dir
+                    layout_view = resolved_layout(config, repo_root)
                     checkout_removed = remove_review_checkout(
-                        repo_root, item.pr_number, reviews_dir=reviews_dir
+                        repo_root,
+                        item.pr_number,
+                        reviews_dir=layout_view.reviews_dir,
+                        **review_checkout_kwargs(
+                            layout_view.reviews_dir,
+                            layout_view.review_checkouts,
+                            layout_view.legacy_review_checkouts,
+                        ),
                     )
                     checkout_action = (
                         f"remove review checkout for PR #{item.pr_number}: "
@@ -2869,9 +2881,16 @@ def apply_fixes(
                 if pr_key in new_prs:
                     new_prs[pr_key] = without_review_dispatch_claim(new_prs[pr_key])
                 if repo_root is not None:
-                    reviews_dir = resolved_layout(config, repo_root).reviews_dir
+                    layout_view = resolved_layout(config, repo_root)
                     checkout_removed = remove_review_checkout(
-                        repo_root, item.pr_number, reviews_dir=reviews_dir
+                        repo_root,
+                        item.pr_number,
+                        reviews_dir=layout_view.reviews_dir,
+                        **review_checkout_kwargs(
+                            layout_view.reviews_dir,
+                            layout_view.review_checkouts,
+                            layout_view.legacy_review_checkouts,
+                        ),
                     )
                     checkout_action = (
                         f"remove review checkout for PR #{item.pr_number}: "

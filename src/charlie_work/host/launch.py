@@ -1,4 +1,4 @@
-"""Host ports: worker and reviewer launch.
+"""Host ports: worker, reviewer, and foreman-Decide launch.
 
 Leaf module (stdlib only at top). ``RealReviewLauncher`` resolves
 ``review_launch._REVIEW_LAUNCHERS`` and ``RealWorkerLauncher`` resolves
@@ -8,15 +8,24 @@ intercepts -- the ``workflow.*`` delegate layer the Reals used to route
 through was deleted in issue #2235. Launch is non-blocking (the
 underlying launchers use ``Popen``) and failures come back as
 ``LaunchOutcome`` values -- these ports never raise.
+
+``DecideLauncher`` (issue #3120) is the one deliberate exception to the
+non-blocking rule: a foreman's Decide step is a single bounded
+``claude -p`` call the Turn driver waits on, so the port wraps
+``subprocess_runner.run_captured`` (timeout-bounded, tree-killing) and
+returns the ``RunResult`` value.
 """
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol
 
 if TYPE_CHECKING:
     from ..adapters import AdapterSettings, SessionDispatchResult, SessionRequest
+    from ..subprocess_runner import RunResult
 
 
 class LaunchOutcome(Protocol):
@@ -50,6 +59,77 @@ class WorkerLauncher(Protocol):
     ) -> list[SessionDispatchResult]:
         """Launch one batch of worker requests -- one ``LaunchOutcome`` per request."""
         ...
+
+
+class DecideLauncher(Protocol):
+    """The foreman Decide launch: blocking, read-only, one bounded model call.
+
+    The port carries the assembled argv verbatim -- the caller (``foreman.
+    decide``) owns the pinning contract; the port only runs it. ``env`` is a
+    complete sanitized environment (``env_sanitize.sanitize_env`` output),
+    ``stdin`` the briefing text.
+    """
+
+    def launch(
+        self,
+        argv: tuple[str, ...],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: int,
+        stdin: str,
+    ) -> RunResult:
+        """Run one bounded ``claude -p`` Decide launch; return the ``RunResult``."""
+        ...
+
+
+@dataclass(frozen=True)
+class ForemanPassStart:
+    """One ``charlie scheme`` spawn outcome (issue #3122).
+
+    ``child`` is the spawned process — the caller only ever ``poll()``s it,
+    never waits on it (the supervise loop must not block on a Decide). Either
+    ``child`` or ``error`` is set; ``error`` carries the failure as a value.
+    """
+
+    child: Any | None = None
+    error: str | None = None
+
+
+class ForemanPassLauncher(Protocol):
+    """Spawn ``charlie scheme`` as a detached child process — never waited on.
+
+    The fleet supervise loop's only edge onto the foreman layer (issue #3122,
+    ADR-0010): the loop owns the argv and this port owns the Popen, so the
+    loop never imports ``charlie_work.foreman`` and a slow Decide can never
+    delay a fleet pass — the port returns the moment the child exists.
+    """
+
+    def launch(self, argv: tuple[str, ...], *, cwd: Path) -> ForemanPassStart:
+        """Spawn the pass child; return its handle or an error value."""
+        ...
+
+
+class RealForemanPassLauncher:
+    """The production ``ForemanPassLauncher``: ``subprocess.Popen``, detached."""
+
+    def launch(self, argv: tuple[str, ...], *, cwd: Path) -> ForemanPassStart:
+        import subprocess
+
+        from ..subprocess_runner import no_console_window_kwargs
+
+        try:
+            child = subprocess.Popen(
+                list(argv),
+                cwd=str(cwd),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                **no_console_window_kwargs(),
+            )
+        except OSError as exc:
+            return ForemanPassStart(error=f"{type(exc).__name__}: {exc}")
+        return ForemanPassStart(child=child)
 
 
 def error_record(
@@ -180,3 +260,26 @@ class RealWorkerLauncher:
             )
         except Exception as exc:  # errors from external processes come back as values
             return worker_error_results(repo_root, settings, requests, f"launch failed: {exc}")
+
+
+class RealDecideLauncher:
+    def launch(
+        self,
+        argv: tuple[str, ...],
+        *,
+        cwd: Path,
+        env: Mapping[str, str],
+        timeout_seconds: int,
+        stdin: str,
+    ) -> RunResult:
+        from ..subprocess_runner import run_captured
+
+        # ``run_captured`` never raises: timeouts, missing binaries, and
+        # non-zero exits all come back in the RunResult.
+        return run_captured(
+            list(argv),
+            cwd=cwd,
+            timeout_seconds=timeout_seconds,
+            stdin=stdin,
+            base_env=dict(env),
+        )

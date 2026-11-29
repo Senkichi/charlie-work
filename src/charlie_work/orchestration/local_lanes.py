@@ -606,6 +606,10 @@ def _local_build_packet(
         "review_turn_cap_max_touched_lines": _wf._max_touched_file_line_count(
             diff, self.repo_root
         ),
+        # Issue #3182: same stamp the remote ``review()`` packet carries --
+        # the same-head packet skip compares it against the PR record's
+        # verdict-voiding unescalation time.
+        "packet_built_at": _wf.utc_now(),
     }
     self._write_json(pr_json_path, pr_json)
     self._write_json(checks_path, [])
@@ -943,6 +947,8 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
                 head_sha=head_sha,
                 repo_root=self.repo_root,
                 reviews_dir=reviews_dir,
+                review_checkouts=self._layout.review_checkouts,
+                legacy_review_checkouts=self._layout.legacy_review_checkouts,
                 config=role_cfg,
                 worker_env=reviewer_adapter_settings.worker_env,
                 materialize_dirs=self.config.dispatch.materialize_dirs,
