@@ -239,6 +239,36 @@ def test_closed_ready_issue_bound_to_merged_pr_still_realizes_the_lock(
     assert event["payload"][PHASES]
 
 
+def test_closed_ready_issue_mentioned_by_merged_pr_still_realizes_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
+    """The mention arm of the guard: a CLOSED ready issue only *mentioned*
+    (never bound -- no branch-prefix, no closing keyword) by a merged PR owes
+    issue #203's mention-flag bookkeeping, which is under-the-lock work. If
+    ``merged_pr_bookkeeping_pending`` regressed to ``bool(bound_probe)`` the
+    pass would early-return without the permit and the flag would never
+    land."""
+    _install_hosts(fake_host)
+    app = _app(tmp_path, FRESH)
+    # Merged PR mentions issue #123 in free text only; GitHub auto-closed the
+    # issue (e.g. an external merge flow closed it without a bound PR).
+    app.gh.prs[0]["state"] = "MERGED"
+    app.gh.prs[0]["headRefName"] = "cleanup-unrelated-branch"
+    app.gh.prs[0]["title"] = "chore: unrelated cleanup"
+    app.gh.prs[0]["body"] = "While in the area, this also happens to fix issue #123."
+    app.gh.issues[0]["state"] = "CLOSED"
+    acquire_calls = _counting_acquire(monkeypatch, FRESH)
+
+    result = app.dispatch()
+
+    assert result.ok, result.message
+    assert acquire_calls == [1]
+    assert result.data["merged_pr_flagged_issue_numbers"] == [123]
+    assert (123, app.config.labels.human_needed) in app.gh.labels_added
+    state = load_state(app.paths.state_file)
+    assert state["issues"]["123"].get("merged_pr_mention_flagged_at") is not None
+
+
 # --- phase map on a pass that holds the lock --------------------------------
 
 
