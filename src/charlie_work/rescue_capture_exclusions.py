@@ -87,6 +87,8 @@ def _build_rescue_capture_exclusions(
     worktree_path: Path,
     injected_paths: tuple[str, ...],
     materialize_dirs: tuple[str, ...],
+    *,
+    reserved_name_paths: Sequence[str] = (),
 ) -> list[str]:
     """Build the ``:(exclude)...`` pathspec list for the rescue-capture
     ``git add -A``, pruning any exclusion that would trip the ignored-file
@@ -100,6 +102,14 @@ def _build_rescue_capture_exclusions(
     rescue tree pollutes the salvage commit (issue #1391). PR body scratch
     files are excluded via glob patterns (kept unconditionally — see
     ``_is_glob_pathspec``) so they do not pollute the rescue tree either.
+
+    ``reserved_name_paths`` (issue #3226) are Windows-reserved device-name
+    strays the caller enumerated from ``git ls-files --others``: files git
+    can list but never index, so a single one fails the whole ``git add``.
+    They bypass ``_filter_redundant_add_exclusions`` on purpose — they are
+    already verified untracked-on-disk, and ``os.path.exists`` on a
+    reserved name stats the device (always True), making the filter's own
+    existence check meaningless for them.
     """
     literal_targets: list[str] = [
         ".venv",
@@ -119,4 +129,6 @@ def _build_rescue_capture_exclusions(
     glob_targets = ["PR_BODY*.md", ".pr_body*.md"]
 
     filtered = _filter_redundant_add_exclusions(worktree_path, [*literal_targets, *glob_targets])
-    return [f":(exclude){t}" for t in filtered]
+    exclusions = [f":(exclude){t}" for t in filtered]
+    exclusions.extend(f":(exclude){t}" for t in reserved_name_paths)
+    return exclusions
