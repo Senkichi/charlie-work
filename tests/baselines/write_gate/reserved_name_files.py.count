@@ -1,0 +1,8 @@
+1
+# Issue #3226: +1 raw primitive in remove_reserved_name_strays — the
+# best-effort worktree_reserved_name_strays_removed log_event. This is a
+# new leaf module (extracted from worktree.py under the #1442 file-size
+# ratchet), not an OrchestratorApp method, so it has no self.write_gate
+# receiver — the same out-of-wave pattern as the #849/#1423 sites in
+# worktree.py. The call is best-effort instrumentation (wrapped in
+# try/except), never a state write.

@@ -32,6 +32,7 @@ a rule that decides what may be destroyed are two chances to disagree.
 
 from __future__ import annotations
 
+import os
 import re
 from collections.abc import Callable
 from pathlib import PurePosixPath
@@ -164,6 +165,42 @@ def _is_adapter_shim_path(raw_path: str) -> bool:
     return bool(parts) and parts[0] in _ADAPTER_SHIM_ROOTS
 
 
+# Issue #3226: a path whose FINAL component is one of the Windows reserved
+# device names can exist on disk (an MSYS/Git-Bash ``... > nul`` redirect
+# materializes a real file instead of writing to the device) but git can
+# never index it there -- ``git add`` fails hashing it -- so it can never be
+# worker-authored source on that platform. It is a stray redirect target.
+_WINDOWS_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {
+        "aux",
+        "con",
+        "nul",
+        "prn",
+        *(f"com{i}" for i in range(1, 10)),
+        *(f"lpt{i}" for i in range(1, 10)),
+    }
+)
+
+
+def _is_windows_reserved_name_path(raw_path: str) -> bool:
+    """True when the path's final component is a Windows reserved device name
+    (``nul``, ``con``, ``prn``, ``aux``, ``com1``-``com9``, ``lpt1``-``lpt9``),
+    matched case-insensitively with or without an extension.
+
+    The reserved-name test is the part before the first dot of the last path
+    component only: ``nul.txt`` and ``sub/NUL`` are reserved; ``null``,
+    ``nul_file.py`` and ``console.py`` are not. A leading-dot name such as
+    ``.nul`` has an empty base and is legal even on Windows, so it is not
+    reserved either. This is a pure string predicate -- the platform gate
+    lives at the call sites (``_non_worker_product_matcher``), because on
+    POSIX the same name is an ordinary, indexable file that keeps the #2019
+    loss-averse default of counting as worker-authored dirt.
+    """
+    name = PurePosixPath(str(raw_path).replace("\\", "/")).name
+    stem = name.split(".", 1)[0]
+    return stem.lower() in _WINDOWS_RESERVED_DEVICE_NAMES
+
+
 def _dirty_reason_for_paths(dirty_paths: list[str]) -> str:
     """Issue #2019: name the dirt by content. Any path outside the adapter
     shim namespace is source work and gets the distinct reason (and kind)."""
@@ -211,6 +248,13 @@ def _non_worker_product_matcher(
     )
 
     def _is_non_worker_product(raw_path: str) -> bool:
+        # Issue #3226: on Windows a reserved device-name file is a stray
+        # redirect target, never worker product -- git cannot index it, so it
+        # cannot be source. The gate stays platform-bound: on POSIX the same
+        # name is an ordinary file the #2019 default must keep counting as
+        # dirt.
+        if os.name == "nt" and _is_windows_reserved_name_path(raw_path):
+            return True
         return is_declared(raw_path) or is_launcher_owned(raw_path)
 
     return _is_non_worker_product
