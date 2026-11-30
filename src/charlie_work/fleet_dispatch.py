@@ -306,8 +306,9 @@ def run_allocation_pass_with_ci_fleet_guard(
     own copy of the dirty-check. It currently has two callers -- the
     unattended supervisor prologue (``_run_fleet_allocation_prologue``) and
     the operator-driven ``charlie runners allocate`` command
-    (``cli.run_runners_allocate``) -- and both must see identical behavior,
-    since either one actuating while dirty defeats the issue's purpose.
+    (``runners_provision_allocate_command.run_runners_allocate``) -- and both
+    must see identical behavior, since either one actuating while dirty
+    defeats the issue's purpose.
 
     Issue #927: the editable ci_fleet dependency is a foreign working tree.
     If its src/ directory has uncommitted changes, this forces the pass to

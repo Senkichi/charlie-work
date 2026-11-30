@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from charlie_work import cli
+from charlie_work import cli, runners_provision_allocate_command
 from charlie_work.config import (
     OrchestratorConfig,
     RunnerAllocationConfig,
@@ -89,10 +89,14 @@ def test_run_runners_provision_inert_when_demand_within_capacity(
     monkeypatch.setattr(
         cli, "load_layered_config", lambda *a, **k: _provision_config(managed_root=str(tmp_path))
     )
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock())
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_provision_allocate_command, "observe_runner_pool", lambda *a, **k: MagicMock()
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command, "is_in_cooldown", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(action=ScaleAction.NONE, count=0, reason="Pool is balanced"),
     )
@@ -123,10 +127,14 @@ def test_run_runners_provision_inert_at_max_runners(
         "load_layered_config",
         lambda *a, **k: _provision_config(managed_root=str(tmp_path), max_runners=2),
     )
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock())
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_provision_allocate_command, "observe_runner_pool", lambda *a, **k: MagicMock()
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command, "is_in_cooldown", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(
             action=ScaleAction.NONE, count=0, reason="At max_runners limit (2)"
@@ -159,10 +167,16 @@ def test_run_runners_provision_invokes_provision_runner_on_scale_up(
     monkeypatch.setattr(
         cli, "load_layered_config", lambda *a, **k: _provision_config(managed_root=str(tmp_path))
     )
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock(busy_runners=2))
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_provision_allocate_command,
+        "observe_runner_pool",
+        lambda *a, **k: MagicMock(busy_runners=2),
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command, "is_in_cooldown", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(
             action=ScaleAction.UP, count=1, reason="Queue has 5 waiting job(s)"
@@ -206,10 +220,16 @@ def test_run_runners_provision_forwards_affinity_knobs(
         runner_allocation=RunnerAllocationConfig(reserved_threads=4, threads_per_slot=6),
     )
     monkeypatch.setattr(cli, "load_layered_config", lambda *a, **k: config)
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock(busy_runners=0))
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_provision_allocate_command,
+        "observe_runner_pool",
+        lambda *a, **k: MagicMock(busy_runners=0),
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command, "is_in_cooldown", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(action=ScaleAction.UP, count=1, reason="test"),
     )
@@ -242,10 +262,14 @@ def test_run_runners_provision_refuses_scale_down(
     monkeypatch.setattr(
         cli, "load_layered_config", lambda *a, **k: _provision_config(managed_root=str(tmp_path))
     )
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock())
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_provision_allocate_command, "observe_runner_pool", lambda *a, **k: MagicMock()
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command, "is_in_cooldown", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(
             action=ScaleAction.DOWN, count=1, reason="Pool has been idle for 15 minutes"
@@ -274,10 +298,16 @@ def test_run_runners_provision_dry_run_does_not_execute(
     monkeypatch.setattr(
         cli, "load_layered_config", lambda *a, **k: _provision_config(managed_root=str(tmp_path))
     )
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock(busy_runners=2))
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_provision_allocate_command,
+        "observe_runner_pool",
+        lambda *a, **k: MagicMock(busy_runners=2),
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command, "is_in_cooldown", lambda *a, **k: False
+    )
+    monkeypatch.setattr(
+        runners_provision_allocate_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(
             action=ScaleAction.UP, count=1, reason="Queue has 5 waiting job(s)"
