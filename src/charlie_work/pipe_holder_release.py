@@ -163,13 +163,21 @@ def _holders(
     for proc in _fresh_processes():
         if proc.pid in spared:
             continue
+        # The cwd gate runs before the start-time read: it is the check that
+        # selects holders, and for a pid this process cannot open it fails on a
+        # fast ``OpenProcess`` denial -- where ``create_time`` would instead run
+        # psutil's per-pid table-scan fallback (~ms each) before reaching the
+        # same refusal. On a host whose table holds many foreign-session
+        # processes, that fallback is the sweep's dominant cost (issue #3257).
+        if not _cwd_inside(worktree, proc):
+            continue
         try:
             started_before_worker = (
                 proc.create_time() < worker_start_time - _START_TIME_TOLERANCE_SECONDS
             )
         except (psutil.Error, OSError):
             continue
-        if started_before_worker or not _cwd_inside(worktree, proc) or not _is_orphan(proc):
+        if started_before_worker or not _is_orphan(proc):
             continue
         holders.append(proc)
     return holders
