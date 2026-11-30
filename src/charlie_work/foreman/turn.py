@@ -515,6 +515,7 @@ def _run_turn(
         "num_turns": decided.num_turns,
         "cost_usd": decided.cost_usd,
         "duration_seconds": decided.duration_seconds,
+        "permission_denials": decided.permission_denials,
     }
     try:
         write_json_atomic(fpaths.turn_meta_path(root, turn_id), meta)
@@ -561,11 +562,20 @@ def _run_turn(
             }
             for outcome in result.outcomes
         ]
+        detail_doc: dict[str, Any] = {"turn_summary": result.turn_summary, "plan": plan}
+        if decided.permission_denials:
+            # Issue #3245: the envelope's permission_denials are the only
+            # trace of a Decide the permission layer blinded — the dry-run
+            # plan output must say so, or a readless plan reads as a pass.
+            detail_doc["permission_denials"] = {
+                "count": decided.permission_denials,
+                "first_tool": decided.first_denied_tool,
+            }
         return ForemanPassOutcome(
             foreman.name,
             "dry_run",
             turn_id=turn_id,
-            detail=json.dumps({"turn_summary": result.turn_summary, "plan": plan}),
+            detail=json.dumps(detail_doc),
         )
     return _finish_turn(foreman, turn_id, meta, result, now)
 

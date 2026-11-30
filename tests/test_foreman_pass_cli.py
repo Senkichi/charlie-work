@@ -15,10 +15,17 @@ from __future__ import annotations
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
-from _foreman_collect_helpers import FOREMAN_NAME, NOW, REPO_KEY
-from _foreman_pass_fixtures import _patch_state, _run, _succeeding_decide, _world
+from _foreman_collect_helpers import FOREMAN_NAME, NOW, REPO_KEY, _World
+from _foreman_pass_fixtures import (
+    _envelope,
+    _patch_state,
+    _run,
+    _succeeding_decide,
+    _world,
+)
 from _worktree_fixtures import (
     _wt_scratch as _register_wt_scratch,  # noqa: F401 -- registers the wt_scratch fixture
 )
@@ -28,8 +35,10 @@ from charlie_work.foreman import paths as f_paths
 from charlie_work.foreman import pass_run
 from charlie_work.foreman.state import read_state_snapshot
 from charlie_work.foreman.store import scaffold_foreman
+from charlie_work.host.fakes import FakeDecideLauncher
 from charlie_work.local_issues import github_client_for
 from charlie_work.github import GitHub
+from charlie_work.subprocess_runner import RunResult
 
 
 def _stamp(now: datetime) -> str:
@@ -143,6 +152,101 @@ def test_no_decide_requires_dry_run(
     result = pass_run.run_pass(world.fleet_dir, no_decide=True)
     assert not result.ok
     assert "--no-decide" in (result.error or "")
+
+
+# ---------------------------------------------------------------------------
+# A blinded Decide: permission_denials (issue #3245)
+# ---------------------------------------------------------------------------
+
+
+def _denial_envelope() -> str:
+    """A successful Decide envelope carrying two ``permission_denials``."""
+    envelope = json.loads(_envelope())
+    envelope["permission_denials"] = [
+        {"tool_name": "Read", "tool_use_id": "tu_1", "tool_input": {"file_path": "x"}},
+        {"tool_name": "Grep", "tool_use_id": "tu_2", "tool_input": {"pattern": "y"}},
+    ]
+    return json.dumps(envelope)
+
+
+def _scheme_dry_run(world: _World, capsys: pytest.CaptureFixture) -> str:
+    """``charlie scheme --dry-run --only <name>`` through the CLI; its stdout."""
+    # cli.main runs the pass at real wall time — refresh the seeded snapshot
+    # (stamped at the suite's fixed NOW) past the staleness bound.
+    world.write_snapshot([], written_at=_stamp(datetime.now(UTC)))
+    from charlie_work import cli
+
+    rc = cli.main(
+        [
+            "--fleet-dir",
+            str(world.fleet_dir),
+            "scheme",
+            "--dry-run",
+            "--only",
+            FOREMAN_NAME,
+        ]
+    )
+    assert rc == 0
+    return capsys.readouterr().out
+
+
+def _newest_dry_turn_meta(world: _World) -> dict[str, Any]:
+    """The ``turn.json`` of the newest ``dry-*`` Turn directory."""
+    turns = world.foreman_root / "turns"
+    dry_dirs = sorted(
+        entry.name
+        for entry in turns.iterdir()
+        if entry.is_dir() and entry.name.startswith(f_paths.DRY_TURN_DIR_PREFIX)
+    )
+    assert dry_dirs
+    meta: dict[str, Any] = json.loads(
+        f_paths.turn_meta_path(world.foreman_root, dry_dirs[-1]).read_text(encoding="utf-8")
+    )
+    return meta
+
+
+def test_dry_run_reports_denied_tool_calls_in_the_plan_and_turn_json(
+    tmp_path: Path,
+    wt_scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_host,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    """A Decide whose tool calls the permission layer denied still returns
+    a schema-valid document — the only trace is the envelope's
+    ``permission_denials``. The Turn records the count in ``turn.json``
+    under ``decide`` and the dry-run plan output names the count and the
+    first denied tool (issue #3245)."""
+    world = _world(tmp_path, wt_scratch, monkeypatch)
+    _patch_state(world, state="paused")
+    fake_host(
+        decide_launch=FakeDecideLauncher(
+            [RunResult(returncode=0, stdout=_denial_envelope(), stderr="")]
+        )
+    )
+
+    out = _scheme_dry_run(world, capsys)
+
+    assert "permission_denials: 2" in out
+    assert "Read" in out  # the first denied tool name
+    assert _newest_dry_turn_meta(world)["decide"]["permission_denials"] == 2
+
+
+def test_dry_run_without_denials_keeps_the_plan_unchanged(
+    tmp_path: Path,
+    wt_scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_host,
+    capsys: pytest.CaptureFixture,
+) -> None:
+    world = _world(tmp_path, wt_scratch, monkeypatch)
+    _patch_state(world, state="paused")
+    _succeeding_decide(fake_host)
+
+    out = _scheme_dry_run(world, capsys)
+
+    assert "permission_denials" not in out
+    assert _newest_dry_turn_meta(world)["decide"]["permission_denials"] == 0
 
 
 # ---------------------------------------------------------------------------

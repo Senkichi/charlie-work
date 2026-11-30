@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
@@ -423,6 +424,74 @@ def test_configured_template_cannot_widen_the_decide_contract(tmp_path: Path, fa
     # Role-chain model and the foreman turn cap -- the template's values lost.
     assert values("--model") == [FOREMAN_DEFAULT_MODEL] and "evil-model" not in argv
     assert values("--max-turns") == ["40"] and "999" not in argv
+
+
+def _share_route_foreman(tmp_path: Path) -> tuple[DecideForeman, Path, Path]:
+    r"""A foreman whose root is spelled ``\\localhost\<drive>$\...`` (#3245).
+
+    Returns ``(foreman, drive_tree, share_tree)``: the foreman's ``tree/``
+    directory exists under both spellings; ``drive_tree`` is the
+    drive-letter spelling and ``share_tree`` the administrative-share
+    route. Skips when the host has no localhost admin share.
+    """
+    from charlie_work import fleet_paths
+
+    drive_rooted = _foreman(tmp_path)
+    share_root = fleet_paths._administrative_share_form(drive_rooted.root)
+    assert share_root is not None
+    share_tree = share_root / "tree"
+    if not share_tree.exists():
+        pytest.skip("the localhost administrative share is unavailable on this host")
+    return (
+        DecideForeman(root=share_root, config=drive_rooted.config),
+        drive_rooted.root / "tree",
+        share_tree,
+    )
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="the \\\\localhost\\<drive>$ administrative-share route exists on Windows only",
+)
+def test_decide_launches_with_the_drive_letter_cwd_for_a_share_route_tree(
+    tmp_path: Path, fake_host
+) -> None:
+    r"""Issue #3245: a ``tree/`` spelled through the ``\\localhost\<drive>$``
+    route launches the CLI under the drive-letter spelling of the same
+    directory — the permission layer refuses every tool call under a UNC
+    cwd. Only the launch ``cwd`` changes; the foreman root stays on the
+    share route."""
+    foreman, drive_tree, _share_tree = _share_route_foreman(tmp_path)
+    launcher = FakeDecideLauncher([RunResult(returncode=0, stdout=_envelope(), stderr="")])
+    fake_host(decide_launch=launcher)
+
+    result = decide(foreman, _BRIEFING, SCHEMA, _turn_dir(foreman))
+
+    assert result.ok, result.error
+    _argv, cwd, _env, _timeout, _stdin = _call(launcher)
+    assert cwd == drive_tree
+
+
+@pytest.mark.skipif(
+    sys.platform != "win32",
+    reason="the \\\\localhost\\<drive>$ administrative-share route exists on Windows only",
+)
+def test_decide_keeps_the_share_route_cwd_when_samefile_disagrees(
+    tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With ``os.path.samefile`` forced false the launch ``cwd`` is today's
+    spelling — the drive-letter swap only applies to two spellings that
+    provably name the same directory."""
+    foreman, _drive_tree, share_tree = _share_route_foreman(tmp_path)
+    launcher = FakeDecideLauncher([RunResult(returncode=0, stdout=_envelope(), stderr="")])
+    fake_host(decide_launch=launcher)
+    monkeypatch.setattr(os.path, "samefile", lambda a, b: False)
+
+    result = decide(foreman, _BRIEFING, SCHEMA, _turn_dir(foreman))
+
+    assert result.ok, result.error
+    _argv, cwd, _env, _timeout, _stdin = _call(launcher)
+    assert cwd == share_tree
 
 
 @pytest.mark.live_decide
