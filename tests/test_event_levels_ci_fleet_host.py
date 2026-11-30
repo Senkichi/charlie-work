@@ -3,9 +3,8 @@
 ci-fleet logs through this package's sink, and ``test_event_kind_registry_exhaustive``
 fails on any of its kinds without an entry. This file pins the *level* of each:
 the eight that need an operator's eye are warnings, the rest are info. It also
-pins the six kinds the next ci-fleet release (the one after 0.8.4) will emit --
-registered ahead of the lock bump so adopting that release is a lockfile-only
-change (issue #3227).
+pins the six kinds ci-fleet 0.8.5 added -- registered ahead of the lock bump so
+adopting that release was a dependency-only change (issue #3227).
 """
 
 from __future__ import annotations
@@ -65,13 +64,14 @@ def test_ci_fleet_host_kind_is_info(kind: str) -> None:
 def test_next_release_kind_is_registered_leveled_and_rollup_classified(
     kind: str, level: str
 ) -> None:
-    """Issue #3227: the six kinds the next ci-fleet release emits are registered now.
+    """Issue #3227: the six kinds ci-fleet 0.8.5 added are registered and leveled.
 
-    The emit sites do not exist in the locked ci_fleet 0.8.4, so the scanner in
-    ``test_event_kind_registry_exhaustive`` cannot see them yet -- this test is
-    what checks the registration ahead of the lock bump. A level file also makes
-    the rollup classify the kind (ignored by default; no handler or
-    ``KNOWN_IGNORED`` entry is needed), so ``is_classified`` is pinned here too.
+    They were registered while the lock was still at 0.8.4, where the emit sites
+    did not exist and the scanner in ``test_event_kind_registry_exhaustive``
+    could not see them. With 0.8.5 locked the scanner covers registration; this
+    test still pins each kind's level. A level file also makes the rollup
+    classify the kind (ignored by default; no handler or ``KNOWN_IGNORED`` entry
+    is needed), so ``is_classified`` is pinned here too.
     """
     assert has_level_entry(kind)
     assert _LEVEL_BY_KIND[kind] == level
