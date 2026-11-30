@@ -49,7 +49,7 @@ from ..foreman_config import FOREMAN_DEFAULT_MODEL
 from ..harnesses import HARNESS_REGISTRY
 from ..role_chain import RoleEntry
 from ..role_selection import RoleSelection
-from ..subprocess_runner import RunResult, command_failure_message, resolve_cli_binary
+from ..subprocess_runner import RunResult, resolve_cli_binary
 from ..throttle_signatures import is_provider_throttle_failure
 from .paths import tree_path
 
@@ -179,6 +179,25 @@ def _decide_argv(
     return (resolve_cli_binary(command[0]), *command[1:])
 
 
+def _decide_failure_message(argv: tuple[str, ...], result: RunResult) -> str:
+    """A short launch-failure line for ``DecideResult.error`` (issue #3233).
+
+    The text reaches the pass outcome, the Turn journal, the
+    ``foreman_turn_failed`` event and, at the fault limit, the operator's
+    report Item -- so it carries only the binary's file name, the exit
+    status, and the last non-empty stderr line. The full argv (with its
+    ~3.5k characters of schema) is already on record in ``decide.log``;
+    ``command_failure_message`` stays the shared helper for callers whose
+    argv is short.
+    """
+    status = result.error or f"exit {result.returncode}"
+    tail = next(
+        (line.strip() for line in reversed(result.stderr.splitlines()) if line.strip()),
+        "no output",
+    )
+    return f"{Path(argv[0]).name}: {status}: {tail}"
+
+
 def _write_decide_log(log_path: Path, argv: tuple[str, ...], result: RunResult) -> None:
     """Write the launch transcript: argv header, then stderr, then stdout last.
 
@@ -255,7 +274,13 @@ def decide(
             selection=selection,
         )
     try:
-        schema_json = json.dumps(dict(schema))
+        # The CLI's --json-schema validator knows no 2020-12 meta-schema and
+        # rejects the whole argument when a top-level "$schema" names one
+        # (verified against CLI 2.1.332, issue #3233). Strip it at this seam
+        # -- the single point every caller's schema passes through -- so
+        # TURN_OUTPUT_SCHEMA keeps its dialect declaration for in-process
+        # readers.
+        schema_json = json.dumps({k: v for k, v in schema.items() if k != "$schema"})
     except (TypeError, ValueError) as exc:
         return DecideResult(
             error=f"action schema is not JSON-serializable: {exc}", selection=selection
@@ -323,7 +348,7 @@ def decide(
             num_turns = int(envelope.get("num_turns") or 0)
             cost_usd = float(envelope.get("total_cost_usd") or 0.0)
     else:
-        error_text = command_failure_message(list(argv), result, "no output")
+        error_text = _decide_failure_message(argv, result)
 
     if error_text is None:
         return DecideResult(

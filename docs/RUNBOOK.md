@@ -1547,7 +1547,8 @@ Run it three times. Go live only when every `file_issue` action passed the
 lint and no action was refused on authority — `charlie gang pepe-silvia
 <name>` prints the briefing behind any dry Turn. A fleet-wide `--dry-run`
 (no `--only`) previews the pass exactly: paused foremen skip, the way a
-live pass skips them.
+live pass skips them. When a Turn fails at Decide the returned error is
+only the tail — the full command line is in the Turn's `decide.log`.
 
 ### Live, and the operator's half
 
