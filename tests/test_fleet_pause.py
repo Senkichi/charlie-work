@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import shutil
+import sqlite3
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,7 @@ from _fleet_dispatch_fixtures import (
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
 )
+import charlie_work.instrumentation as _instrumentation
 from charlie_work import layout
 from charlie_work.config import OrchestratorConfig, SupervisorConfig
 from charlie_work.fleet_dispatch import run_fleet_supervise
@@ -39,7 +41,7 @@ from charlie_work.supervise_loop import (
     EXIT_RESTART_REQUESTED,
     PREFLIGHT_REFUSAL_EXIT_CODE,
 )
-from charlie_work.supervisor_lifecycle import is_exit_alertable
+from charlie_work.supervisor_lifecycle import is_exit_alertable, supervisor_heartbeat_path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -130,6 +132,107 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
     )
     assert result.data["dry_run"] is True
     assert not fleet_pause_pending(str(tmp_path))
+
+
+def _events_kinds(db_path: Path) -> list[str]:
+    """Read the ``kind`` column straight off disk, bypassing the conn cache."""
+    conn = sqlite3.connect(str(db_path))
+    try:
+        return [row[0] for row in conn.execute("SELECT kind FROM events ORDER BY id")]
+    finally:
+        conn.close()
+
+
+def _events_db_key(fleet: Path) -> str:
+    """The ``instrumentation._db_connections`` key for a fleet dir's events.db."""
+    return str((fleet / "events.db").resolve())
+
+
+def test_pause_releases_the_events_db_connection(tmp_path: Path) -> None:
+    """Issue #2858: `fleet pause` closes the cached events.db connection."""
+    result = run_fleet_pause(_args(tmp_path, reason="why"))
+    assert result.ok
+    assert _events_db_key(tmp_path) not in _instrumentation._db_connections
+    # The audit row still landed before the close.
+    assert _events_kinds(tmp_path / "events.db") == ["fleet_paused"]
+
+
+def test_resume_releases_the_events_db_connection(tmp_path: Path) -> None:
+    write_fleet_pause(str(tmp_path))
+    result = run_fleet_resume(_args(tmp_path))
+    assert result.ok and result.data["removed"] is True
+    assert _events_db_key(tmp_path) not in _instrumentation._db_connections
+    assert _events_kinds(tmp_path / "events.db") == ["fleet_paused", "fleet_resumed"]
+
+
+def test_slow_events_db_close_reports_one_stderr_line(
+    tmp_path: Path,
+    fake_host: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """A close past the threshold prints one stderr line naming the db (#2858)."""
+    clock = FakeClock()
+    fake_host(clock=clock)
+    real_close = _instrumentation.close_db
+
+    def _slow_close(state_path: Path) -> None:
+        clock.advance(6.0)
+        real_close(state_path)
+
+    monkeypatch.setattr("charlie_work.fleet_pause.close_db", _slow_close)
+    result = run_fleet_pause(_args(tmp_path))
+
+    assert result.ok
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1
+    assert str(tmp_path / "events.db") in err
+    assert "6.0s" in err
+
+
+def test_fast_events_db_close_prints_nothing(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    result = run_fleet_pause(_args(tmp_path))
+    assert result.ok
+    # The close really ran (paired slow-close test covers the notice); a fast
+    # one stays silent.
+    assert _events_db_key(tmp_path) not in _instrumentation._db_connections
+    assert capsys.readouterr().err == ""
+
+
+def test_pause_close_failure_keeps_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A raising close must not change the command's result (#2858)."""
+
+    def _boom(state_path: Path) -> None:
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr("charlie_work.fleet_pause.close_db", _boom)
+    result = run_fleet_pause(_args(tmp_path, reason="why"))
+
+    assert result.ok
+    assert result.data["reason"] == "why"
+    assert fleet_pause_pending(str(tmp_path))
+    # The fake close leaked the cached connection; release it for real.
+    _instrumentation.close_db(supervisor_heartbeat_path(str(tmp_path)))
+
+
+def test_resume_close_failure_keeps_the_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write_fleet_pause(str(tmp_path))
+
+    def _boom(state_path: Path) -> None:
+        raise RuntimeError("close failed")
+
+    monkeypatch.setattr("charlie_work.fleet_pause.close_db", _boom)
+    result = run_fleet_resume(_args(tmp_path))
+
+    assert result.ok and result.data["removed"] is True
+    assert not fleet_pause_pending(str(tmp_path))
+    _instrumentation.close_db(supervisor_heartbeat_path(str(tmp_path)))
 
 
 @patch("charlie_work.fleet_dispatch.fleet_loop")

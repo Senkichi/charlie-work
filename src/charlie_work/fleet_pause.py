@@ -38,6 +38,7 @@ import argparse
 import json
 import logging
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Protocol
@@ -46,6 +47,7 @@ from . import host as _host
 from . import layout
 from .atomic_write import write_json_atomic
 from .fleet_paths import warn_fleet_dir_virtualization_on_write
+from .instrumentation import _db_path, close_db
 from .supervisor_lifecycle import read_supervisor_heartbeat, supervisor_heartbeat_path
 from .command_result import CommandResult
 from .write_gate import WriteGate
@@ -296,6 +298,43 @@ def _supervisor_live(fleet_dir_override: str | None) -> bool:
     )
 
 
+#: Threshold for the slow events.db close notice (issue #2858). A close that
+#: takes longer than this prints one stderr line so the operator sees a slow
+#: close, not a hang.
+_SLOW_CLOSE_NOTICE_SECONDS = 5.0
+
+
+def _close_fleet_events_db(fleet_dir_override: str | None) -> None:
+    """Close the cached events.db connection the audit event wrote through.
+
+    Issue #2858: the ``fleet_paused``/``fleet_resumed`` audit row goes through
+    the cached connection in ``instrumentation`` and nothing closed it, so the
+    handle lived until interpreter finalization -- where ``fleet pause`` once
+    sat ~6 minutes inside ``sqlite3_close_v2`` on the localhost route while a
+    live supervisor held the same ``events.db`` open. Both command handlers
+    call this after the audit write so the handle is released on purpose,
+    before the command returns, in a known place.
+
+    Never raises and prints nothing on the fast path: the flag write is the
+    command and has already happened, so a failed close cannot change the
+    result or exit code. A close slower than ``_SLOW_CLOSE_NOTICE_SECONDS``
+    prints one stderr line naming the database file and the elapsed seconds.
+    """
+    state_path = supervisor_heartbeat_path(fleet_dir_override)
+    started = _host.current().clock.monotonic()
+    try:
+        close_db(state_path)
+    except Exception:  # noqa: BLE001 - a failed close must not fail the command
+        logger.warning("could not close events database for %s", state_path, exc_info=True)
+        return
+    elapsed = _host.current().clock.monotonic() - started
+    if elapsed > _SLOW_CLOSE_NOTICE_SECONDS:
+        print(
+            f"closing {_db_path(state_path)} took {elapsed:.1f}s",
+            file=sys.stderr,
+        )
+
+
 def register_fleet_pause_subparsers(subparsers: argparse._SubParsersAction) -> None:
     """Register ``fleet pause`` / ``fleet resume`` (parser wiring lives here
     because cli.py is under the file-size ratchet, #1442)."""
@@ -327,6 +366,7 @@ def run_fleet_pause(args: argparse.Namespace) -> CommandResult:
         )
     already = read_fleet_pause(args.fleet_dir) is not None
     path = write_fleet_pause(args.fleet_dir, reason=reason)
+    _close_fleet_events_db(args.fleet_dir)
     live = _supervisor_live(args.fleet_dir)
     message = f"fleet paused ({path})"
     if already:
@@ -371,6 +411,7 @@ def run_fleet_resume(args: argparse.Namespace) -> CommandResult:
             )
         except Exception:  # noqa: BLE001 - audit must not mask the removal
             logger.warning("could not record %s event", FLEET_RESUMED, exc_info=True)
+    _close_fleet_events_db(args.fleet_dir)
     message = (
         "fleet resumed; the next charlie-fleet-pass tick relaunches the supervisor"
         if removed
