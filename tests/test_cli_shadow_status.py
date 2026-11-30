@@ -7,12 +7,14 @@ verbatim relocations; shared fakes live in ``tests/_cli_fixtures.py``.
 from __future__ import annotations
 
 import argparse
+import ast
 import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from _src_ast import parsed
 
 from charlie_work import cli
 from charlie_work.config import OrchestratorConfig
@@ -490,3 +492,53 @@ def test_main_runners_shadow_status_renders_action_split_and_zero_note(
     assert "start:" in out
     assert "0/0" in out
     assert "provisioning path" in out
+
+
+def test_runners_shadow_status_command_does_not_import_cli_at_module_level() -> None:
+    """``runners_shadow_status_command`` must not import ``cli`` at module scope.
+
+    Issue #3248 decision 4: ``cli`` imports this module at module scope to wire
+    the parser and dispatch, so a module-level ``from .cli import ...`` in the
+    command module would be circular. ``bootstrap_command`` is imported inside
+    ``run_runners_shadow_status`` instead. This parses the module's own source
+    and fails on any import reaching ``charlie_work.cli`` outside a function or
+    class body -- ``def``/``class`` stop the walk, exactly the boundary the lazy
+    import lives behind. A module-scope ``try:``/``if:`` still executes at
+    import, so the walk descends into those.
+    """
+    import charlie_work
+
+    module_path = Path(charlie_work.__path__[0]) / "runners_shadow_status_command.py"
+    assert module_path.is_file(), f"expected {module_path} to exist"
+
+    def cli_imports(node: ast.AST) -> list[str]:
+        names: list[str] = []
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            return names
+        if isinstance(node, ast.Import):
+            names.extend(
+                a.name
+                for a in node.names
+                if a.name == "charlie_work.cli" or a.name.startswith("charlie_work.cli.")
+            )
+        elif isinstance(node, ast.ImportFrom):
+            if node.level == 0:
+                if node.module == "charlie_work.cli" or (
+                    node.module and node.module.startswith("charlie_work.cli.")
+                ):
+                    names.append(node.module)
+                elif node.module == "charlie_work":
+                    names.extend(f"charlie_work.{a.name}" for a in node.names if a.name == "cli")
+            elif node.module == "cli":  # relative: from .cli import ...
+                names.append(".cli")
+        for child in ast.iter_child_nodes(node):
+            names.extend(cli_imports(child))
+        return names
+
+    offenders = cli_imports(parsed(module_path))
+    assert not offenders, (
+        "runners_shadow_status_command.py imports charlie_work.cli at module "
+        f"scope: {offenders}. cli imports this module to wire the parser, so a "
+        "module-level import back is circular -- keep `from .cli import "
+        "bootstrap_command` inside run_runners_shadow_status (issue #3248)."
+    )
