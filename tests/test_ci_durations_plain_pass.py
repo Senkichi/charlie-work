@@ -90,11 +90,32 @@ def test_exactly_one_step_stores_durations_and_it_is_the_refresh() -> None:
 @pytest.mark.parametrize(
     ("event", "map_input", "prepare_ok"),
     [
+        # Issue #3261 ci-fleet dedupe: the report scored the five other rows
+        # "equal" to [pull_request--True] because all six run the same three
+        # asserts and pytest coverage cannot see which branch of the step's
+        # bash `if` produced the logged call. Each row is kept with a comment
+        # naming what it asserts that the pull_request leaf -- which can only
+        # exec the plain argv -- does not. Removing a leaf id would fail the
+        # collect-only gate (#1538), whose only waiver is the operator-applied
+        # collect-gate-exempt label.
+        # The mapped call: `map prepare` succeeded and appended
+        # `-p ci_fleet.selection.map_mode`; asserts even the prepare-supplied
+        # argv carries no --store-durations. This is the #2924 writer this
+        # file exists to pin, and prepare's args are runtime output that the
+        # static grep in test_exactly_one_step_stores_durations cannot see.
         ("schedule", "", True),
+        # The failed-`map prepare` fallback: asserts the nightly still execs
+        # a plain pytest that stores nothing when prepare fails.
         ("schedule", "", False),
+        # The inputs.map arm of the map-mode `if`: asserts a manually
+        # triggered map run's argv stores nothing either.
         ("workflow_dispatch", "true", True),
+        # MAP_INPUT set-but-not-true: asserts an explicit map=off dispatch
+        # execs the plain argv storing nothing.
         ("workflow_dispatch", "false", True),
-        ("pull_request", "", True),
+        ("pull_request", "", True),  # kept leaf: the plain pull_request argv
+        # The push trigger, which neither branch keys on: asserts it still
+        # execs a plain pytest storing nothing.
         ("push", "", True),
     ],
 )
