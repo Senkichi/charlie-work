@@ -510,6 +510,62 @@ def test_a_process_with_no_recorded_parent_is_not_an_orphan(ppid: int) -> None:
     assert _is_orphan(_FakeProc(ppid=ppid, created=1.0)) is False  # type: ignore[arg-type]
 
 
+class _SweepProbe:
+    """The reads ``_holders`` makes of a candidate: pid, cwd, create_time, ppid."""
+
+    def __init__(self, pid: int, cwd: Path | None, created: float) -> None:
+        self.pid = pid
+        self._cwd = cwd
+        self._created = created
+        self.create_time_reads = 0
+
+    def cwd(self) -> str:
+        if self._cwd is None:
+            raise psutil.AccessDenied(self.pid)
+        return str(self._cwd)
+
+    def create_time(self) -> float:
+        self.create_time_reads += 1
+        return self._created
+
+    def ppid(self) -> int:
+        return 0  # no recorded parent: _is_orphan spares without further reads
+
+
+def test_a_process_whose_cwd_cannot_be_read_is_spared_before_its_start_time_is(
+    monkeypatch: pytest.MonkeyPatch,
+    worktree: Path,
+    tmp_path: Path,
+    spawned: list[subprocess.Popen[str]],
+) -> None:
+    """The cwd gate runs before the start-time read (#3257).
+
+    ``create_time`` on a pid the construction-time fast read already refused
+    falls back to a per-pid scan of the whole process table -- one such read
+    per foreign process is the sweep's dominant cost on a busy host. A pid
+    whose cwd cannot be opened can never pass the gate that selects holders,
+    so it is spared on the fast cwd denial and never pays that read; only a
+    candidate already inside the worktree does.
+    """
+    worker = _spawn(spawned, worktree)
+    worker_started = _start_time(worker)
+    foreign = _SweepProbe(_UNREADABLE_PID + 1, cwd=None, created=0.0)
+    elsewhere = _SweepProbe(_UNREADABLE_PID + 2, cwd=tmp_path, created=0.0)
+    candidate = _SweepProbe(_UNREADABLE_PID + 3, cwd=worktree, created=worker_started)
+    monkeypatch.setattr(
+        pipe_holder_release,
+        "_fresh_processes",
+        lambda: iter([foreign, elsewhere, candidate]),
+    )
+
+    assert release_pipe_holders(worktree, worker.pid, worker_started) == ()
+    assert foreign.create_time_reads == 0, (
+        "a cwd-unreadable pid must not reach the start-time read"
+    )
+    assert elsewhere.create_time_reads == 0, "outside the worktree is spared at the same gate"
+    assert candidate.create_time_reads == 1, "an in-worktree candidate still pays the read"
+
+
 class TestRefusesWithoutAnAnchor:
     """Each row leaves a would-be holder -- a real orphan -- untouched: the guard saves it."""
 
