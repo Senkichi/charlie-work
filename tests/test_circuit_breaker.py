@@ -25,18 +25,44 @@ from charlie_work.host.fakes import FakeClock
 @pytest.mark.parametrize(
     "error",
     [
+        # Issue #3263 ci-fleet dedupe: the report scored the twelve other
+        # rows "equal" to [connectex] because every row runs the identical
+        # path (falsy check -> _TRANSPORT_CLASS_RE.search -> TRANSPORT), so
+        # line coverage cannot tell them apart. Coverage-equal is not
+        # assertion-equal: each row pins exactly one alternative of the
+        # 13-marker alternation TRANSPORT_CLASS_MARKERS compiles into
+        # _TRANSPORT_CLASS_RE, and a dropped row leaves that marker
+        # unasserted. Each row is kept with a comment naming the marker it
+        # asserts that the connectex leaf does not. Removing a leaf id
+        # would fail the collect-only gate (#1538), whose only waiver is
+        # the operator-applied collect-gate-exempt label.
+        # "tls handshake timeout" (Go net/http; the #1832 signature).
         'Post "https://api.github.com/graphql": net/http: TLS handshake timeout',
+        # "connection refused" (Go dial).
         "dial tcp: connection refused",
+        # "connection reset" (Go read).
         "read: connection reset by peer",
+        # "connection was reset" -- the curl (56) spelling; the "connection
+        # reset" marker does not substring-match this string.
         "curl: (56) Recv failure: Connection was reset",
+        # "could not connect".
         "gh: could not connect to server",
+        # "couldn't connect" -- the apostrophe spelling; the "could not
+        # connect" marker does not substring-match this string.
         "couldn't connect to host",
+        # "error connecting to".
         "Error connecting to api.github.com",
+        # "i/o timeout".
         "i/o timeout",
+        # "remote end hung up".
         "remote end hung up unexpectedly",
+        # "empty reply from server" (curl (52)).
         "empty reply from server",
+        # "no such host" (Go net.DNSError).
         "dial tcp: lookup api.github.com: no such host",
+        # "could not resolve host" (curl/gh DNS spelling).
         "gh: Could not resolve host: api.github.com",
+        # kept leaf: "connectex" (Winsock connect error).
         "connectex: A connection attempt failed",
     ],
     ids=[
@@ -67,14 +93,32 @@ def test_classify_gh_failure_is_case_insensitive() -> None:
 @pytest.mark.parametrize(
     "error",
     [
-        "Bad credentials",
+        # Issue #3263 ci-fleet dedupe: the report scored the five other
+        # non-falsy rows "equal" to [bad_credentials] because each runs the
+        # identical path (_TRANSPORT_CLASS_RE.search misses every marker ->
+        # SEMANTIC); line coverage cannot see which input made the search
+        # miss. Coverage-equal is not assertion-equal: each row pins a
+        # distinct semantic failure shape against marker drift -- a future
+        # marker that matched one of these strings is caught only by its
+        # row. The none/empty_string rows were not scored equal: they
+        # return at the falsy-`error` early return without reaching the
+        # regex, a genuinely different footprint. Removing a leaf id would
+        # fail the collect-only gate (#1538), whose only waiver is the
+        # operator-applied collect-gate-exempt label.
+        "Bad credentials",  # kept leaf: an auth rejection
+        # 404 "could not resolve to a X" -- the near-miss row: it contains
+        # "could not resolve" but NOT "could not resolve host", pinning
+        # that the DNS marker must keep its "host" qualifier.
         "Could not resolve to a Issue with the number 999.",
-        "HTTP 422: Validation Failed",
+        "HTTP 422: Validation Failed",  # a 4xx semantic rejection
+        # HTTP 5xx/429 rows: transient_errors treats these as retryable
+        # precisely because a response reached the caller -- the same fact
+        # that means they must never be transport-class for the breaker.
         "HTTP 502: Bad Gateway",
         "HTTP 429: rate limit exceeded",
-        "Unknown JSON field",
-        None,
-        "",
+        "Unknown JSON field",  # a GraphQL-level semantic error
+        None,  # falsy early return (never reaches the regex)
+        "",  # falsy early return (never reaches the regex)
     ],
     ids=[
         "bad_credentials",
