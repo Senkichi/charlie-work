@@ -175,39 +175,55 @@ def _prune_turns(foreman_root: Path, *, keep: int = TURN_RETENTION) -> None:
 
 
 def _record_failure(
-    foreman: Foreman, *, stage: str, error: str, turn_id: str | None, now: datetime
+    foreman: Foreman,
+    *,
+    stage: str,
+    error: str,
+    turn_id: str | None,
+    now: datetime,
+    dry_run: bool,
 ) -> str:
     """Increment ``consecutive_failures``; ``faulted`` + report item at the limit.
+
+    A dry Turn's failure changes nothing durable (issue #3234): the
+    ``foreman_turn_failed`` event still lands — with ``dry_run`` in the
+    payload so an operator can find it — and the turn dir stays, but the
+    counter, the foreman's state, the journal, the item store and the
+    notifier are all untouched. A preview documented as zero-effect cannot
+    fault a paused foreman.
 
     Returns the detail text for the pass outcome. Best-effort: a state save
     that fails still reports the original error.
     """
     root = foreman.root
     state_now = fstate.read_state_snapshot(root)
-    failures = state_now.consecutive_failures + 1
-    faulted = failures >= FAULT_LIMIT
-    updates: dict[str, Any] = {"consecutive_failures": failures}
-    if faulted:
-        updates["state"] = "faulted"
-    # write-gate-exempt(issue=3122): no write_gate receiver on the pass — the failure counter is the foreman's own state.json.
-    saved = fstate.save_state(root, fstate.with_updates(state_now, **updates))
-    if turn_id is not None:
-        fjournal.append_journal(root, f"Turn {turn_id}: {stage} failed: {error}", turn_id=turn_id)
+    failures = state_now.consecutive_failures + (0 if dry_run else 1)
+    faulted = not dry_run and failures >= FAULT_LIMIT
     detail = error
-    if faulted:
-        fitems.create_item(
-            root,
-            kind=fitems.ITEM_REPORT,
-            text=(
-                f"Foreman {foreman.name} faulted: {failures} consecutive Turn "
-                f"failures (last: {error}). No further Turns until the operator "
-                "resumes it."
-            ),
-            command=f"charlie gang resume {foreman.name}",
-        )
-        detail = f"{error} — foreman faulted after {failures} consecutive failures"
-    if not saved.ok:
-        detail = f"{detail} (state save failed: {saved.error})"
+    if not dry_run:
+        updates: dict[str, Any] = {"consecutive_failures": failures}
+        if faulted:
+            updates["state"] = "faulted"
+        # write-gate-exempt(issue=3122): no write_gate receiver on the pass — the failure counter is the foreman's own state.json.
+        saved = fstate.save_state(root, fstate.with_updates(state_now, **updates))
+        if turn_id is not None:
+            fjournal.append_journal(
+                root, f"Turn {turn_id}: {stage} failed: {error}", turn_id=turn_id
+            )
+        if faulted:
+            fitems.create_item(
+                root,
+                kind=fitems.ITEM_REPORT,
+                text=(
+                    f"Foreman {foreman.name} faulted: {failures} consecutive Turn "
+                    f"failures (last: {error}). No further Turns until the operator "
+                    "resumes it."
+                ),
+                command=f"charlie gang resume {foreman.name}",
+            )
+            detail = f"{error} — foreman faulted after {failures} consecutive failures"
+        if not saved.ok:
+            detail = f"{detail} (state save failed: {saved.error})"
     # write-gate-exempt(issue=3122): same shape as apply._emit — no write_gate receiver on the pass.
     log_event(  # event-consumer: audit-only — consecutive_failures is the record Apply reads
         fpaths.state_path(root),
@@ -219,13 +235,17 @@ def _record_failure(
             "error": error,
             "consecutive_failures": failures,
             "faulted": faulted,
+            "dry_run": dry_run,
         },
         repo=foreman.repo_key,
     )
-    # Issue #3123: notify runs after EVERY Turn, not only successful ones — a
-    # faulted foreman's report item above is exactly the notification that
-    # must not wait for a Turn that will never come.
-    notify_unnotified_items(root, resolve_fleet_notify(foreman.config.notify, foreman.state_root))
+    if not dry_run:
+        # Issue #3123: notify runs after EVERY Turn, not only successful ones — a
+        # faulted foreman's report item above is exactly the notification that
+        # must not wait for a Turn that will never come.
+        notify_unnotified_items(
+            root, resolve_fleet_notify(foreman.config.notify, foreman.state_root)
+        )
     return detail
 
 
@@ -300,6 +320,7 @@ def _finish_turn(
                 error=f"state.json: {saved.error}",
                 turn_id=turn_id,
                 now=now,
+                dry_run=False,  # _finish_turn only runs for live Turns
             )
             return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
         _write_complete(root, turn_id, applied.outcomes)
@@ -365,6 +386,7 @@ def _run_turn(
                 error=f"{fpaths.TURN_META_FILENAME}: missing or unreadable",
                 turn_id=resume_id,
                 now=now,
+                dry_run=dry_run,
             )
             return ForemanPassOutcome(foreman.name, "failed", turn_id=resume_id, detail=detail)
         meta.setdefault("wake", wake)
@@ -378,7 +400,12 @@ def _run_turn(
         )
         if not applied.ok:
             detail = _record_failure(
-                foreman, stage="apply", error=applied.error or "", turn_id=resume_id, now=now
+                foreman,
+                stage="apply",
+                error=applied.error or "",
+                turn_id=resume_id,
+                now=now,
+                dry_run=dry_run,
             )
             return ForemanPassOutcome(foreman.name, "failed", turn_id=resume_id, detail=detail)
         return _finish_turn(foreman, resume_id, meta, applied.value, now)
@@ -400,7 +427,9 @@ def _run_turn(
             return ForemanPassOutcome(
                 foreman.name, "deferred", reason=DEFER_STALE_SNAPSHOT, detail=error
             )
-        detail = _record_failure(foreman, stage="collect", error=error, turn_id=turn_id, now=now)
+        detail = _record_failure(
+            foreman, stage="collect", error=error, turn_id=turn_id, now=now, dry_run=dry_run
+        )
         return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
     brief = briefing.value
     briefing_text = brief.render()
@@ -408,7 +437,12 @@ def _run_turn(
         write_text_atomic(fpaths.briefing_path(root, turn_id), briefing_text)
     except (OSError, ValueError) as exc:
         detail = _record_failure(
-            foreman, stage="collect", error=f"briefing.md: {exc}", turn_id=turn_id, now=now
+            foreman,
+            stage="collect",
+            error=f"briefing.md: {exc}",
+            turn_id=turn_id,
+            now=now,
+            dry_run=dry_run,
         )
         return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
 
@@ -430,7 +464,12 @@ def _run_turn(
         write_json_atomic(fpaths.turn_meta_path(root, turn_id), meta)
     except (OSError, ValueError) as exc:
         detail = _record_failure(
-            foreman, stage="collect", error=f"turn.json: {exc}", turn_id=turn_id, now=now
+            foreman,
+            stage="collect",
+            error=f"turn.json: {exc}",
+            turn_id=turn_id,
+            now=now,
+            dry_run=dry_run,
         )
         return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
 
@@ -458,7 +497,12 @@ def _run_turn(
         )
     if not decided.ok:
         detail = _record_failure(
-            foreman, stage="decide", error=decided.error or "", turn_id=turn_id, now=now
+            foreman,
+            stage="decide",
+            error=decided.error or "",
+            turn_id=turn_id,
+            now=now,
+            dry_run=dry_run,
         )
         return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
 
@@ -477,7 +521,12 @@ def _run_turn(
         write_json_atomic(fpaths.actions_path(root, turn_id), decided.output)
     except (OSError, ValueError) as exc:
         detail = _record_failure(
-            foreman, stage="decide", error=f"turn record: {exc}", turn_id=turn_id, now=now
+            foreman,
+            stage="decide",
+            error=f"turn record: {exc}",
+            turn_id=turn_id,
+            now=now,
+            dry_run=dry_run,
         )
         return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
 
@@ -492,7 +541,12 @@ def _run_turn(
     )
     if not applied.ok:
         detail = _record_failure(
-            foreman, stage="apply", error=applied.error or "", turn_id=turn_id, now=now
+            foreman,
+            stage="apply",
+            error=applied.error or "",
+            turn_id=turn_id,
+            now=now,
+            dry_run=dry_run,
         )
         return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
     result = applied.value

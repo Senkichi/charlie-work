@@ -223,6 +223,7 @@ def test_failed_turn_increments_and_events(
     failed = _events(world, pass_run.EVENT_TURN_FAILED)
     assert failed[0]["stage"] == "decide"
     assert failed[0]["consecutive_failures"] == 1
+    assert failed[0]["dry_run"] is False
 
 
 def test_three_failures_fault_the_foreman(
@@ -248,6 +249,76 @@ def test_three_failures_fault_the_foreman(
     passed = _run(world)
     assert passed.outcomes[0].outcome == "skipped"
     assert passed.outcomes[0].reason == "state:faulted"
+
+
+# ---------------------------------------------------------------------------
+# Dry-run failure accounting (issue #3234)
+# ---------------------------------------------------------------------------
+
+
+def test_failed_dry_turn_changes_nothing_durable(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
+    """A failed dry Turn reports ``failed`` but touches no durable state."""
+    world = _world(tmp_path, wt_scratch, monkeypatch)
+    _patch_state(world, state="paused")
+    _failing_decide(fake_host)
+    notified: list[Any] = []
+    monkeypatch.setattr(
+        "charlie_work.foreman.turn.notify_unnotified_items",
+        lambda *a: notified.append(a),
+    )
+    items_before = len(f_items.load_items(world.foreman_root))
+
+    passed = _run(world, dry_run=True, only=FOREMAN_NAME)
+
+    outcome = passed.outcomes[0]
+    assert outcome.outcome == "failed"
+    assert "unexpected model death" in (outcome.detail or "")
+    assert outcome.turn_id is not None
+    assert outcome.turn_id.startswith(f_paths.DRY_TURN_DIR_PREFIX)
+    # Nothing durable moved: counter, state, items, notifier.
+    state = read_state_snapshot(world.foreman_root)
+    assert state.consecutive_failures == 0
+    assert state.state == "paused"
+    items = f_items.load_items(world.foreman_root)
+    assert len(items) == items_before
+    assert not any(item.kind == f_items.ITEM_REPORT for item in items)
+    assert notified == []
+    # The failure still leaves its trace: the event with dry_run flagged,
+    # and the turn dir with decide.log — but no journal line.
+    failed = _events(world, pass_run.EVENT_TURN_FAILED)
+    assert len(failed) == 1
+    assert failed[0]["dry_run"] is True
+    assert failed[0]["stage"] == "decide"
+    assert failed[0]["consecutive_failures"] == 0
+    assert failed[0]["faulted"] is False
+    turn_dir = f_paths.turn_dir(world.foreman_root, outcome.turn_id)
+    assert turn_dir.is_dir()
+    assert (turn_dir / "decide.log").is_file()
+    assert not any(
+        entry.turn_id == outcome.turn_id for entry in f_journal.read_journal(world.foreman_root)
+    )
+
+
+def test_three_failed_dry_turns_keep_the_foreman_paused(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
+    """Probation is three dry Turns: three failures cannot fault it (issue #3234)."""
+    world = _world(tmp_path, wt_scratch, monkeypatch)
+    _patch_state(world, state="paused")
+    _failing_decide(fake_host)
+
+    for _ in range(pass_run.FAULT_LIMIT):
+        passed = _run(world, dry_run=True, only=FOREMAN_NAME)
+        assert passed.outcomes[0].outcome == "failed"
+
+    state = read_state_snapshot(world.foreman_root)
+    assert state.state == "paused"
+    assert state.consecutive_failures == 0
+    assert not any(
+        item.kind == f_items.ITEM_REPORT for item in f_items.load_items(world.foreman_root)
+    )
 
 
 # ---------------------------------------------------------------------------
