@@ -158,10 +158,23 @@ def _fresh_processes() -> Iterator[psutil.Process]:
 def _holders(
     worktree: Path, worker_pid: int, worker_start_time: float, exempt: frozenset[int]
 ) -> list[psutil.Process]:
+    """Live processes that hold the worker's pipes, selected from the whole table.
+
+    The cwd gate is evaluated before the start-time gate: ``cwd()`` answers in
+    tens of microseconds -- a failed open returns at once, a readable cwd is a
+    single PEB read -- while ``create_time()`` falls back to a full-table
+    ``_proc_info`` scan (~ms) wherever psutil's fast ident read was denied at
+    construction, and ``ppid()`` is a per-call table scan on Windows. Reading the
+    clock and the parent link only for the processes whose cwd is already inside
+    the worktree keeps the sweep's cost proportional to the candidate set instead
+    of the host's process table (a ~500-pid fleet host was paying ~1s here per
+    call, ledger #3256). The predicate itself is unchanged: a holder must still
+    pass all three gates.
+    """
     spared = exempt | {worker_pid}
     holders: list[psutil.Process] = []
     for proc in _fresh_processes():
-        if proc.pid in spared:
+        if proc.pid in spared or not _cwd_inside(worktree, proc):
             continue
         try:
             started_before_worker = (
@@ -169,7 +182,7 @@ def _holders(
             )
         except (psutil.Error, OSError):
             continue
-        if started_before_worker or not _cwd_inside(worktree, proc) or not _is_orphan(proc):
+        if started_before_worker or not _is_orphan(proc):
             continue
         holders.append(proc)
     return holders
