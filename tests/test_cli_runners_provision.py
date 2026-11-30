@@ -255,7 +255,7 @@ def test_run_runners_provision_refuses_scale_down(
     provision_mock = MagicMock()
     monkeypatch.setattr("ci_fleet.charlie_work_adapter.provision_runner", provision_mock)
     scale_down_mock = MagicMock()
-    monkeypatch.setattr(cli, "scale_down_idle_runners", scale_down_mock)
+    monkeypatch.setattr("ci_fleet.charlie_work_adapter.scale_down_idle_runners", scale_down_mock)
 
     result = cli.run_runners_provision(_provision_args())
 
