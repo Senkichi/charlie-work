@@ -64,6 +64,19 @@ _THIS_PID = os.getpid()
 # and the guard's own teardown then runs under that fake (issue #2918).
 _REAL_PROCESS = psutil.Process
 
+# Captured at import for the same reason again: a test may replace
+# ``psutil._psplatform`` wholesale (a ``SimpleNamespace``, ``None``, or a
+# ``delattr``), and ``Process.__init__`` reads it at call time —
+# ``_psplatform.cext.check_pid_range`` — so constructing even a real
+# ``_REAL_PROCESS`` under the stand-in raises ``AttributeError``, which the
+# guard's ``except psutil.Error`` does not catch (issue #3228).
+_REAL_PSPLATFORM = psutil._psplatform
+
+# Sentinel for "``psutil._psplatform`` was absent", so the restore leg can put
+# the absence back — a deleted attribute is undone by ``delattr``, not by
+# installing the sentinel.
+_PSPLATFORM_ABSENT = object()
+
 
 @contextlib.contextmanager
 def _real_process_class() -> Iterator[None]:
@@ -94,12 +107,47 @@ def _real_process_class() -> Iterator[None]:
         setattr(psutil, "Process", installed)
 
 
+@contextlib.contextmanager
+def _real_psplatform() -> Iterator[None]:
+    """Hold the real ``psutil._psplatform`` on the module for the enclosed calls.
+
+    Pinning the class alone is not enough: ``Process.__init__`` resolves the
+    platform module through ``psutil._psplatform`` at call time —
+    ``_psplatform.cext.check_pid_range`` on Windows, ``_psplatform.Process``
+    on POSIX — so a test that replaced the attribute wholesale (a
+    ``SimpleNamespace``, ``None``, or a ``delattr``) turns the guard's own
+    construction into an ``AttributeError`` that ``except psutil.Error`` does
+    not catch (issue #3228). The guard reads under the real platform module
+    and puts the test's own back afterwards — deleting when the test had it
+    absent, since a deleted attribute is restored by ``delattr``. When the
+    real module is already installed — every test but the ones that patch it
+    — nothing is touched.
+    """
+    installed = getattr(psutil, "_psplatform", _PSPLATFORM_ABSENT)
+    if installed is _REAL_PSPLATFORM:
+        yield
+        return
+    setattr(psutil, "_psplatform", _REAL_PSPLATFORM)
+    try:
+        yield
+    finally:
+        if installed is _PSPLATFORM_ABSENT:
+            delattr(psutil, "_psplatform")
+        else:
+            setattr(psutil, "_psplatform", installed)
+
+
 def _on_real_process(fn: Callable[_P, _R]) -> Callable[_P, _R]:
-    """Run ``fn`` inside ``_real_process_class`` (see there)."""
+    """Run ``fn`` inside ``_real_process_class`` and ``_real_psplatform``.
+
+    The class pin keeps psutil's internal ``Process(...)`` resolution real;
+    the platform pin keeps ``Process.__init__``'s own ``_psplatform`` lookup
+    real. A guard call needs both — either stand-in alone still breaks it.
+    """
 
     @functools.wraps(fn)
     def wrapper(*args: _P.args, **kwargs: _P.kwargs) -> _R:
-        with _real_process_class():
+        with _real_process_class(), _real_psplatform():
             return fn(*args, **kwargs)
 
     return wrapper
