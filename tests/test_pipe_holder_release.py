@@ -29,7 +29,12 @@ import psutil
 import pytest
 from _pipe_holder_fixtures import _PYTHON, _SLEEPER, _spawn_orphan
 from charlie_work import pipe_holder_release
-from charlie_work.pipe_holder_release import _fresh_processes, _is_orphan, release_pipe_holders
+from charlie_work.pipe_holder_release import (
+    _fresh_processes,
+    _holders,
+    _is_orphan,
+    release_pipe_holders,
+)
 from charlie_work.process_utils import get_process_start_time
 
 pytestmark = pytest.mark.skipif(
@@ -564,6 +569,69 @@ def test_a_process_whose_cwd_cannot_be_read_is_spared_before_its_start_time_is(
     )
     assert elsewhere.create_time_reads == 0, "outside the worktree is spared at the same gate"
     assert candidate.create_time_reads == 1, "an in-worktree candidate still pays the read"
+
+
+def test_the_sweep_reads_the_clock_only_for_processes_in_the_worktree(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """``create_time`` costs a table-scan fallback on Windows; spend it on candidates only.
+
+    The ledger caught the sweep at ~1s on a ~500-pid host (issue #3256): the
+    start-time gate ran before the cwd gate, so every live process paid a
+    ``create_time`` read whose permission-denied fallback is a full-table
+    scan. The cwd gate runs first -- ``cwd()`` answers in microseconds -- so
+    the clock and the parent link are read only for processes already inside
+    the worktree, and the sweep's cost tracks the candidate set, not the
+    host's process table. The pinned rule: a process outside the worktree
+    must never see a ``create_time`` call.
+    """
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    elsewhere = tmp_path / "elsewhere"
+    elsewhere.mkdir()
+    worker_start = 1_000.0
+    worker_pid = 111
+    clock_reads: list[int] = []
+
+    class _Proc:
+        """The four reads the sweep makes of a process; the clock counts itself."""
+
+        def __init__(self, pid: int, cwd: Path) -> None:
+            self.pid = pid
+            self._cwd = cwd
+
+        def cwd(self) -> str:
+            return str(self._cwd)
+
+        def create_time(self) -> float:
+            clock_reads.append(self.pid)
+            return worker_start + 60  # started after the worker: still eligible
+
+        def ppid(self) -> int:
+            return 9999
+
+    def gone(pid: int) -> psutil.Process:
+        raise psutil.NoSuchProcess(pid)
+
+    procs = (
+        [_Proc(worker_pid, worktree)]
+        + [_Proc(4_100_000 + i, elsewhere) for i in range(8)]
+        + [_Proc(4_200_000, worktree), _Proc(4_200_001, worktree)]
+    )
+    monkeypatch.setattr(pipe_holder_release, "_fresh_processes", lambda: iter(procs))
+    # ``_is_orphan`` looks the parent up through ``psutil.Process``; answering
+    # gone makes every candidate an orphan, the holder-verdict half of the row.
+    monkeypatch.setattr(pipe_holder_release.psutil, "Process", gone)
+
+    holders = _holders(worktree, worker_pid, worker_start, frozenset())
+
+    assert [p.pid for p in holders] == [4_200_000, 4_200_001]
+    # ``_is_orphan`` re-reads the clock for each candidate, so count the pids,
+    # not the calls: the pinned rule is only that no outside-worktree pid pays.
+    assert set(clock_reads) == {4_200_000, 4_200_001}, (
+        "a clock read outside the candidate set means the sweep's cost tracks "
+        "the host's process table again"
+    )
 
 
 class TestRefusesWithoutAnAnchor:
