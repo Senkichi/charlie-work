@@ -271,6 +271,32 @@ def _administrative_share_form(literal: Path) -> Path | None:
     return Path("\\\\localhost\\", drive[0] + "$", *rest.parts)
 
 
+def _drive_letter_form(share: Path) -> Path:
+    r"""The ``<drive>:\<rest>`` spelling of the localhost admin-share route.
+
+    The inverse of :func:`_administrative_share_form`: ``\\localhost\C$\x``
+    and ``C:\x`` name the same directory, but ``Path.resolve()`` keeps the
+    two spellings distinct, and a consumer that refuses a UNC working
+    directory (the foreman Decide CLI launch ``cwd``, issue #3245) needs
+    the drive-letter spelling. Anything that is not the localhost
+    administrative-share route comes back unchanged — a UNC path to another
+    host, a real share on ``localhost`` (no ``$`` drive), a plain
+    drive-letter path.
+    """
+    drive = share.drive
+    if not drive.startswith("\\\\"):
+        return share
+    host, _, share_name = drive.lstrip("\\").partition("\\")
+    if (
+        host.lower() != "localhost"
+        or len(share_name) != 2
+        or not share_name.endswith("$")
+        or not share_name[0].isalpha()
+    ):
+        return share
+    return type(share)(f"{share_name[0]}:\\", *share.parts[1:])
+
+
 def _route_around_fork(literal: Path) -> Path:
     """Route host-wide reads and writes around a per-file MSIX fork (#2806).
 

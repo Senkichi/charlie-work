@@ -85,6 +85,16 @@ def _format_plan(detail: str | None) -> str:
         reason = f" — {action['reason']}" if action.get("reason") else ""
         key = f"[{action['key']}]" if action.get("key") else ""
         lines.append(f"  {action.get('type')}{key}: {action.get('outcome')}{reason}")
+    denials = plan.get("permission_denials")
+    if isinstance(denials, dict):
+        count = int(denials.get("count") or 0)
+        if count:
+            # Issue #3245: the one place a blinded Decide can still speak —
+            # a probation dry Turn with denied reads is not a valid pass.
+            lines.append(
+                f"  decide permission_denials: {count} "
+                f"(first denied tool: {denials.get('first_tool') or 'unknown'})"
+            )
     return "\n".join(lines)
 
 

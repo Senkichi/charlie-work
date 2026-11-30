@@ -30,12 +30,13 @@ harness is a config error, not a launch failure.
 from __future__ import annotations
 
 import json
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .. import env_sanitize, host, role_quota_ledger, role_selection, tool_scope
+from .. import env_sanitize, fleet_paths, host, role_quota_ledger, role_selection, tool_scope
 from ..adapter_fate_profile import classify_for
 from ..atomic_write import write_text_atomic
 from ..claude_code import (
@@ -113,6 +114,8 @@ class DecideResult:
     output_tokens: int = 0
     cost_usd: float = 0.0
     duration_seconds: float = 0.0
+    permission_denials: int = 0
+    first_denied_tool: str | None = None
 
     @property
     def ok(self) -> bool:
@@ -233,6 +236,47 @@ def _envelope_failure(envelope: Any) -> str | None:
     return None
 
 
+def _launch_cwd(tree: Path) -> Path:
+    r"""The ``cwd`` the Decide CLI is launched with (issue #3245).
+
+    The CLI refuses every Read/Grep/Glob under a UNC working directory, so
+    when ``tree`` is spelled through the ``\\localhost\<drive>$`` route (a
+    session whose ``fleet_dir()`` routed around an MSIX fork) the launch
+    gets the drive-letter spelling of the same directory instead — and only
+    then: the swap applies when the helper recognizes the route *and*
+    ``os.path.samefile`` proves both spellings name the same directory.
+    Anything else keeps today's ``cwd``. The swap changes only what the CLI
+    is told; every path charlie itself writes through stays on the share
+    route.
+    """
+    local = fleet_paths._drive_letter_form(tree)
+    if local == tree:
+        return tree
+    try:
+        return local if os.path.samefile(str(local), str(tree)) else tree
+    except OSError:
+        return tree
+
+
+def _denied_tools(envelope: Mapping[str, Any]) -> tuple[int, str | None]:
+    """The envelope's ``permission_denials`` count and first denied tool name.
+
+    A ``--permission-mode plan`` Decide that lands on a directory the
+    permission layer refuses (the localhost-route tree, issue #3245) still
+    returns ``outcome: dry_run`` with a valid document — the denials live
+    only in this envelope field, so they must be read out and recorded. The
+    first entry's tool name is read tolerantly: the result envelope spells
+    it ``tool_name``, the stream-json tool_use shape ``name``.
+    """
+    denials = envelope.get("permission_denials")
+    if not isinstance(denials, list) or not denials:
+        return 0, None
+    name: Any = None
+    if isinstance(denials[0], Mapping):
+        name = denials[0].get("tool_name") or denials[0].get("name")
+    return len(denials), (str(name) if name is not None else None)
+
+
 def decide(
     foreman: DecideForeman,
     briefing_text: str,
@@ -311,7 +355,7 @@ def decide(
     try:
         result = ports.decide_launch.launch(
             argv,
-            cwd=tree,
+            cwd=_launch_cwd(tree),
             env=env,
             timeout_seconds=config.foreman.decide_timeout_seconds,
             stdin=briefing_text,
@@ -333,6 +377,8 @@ def decide(
     input_tokens = 0
     output_tokens = 0
     cost_usd = 0.0
+    permission_denials = 0
+    first_denied_tool: str | None = None
     if result.ok:
         try:
             envelope: Any = json.loads(result.stdout)
@@ -347,6 +393,7 @@ def decide(
                 output_tokens = int(usage.get("output_tokens") or 0)
             num_turns = int(envelope.get("num_turns") or 0)
             cost_usd = float(envelope.get("total_cost_usd") or 0.0)
+            permission_denials, first_denied_tool = _denied_tools(envelope)
     else:
         error_text = _decide_failure_message(argv, result)
 
@@ -359,6 +406,8 @@ def decide(
             output_tokens=output_tokens,
             cost_usd=cost_usd,
             duration_seconds=duration,
+            permission_denials=permission_denials,
+            first_denied_tool=first_denied_tool,
         )
 
     # A failed launch may still be a provider throttle/quota/auth death --

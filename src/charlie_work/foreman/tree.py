@@ -14,6 +14,7 @@ refused checkout, a leftover directory — each names what git said.
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 from ..subprocess_runner import RunResult, run_captured
@@ -35,9 +36,30 @@ DONE_CHECK_TIMEOUT_SECONDS = 600
 
 
 def _registered(tree: Path, repo_root: Path) -> bool:
-    """True when ``tree`` is a registered worktree of ``repo_root``."""
+    r"""True when ``tree`` is a registered worktree of ``repo_root``.
+
+    ``git worktree list`` keeps the spelling the worktree was added under,
+    and a tree created through the ``\\localhost\<drive>$`` route lists
+    under that spelling while ``tree`` here is spelled by drive letter (or
+    vice versa, issue #3245): ``Path.resolve()`` keeps the two spellings
+    distinct although they name the same directory. When both paths exist,
+    ``os.path.samefile`` answers "same directory" regardless of spelling;
+    the resolved-path equality stays the fallback when either side does not
+    exist (and when ``samefile`` itself raises).
+    """
     resolved = tree.resolve()
-    return any(w["worktree"].resolve() == resolved for w in list_worktrees(repo_root))
+    for entry in list_worktrees(repo_root):
+        listed = entry["worktree"]
+        if tree.exists() and listed.exists():
+            try:
+                if os.path.samefile(str(tree), str(listed)):
+                    return True
+                continue
+            except OSError:
+                pass  # fall through to the resolved-path comparison
+        if listed.resolve() == resolved:
+            return True
+    return False
 
 
 def _default_ref(repo_root: Path) -> str:

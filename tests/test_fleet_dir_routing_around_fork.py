@@ -93,6 +93,50 @@ def test_administrative_share_form_pins_literal_route_strings() -> None:
 
 
 # ---------------------------------------------------------------------------
+# _drive_letter_form: the inverse spelling (#3245)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only test")
+def test_drive_letter_form_maps_the_share_route_to_the_drive_letter() -> None:
+    r"""``\\localhost\<drive>$\<rest>`` -> ``<drive>:\<rest>`` (#3245).
+
+    The inverse of ``_administrative_share_form``: both spellings name the
+    same directory, but ``Path.resolve()`` keeps them distinct, so a
+    consumer that refuses a UNC path (the foreman Decide CLI launch
+    ``cwd``) needs the drive-letter spelling.
+    """
+    from charlie_work import fleet_paths
+
+    share = Path(r"\\localhost\C$\Users\x\AppData\Local\charlie-work")
+    expected = Path(r"C:\Users\x\AppData\Local\charlie-work")
+    assert fleet_paths._drive_letter_form(share) == expected
+
+    # Exact inverse of the forward mapping, and the bare share root maps
+    # to the drive root.
+    routed = fleet_paths._administrative_share_form(expected)
+    assert routed is not None
+    assert fleet_paths._drive_letter_form(routed) == expected
+    assert fleet_paths._drive_letter_form(Path(r"\\localhost\D$")) == Path(r"D:\\")
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-only test")
+@pytest.mark.parametrize(
+    "spelling",
+    [
+        r"C:\Users\x\charlie-work",  # a plain drive-letter path
+        r"\\server\share\x",  # a UNC path to another host
+        r"\\localhost\share\x",  # a real share on localhost (no $ drive)
+    ],
+)
+def test_drive_letter_form_leaves_everything_else_unchanged(spelling: str) -> None:
+    """Anything that is not the localhost admin-share route comes back as-is."""
+    from charlie_work import fleet_paths
+
+    assert fleet_paths._drive_letter_form(Path(spelling)) == Path(spelling)
+
+
+# ---------------------------------------------------------------------------
 # fleet_dir() routing around a per-file fork (#2806)
 # ---------------------------------------------------------------------------
 
