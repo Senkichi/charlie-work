@@ -16,6 +16,7 @@ from _cli_fixtures import _FakeGitHub
 from charlie_work import (
     cli,
     fleet_dispatch,
+    runners_pool_command,
 )
 from charlie_work.config import (
     OrchestratorConfig,
@@ -151,8 +152,8 @@ def test_run_runners_autoscale_up_forwards_affinity_knobs(
     passed through unchanged.
 
     provision_runner is mocked at the charlie_work_adapter import boundary
-    used by cli.py's local ``from ci_fleet.charlie_work_adapter import
-    provision_runner`` -- this passes against whichever ci_fleet is
+    used by runners_pool_command.py's local ``from ci_fleet.charlie_work_adapter
+    import provision_runner`` -- this passes against whichever ci_fleet is
     currently installed, independent of whether #92 has merged yet.
     """
     monkeypatch.setattr(cli, "GitHub", _FakeGitHub)
@@ -163,11 +164,11 @@ def test_run_runners_autoscale_up_forwards_affinity_knobs(
         runner_allocation=RunnerAllocationConfig(reserved_threads=4, threads_per_slot=6),
     )
     monkeypatch.setattr(cli, "load_layered_config", lambda *a, **k: config)
-    monkeypatch.setattr(cli, "observe_runner_pool", lambda *a, **k: MagicMock())
-    monkeypatch.setattr(cli, "is_in_cooldown", lambda *a, **k: False)
-    monkeypatch.setattr(cli, "is_pool_idle_for_minutes", lambda *a, **k: False)
+    monkeypatch.setattr(runners_pool_command, "observe_runner_pool", lambda *a, **k: MagicMock())
+    monkeypatch.setattr(runners_pool_command, "is_in_cooldown", lambda *a, **k: False)
+    monkeypatch.setattr(runners_pool_command, "is_pool_idle_for_minutes", lambda *a, **k: False)
     monkeypatch.setattr(
-        cli,
+        runners_pool_command,
         "decide_autoscale",
         lambda *a, **k: ScaleDecision(action=ScaleAction.UP, count=1, reason="test"),
     )
@@ -179,7 +180,7 @@ def test_run_runners_autoscale_up_forwards_affinity_knobs(
     )
 
     args = cli.build_parser().parse_args(["runners", "autoscale"])
-    result = cli.run_runners_autoscale(args)
+    result = runners_pool_command.run_runners_autoscale(args)
 
     assert result.ok is True
     provision_mock.assert_called_once()
@@ -229,10 +230,10 @@ def test_run_runners_ensure_started_refuses_when_allocation_enabled(
         lambda *a, **k: _ensure_started_config(allocation_enabled=True),
     )
     ensure_mock = MagicMock(return_value=(0, []))
-    monkeypatch.setattr(cli, "ensure_runners_started", ensure_mock)
+    monkeypatch.setattr(runners_pool_command, "ensure_runners_started", ensure_mock)
 
     args = cli.build_parser().parse_args(["runners", "ensure-started"])
-    result = cli.run_runners_ensure_started(args)
+    result = runners_pool_command.run_runners_ensure_started(args)
 
     assert result.ok is False, (
         "ensure-started must refuse when runner_allocation is enabled, not "
@@ -279,10 +280,10 @@ def test_run_runners_ensure_started_force_bypasses_allocation_guard(
         ),
     )
     ensure_mock = MagicMock(return_value=(2, ["jc-1: launched", "jc-2: launched"]))
-    monkeypatch.setattr(cli, "ensure_runners_started", ensure_mock)
+    monkeypatch.setattr(runners_pool_command, "ensure_runners_started", ensure_mock)
 
     args = cli.build_parser().parse_args(["runners", "ensure-started", "--force"])
-    result = cli.run_runners_ensure_started(args)
+    result = runners_pool_command.run_runners_ensure_started(args)
 
     assert result.ok is True, f"--force must bypass the guard and proceed: {result.message!r}"
     (
@@ -314,10 +315,10 @@ def test_run_runners_ensure_started_proceeds_when_allocation_disabled(
         ),
     )
     ensure_mock = MagicMock(return_value=(1, ["jc-1: launched"]))
-    monkeypatch.setattr(cli, "ensure_runners_started", ensure_mock)
+    monkeypatch.setattr(runners_pool_command, "ensure_runners_started", ensure_mock)
 
     args = cli.build_parser().parse_args(["runners", "ensure-started"])
-    result = cli.run_runners_ensure_started(args)
+    result = runners_pool_command.run_runners_ensure_started(args)
 
     assert result.ok is True, (
         "ensure-started must proceed when runner_allocation is disabled -- "
@@ -351,10 +352,10 @@ def test_run_runners_ensure_started_passes_github_client_to_launch_guard(
         ),
     )
     ensure_mock = MagicMock(return_value=(0, []))
-    monkeypatch.setattr(cli, "ensure_runners_started", ensure_mock)
+    monkeypatch.setattr(runners_pool_command, "ensure_runners_started", ensure_mock)
 
     args = cli.build_parser().parse_args(["runners", "ensure-started"])
-    cli.run_runners_ensure_started(args)
+    runners_pool_command.run_runners_ensure_started(args)
 
     ensure_mock.assert_called_once()
     passed = ensure_mock.call_args.kwargs.get("gh")
@@ -369,7 +370,7 @@ def test_ci_fleet_ensure_runners_started_accepts_github_client() -> None:
     ``gh`` arrived with ci-fleet 0.8.4. An older install raises TypeError on
     the call above, which the mocked test cannot see.
     """
-    parameters = inspect.signature(cli.ensure_runners_started).parameters
+    parameters = inspect.signature(runners_pool_command.ensure_runners_started).parameters
     assert "gh" in parameters, (
         f"installed ci_fleet's ensure_runners_started has no gh parameter: {sorted(parameters)}"
     )
