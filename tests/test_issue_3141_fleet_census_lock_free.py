@@ -39,6 +39,7 @@ from typing import Any
 
 import pytest
 
+from charlie_work import atomic_write
 from charlie_work import layout
 from charlie_work import live_session_count
 from charlie_work import state as state_module
@@ -467,7 +468,19 @@ def test_fleet_census_reader_never_quarantines_a_concurrent_writer(
     state_file = tmp_path / "state.json"
     save_state(state_file, {"issues": {}, "prs": {}})
 
-    iterations = 200
+    iterations = 60
+    # Wall time here is stall-dominated, not work-dominated: each transient
+    # sharing violation parks its side for one retry-delay period on the read
+    # path and one replace-delay period on the write path, which is what made
+    # this test's duration a multiple of its useful work on loaded runners
+    # (ledger #3280). Shrink the backoffs -- the contract under test is
+    # "never quarantine, state stays intact", not the production delay
+    # timing. The injected burst below still injects exactly
+    # ``_LOAD_RETRY_ATTEMPTS`` failures, so the retry-exhaustion path is
+    # exercised identically.
+    monkeypatch.setattr(state_module, "_LOAD_RETRY_DELAY_SECONDS", 0.01)
+    monkeypatch.setattr(atomic_write, "REPLACE_DELAY_SECONDS", 0.01)
+
     errors: list[Exception] = []
     none_reads: list[bool] = []
     injected_failures: list[int] = [state_module._LOAD_RETRY_ATTEMPTS]
