@@ -470,6 +470,32 @@ def snapshots() -> dict[str, Any]:
         # documents) and the verdict suites keep a second, cold template.
         for key, value in _git_templates.GIT_CONFIG_ENV.items():
             patch.setenv(key, value)
+        # Every ``_snapshot`` builds a fresh ``OrchestratorApp`` and pays two
+        # input-identical scans ~116 times: ``__init__``'s
+        # ``check_prompt_template_drift`` (~150 template/section file opens per
+        # construction, the per-open cost that inflates under runner load --
+        # ledger #3309 flagged the whole shard at ~2x this fixture's previous
+        # median) and ``reviewed_content``'s ``git patch-id`` subprocess (one
+        # spawn per record over the same shared ``repo.diff_text`` /
+        # ``older_diff_text`` the template hands every copy). Neither is the
+        # behaviour under test: the drift guard's own coverage lives in
+        # test_prompt_template_drift_check.py, and ``noop_patch_id_same``
+        # still exercises the equality path because the memo returns the real
+        # value the seeded ``_same_patch_id`` recorded. Charged once here and
+        # replayed -- the same settlement test_fix_event_dedup.py documents
+        # for the drift stub.
+        patch.setattr(
+            workflow, "check_prompt_template_drift", lambda config, *, search_dirs=(): []
+        )
+        real_patch_id = workflow._calculate_patch_id
+        patch_ids: dict[str, str] = {}
+
+        def _memoized_patch_id(diff: str) -> str:
+            if diff not in patch_ids:
+                patch_ids[diff] = real_patch_id(diff)
+            return patch_ids[diff]
+
+        patch.setattr(workflow, "_calculate_patch_id", _memoized_patch_id)
         return _all_snapshots(patch)
 
 
