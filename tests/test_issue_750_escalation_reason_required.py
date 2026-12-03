@@ -183,10 +183,13 @@ def find_escalation_violations(source: str, filename: str = "<src>") -> list[str
     exempt file/line pairs -- is what keeps this from rotting as lines move.
     """
     tree = parsed_source(source, filename)
+    writes = _status_writes(tree)
+    if not writes:
+        return []
     parents = _parents(tree)
     violations: list[str] = []
 
-    for node, value in _status_writes(tree):
+    for node, value in writes:
         line = getattr(node, "lineno", "?")
 
         if _is_direct_constant(value):
@@ -309,19 +312,29 @@ def test_escalated_status_literal_is_only_in_helper() -> None:
         all_violations.extend(f"{display}: {v}" for v in violations)
 
         tree = parsed(path)
-        parents = _parents(tree)
-
-        indirect_seen.extend(
-            node
-            for node, value in _status_writes(tree)
-            if not _is_direct_constant(value)
-            and (
-                _mentions_forbidden(value)
-                or _name_bound_to_forbidden(value, _enclosing_function(node, parents))
+        writes = _status_writes(tree)
+        if writes:
+            # The parent map is an O(nodes) dict over the whole tree; build it
+            # only for files that actually write a ``status`` key. A file with
+            # no writes can produce neither a violation nor an indirect_seen
+            # entry, so skipping the map there is semantics-preserving -- this
+            # is deliberately NOT a source-text pre-filter, which a rephrased
+            # literal (``"\x73tatus"``) would slip through fail-open.
+            parents = _parents(tree)
+            indirect_seen.extend(
+                node
+                for node, value in writes
+                if not _is_direct_constant(value)
+                and (
+                    _mentions_forbidden(value)
+                    or _name_bound_to_forbidden(value, _enclosing_function(node, parents))
+                )
             )
-        )
 
-        if helper is None:
+        if helper is None and HELPER_NAME in source:
+            # A ``def _escalate_issue`` requires the literal identifier in the
+            # source -- identifiers carry no escapes -- so a file without the
+            # name cannot define the helper and the walk cannot find anything.
             helper = next(
                 (
                     node
