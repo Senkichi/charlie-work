@@ -11,6 +11,7 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -1075,10 +1076,16 @@ def _glob_closure_legs(
     # spawn (a python -c argv repr paid an interpreter startup per leg).
     # One word per line: a dash-leading name in argv is a line starting
     # with "-", the same evidence the argv repr produced.
+    # pytest runs under sys.executable, NOT a bare ``python``: lanes that
+    # invoke the suite interpreter by absolute path leave the ambient
+    # PATH's ``python`` pointing at a different env (one that may not have
+    # pytest installed) -- the control leg then dies at startup instead of
+    # proving the vulnerability.
+    py = Path(sys.executable).as_posix()
     script = (
         f'cd "{checkout.as_posix()}" && '
         "printf '%s\\n' * ?p && "
-        "python -m pytest -q --tb=short * ; "
+        f'"{py}" -m pytest -q --tb=short * ; '
         "test -f PWNED.txt && echo PWNED-EXECUTED || echo not-executed"
     )
     pinned = subprocess.run(
