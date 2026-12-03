@@ -402,3 +402,33 @@ def test_git_env_scrubbing_helpers_preserve_isolation_vars(
     assert env["GIT_CONFIG_NOSYSTEM"] == "1"
     assert "GIT_DIR" not in env
     assert "GIT_CONFIG_COUNT" not in env
+
+
+@pytest.mark.skipif(os.name != "nt", reason="the short-basetemp redirect is Windows-only")
+def test_short_basetemp_stays_on_tempdir_volume(request: pytest.FixtureRequest) -> None:
+    """Issue #3271: the session basetemp must live on the tempdir's own volume.
+
+    ``conftest._shorten_windows_basetemp`` redirects
+    ``config.option.basetemp`` to a short path so real ``git worktree add``
+    survives deep worker checkouts. Its original destination
+    (``%LOCALAPPDATA%\\Temp``) is real-time AV scanned on every write —
+    ~10x slower than the fleet I/O volume ``TMPDIR`` sits on for the
+    lock/rename churn the suite performs; the ledger flagged
+    ``test_status_concurrent_writer_no_quarantine`` at 2.4s against a 1.0s
+    baseline. The redirect therefore ``mkdtemp``s on the tempdir's own
+    drive root; a basetemp on any other drive is that regression (or a
+    deliberate cross-drive ``--basetemp``, which this flags for the same
+    reason).
+    """
+    raw_basetemp = getattr(request.config.option, "basetemp", None)
+    if raw_basetemp is None:
+        pytest.skip("no basetemp configured — pytest's default tempdir is in use")
+    basetemp = Path(str(raw_basetemp))
+    tempdir = Path(tempfile.gettempdir())
+    assert basetemp.drive.lower() == tempdir.drive.lower(), (
+        f"session basetemp {basetemp} is on {basetemp.drive} but "
+        f"tempfile.gettempdir() is on {tempdir.drive} — the Windows "
+        "short-basetemp redirect must keep the session temp root on the "
+        "same (AV-scanning-exempt) volume; an off-volume basetemp measures "
+        "~10x slower on file-churn tests (issue #3271)."
+    )
