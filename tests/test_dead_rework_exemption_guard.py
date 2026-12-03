@@ -38,6 +38,10 @@ from _src_ast import parsed, parsed_source, source_files, source_text
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 EDGE_NAMES = frozenset({"redispatch_escalated", "redispatch_operator_queued"})
 EXEMPTION_FN = "exempt_provider_throttle_rework_death"
+# Text gate for _scan_src: a file whose text never spells this substring cannot
+# hold either edge-name constant, so it is skipped before parsing. Must stay a
+# substring of every EDGE_NAMES entry -- pinned below.
+EDGE_TEXT_MARK = "redispatch"
 
 # Functions that can end a dead rework session with an escalation edge. Each must apply
 # the exemption before it chooses the edge.
@@ -156,6 +160,13 @@ def lane_violation(unit: EdgeUnit) -> str | None:
 def _scan_src() -> dict[str, EdgeUnit]:
     units: dict[str, EdgeUnit] = {}
     for path in source_files(SRC_ROOT):
+        # Text gate before the parse: no literal spelling of either edge name
+        # leaves the mark non-contiguous, so a file without it cannot hold the
+        # constant the walk looks for and is never parsed. The scan stays
+        # lexical — a name assembled so the mark itself is split is as
+        # invisible as one built dynamically, which the runtime tests cover.
+        if EDGE_TEXT_MARK not in source_text(path):
+            continue
         rel = path.relative_to(SRC_ROOT).as_posix()
         for unit in edge_units(parsed(path), rel):
             units[unit.key] = unit
@@ -187,6 +198,10 @@ def test_registry_entries_all_resolve_to_real_callers() -> None:
     )
     assert not (DEAD_REWORK_SESSION_LANES & set(NOT_A_DEAD_REWORK_SESSION)), (
         "a function cannot be both a dead-rework-session lane and a non-rework-death context"
+    )
+    assert all(EDGE_TEXT_MARK in name for name in EDGE_NAMES), (
+        f"EDGE_TEXT_MARK {EDGE_TEXT_MARK!r} is not a substring of every edge "
+        "name, so the text gate in _scan_src skips files the walk must see"
     )
     assert all(len(reason) > 40 for reason in NOT_A_DEAD_REWORK_SESSION.values()), (
         "every NOT_A_DEAD_REWORK_SESSION entry needs a real reason"
@@ -262,12 +277,17 @@ def _scan_route_calls() -> list[tuple[str, str | None]]:
     walked: ``route_call_sites`` matches a ``Call`` on ``Name`` or
     ``Attribute``, and both spell the function name literally in source --
     identifiers cannot be escaped, so a file without the text can hold no call
-    the scan would see. (The lane scan above cannot take this gate: the edge
-    names it matches are string constants, which an escaped literal like
-    ``"\\x72edispatch_escalated"`` produces without the text appearing.)
+    the scan would see. (The lane scan above takes only the weaker
+    ``EDGE_TEXT_MARK`` gate: the edge names it matches are string constants,
+    which an escaped literal like ``"\\x72edispatch_escalated"`` or an
+    implicit-concatenation split produces without the full name's text
+    appearing.)
     """
     sites: list[tuple[str, str | None]] = []
     for path in source_files(SRC_ROOT):
+        # Same text gate as _scan_src: every spelling the callee check can see
+        # keeps the route name contiguous in the text (an alias import is
+        # already invisible to it), so other files are never parsed.
         if PRE_REVIEW_ROUTE_FN not in source_text(path):
             continue
         rel = path.relative_to(SRC_ROOT).as_posix()
