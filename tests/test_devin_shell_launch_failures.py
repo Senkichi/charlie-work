@@ -14,8 +14,11 @@ import json
 import subprocess
 import sys
 from pathlib import Path
+from unittest import mock
 
 import pytest
+
+import _git_templates
 from _devin_shell_fixtures import (
     _FAKE_DEVIN_SLEEP,
     _fake_worktree,
@@ -27,6 +30,113 @@ from _worktree_fixtures import _clone_repo, _git, _init_repo
 from charlie_work import devin_shell
 from charlie_work.devin_shell import launch_devin_session
 from charlie_work.worktree import WorktreeForeignWriterError
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_repo_clone_git_templates(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> _git_templates.EnvKey | None:
+    """HS-CW-4: charge the ``plain`` and ``clone-of-plain`` git-template cold builds to module setup.
+
+    ``test_launch_devin_session_fetch_failure_yields_error_record_not_exception``
+    is this module's only ``_init_repo`` / ``_clone_repo`` consumer (via
+    ``_git_templates``), so when the module runs first in a worker process its
+    ``call`` phase absorbs both templates' once-per-process ``git`` boots --
+    the five-spawn ``init``/``config``/``commit`` ``plain`` build plus the
+    three-spawn ``clone``/``config`` ``clone-of-plain`` build, ~0.9 s at the
+    ~113 ms/spawn the Windows CI host pays -- instead of the ~40 ms copies.
+    The ledger flagged the test at 2.0x baseline (issue #3303); the first
+    flagged SHA touches an unrelated guard test, so this is the cold share of
+    the sample window landing on this test, not a change to the code path
+    (same mechanism as #2565, #2577, #2968, #3018). Materializing one scratch
+    remote + clone pair here keeps the same transition in the ``setup`` phase
+    column, where resource acquisition belongs; when the templates are
+    already warm the warmup is two additional ~10 ms copies.
+
+    ``TemplateRegistry`` keys templates by ``(shape, env_fingerprint())``, and
+    the fingerprint includes every ``GIT_*`` variable except
+    ``GIT_CEILING_DIRECTORIES``. The function-scoped autouse
+    ``conftest._isolate_git_env`` sets the
+    ``GIT_CONFIG_COUNT/KEY_0/VALUE_0`` trio *after* this module fixture runs,
+    so a warm-up without it would register templates under a fingerprint the
+    call phase never looks up and the builds would still land in the test.
+    The trio is therefore applied through ``_git_templates.GIT_CONFIG_ENV`` --
+    the mapping conftest itself reads, so the two cannot drift -- in a
+    ``MonkeyPatch`` context.
+
+    Returns the fingerprint under which both templates are *verifiably
+    registered* when setup ends, not the one merely assumed: ``None`` under
+    ``CI_FLEET_TEST_REUSE=off`` (no registry to warm) or when either build
+    fell back to the fresh path, so the pin test cannot pass on a warm-up
+    that built nothing.
+    """
+    if not _git_templates.reuse_enabled():
+        return None
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in _git_templates.GIT_CONFIG_ENV.items():
+            mp.setenv(key, value)
+        base = tmp_path_factory.mktemp("repo-clone-template-warmup")
+        remote = base / "remote"
+        _init_repo(remote)
+        _clone_repo(remote, base / "clone")
+        registry = _git_templates._REGISTRY
+        if registry.lookup("plain") is None or registry.lookup("clone-of-plain") is None:
+            return None
+        return _git_templates.env_fingerprint()
+
+
+@pytest.mark.skipif(
+    not _git_templates.reuse_enabled(),
+    reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
+)
+def test_repo_clone_git_templates_warmed_by_module_setup(
+    _warm_repo_clone_git_templates: _git_templates.EnvKey | None, tmp_path: Path
+) -> None:
+    """Issue #3303 regression pin: the ``plain`` and ``clone-of-plain``
+    templates are built at module setup, under the fingerprint the ``call``
+    phase looks up, so no test in this module pays the cold builds.
+
+    Three independent ways for that to break, each caught here:
+
+    * the warm-up is missing or one of its builds fell back to the fresh
+      path -- the fixture returns ``None`` (it only returns a fingerprint
+      once both ``lookup`` calls hit), so this is checked even when an
+      earlier test in the module already built the templates;
+    * the warm-up runs under a different environment than a test does (the
+      ``GIT_CONFIG_*`` trio ``conftest._isolate_git_env`` injects per test) --
+      the fingerprints differ and the templates can never be looked up;
+    * the ``call`` phase builds or spawns anyway -- the ``_init_repo`` /
+      ``_clone_repo`` probe must be spawn-free copies that add no registry
+      key.
+    """
+    warmed_env = _warm_repo_clone_git_templates
+    assert warmed_env is not None, (
+        "module setup did not leave the plain and clone-of-plain templates "
+        "registered (warm-up missing or a build fell back to the fresh path)"
+    )
+    call_env = _git_templates.env_fingerprint()
+    assert warmed_env == call_env, (
+        "module warm-up ran under a different env fingerprint than the call "
+        "phase; its templates can never be looked up"
+    )
+    registry = _git_templates._REGISTRY
+    keys_before = set(registry._templates)
+    plain_before = registry.materialized["plain"]
+    clone_before = registry.materialized["clone-of-plain"]
+
+    with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+        remote = tmp_path / "remote"
+        _init_repo(remote)
+        _clone_repo(remote, tmp_path / "clone")
+
+    assert popen.call_count == 0, (
+        "the call phase spawned a process instead of copying the templates"
+    )
+    assert registry.materialized["plain"] == plain_before + 1
+    assert registry.materialized["clone-of-plain"] == clone_before + 1
+    assert set(registry._templates) == keys_before, (
+        "the call phase built a new template instead of copying the warmed ones"
+    )
 
 
 def test_launch_with_missing_binary_yields_error_record_not_exception(
