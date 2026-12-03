@@ -8,10 +8,14 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+import _git_templates
 from _orphan_sweep_fixtures import _dead_worker_rework_bed, _run_orphan_sweep, _write_outcome
 from _worktree_fixtures import _git, _init_bare_remote_and_clone
 
@@ -32,6 +36,107 @@ from _worker_fate_characterization_fixtures import (
     _wg,
 )
 from _host_fixtures import host_probe
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_ebc_git_template(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> _git_templates.EnvKey | None:
+    """HS-CW-4: charge the ``ebc`` git-template cold build to module setup.
+
+    The two flip9 tests are this module's only ``_init_bare_remote_and_clone``
+    consumers (via ``_repo_with_pushed_and_local_commits``), so whichever lands
+    first on an xdist worker absorbs the template's once-per-process ``git``
+    boots -- the ten-spawn ``init``/``config``/``remote add``/``commit``/``push``
+    fresh build, ~1.1 s at the ~113 ms/spawn the Windows CI host pays --
+    instead of the ~20 ms copytree pair. The ledger flagged
+    ``test_flip9_local_worktree_ahead_count_counts_unpushed_commits_too`` at
+    2.2x baseline (issue #3310); the first flagged SHA is a merge-queue temp
+    merge of a sibling agent branch whose own diff touches only
+    ``test_config_rejection_set.py``, so this is the cold share of the sample
+    window landing on this test, not a change to the code path (same mechanism
+    as #2565, #2577, #2968, #3018, #3303). Materializing one scratch remote +
+    clone pair here keeps the same transition in the ``setup`` phase column,
+    where resource acquisition belongs; when the template is already warm the
+    warmup is two additional ~10 ms copies.
+
+    ``TemplateRegistry`` keys templates by ``(shape, env_fingerprint())``, and
+    the fingerprint includes every ``GIT_*`` variable except
+    ``GIT_CEILING_DIRECTORIES``. The function-scoped autouse
+    ``conftest._isolate_git_env`` sets the
+    ``GIT_CONFIG_COUNT/KEY_0/VALUE_0`` trio *after* this module fixture runs,
+    so a warm-up without it would register the template under a fingerprint
+    the call phase never looks up and the build would still land in the test.
+    The trio is therefore applied through ``_git_templates.GIT_CONFIG_ENV`` --
+    the mapping conftest itself reads, so the two cannot drift -- in a
+    ``MonkeyPatch`` context.
+
+    Returns the fingerprint under which the template is *verifiably
+    registered* when setup ends, not the one merely assumed: ``None`` under
+    ``CI_FLEET_TEST_REUSE=off`` (no registry to warm) or when the build fell
+    back to the fresh path, so the pin test cannot pass on a warm-up that
+    built nothing.
+    """
+    if not _git_templates.reuse_enabled():
+        return None
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in _git_templates.GIT_CONFIG_ENV.items():
+            mp.setenv(key, value)
+        base = tmp_path_factory.mktemp("ebc-template-warmup")
+        _init_bare_remote_and_clone(base)
+        if _git_templates._REGISTRY.lookup("ebc") is None:
+            return None
+        return _git_templates.env_fingerprint()
+
+
+@pytest.mark.skipif(
+    not _git_templates.reuse_enabled(),
+    reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
+)
+def test_ebc_git_template_warmed_by_module_setup(
+    _warm_ebc_git_template: _git_templates.EnvKey | None, tmp_path: Path
+) -> None:
+    """Issue #3310 regression pin: the ``ebc`` template is built at module
+    setup, under the fingerprint the ``call`` phase looks up, so no test in
+    this module pays the cold build.
+
+    Three independent ways for that to break, each caught here:
+
+    * the warm-up is missing or its build fell back to the fresh path --
+      the fixture returns ``None`` (it only returns a fingerprint once the
+      ``lookup`` hits), so this is checked even when an earlier test in the
+      module already built the template;
+    * the warm-up runs under a different environment than a test does (the
+      ``GIT_CONFIG_*`` trio ``conftest._isolate_git_env`` injects per test) --
+      the fingerprints differ and the template can never be looked up;
+    * the ``call`` phase builds or spawns anyway -- the
+      ``_init_bare_remote_and_clone`` probe must be a spawn-free copy that
+      adds no registry key.
+    """
+    warmed_env = _warm_ebc_git_template
+    assert warmed_env is not None, (
+        "module setup did not leave the ebc template registered "
+        "(warm-up missing or the build fell back to the fresh path)"
+    )
+    call_env = _git_templates.env_fingerprint()
+    assert warmed_env == call_env, (
+        "module warm-up ran under a different env fingerprint than the call "
+        "phase; its template can never be looked up"
+    )
+    registry = _git_templates._REGISTRY
+    keys_before = set(registry._templates)
+    ebc_before = registry.materialized["ebc"]
+
+    with patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+        _init_bare_remote_and_clone(tmp_path)
+
+    assert popen.call_count == 0, (
+        "the call phase spawned a process instead of copying the template"
+    )
+    assert registry.materialized["ebc"] == ebc_before + 1
+    assert set(registry._templates) == keys_before, (
+        "the call phase built a new template instead of copying the warmed one"
+    )
 
 
 # ---------------------------------------------------------------------------
