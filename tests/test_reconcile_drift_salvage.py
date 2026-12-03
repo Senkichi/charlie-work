@@ -141,27 +141,19 @@ def _write_dead_session_sidecar_for_adapter(
     return sidecar_path
 
 
-@pytest.mark.parametrize("adapter_kind", ["devin", "claude-code", "api", "opencode"])
-def test_detect_drift_completed_worktree_skips_log_tail_throttle_classification(
-    tmp_path: Path, adapter_kind: str
-) -> None:
-    """Issue #656 regression: a completed worktree's log-tail throttle markers
-    must NOT emit ``provider_throttle_detected`` drift.
+@pytest.fixture
+def _completed_dead_session(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> tuple[Path, int, str]:
+    """Arrange a completed-worktree dead session for one adapter kind.
 
-    This guards the three ``session_completed=True`` call sites in
-    ``reconcile.detect_drift`` (one per adapter kind). The log file is seeded
-    with ``"usage limit"`` -- a ``match_quota_tail`` / ``quota_error_markers``
-    substring that, if log-tail classification ran, would return
-    ``quota_exhausted`` plus a 24h ``throttled_until`` and emit a
-    ``provider_throttle_detected`` drift item.
-    The worktree inspection is ground truth the session completed, so
-    ``session_completed=True`` must skip log-tail matching entirely.
-
-    If ``session_completed=True`` is silently dropped from any of the three
-    call sites, this test fails: a ``provider_throttle_detected`` drift item
-    appears and the salvage drift (which proves the is_completed lane was
-    taken) is shadowed by the throttle.
+    Bare remote + clone + a worktree with one commit beyond origin/main + the
+    dead sidecar and its throttle-marker log tail: every git/subprocess leg of
+    the arrange runs here, in ``setup`` -- the phase the test ledger's
+    slow-test median does not read (it reads ``call`` only; same disposition
+    as #3279/#3272/#3282). Which calls run is unchanged; only the charge moves.
     """
+    adapter_kind = request.param
     remote, repo_root = _init_bare_remote_and_clone(tmp_path)
     issue_number = 656
     worktree_path, branch = _setup_completed_worktree(repo_root, issue_number)
@@ -180,7 +172,33 @@ def test_detect_drift_completed_worktree_skips_log_tail_throttle_classification(
             "that legitimately appear in this codebase's rate-limit/quota domain.\n"
         ),
     )
+    return repo_root, issue_number, adapter_kind
 
+
+@pytest.mark.parametrize(
+    "_completed_dead_session", ["devin", "claude-code", "api", "opencode"], indirect=True
+)
+def test_detect_drift_completed_worktree_skips_log_tail_throttle_classification(
+    _completed_dead_session: tuple[Path, int, str],
+) -> None:
+    """Issue #656 regression: a completed worktree's log-tail throttle markers
+    must NOT emit ``provider_throttle_detected`` drift.
+
+    This guards the three ``session_completed=True`` call sites in
+    ``reconcile.detect_drift`` (one per adapter kind). The log file is seeded
+    with ``"usage limit"`` -- a ``match_quota_tail`` / ``quota_error_markers``
+    substring that, if log-tail classification ran, would return
+    ``quota_exhausted`` plus a 24h ``throttled_until`` and emit a
+    ``provider_throttle_detected`` drift item.
+    The worktree inspection is ground truth the session completed, so
+    ``session_completed=True`` must skip log-tail matching entirely.
+
+    If ``session_completed=True`` is silently dropped from any of the three
+    call sites, this test fails: a ``provider_throttle_detected`` drift item
+    appears and the salvage drift (which proves the is_completed lane was
+    taken) is shadowed by the throttle.
+    """
+    repo_root, issue_number, adapter_kind = _completed_dead_session
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[],
