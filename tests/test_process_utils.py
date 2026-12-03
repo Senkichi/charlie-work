@@ -1,10 +1,113 @@
 from __future__ import annotations
 
 import os
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+import charlie_work.process_utils as process_utils
 from charlie_work.process_utils import is_session_stalled
+
+
+def _windows_enumeration_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Force the ``os.name == "nt"`` branch and record every spawned command.
+
+    ``process_utils``'s own ``subprocess``/``shutil`` bindings are replaced —
+    the shared modules are never touched (the ``test_posix_process_ports``
+    convention), and ``subprocess.run``'s replacement records argv so a test
+    can assert the PowerShell CIM leg was — or was not — reached.
+    """
+    spawned: list[str] = []
+    monkeypatch.setattr(process_utils, "os", SimpleNamespace(name="nt"))
+    monkeypatch.setattr(
+        process_utils,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda argv, **_k: (
+                spawned.append(argv[0]) or SimpleNamespace(stdout="", returncode=0)
+            ),
+            TimeoutExpired=subprocess.TimeoutExpired,
+            SubprocessError=subprocess.SubprocessError,
+        ),
+    )
+    monkeypatch.setattr(
+        process_utils,
+        "shutil",
+        SimpleNamespace(which=lambda name: name),
+    )
+    return spawned
+
+
+def test_enumerate_child_pids_on_windows_reads_the_bulk_ppid_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Child enumeration must not spawn PowerShell when the bulk table reads.
+
+    The ``Get-CimInstance Win32_Process`` spawn this replaces swings from
+    ~0.3 s to its 5 s timeout under host load — the latency the ledger flagged
+    in ``test_timeout_kills_grandchild_holding_pipes`` (issue #3291, same
+    failure shape as #2597). The bulk ppid table answers the same
+    ``ParentProcessId`` question in one syscall.
+    """
+    spawned = _windows_enumeration_spy(monkeypatch)
+    monkeypatch.setattr(
+        process_utils,
+        "_optional_bulk_ppid_map",
+        lambda: {777: 501, 778: 501, 900: 2},
+        raising=False,
+    )
+    assert process_utils._enumerate_child_pids(501) == [777, 778]
+    assert process_utils._enumerate_child_pids(2) == [900]
+    assert spawned == []
+
+
+def test_enumerate_child_pids_windows_falls_back_to_cim_without_bulk_map(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A platform with no bulk ``ppid`` table keeps the PowerShell CIM leg."""
+    spawned = _windows_enumeration_spy(monkeypatch)
+    monkeypatch.setattr(process_utils, "_optional_bulk_ppid_map", lambda: None, raising=False)
+    monkeypatch.setattr(
+        process_utils,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda argv, **_k: (
+                spawned.append(argv[0]) or SimpleNamespace(stdout="777\n778\n", returncode=0)
+            ),
+            TimeoutExpired=subprocess.TimeoutExpired,
+            SubprocessError=subprocess.SubprocessError,
+        ),
+    )
+    assert process_utils._enumerate_child_pids(501) == [777, 778]
+    assert spawned == ["powershell"]
+
+
+def test_enumerate_child_pids_windows_falls_back_to_cim_on_map_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed bulk read degrades to the CIM leg, never raises (#3291)."""
+    spawned = _windows_enumeration_spy(monkeypatch)
+
+    def _boom() -> dict[int, int]:
+        raise OSError("toolhelp snapshot failed")
+
+    monkeypatch.setattr(process_utils, "_optional_bulk_ppid_map", _boom, raising=False)
+    monkeypatch.setattr(
+        process_utils,
+        "subprocess",
+        SimpleNamespace(
+            run=lambda argv, **_k: (
+                spawned.append(argv[0]) or SimpleNamespace(stdout="555\n", returncode=0)
+            ),
+            TimeoutExpired=subprocess.TimeoutExpired,
+            SubprocessError=subprocess.SubprocessError,
+        ),
+    )
+    assert process_utils._enumerate_child_pids(1) == [555]
+    assert spawned == ["powershell"]
 
 
 def test_is_session_stalled_with_old_mtime(tmp_path: Path) -> None:

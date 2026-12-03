@@ -27,7 +27,8 @@ from charlie_work.process_utils import is_pid_alive
 from charlie_work.subprocess_runner import RunResult, run_captured
 
 # Hard bound on one ``run_captured`` call: the 2s timeout, the tree kill
-# (Windows enumerates children via PowerShell), and the 5s bounded drain.
+# (Windows enumerates children from the bulk ppid table, issue #3291), and
+# the 5s bounded drain.
 _CALL_BOUND_SECONDS = 15.0
 _SLEEPER_SECONDS = 120
 

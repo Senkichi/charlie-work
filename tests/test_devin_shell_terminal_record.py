@@ -241,7 +241,9 @@ def test_devin_launch_skips_terminal_record_when_profile_undeclares_it(
 
     # A started watcher would poll every 0.05 s instead of 2 s, so a short
     # wait after the process dies is ten full poll intervals.
-    monkeypatch.setattr("charlie_work.process_utils._TERMINAL_STATUS_POLL_INTERVAL_SECONDS", 0.05)
+    monkeypatch.setattr(
+        "charlie_work.terminal_status._TERMINAL_STATUS_POLL_INTERVAL_SECONDS", 0.05
+    )
     record, sessions_dir, _ = _launch_worker(tmp_path, monkeypatch, 2054, _CRASH_SCRIPT)
     assert record.error is None
     assert record.pid is not None
