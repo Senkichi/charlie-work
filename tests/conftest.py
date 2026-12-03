@@ -13,7 +13,9 @@ import pytest
 
 # Registers the autouse ``_no_real_foreman_pass_child`` fixture — the body
 # lives in ``_host_fixtures`` (the ``_worktree_fixtures`` pattern) so this
-# conftest stays under the file-size cap (issue #3122 rework).
+# conftest stays under the file-size cap (issue #3122 rework). Same for the
+# Windows short-basetemp redirect, which lives in ``_basetemp`` (#3271).
+from _basetemp import shorten_windows_basetemp
 from _host_fixtures import _no_real_foreman_pass_child  # noqa: F401
 
 # The autouse ``_default_healthy_preflight`` stub below patches these two
@@ -94,16 +96,16 @@ def pytest_configure(config: pytest.Config) -> None:
     This is the module's ONLY ``pytest_configure``: a second same-named
     definition would silently replace this one (pluggy registers the module's
     final binding), disabling the containment with no error. The short-basetemp
-    override therefore lives in ``_shorten_windows_basetemp`` and is called
-    first, so the ceiling is derived from the basetemp the run will use.
+    override therefore lives in ``_basetemp.shorten_windows_basetemp`` and is
+    called first, so the ceiling is derived from the basetemp the run will use.
     """
     from _git_leak_guard import (
         enclosing_repo_config_path,
         install_session_git_isolation,
     )
 
-    global _GIT_ISOLATION_SCRATCH_DIR, _ENCLOSING_REPO_CONFIG_PATH
-    _shorten_windows_basetemp(config)
+    global _GIT_ISOLATION_SCRATCH_DIR, _ENCLOSING_REPO_CONFIG_PATH, _SHORT_BASETEMP
+    _SHORT_BASETEMP = shorten_windows_basetemp(config)
     basetemp = getattr(config.option, "basetemp", None)
     _GIT_ISOLATION_SCRATCH_DIR = install_session_git_isolation(
         basetemp=Path(basetemp) if basetemp else None
@@ -529,29 +531,10 @@ def _no_real_pr_create_retry_sleep(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(pr_create_retry_module, "_default_sleep", lambda seconds: None)
 
 
+# Set by ``_basetemp.shorten_windows_basetemp`` from ``pytest_configure``
+# above; removed at unconfigure. See ``_basetemp``'s docstring for why the
+# short root must stay on the tempdir's own volume (issue #3271).
 _SHORT_BASETEMP: Path | None = None
-
-
-def _shorten_windows_basetemp(config: pytest.Config) -> None:
-    """Keep pytest's temp root short on Windows so real ``git worktree add`` works.
-
-    Under a deep checkout (worker worktrees) pytest's default
-    ``pytest-of-<user>/pytest-N/<test-name>`` nesting pushes salvage-test paths
-    past what git accepts (``fatal: '$GIT_DIR' too big``). Only applies when no
-    ``--basetemp`` was given (xdist workers always get one).
-
-    Called from the module's single ``pytest_configure`` (top of file), before
-    the git-isolation install reads ``config.option.basetemp``.
-    """
-    global _SHORT_BASETEMP
-    if os.name != "nt" or config.option.basetemp is not None:
-        return
-    # Not ``tempfile.gettempdir()``: workers export TMPDIR inside the worktree.
-    root = Path(os.environ.get("LOCALAPPDATA", "")) / "Temp"
-    _SHORT_BASETEMP = Path(
-        _tempfile_module.mkdtemp(prefix="t", dir=root if root.is_dir() else None)
-    )
-    config.option.basetemp = str(_SHORT_BASETEMP)
 
 
 def pytest_unconfigure(config: pytest.Config) -> None:

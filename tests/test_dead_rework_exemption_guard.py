@@ -40,6 +40,11 @@ from _src_ast import parsed, parsed_source, source_files, source_text
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 EDGE_NAMES = frozenset({"redispatch_escalated", "redispatch_operator_queued"})
 EXEMPTION_FN = "exempt_provider_throttle_rework_death"
+# Text gate for _edge_scan_relevant: a file whose text never spells this
+# substring cannot hold an edge-name constant spelled without escapes, so it is
+# skipped before parsing. Must stay a substring of every EDGE_NAMES entry --
+# pinned below.
+EDGE_TEXT_MARK = "redispatch"
 
 # Functions that can end a dead rework session with an escalation edge. Each must apply
 # the exemption before it chooses the edge.
@@ -158,16 +163,18 @@ def lane_violation(unit: EdgeUnit) -> str | None:
 def _edge_scan_relevant(text: str) -> bool:
     """Could ``text`` hold a call argument the edge scan can flag?
 
-    A flaggable argument is a string literal that cooks to an edge name: spelled
-    verbatim the name appears in the file's text; spelled with escapes the
-    literal writes a backslash (``"\\x72edispatch_escalated"``). A file carrying
-    neither yields no ``EdgeUnit`` and is skipped before ``parsed()`` -- the
-    filter can only drop files, never units. The residual -- an edge name split
-    across adjacent literals, ``"redi" "spatch_escalated"`` -- carries neither
-    and is outside this lexical scan's contract, like the f-string and variable
-    spellings the module docstring already excludes.
+    A flaggable argument is a string literal that cooks to an edge name. Spelled
+    verbatim, or split across adjacent literals anywhere outside the mark
+    (``"redispatch_" "escalated"``), the mark appears in the file's text;
+    spelled with escapes the literal writes a backslash
+    (``"\\x72edispatch_escalated"``). A file carrying neither yields no
+    ``EdgeUnit`` and is skipped before ``parsed()`` -- the filter can only drop
+    files, never units. The residual -- a split that also splits the mark,
+    ``"re" "dispatch_escalated"`` -- carries neither and is outside this lexical
+    scan's contract, like the f-string and variable spellings the module
+    docstring already excludes.
     """
-    return any(name in text for name in EDGE_NAMES) or "\\" in text
+    return EDGE_TEXT_MARK in text or "\\" in text
 
 
 @pytest.fixture(scope="module")
@@ -220,6 +227,10 @@ def test_registry_entries_all_resolve_to_real_callers(
     )
     assert not (DEAD_REWORK_SESSION_LANES & set(NOT_A_DEAD_REWORK_SESSION)), (
         "a function cannot be both a dead-rework-session lane and a non-rework-death context"
+    )
+    assert all(EDGE_TEXT_MARK in name for name in EDGE_NAMES), (
+        f"EDGE_TEXT_MARK {EDGE_TEXT_MARK!r} is not a substring of every edge "
+        "name, so the text gate in _edge_scan_relevant skips files the walk must see"
     )
     assert all(len(reason) > 40 for reason in NOT_A_DEAD_REWORK_SESSION.values()), (
         "every NOT_A_DEAD_REWORK_SESSION entry needs a real reason"
@@ -310,6 +321,9 @@ def src_route_sites() -> list[tuple[str, str | None]]:
     """
     sites: list[tuple[str, str | None]] = []
     for path in source_files(SRC_ROOT):
+        # Same text gate as _edge_scan_relevant: every spelling the callee
+        # check can see keeps the route name contiguous in the text (an alias
+        # import is already invisible to it), so other files are never parsed.
         if PRE_REVIEW_ROUTE_FN not in source_text(path):
             continue
         rel = path.relative_to(SRC_ROOT).as_posix()
@@ -471,15 +485,17 @@ def test_edge_prefilter_keeps_every_flaggable_spelling() -> None:
 
     ``_edge_scan_relevant`` decides which files ``parsed()`` sees, so a spelling
     it drops is a caller the guard can never flag. A string literal that cooks
-    to an edge name either spells it verbatim or writes a backslash escape;
-    pin both halves -- and that the scan really does flag each spelling, so the
-    control cannot go green by the scan going blind.
+    to an edge name spells the mark verbatim -- including an adjacent-literal
+    split outside the mark -- or writes a backslash escape; pin both halves --
+    and that the scan really does flag each spelling, so the control cannot go
+    green by the scan going blind.
     """
     flaggable = [
         'f("redispatch_escalated")',
         'f("redispatch_operator_queued")',
         "f('redispatch_escalated')",
         'f(kind="redispatch_escalated")',
+        'f("redispatch_" "escalated")',  # adjacent literals, split outside the mark
         'f("\\x72edispatch_escalated")',  # hex escape
         'f("\\u0072edispatch_escalated")',  # unicode escape
         'f("\\N{LATIN SMALL LETTER R}edispatch_escalated")',  # named escape

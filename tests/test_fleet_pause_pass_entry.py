@@ -71,18 +71,37 @@ def _parse(module_stem: str) -> ast.Module:
     return parsed(PACKAGE_DIR / f"{module_stem}.py")
 
 
-def _functions(tree: ast.Module) -> dict[str, ast.FunctionDef]:
-    return {n.name: n for n in tree.body if isinstance(n, ast.FunctionDef)}
+# Per-module analysis facts. ``_parse`` hands every caller the same immutable
+# tree, so a module's function map and relative-import map are identical on
+# every visit -- extracting them per visit was the #3274 slowdown: the
+# derivation re-ran ``_relative_imports``'s whole-module ``ast.walk`` ~1.3k
+# times across only ~60 modules (cli.py's import closure keeps growing).
+_MODULE_FUNCTIONS: dict[str, dict[str, ast.FunctionDef]] = {}
+_MODULE_IMPORTS: dict[str, dict[str, tuple[str, str]]] = {}
 
 
-def _relative_imports(tree: ast.Module) -> dict[str, tuple[str, str]]:
+def _module_functions(module_stem: str) -> dict[str, ast.FunctionDef]:
+    fns = _MODULE_FUNCTIONS.get(module_stem)
+    if fns is None:
+        fns = _MODULE_FUNCTIONS[module_stem] = {
+            n.name: n for n in _parse(module_stem).body if isinstance(n, ast.FunctionDef)
+        }
+    return fns
+
+
+def _module_imports(module_stem: str) -> dict[str, tuple[str, str]]:
     """local name -> (module stem, original name) for ``from .x import y as z``."""
-    out: dict[str, tuple[str, str]] = {}
-    for node in ast.walk(tree):
-        if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
-            for alias in node.names:
-                out[alias.asname or alias.name] = (node.module.split(".")[0], alias.name)
-    return out
+    imports = _MODULE_IMPORTS.get(module_stem)
+    if imports is None:
+        imports = _MODULE_IMPORTS[module_stem] = out = {}
+        for node in ast.walk(_parse(module_stem)):
+            if isinstance(node, ast.ImportFrom) and node.level == 1 and node.module:
+                for alias in node.names:
+                    out[alias.asname or alias.name] = (
+                        node.module.split(".")[0],
+                        alias.name,
+                    )
+    return imports
 
 
 def _calls(node: ast.AST) -> Iterator[ast.Call]:
@@ -102,34 +121,52 @@ def _is_primitive(call: ast.Call) -> bool:
 
 
 def _reaches_primitive(
-    module_stem: str, fn_name: str, seen: set[tuple[str, str]] | None = None
+    module_stem: str,
+    fn_name: str,
+    seen: set[tuple[str, str]] | None = None,
+    memo: set[tuple[str, str]] | None = None,
 ) -> bool:
     """Whether ``module_stem.fn_name`` calls a pass primitive, following
-    same-module calls and relative imports (names resolved, not guessed)."""
+    same-module calls and relative imports (names resolved, not guessed).
+
+    ``memo`` short-circuits proven True results across the derivation's many
+    top-level calls -- a True is always backed by a real discovered call path,
+    so it is exact no matter which branch asked first. False is deliberately
+    NOT memoized: in a cyclic graph a mid-DFS False can just mean every
+    remaining route ran into the in-progress ``seen`` stack, while the same
+    node queried as a root would explore its whole forward cone and find the
+    primitive. Roots stay exact because ``seen`` keeps guarding only the
+    in-progress stack."""
     seen = set() if seen is None else seen
-    if (module_stem, fn_name) in seen:
+    memo = set() if memo is None else memo
+    key = (module_stem, fn_name)
+    if key in memo:
+        return True
+    if key in seen:
         return False
-    seen.add((module_stem, fn_name))
-    tree = _parse(module_stem)
-    fn = _functions(tree).get(fn_name)
+    seen.add(key)
+    local = _module_functions(module_stem)
+    fn = local.get(fn_name)
     if fn is None:
         return False
-    imports = _relative_imports(tree)
-    local = _functions(tree)
+    imports = _module_imports(module_stem)
     for call in _calls(fn):
         if _is_primitive(call):
+            memo.add(key)
             return True
         if isinstance(call.func, ast.Name):
             name = call.func.id
             if name in DISPATCHERS and module_stem == "cli":
                 continue
-            if name in local and _reaches_primitive(module_stem, name, seen):
+            if name in local and _reaches_primitive(module_stem, name, seen, memo):
+                memo.add(key)
                 return True
             if name in imports:
                 target_module, original = imports[name]
                 if (PACKAGE_DIR / f"{target_module}.py").exists() and _reaches_primitive(
-                    target_module, original, seen
+                    target_module, original, seen, memo
                 ):
+                    memo.add(key)
                     return True
     return False
 
@@ -172,10 +209,12 @@ def _walk_branches(
 
 def _derive_pass_running_commands() -> set[tuple[str, ...]]:
     """Command paths (``("fleet", "bash-rats")``, ``("work",)``) that reach a pass."""
-    cli_tree = _parse("cli")
-    imports = _relative_imports(cli_tree)
-    cli_functions = _functions(cli_tree)
+    imports = _module_imports("cli")
+    cli_functions = _module_functions("cli")
     found: set[tuple[str, ...]] = set()
+    # One shared set of proven-reachable (module, function) pairs for the whole
+    # derivation: without it every branch re-walks the same call graph (#3274).
+    memo: set[tuple[str, str]] = set()
     for dispatcher in sorted(DISPATCHERS):
         branches: dict[tuple[str, ...], list[ast.AST]] = {}
         _walk_branches(cli_functions[dispatcher].body, (), branches)
@@ -190,23 +229,24 @@ def _derive_pass_running_commands() -> set[tuple[str, ...]]:
                         name = call.func.id
                         if name in DISPATCHERS:
                             continue
-                        if name in cli_functions and _reaches_primitive("cli", name):
+                        if name in cli_functions and _reaches_primitive("cli", name, memo=memo):
                             found.add(path)
                         elif name in imports:
                             module, original = imports[name]
                             if (PACKAGE_DIR / f"{module}.py").exists() and _reaches_primitive(
-                                module, original
+                                module, original, memo=memo
                             ):
                                 found.add(path)
     return found
 
 
-# The derivation re-walks ``cli``'s call graph and every sibling module it
-# reaches (~5s plain, more under the nightly's coverage tracer); the four
-# structural tests below all need the identical set. Compute it once per pytest
-# process -- the walk reads only ``_src_ast``-cached trees, which the session
-# guard keeps immutable, so the answer cannot change mid-run. Same per-process
-# memo shape as ``test_fleet_repo_retirement_guard._lane_scopes`` (#3056).
+# The derivation walks ``cli``'s call graph and every sibling module it reaches;
+# the four structural tests below all need the identical set. Compute it once
+# per pytest process -- the walk reads only ``_src_ast``-cached trees, which the
+# session guard keeps immutable, so the answer cannot change mid-run. Same
+# per-process memo shape as ``test_fleet_repo_retirement_guard._lane_scopes``
+# (#3056). The walk itself is memoized too: per-module facts once per process,
+# per-(module, function) reachability once per derivation (#3274).
 _PASS_RUNNING_COMMANDS: set[tuple[str, ...]] | None = None
 
 
@@ -238,7 +278,7 @@ def _marked_commands() -> set[tuple[str, ...]]:
 
 
 def _consults_pause_flag(module_stem: str, fn_name: str) -> bool:
-    fn = _functions(_parse(module_stem))[fn_name]
+    fn = _module_functions(module_stem)[fn_name]
     return any(
         isinstance(c.func, ast.Name) and c.func.id == "fleet_pause_pending" for c in _calls(fn)
     )
@@ -279,6 +319,30 @@ def test_the_pass_running_derivation_is_computed_once_per_process(
     _pass_running_commands()
 
     assert len(derivations) == 1
+
+
+def test_the_derivation_scans_each_modules_imports_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression for #3274: the derivation used to re-run the whole-module
+    ``ast.walk`` behind ``_relative_imports`` for every visited function (~1.3k
+    scans of ~60 modules), which is what doubled the test's runtime as cli.py's
+    import closure grew. Each module's import map is extracted once per process.
+    """
+    module_scans: dict[int, int] = {}
+    real_walk = ast.walk
+
+    def counting_walk(node: ast.AST) -> Iterator[ast.AST]:
+        if isinstance(node, ast.Module):
+            module_scans[id(node)] = module_scans.get(id(node), 0) + 1
+        return real_walk(node)
+
+    monkeypatch.setattr(ast, "walk", counting_walk)
+    _MODULE_IMPORTS.clear()
+    _derive_pass_running_commands()
+
+    assert module_scans  # the derivation did scan module imports
+    assert max(module_scans.values()) == 1
 
 
 def test_every_pass_running_command_is_gated() -> None:
