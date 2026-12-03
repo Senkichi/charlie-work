@@ -271,6 +271,18 @@ def route_call_sites(tree: ast.Module, rel: str) -> list[tuple[str, str | None]]
 
 
 def _scan_route_calls() -> list[tuple[str, str | None]]:
+    """Every detectable call of the pre-review route under ``src/``.
+
+    Only files whose text contains the callee's identifier are parsed and
+    walked: ``route_call_sites`` matches a ``Call`` on ``Name`` or
+    ``Attribute``, and both spell the function name literally in source --
+    identifiers cannot be escaped, so a file without the text can hold no call
+    the scan would see. (The lane scan above takes only the weaker
+    ``EDGE_TEXT_MARK`` gate: the edge names it matches are string constants,
+    which an escaped literal like ``"\\x72edispatch_escalated"`` or an
+    implicit-concatenation split produces without the full name's text
+    appearing.)
+    """
     sites: list[tuple[str, str | None]] = []
     for path in source_files(SRC_ROOT):
         # Same text gate as _scan_src: every spelling the callee check can see

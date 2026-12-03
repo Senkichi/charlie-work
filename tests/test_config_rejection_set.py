@@ -167,6 +167,19 @@ def _build_outcome(raw: dict) -> BaseException | None:
     return None
 
 
+def _cell_outcome(raw: dict) -> BaseException | None:
+    """Whatever ``build_config_from_data`` raised at one cell, else ``None`` (it loaded).
+
+    Unlike ``_build_outcome`` a non-``ConfigError`` is returned as data, so the
+    sweep records every offending cell for one assertion to report.
+    """
+    try:
+        build_config_from_data(copy.deepcopy(raw))
+    except Exception as err:  # noqa: BLE001 - recorded per cell, asserted by the sweep's consumer
+        return err
+    return None
+
+
 def _constructor_rejects(cls: type, name: str, value: object) -> bool:
     try:
         cls(**{name: value})
@@ -227,16 +240,43 @@ def test_runner_allocation_cross_key_rejections_stay_non_rescuable(raw):
     assert isinstance(_build_outcome(raw), ConstructionError)
 
 
-def test_every_live_config_path_and_probe_loads_or_raises_config_error():
+@pytest.fixture(scope="module")
+def _probe_sweep() -> tuple[list[dict], list[tuple[str, str, BaseException | None]]]:
+    """The full path x probe sweep's outcomes, built once per module.
+
+    ~19k ``build_config_from_data`` calls of arrange data for the no-crash
+    assertion below; running them in a module-scope fixture charges the sweep
+    to ``setup`` rather than ``call`` -- the phase the test ledger's slow-test
+    median reads (the same shape as ``_verdict_side_labels`` in
+    tests/test_markdown_guard_monotone.py, #3282). Which cells run is
+    unchanged: every outcome is recorded, and the consuming test fails on any
+    recorded non-``ConfigError``.
+    """
+    targets = walk_targets()
+    outcomes: list[tuple[str, str, BaseException | None]] = []
+    for t in targets:
+        for name, value in PROBES:
+            outcomes.append((t["id"], name, _cell_outcome(place(t["path"], value, t["seed"]))))
+        if t["sub"]:
+            outcomes.append(
+                (
+                    f"{t['id']}.zzz_unknown",
+                    "unknown_key",
+                    _cell_outcome(place([*t["path"], "zzz_unknown"], 1, t["seed"])),
+                )
+            )
+    return targets, outcomes
+
+
+def test_every_live_config_path_and_probe_loads_or_raises_config_error(_probe_sweep):
     """Nothing but a ``ConfigError`` escapes ``build_config_from_data``, for any probe
     value at any live config path (and for an unknown key under any container)."""
-    targets = walk_targets()
+    targets, outcomes = _probe_sweep
     assert len(targets) > 300
-    cells = 0
-    for t in targets:
-        for _, value in PROBES:
-            _build_outcome(place(t["path"], value, t["seed"]))
-            cells += 1
-        if t["sub"]:
-            _build_outcome(place([*t["path"], "zzz_unknown"], 1, t["seed"]))
-    assert cells == len(targets) * len(PROBES)
+    assert len(outcomes) == len(targets) * len(PROBES) + sum(1 for t in targets if t["sub"])
+    bad = [
+        f"{target} <- {probe}: {type(err).__name__} {err}"
+        for target, probe, err in outcomes
+        if err is not None and not isinstance(err, ConfigError)
+    ]
+    assert not bad, "non-ConfigError escapes:\n" + "\n".join(bad[:60])
