@@ -25,6 +25,7 @@ from .orphan_sweep import (  # noqa: F401  (deliberate re-export)
     _self_ancestor_pids,
     sweep_orphan_processes,
 )
+from .process_chain import _optional_bulk_ppid_map
 from .posix_processes import list_processes_ps
 from .subprocess_runner import no_console_window_kwargs, run_captured
 from .worker_launch import CpuPriority, popen_worker  # noqa: F401 (deliberate re-export)
@@ -138,14 +139,29 @@ def _enumerate_child_pids(pid: int) -> list[int]:
     """Enumerate child PIDs of a given process.
 
     On POSIX: scans /proc to find processes with the given parent PID.
-    On Windows: uses PowerShell CIM to query ParentProcessId (primary) with wmic fallback.
+    On Windows: reads the same one-shot bulk ``ppid`` table the ancestor guard
+    takes (``process_chain._optional_bulk_ppid_map`` — a single
+    ``CreateToolhelp32Snapshot`` of the kernel parent link that
+    ``Win32_Process.ParentProcessId`` also reports) and only falls back to
+    the PowerShell CIM query (then wmic) when the platform ships no bulk
+    table or the table read fails. Keeping ``kill_process_tree``'s per-kill
+    enumeration off the PowerShell spawn removes a ~0.3 s floor whose
+    latency swings to its 5 s subprocess timeout under host load (issues
+    #2597, #3291).
 
     Returns a list of child PIDs (may be empty).
     """
     children = []
 
     if os.name == "nt":
-        # Windows: use PowerShell CIM (primary) with wmic fallback
+        try:
+            ppids = _optional_bulk_ppid_map()
+        except Exception:
+            # Best-effort enumeration — the CIM leg below remains the degrade.
+            ppids = None
+        if ppids is not None:
+            return sorted(child for child, parent in ppids.items() if parent == pid)
+        # Fallback: PowerShell CIM (primary) with wmic fallback
         try:
             # Try PowerShell CIM first (modern Windows 11+)
             if shutil.which("powershell"):
