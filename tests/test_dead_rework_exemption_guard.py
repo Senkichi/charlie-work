@@ -33,7 +33,7 @@ from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from _src_ast import parsed, parsed_source, source_files
+from _src_ast import parsed, parsed_source, source_files, source_text
 
 SRC_ROOT = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 EDGE_NAMES = frozenset({"redispatch_escalated", "redispatch_operator_queued"})
@@ -256,8 +256,20 @@ def route_call_sites(tree: ast.Module, rel: str) -> list[tuple[str, str | None]]
 
 
 def _scan_route_calls() -> list[tuple[str, str | None]]:
+    """Every detectable call of the pre-review route under ``src/``.
+
+    Only files whose text contains the callee's identifier are parsed and
+    walked: ``route_call_sites`` matches a ``Call`` on ``Name`` or
+    ``Attribute``, and both spell the function name literally in source --
+    identifiers cannot be escaped, so a file without the text can hold no call
+    the scan would see. (The lane scan above cannot take this gate: the edge
+    names it matches are string constants, which an escaped literal like
+    ``"\\x72edispatch_escalated"`` produces without the text appearing.)
+    """
     sites: list[tuple[str, str | None]] = []
     for path in source_files(SRC_ROOT):
+        if PRE_REVIEW_ROUTE_FN not in source_text(path):
+            continue
         rel = path.relative_to(SRC_ROOT).as_posix()
         sites.extend(route_call_sites(parsed(path), rel))
     return sites
