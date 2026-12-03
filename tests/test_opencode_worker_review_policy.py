@@ -10,12 +10,15 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
 from charlie_work.env_sanitize import build_worker_env
-from charlie_work.opencode_worker import _REVIEWER_CONFIG, worker_env_for
+from charlie_work.opencode_review_policy import apply_review_env_pins
+from charlie_work.opencode_worker import _REVIEWER_CONFIG, _WORKER_ENV, worker_env_for
 
 SECRET = "sk-oc-secret-key-98765"
 OTHER_SECRET = "oauth-refresh-OTHER-PROVIDER-4321"
@@ -1037,24 +1040,24 @@ def _git_bash() -> str | None:
     return None
 
 
-def test_pinned_bash_startup_file_kills_glob_flag_expansion(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """End-to-end closure of the glob bypass (adversarial review round 2):
-    an attacker-controlled checkout containing dash-leading files must not
-    be able to turn the permitted ``pytest -q --tb=short *`` invocation into
-    ``pytest -c <attacker.ini>`` (which imports an attacker module via
-    addopts). With the pinned BASH_ENV startup file sourced, bash's
-    pathname expansion must drop every dash-leading name, so the permission
-    text and the executed argv agree that no flag is present."""
+@pytest.fixture(scope="module")
+def _glob_closure_legs(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]]:
+    """Build the adversarial checkout and run both bash legs, in setup.
+
+    Each leg is a real ``bash -c`` ending in a real ``python -m pytest`` --
+    arrange work for the assertions below, so a module-scope fixture charges
+    it to ``setup`` (the ledger's slow-fixtures section) instead of the
+    measured ``call`` (issue #3278). The two runs must stay sequential and
+    pinned-first: the control leg writes PWNED.txt, which the pinned leg's
+    ``test -f`` probe would then see.
+    """
     bash = _git_bash()
     if bash is None:
         pytest.skip("Git Bash not available")
-    import subprocess
 
-    from charlie_work.opencode_review_policy import apply_review_env_pins
-    from charlie_work.opencode_worker import _WORKER_ENV
-
+    tmp_path = tmp_path_factory.mktemp("glob-closure")
     checkout = tmp_path / "checkout"
     checkout.mkdir()
     (checkout / "-c").write_text("", encoding="ascii")
@@ -1069,27 +1072,55 @@ def test_pinned_bash_startup_file_kills_glob_flag_expansion(
         "XDG_DATA_HOME": str(tmp_path / "xdg-data"),
     }
     apply_review_env_pins(env, base_pins=_WORKER_ENV, data_dir=tmp_path / "data", scoped_auth="{}")
+    # printf is a bash BUILTIN -- echoing the expansion costs no process
+    # spawn (a python -c argv repr paid an interpreter startup per leg).
+    # One word per line: a dash-leading name in argv is a line starting
+    # with "-", the same evidence the argv repr produced.
+    # pytest runs under sys.executable, NOT a bare ``python``: lanes that
+    # invoke the suite interpreter by absolute path leave the ambient
+    # PATH's ``python`` pointing at a different env (one that may not have
+    # pytest installed) -- the control leg then dies at startup instead of
+    # proving the vulnerability.
+    py = Path(sys.executable).as_posix()
     script = (
         f'cd "{checkout.as_posix()}" && '
-        'python -c "import sys; print(sys.argv[1:])" * ?p && '
-        "python -m pytest -q --tb=short * ; "
+        "printf '%s\\n' * ?p && "
+        f'"{py}" -m pytest -q --tb=short * ; '
         "test -f PWNED.txt && echo PWNED-EXECUTED || echo not-executed"
     )
-    proc = subprocess.run(
+    pinned = subprocess.run(
         [bash, "-c", script], env=env, capture_output=True, text=True, timeout=60
     )
-    argv_line = proc.stdout.strip().splitlines()
-    # No dash-leading token may appear in the expanded argv, and the ?-glob
-    # must pass through unexpanded (no match) rather than resolving to "-p".
-    for line in argv_line:
-        assert not line.lstrip("['").startswith("-"), proc.stdout
-    assert "PWNED-EXECUTED" not in proc.stdout
     # Control: without the startup pin the expansion produces the flag and
     # the pytest plugin import runs -- this is the bug the pin closes.
-    control = dict(env)
-    control.pop("BASH_ENV", None)
-    control.pop("ENV", None)
-    proc2 = subprocess.run(
-        [bash, "-c", script], env=control, capture_output=True, text=True, timeout=60
+    control_env = dict(env)
+    control_env.pop("BASH_ENV", None)
+    control_env.pop("ENV", None)
+    control = subprocess.run(
+        [bash, "-c", script], env=control_env, capture_output=True, text=True, timeout=60
     )
-    assert "PWNED-EXECUTED" in proc2.stdout, proc2.stdout
+    return pinned, control
+
+
+def test_pinned_bash_startup_file_kills_glob_flag_expansion(
+    _glob_closure_legs: tuple[subprocess.CompletedProcess[str], subprocess.CompletedProcess[str]],
+) -> None:
+    """End-to-end closure of the glob bypass (adversarial review round 2):
+    an attacker-controlled checkout containing dash-leading files must not
+    be able to turn the permitted ``pytest -q --tb=short *`` invocation into
+    ``pytest -c <attacker.ini>`` (which imports an attacker module via
+    addopts). With the pinned BASH_ENV startup file sourced, bash's
+    pathname expansion must drop every dash-leading name, so the permission
+    text and the executed argv agree that no flag is present."""
+    pinned, control = _glob_closure_legs
+    argv_lines = pinned.stdout.strip().splitlines()
+    # No dash-leading token may appear in the expanded argv, and the ?-glob
+    # must pass through unexpanded (no match) rather than resolving to "-p".
+    for line in argv_lines:
+        assert not line.startswith("-"), pinned.stdout
+    assert "?p" in argv_lines
+    assert "PWNED-EXECUTED" not in pinned.stdout
+    # Control: the un-pinned expansion DOES hand pytest the -c flag and the
+    # plugin import runs -- the positive control for the bug the pin closes.
+    assert "-c" in control.stdout.strip().splitlines()
+    assert "PWNED-EXECUTED" in control.stdout, control.stdout

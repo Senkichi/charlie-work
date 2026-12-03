@@ -310,7 +310,11 @@ def src_route_sites() -> list[tuple[str, str | None]]:
     or folded -- so a file whose ``source_text`` lacks it cannot hold a site
     and is skipped before ``parsed()``. Spellings ``_callee`` cannot resolve
     (``getattr``, a bound alias) are outside this scan's documented lexical
-    contract already.
+    contract already. (The lane scan above takes only the weaker
+    ``EDGE_TEXT_MARK`` gate: the edge names it matches are string constants,
+    which an escaped literal like ``"\\x72edispatch_escalated"`` or an
+    implicit-concatenation split produces without the full name's text
+    appearing.)
 
     Scanning the package is this guard's dominant cost, so it is charged to a
     module fixture -- the test's ``setup`` -- instead of the ``call`` phase the
