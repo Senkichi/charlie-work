@@ -78,15 +78,38 @@ def test_change_is_the_takeaways_own_comparison() -> None:
 @pytest.mark.parametrize(
     ("polarity", "change", "bad"),
     [
-        (DOWN_GOOD, WRONG_WAY, True),  # exactly the threshold, the wrong way: flagged
-        (DOWN_GOOD, WRONG_WAY - 0.001, False),  # just under it: not
-        (DOWN_GOOD, -0.9, False),  # a big move the RIGHT way is never flagged
+        # Issue #3317 ci-fleet dedupe: the report scored six rows "equal" to
+        # the [-1--0.9-False] leaf because every row past the early return
+        # runs the same return expression of wrong_way -- coverage-equal is
+        # not assertion-equal. Per the issue each flagged row is kept with a
+        # comment naming what it asserts that the kept leaf -- which only
+        # sees a big right-way move refused -- does not. The merge/remove
+        # disposition was not taken: removing a parametrize leaf fails the
+        # collect-only gate (#1538), whose only waiver is the
+        # operator-applied collect-gate-exempt label.
+        # Exactly WRONG_WAY the wrong way flags: the >= edge is inclusive and
+        # the kept leaf never produces a True result.
+        (DOWN_GOOD, WRONG_WAY, True),
+        # Just under WRONG_WAY the wrong way does not flag: pins the
+        # exclusive side of the threshold -- the kept leaf's refusal comes
+        # from the direction check, not the magnitude check.
+        (DOWN_GOOD, WRONG_WAY - 0.001, False),
+        # kept leaf: a big move the RIGHT way is never flagged
+        (DOWN_GOOD, -0.9, False),
+        # The UP_GOOD mirror of the threshold row: an exactly-threshold
+        # wrong-way move flags on the opposite-signed polarity.
         (UP_GOOD, -WRONG_WAY, True),
+        # The UP_GOOD mirror of the just-under row: a sub-threshold wrong-way
+        # move stays unflagged on the opposite-signed polarity.
         (UP_GOOD, -0.19, False),
+        # The UP_GOOD mirror of the kept leaf: a big right-way move is never
+        # flagged whichever direction is good.
         (UP_GOOD, 3.0, False),
         (NEUTRAL, 5.0, False),  # no good direction: never flagged, however big
         (NEUTRAL, -5.0, False),
-        (DOWN_GOOD, math.inf, True),  # up from 0 for a down-is-good metric
+        # change == inf ("up from 0") still flags for a down-is-good metric:
+        # it clears the early return and satisfies abs(change) >= WRONG_WAY.
+        (DOWN_GOOD, math.inf, True),
         (DOWN_GOOD, None, False),  # no comparison: no claim
         (DOWN_GOOD, 0.0, False),
     ],
