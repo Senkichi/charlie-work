@@ -15,6 +15,7 @@ import shutil
 import tempfile
 
 import pytest
+from collections.abc import Iterator
 from datetime import (
     UTC,
     datetime,
@@ -406,8 +407,44 @@ def test_apply_fixes_salvage_push_failure_fallback(tmp_path: Path) -> None:
     assert any("salvage_failed" in action for action in events[-1]["payload"]["fix_actions"])
 
 
+@pytest.fixture
+def _dead_salvage_session() -> Iterator[tuple[Path, Path, int, str]]:
+    """Arrange a completed-worktree dead session on a real bare remote.
+
+    Bare remote + clone, a worktree with one commit beyond ``origin/main``,
+    and the dead sidecar: every git/subprocess leg of the arrange runs in
+    ``setup`` -- the phase the test ledger's slow-test median does not read
+    (it reads ``call`` only; same disposition as #3306/#3279/#3272/#3282).
+    Which calls run is unchanged; only the charge moves.
+
+    Staged under the shallow system temp dir, not ``tmp_path``: under a
+    nested agent worktree's sandboxed TMPDIR, pytest's basetemp nests deep
+    enough that the derived ``worktree add`` paths overflow git's internal
+    $GIT_DIR buffer (``fatal: '$GIT_DIR' too big``, ~260 chars) even with
+    core.longpaths. Mirrors tests/test_deescalation.py's
+    ``_add_worktree_for_deescalation`` and tests/test_local_lane_worktree.py's
+    ``repo`` fixture, which stage under the shallow system temp dir for the
+    same reason.
+    """
+    local = os.environ.get("LOCALAPPDATA")
+    staging_root = Path(local) / "Temp" if local else Path(tempfile.gettempdir())
+    staging_root.mkdir(parents=True, exist_ok=True)
+    staging = Path(tempfile.mkdtemp(prefix="cw-1475-", dir=staging_root))
+    try:
+        remote, repo_root = _init_bare_remote_and_clone(staging)
+        issue_number = 1475
+        worktree_path, branch = _setup_completed_worktree(repo_root, issue_number)
+
+        sessions_dir = repo_root / ".var" / "charlie-work" / "dispatches" / "sessions"
+        _write_dead_session_sidecar(sessions_dir, issue_number, branch, worktree_path)
+
+        yield remote, repo_root, issue_number, branch
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+
+
 def test_reconcile_dry_run_never_reaches_salvage_push_branch(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _dead_salvage_session: tuple[Path, Path, int, str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Issue #1475: under ``dry_run=True`` the ``if fix and not dry_run and
     drift:`` gate in ``_reconcile_locked`` is the single enforcement point
@@ -426,69 +463,50 @@ def test_reconcile_dry_run_never_reaches_salvage_push_branch(
     about to issue. Patching ``apply_drift_fixes`` instead would mask exactly
     the regression this test exists to catch.
     """
-    # Stage the fixture outside tmp_path: under a nested agent worktree's
-    # sandboxed TMPDIR, pytest's basetemp nests deep enough that the repo's
-    # derived ``worktree add`` paths overflow git's internal $GIT_DIR buffer
-    # (``fatal: '$GIT_DIR' too big``, ~260 chars) even with core.longpaths.
-    # Mirrors tests/test_deescalation.py's ``_add_worktree_for_deescalation``
-    # and tests/test_local_lane_worktree.py's ``repo`` fixture, which stage
-    # under the shallow system temp dir for the same reason.
-    local = os.environ.get("LOCALAPPDATA")
-    staging_root = Path(local) / "Temp" if local else Path(tempfile.gettempdir())
-    staging_root.mkdir(parents=True, exist_ok=True)
-    staging = Path(tempfile.mkdtemp(prefix="cw-1475-", dir=staging_root))
-    try:
-        remote, repo_root = _init_bare_remote_and_clone(staging)
-        issue_number = 1475
-        worktree_path, branch = _setup_completed_worktree(repo_root, issue_number)
+    remote, repo_root, issue_number, branch = _dead_salvage_session
 
-        sessions_dir = repo_root / ".var" / "charlie-work" / "dispatches" / "sessions"
-        _write_dead_session_sidecar(sessions_dir, issue_number, branch, worktree_path)
+    config = OrchestratorConfig()
+    gh = FakeGitHub(
+        prs=[],
+        issues=[_issue(issue_number, [config.labels.in_progress])],
+        repo_root=repo_root,
+        pr_create_return=1475,
+    )
 
-        config = OrchestratorConfig()
-        gh = FakeGitHub(
-            prs=[],
-            issues=[_issue(issue_number, [config.labels.in_progress])],
-            repo_root=repo_root,
-            pr_create_return=1475,
-        )
+    push_calls: list[tuple[object, ...]] = []
 
-        push_calls: list[tuple[object, ...]] = []
+    def _spy_push_branch(*args: object, **kwargs: object) -> tuple[bool, None]:
+        push_calls.append(args)
+        return True, None
 
-        def _spy_push_branch(*args: object, **kwargs: object) -> tuple[bool, None]:
-            push_calls.append(args)
-            return True, None
+    # The leaf itself: the salvage lane (reconcile_salvage.py, extracted
+    # from reconcile.py under #2226) calls the module-level
+    # ``push_branch`` name with no dry_run threading.
+    monkeypatch.setattr("charlie_work.reconcile_salvage.push_branch", _spy_push_branch)
 
-        # The leaf itself: the salvage lane (reconcile_salvage.py, extracted
-        # from reconcile.py under #2226) calls the module-level
-        # ``push_branch`` name with no dry_run threading.
-        monkeypatch.setattr("charlie_work.reconcile_salvage.push_branch", _spy_push_branch)
+    paths = runtime_paths(repo_root, config.runtime.state_dir)
+    app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
+    result = app.reconcile(fix=True)
 
-        paths = runtime_paths(repo_root, config.runtime.state_dir)
-        app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
-        result = app.reconcile(fix=True)
+    # Drift was actually detected -- the gate engaged rather than the pass
+    # silently no-opping.
+    assert result.ok is True
+    assert "dry-run" in result.message.lower()
+    assert any(
+        item["kind"] == "session_unpublished_work_salvaged" for item in result.data["drift"]
+    ), "fixture must produce salvage drift for this test to be non-vacuous"
 
-        # Drift was actually detected -- the gate engaged rather than the pass
-        # silently no-opping.
-        assert result.ok is True
-        assert "dry-run" in result.message.lower()
-        assert any(
-            item["kind"] == "session_unpublished_work_salvaged" for item in result.data["drift"]
-        ), "fixture must produce salvage drift for this test to be non-vacuous"
-
-        # The dry-run gate held: no push, no PR, no label writes, nothing on
-        # the remote.
-        assert push_calls == [], (
-            "push_branch was called under dry_run=True -- the `not dry_run` "
-            "gate in _reconcile_locked has been lost (issue #1475): "
-            f"{push_calls}"
-        )
-        assert gh.prs_created == []
-        assert gh.labels_added == []
-        assert gh.labels_removed == []
-        assert branch not in _git(remote, "show-ref").stdout
-    finally:
-        shutil.rmtree(staging, ignore_errors=True)
+    # The dry-run gate held: no push, no PR, no label writes, nothing on
+    # the remote.
+    assert push_calls == [], (
+        "push_branch was called under dry_run=True -- the `not dry_run` "
+        "gate in _reconcile_locked has been lost (issue #1475): "
+        f"{push_calls}"
+    )
+    assert gh.prs_created == []
+    assert gh.labels_added == []
+    assert gh.labels_removed == []
+    assert branch not in _git(remote, "show-ref").stdout
 
 
 # ---------------------------------------------------------------------------
