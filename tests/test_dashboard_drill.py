@@ -182,14 +182,17 @@ def test_unknown_item_is_a_value_not_an_error(built) -> None:
 
 @pytest.mark.parametrize(
     ("repo", "number"),
-    [("../etc", 1), ("owner/alpha/x", 1), ("owner/..", 1), ("owner/alpha", 0),
-     ("owner/alpha", -3), ("owner/alpha", True), ("owner/alpha", "7"), ("owner/alpha", 10**12)],
+    [("../etc", 1), ("owner/alpha/x", 1), ("owner/..", 1), ("owner/alpha", -3)],
 )  # fmt: skip
 def test_invalid_input_returns_error_before_touching_db(tmp_path, repo, number) -> None:
     missing = tmp_path / "nope.db"
+    # a valid slug reaches check_number, so the owner/alpha row sweeps every
+    # rejection arm (issue #3316): bool, non-int, and both range bounds
+    numbers = (number, 0, True, "7", 10**12) if repo == ALPHA else (number,)
     for fn in (drill.issue_drill, drill.pr_drill):
-        got = fn(repo, number, missing, None, NOW)
-        assert got == drill.DrillError("invalid", got.message)  # type: ignore[union-attr]
+        for n in numbers:
+            got = fn(repo, n, missing, None, NOW)
+            assert got == drill.DrillError("invalid", got.message)  # type: ignore[union-attr]
     assert not missing.exists()  # a read never creates the database
 
 
