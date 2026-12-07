@@ -180,19 +180,33 @@ def test_unknown_item_is_a_value_not_an_error(built) -> None:
     assert isinstance(got, drill.IssueDrill) and not got.known and got.timeline == ()
 
 
+# Issue #3316 ci-fleet dedupe: the report scored the four owner/alpha
+# candidates "equal" to the kept [owner/alpha--3] leaf because every row runs
+# identical line coverage through check_number (dashboard/drill/types.py) --
+# coverage-equal is not assertion-equal. check_number rejects via one
+# compound guard with four independent arms (bool, non-int, 0 < n, n <=
+# MAX_NUMBER), and each flagged row asserts a distinct arm or boundary the
+# -3 row cannot reach. All rows are kept per the issue's justify option:
+# removing a leaf id would fail the collect-only gate (#1538), whose only
+# waiver is the operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize(
     ("repo", "number"),
-    [("../etc", 1), ("owner/alpha/x", 1), ("owner/..", 1), ("owner/alpha", -3)],
+    [
+        ("../etc", 1),
+        ("owner/alpha/x", 1),
+        ("owner/..", 1),
+        ("owner/alpha", -3),  # kept leaf: the 0 < n lower-bound arm, interior value
+        ("owner/alpha", 0),  # lower-bound boundary: a `n < 0` or `0 <= n` slip accepts it, -3 cannot tell
+        ("owner/alpha", True),  # bool arm: True is an int in range -- only the isinstance(bool) guard rejects it
+        ("owner/alpha", "7"),  # non-int arm: pins DrillError-as-value, not a TypeError escaping the guard
+        ("owner/alpha", 10**12),  # n <= MAX_NUMBER upper-bound arm -- -3 never reaches it
+    ],
 )  # fmt: skip
 def test_invalid_input_returns_error_before_touching_db(tmp_path, repo, number) -> None:
     missing = tmp_path / "nope.db"
-    # a valid slug reaches check_number, so the owner/alpha row sweeps every
-    # rejection arm (issue #3316): bool, non-int, and both range bounds
-    numbers = (number, 0, True, "7", 10**12) if repo == ALPHA else (number,)
     for fn in (drill.issue_drill, drill.pr_drill):
-        for n in numbers:
-            got = fn(repo, n, missing, None, NOW)
-            assert got == drill.DrillError("invalid", got.message)  # type: ignore[union-attr]
+        got = fn(repo, number, missing, None, NOW)
+        assert got == drill.DrillError("invalid", got.message)  # type: ignore[union-attr]
     assert not missing.exists()  # a read never creates the database
 
 
