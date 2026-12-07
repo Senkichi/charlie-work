@@ -17,10 +17,27 @@ from charlie_work.dashboard.theme import (
 )
 
 HTMX_SHA384 = "sha384-2OatzQy1H+Zd/IIrjr1TcuDGqLXeHhbooAyJY1KdQMKnr4LZ22k31GBLdYKHmVjg"
+# Issue #3315 ci-fleet dedupe: the report scored flagged rows of both
+# ASSETS-parametrized tests "equal" to their [VENDORED.md] leaf because every
+# row runs identical line coverage -- coverage-equal is not assertion-equal,
+# so each row is kept with a comment naming what it asserts that the
+# VENDORED.md leaf does not. Removing a leaf id would fail the collect-only
+# gate (#1538), whose only waiver is the operator-applied collect-gate-exempt
+# label.
 ASSETS = (
+    # Allowlist-leaf rows: each pins its own name's membership in
+    # _asset_index() -- a walk that dropped that name still passes the
+    # VENDORED.md leaf. (Unflagged in the resolves test.)
     "base.css",
     "htmx.min.js",
-    "VENDORED.md",
+    "VENDORED.md",  # kept leaf in both tests: a root-level packaged file
+    # The fonts/ rows assert what the VENDORED.md leaf cannot. In
+    # test_asset_resolves_and_is_nonempty: that each vendored payload clears
+    # the >1000-byte floor -- the magic-byte, url()-reference and is_file
+    # checks elsewhere see presence and headers, not size. In
+    # test_every_listed_asset_is_in_the_allowlist: that _walk's
+    # recursive descent keys subdirectory children as "fonts/<name>" --
+    # VENDORED.md proves only root-level iterdir output.
     "fonts/fraunces-latin-wght-normal.woff2",
     "fonts/fraunces-latin-wght-italic.woff2",
     "fonts/inter-latin-wght-normal.woff2",
@@ -46,11 +63,39 @@ def test_htmx_matches_published_sri_hash() -> None:
     assert HTMX_SHA384 in static_asset("VENDORED.md").read_text(encoding="utf-8")
 
 
+# Issue #3315 ci-fleet dedupe: the report scored the flagged rows "equal" to
+# one of the two kept leaves because every row runs identical line coverage
+# through static_asset's reject guard -- coverage-equal is not assertion-equal.
+# The guard rejects via four independent arms -- empty string, a banned char
+# ("\\", ":", "%", NUL), a leading "/", and a (".", "..", "") "/" segment --
+# and each row asserts ValueError from an arm or input spelling its kept leaf
+# does not reach. All rows are kept per the issue's justify option: removing a
+# leaf id would fail the collect-only gate (#1538), whose only waiver is the
+# operator-applied collect-gate-exempt label.
 TRAVERSAL_INPUTS = [
-    "../theme.py", "/etc/passwd", "fonts/../base.css", "", "a//b",
-    "C:../tokens.json", "D:x", "G:Downloads/x", "C:/abs", "C:",
-    "..\\x", "fonts\\..\\..", "\\\\server\\share\\x", "//server/share/x",
-    "%2e%2e/x", "%2E%2E%2Fx", "base.css\x00", "\x00", "base.css/", "./base.css",
+    # Bad-segment arm -- kept leaf covers leading "..".
+    "../theme.py",  # kept leaf: ".." as the leading segment
+    "fonts/../base.css",  # ".." in an interior position, after a valid prefix
+    "./base.css",  # the "." segment alternative
+    "a//b",  # the "" segment alternative, interior position
+    "base.css/",  # the "" segment alternative, trailing position
+    # Banned-char arm -- kept leaf covers the "%" char.
+    "%2E%2E%2Fx",  # kept leaf: "%" ban, uppercase-hex spelling
+    "%2e%2e/x",  # lowercase-hex spelling: pins rejection on the raw "%" char
+    "C:",  # ":" ban, bare drive letter
+    "C:/abs",  # ":" ban, drive-absolute spelling
+    "C:../tokens.json",  # ":" ban, drive-relative ".." spelling
+    "D:x",  # ":" ban, drive-relative file spelling
+    "G:Downloads/x",  # ":" ban, drive-relative path spelling
+    "..\\x",  # "\\" ban: ".." glued to "\\" is no "/" segment -- only the char ban fires
+    "fonts\\..\\..",  # "\\" ban on backslash-separated ".." segments
+    "\\\\server\\share\\x",  # "\\" ban on the UNC spelling
+    "\x00",  # NUL ban, bare input
+    "base.css\x00",  # NUL ban on the NUL-suffix truncation spelling
+    # Rows the report did not flag: the two arms no kept leaf reaches.
+    "",  # empty-path ban
+    "/etc/passwd",  # leading-slash ban
+    "//server/share/x",  # leading-slash ban on the "//"-prefixed spelling
 ]  # fmt: skip
 
 
