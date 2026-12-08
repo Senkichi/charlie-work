@@ -287,6 +287,97 @@ def test_shared_helper_allows_config_write_at_bare_repo_root(tmp_path: Path) -> 
     assert _git(bare, "config", "--get", "core.longpaths").stdout.strip() == "true"
 
 
+def test_session_isolation_strips_host_hook_injection_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Host hook-injection config must not ride into the session copies.
+
+    Issue #3325: the operator's global gitconfig carried
+    ``init.templatedir`` pointing at a comment-guard template whose only
+    payload was ``hooks/`` — so every test ``git init`` produced a ``.git``
+    with host-managed ``pre-commit``/``pre-push`` hooks (a Python tool run
+    on every test commit, ~0.5s each) and no ``info/`` dir (which disables
+    the ``_git_templates`` fast path via ``_check_invariants``). The seeded
+    session files must carry the operator's *values* but not host-side
+    behavior — ``init.templatedir`` and ``core.hooksPath`` are stripped.
+    """
+    # A comment-guard-shaped template dir: hooks only, no info/ — plus a
+    # global core.hooksPath; both are host executables injected into repos.
+    template_dir = tmp_path / "host-template"
+    (template_dir / "hooks").mkdir(parents=True)
+    (template_dir / "hooks" / "pre-commit").write_text("#!/bin/sh\nexit 0\n")
+    host_hooks = tmp_path / "host-hooks"
+    host_hooks.mkdir()
+    (host_hooks / "pre-push").write_text("#!/bin/sh\nexit 0\n")
+
+    ambient_global = tmp_path / "ambient.gitconfig"
+    ambient_global.write_text(
+        "[user]\n\temail = operator@example.test\n"
+        f"[init]\n\ttemplatedir = {template_dir.as_posix()}\n"
+        f"[core]\n\thooksPath = {host_hooks.as_posix()}\n",
+        encoding="utf-8",
+    )
+    ambient_system = tmp_path / "ambient-system.gitconfig"
+    ambient_system.write_text(
+        f"[init]\n\ttemplatedir = {template_dir.as_posix()}\n", encoding="utf-8"
+    )
+
+    clean_env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    clean_env["GIT_CONFIG_GLOBAL"] = str(ambient_global)
+    clean_env["GIT_CONFIG_SYSTEM"] = str(ambient_system)
+    monkeypatch.setattr(os, "environ", dict(clean_env))
+
+    scratch = install_session_git_isolation(basetemp=tmp_path / "bt")
+    try:
+        isolation_env = dict(os.environ)
+
+        def _get(config_file: Path, key: str) -> str | None:
+            result = subprocess.run(
+                ["git", "config", "--file", str(config_file), "--get", key],
+                capture_output=True,
+                text=True,
+            )
+            return result.stdout.strip() if result.returncode == 0 else None
+
+        for var in ("GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"):
+            session_file = Path(isolation_env[var])
+            assert _get(session_file, "init.templatedir") is None, var
+            assert _get(session_file, "core.hooksPath") is None, var
+        # Operator *values* survive the strip — only the injection keys go.
+        assert _get(Path(isolation_env["GIT_CONFIG_GLOBAL"]), "user.email") == (
+            "operator@example.test"
+        )
+
+        # End to end: ``git init`` under the isolation env inherits no
+        # injected hooks, resolves no core.hooksPath, and lays down the
+        # default template's ``info/`` so the ``_git_templates`` invariant
+        # can pass again.
+        repo = tmp_path / "repo"
+        repo.mkdir()
+        subprocess.run(
+            ["git", "init", "--initial-branch=main"],
+            cwd=repo,
+            env=isolation_env,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        hooks = repo / ".git" / "hooks"
+        assert not (hooks / "pre-commit").is_file()
+        assert not (hooks / "pre-push").is_file()
+        assert (repo / ".git" / "info").is_dir()
+        merged = subprocess.run(
+            ["git", "config", "--get", "core.hooksPath"],
+            cwd=repo,
+            env=isolation_env,
+            capture_output=True,
+            text=True,
+        )
+        assert merged.returncode != 0
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def test_global_config_writes_land_on_session_file_not_operator_file(
     tmp_path: Path,
 ) -> None:
