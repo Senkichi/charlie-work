@@ -420,14 +420,38 @@ def _seed_review_claim(tmp_path: Path, pr_number: int, attempt_count: int):
     return repo_root, reviews_dir, config, state_file
 
 
-def test_quota_dead_reviewer_rolls_back_attempt_and_arms_cooldown(tmp_path: Path) -> None:
+@pytest.fixture
+def _stale_review_claim(
+    tmp_path: Path,
+) -> tuple[Path, Path, OrchestratorConfig, Path]:
+    """Resource acquisition for the stalled-review quota tests (issue #3327).
+
+    ``_seed_review_claim``'s ``_init_git_repo`` is *acquisition*, not the
+    property under test — the measured ``call`` phase was paying for the
+    git-template materialization (or the ~5-spawn fresh init when the
+    template fast path is disabled) whose cost is set by the shared runner's
+    host config, not by this repo's code: nothing at the attributed SHA
+    touched this path — the host-side ``init.templatedir`` leak that #3325/
+    #3326 removed made every ``git init`` slower AND disabled the
+    ``_git_templates`` fast path on top of it. Charging the seed to setup
+    follows this module's own #2609 convention; the test bodies keep the
+    per-scenario dead-reviewer fabrication, the real
+    ``_detect_and_handle_stalled_reviews`` call and every assertion verbatim.
+    """
+    return _seed_review_claim(tmp_path, 100, 1)
+
+
+def test_quota_dead_reviewer_rolls_back_attempt_and_arms_cooldown(
+    tmp_path: Path,
+    _stale_review_claim: tuple[Path, Path, OrchestratorConfig, Path],
+) -> None:
     """The issue-#1684 acceptance case: a devin reviewer that dies zero-turn on
     the weekly quota wall (structured ``resource_exhausted`` trailer) must be
     classified as a provider throttle death — the attempt count is rolled
     back, the claim is cleared, and the reviewer-quota cooldown is armed so
     the next ``dispatch_reviews`` pass defers instead of relaunching into the
     same window."""
-    repo_root, reviews_dir, config, state_file = _seed_review_claim(tmp_path, 100, 1)
+    repo_root, reviews_dir, config, state_file = _stale_review_claim
     sidecar_path = _write_dead_devin_reviewer(reviews_dir, 100, tmp_path, _WEEKLY_QUOTA_LOG)
 
     stalled = _detect_and_handle_stalled_reviews(
@@ -452,11 +476,14 @@ def test_quota_dead_reviewer_rolls_back_attempt_and_arms_cooldown(tmp_path: Path
     )
 
 
-def test_non_quota_dead_reviewer_is_not_throttled(tmp_path: Path) -> None:
+def test_non_quota_dead_reviewer_is_not_throttled(
+    tmp_path: Path,
+    _stale_review_claim: tuple[Path, Path, OrchestratorConfig, Path],
+) -> None:
     """Negative control at the reaper layer: a dead reviewer whose log carries
     a structured non-quota errorKind is an ordinary failure — no rollback, no
     cooldown."""
-    repo_root, reviews_dir, config, state_file = _seed_review_claim(tmp_path, 100, 1)
+    repo_root, reviews_dir, config, state_file = _stale_review_claim
     _write_dead_devin_reviewer(
         reviews_dir,
         100,
