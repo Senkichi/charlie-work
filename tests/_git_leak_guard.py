@@ -137,6 +137,33 @@ def scrubbed_git_env() -> dict[str, str]:
     }
 
 
+#: Config keys that make git run host executables inside a sandboxed test
+#: repo: ``init.templatedir`` copies host hook files into every new ``.git``
+#: (and when the template is minimal, drops ``info/`` too — which disables
+#: the ``_git_templates`` fast path on top of injecting the hooks), while
+#: ``core.hooksPath`` redirects hook lookup at a host directory. The session
+#: copies exist to carry the operator's *values* (identity, defaults), not
+#: host-side behavior: a comment-guard ``pre-commit`` hook riding in through
+#: ``init.templatedir`` ran a Python tool on every test commit (~0.5s each)
+#: and its hooks-only template stripped ``.git/info`` from every test repo,
+#: which is what the #3325 ledger regression measured.
+_BEHAVIOR_INJECTION_KEYS = ("init.templatedir", "core.hooksPath")
+
+
+def _strip_behavior_injection_keys(path: Path) -> None:
+    """Drop host hook/template config from a seeded session config copy.
+
+    ``git config --file`` is the parser (continuation lines, quoting, section
+    case all handled); a nonzero exit — absent key (5), unparseable or empty
+    file — leaves the copy as-is, matching the fail-soft posture above.
+    """
+    for key in _BEHAVIOR_INJECTION_KEYS:
+        subprocess.run(
+            ["git", "config", "--file", str(path), "--unset-all", key],
+            capture_output=True,
+        )
+
+
 def _global_config_content() -> bytes:
     """Content to seed the session ``GIT_CONFIG_GLOBAL`` file with.
 
@@ -201,6 +228,8 @@ def install_session_git_isolation(*, basetemp: Path | None = None) -> Path:
     system_file = scratch / "system.gitconfig"
     global_file.write_bytes(global_config)
     system_file.write_bytes(system_config)
+    _strip_behavior_injection_keys(global_file)
+    _strip_behavior_injection_keys(system_file)
     os.environ["GIT_CONFIG_GLOBAL"] = str(global_file)
     os.environ["GIT_CONFIG_SYSTEM"] = str(system_file)
     roots: list[Path | str] = [basetemp] if basetemp is not None else []
