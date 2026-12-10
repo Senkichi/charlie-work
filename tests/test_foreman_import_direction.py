@@ -18,7 +18,7 @@ import ast
 from dataclasses import dataclass
 from pathlib import Path
 
-from _src_ast import parsed_source
+from _src_ast import parsed_source, source_text
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "charlie_work"
@@ -116,8 +116,17 @@ def _scan_src() -> list[Edge]:
     for path in sorted(SRC_ROOT.rglob("*.py")):
         if FOREMAN_PKG in path.parents or path.parent == FOREMAN_PKG:
             continue  # the package may import itself
+        source = source_text(path)
+        # Every edge find_foreman_edges can produce spells "foreman" in the
+        # source text, so a file without the token holds no import the
+        # checker could flag and is skipped before the parse -- under xdist
+        # the shared _src_ast cache's cold fill otherwise lands on this
+        # whole-tree scan's call (issue #3329; same filter shape as the
+        # emit-name prefilter in _instrumentation_kind_scanner, #3221/#2751).
+        if "foreman" not in source:
+            continue
         rel = path.relative_to(REPO_ROOT).as_posix()
-        violations.extend(find_violations(path.read_text(encoding="utf-8"), rel))
+        violations.extend(find_violations(source, rel))
     return violations
 
 
