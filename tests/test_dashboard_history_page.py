@@ -10,6 +10,7 @@ import json
 import logging
 import re
 import sqlite3
+from collections.abc import Iterator
 from html import escape, unescape
 from pathlib import Path
 
@@ -55,6 +56,25 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return _rolled(
         tmp_path, monkeypatch, (build_base, build_quality, build_capacity, build_reliability)
     )
+
+
+@pytest.fixture(scope="module")
+def db_path_shared(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Module-scoped twin of ``db_path`` for read-only History-page consumers.
+
+    Tests that write into the db (the malformed-row test) still take
+    ``db_path``; the fleet + four builders + rollup previously rebuilt per
+    reader (ledger #3381 flagged the shard carrying this file).
+    """
+    mp = pytest.MonkeyPatch()
+    try:
+        yield _rolled(
+            tmp_path_factory.mktemp("history-shared"),
+            mp,
+            (build_base, build_quality, build_capacity, build_reliability),
+        )
+    finally:
+        mp.undo()
 
 
 def _page(path: Path | None, tab: str, range_key: str = "7d") -> str:
@@ -106,8 +126,8 @@ def _expected_takeaways(path: Path, tab: str) -> dict[str, str]:
     return {mid: takeaway(series[0], pri[mid][0]) for mid, series in cur.items()}
 
 
-def test_tabs_and_shared_range_are_keyboard_links(db_path: Path) -> None:
-    page = _page(db_path, "quality", "30d")
+def test_tabs_and_shared_range_are_keyboard_links(db_path_shared: Path) -> None:
+    page = _page(db_path_shared, "quality", "30d")
     tabs = re.findall(
         r'<button type="button" id="tab-(\w+)" data-tab="\1"[^>]*aria-pressed="(\w+)"', page
     )
@@ -145,20 +165,20 @@ def test_bucket_size_is_derived_from_range() -> None:
 
 
 @pytest.mark.parametrize("tab", ["flow", "quality", "capacity", "reliability"])
-def test_every_takeaway_equals_takeaways_output(db_path: Path, tab: str) -> None:
-    view = load_tab(db_path, tab, "7d", NOW)
+def test_every_takeaway_equals_takeaways_output(db_path_shared: Path, tab: str) -> None:
+    view = load_tab(db_path_shared, tab, "7d", NOW)
     assert isinstance(view, HistoryView)
     page = _view_page(view, tab)
-    expected = _expected_takeaways(db_path, history_data.TAB_KEYS[tab])
+    expected = _expected_takeaways(db_path_shared, history_data.TAB_KEYS[tab])
     assert expected
     for metric_id, text in expected.items():
         assert f'<span class="takeaway">{escape(text)}</span>' in _card(page, metric_id), metric_id
 
 
-def test_coverage_note_names_each_source_start_in_local_time(db_path: Path) -> None:
-    page = _page(db_path, "flow")
+def test_coverage_note_names_each_source_start_in_local_time(db_path_shared: Path) -> None:
+    page = _page(db_path_shared, "flow")
     card = _card(page, "merges_per_day")
-    view = load_tab(db_path, "flow", "7d", NOW)
+    view = load_tab(db_path_shared, "flow", "7d", NOW)
     spans = view.get("merges_per_day").headline.repo_coverage
     assert set(spans) == {"owner/alpha", "local/beta"}
     for repo, short in (("owner/alpha", "alpha"), ("local/beta", "beta")):
@@ -178,7 +198,7 @@ def test_unclassified_event_kinds_are_named_on_the_page(
     database files for an assertion that only needs the real
     ``log_event`` -> ``run_rollup`` -> ``load_tab`` chain to run once -- and the
     ledger flagged exactly that host-bound cost (0.17 s -> 1.07 s median).
-    The multi-source shape is still covered by the ``db_path`` fixture's tests.
+    The multi-source shape is still covered by the ``db_path_shared`` fixture's tests.
     """
     state = tmp_path / "orch" / ".var" / "charlie-work" / "state.json"
     monkeypatch.setattr(instrumentation, "_now_iso", lambda: "2026-10-01T10:30:00Z")
@@ -198,8 +218,8 @@ def test_unclassified_event_kinds_are_named_on_the_page(
     assert "1 event kind not interpreted by the rollup: brand_new_unclassified_kind" in page
 
 
-def test_approx_series_is_dashed_and_says_why(db_path: Path) -> None:
-    page = _page(db_path, "flow")
+def test_approx_series_is_dashed_and_says_why(db_path_shared: Path) -> None:
+    page = _page(db_path_shared, "flow")
     card = _card(page, "lead_time")
     assert "Approx. until lifecycle instrumentation (#2226)" in card  # the headline, in words
     assert "median · approx." in card  # and on the card itself: not colour alone
@@ -246,12 +266,12 @@ def test_missing_db_is_rollup_not_available_never_zeros(tmp_path: Path) -> None:
     assert isinstance(load_tab(None, "flow", "7d", NOW), HistoryUnavailable)
 
 
-def test_locked_db_is_a_value_not_a_500(db_path: Path, monkeypatch) -> None:
+def test_locked_db_is_a_value_not_a_500(db_path_shared: Path, monkeypatch) -> None:
     def locked(*a, **k):
         raise sqlite3.OperationalError("database is locked")
 
     monkeypatch.setattr(history_data, "tab_results", locked)
-    result = load_tab(db_path, "flow", "7d", NOW)
+    result = load_tab(db_path_shared, "flow", "7d", NOW)
     assert isinstance(result, HistoryUnavailable) and "database is locked" in result.reason
 
 
@@ -282,7 +302,7 @@ def test_a_malformed_row_degrades_only_its_own_card(db_path: Path, caplog) -> No
 
 
 def test_a_metric_code_fault_does_not_claim_a_malformed_row(
-    db_path: Path, monkeypatch, caplog
+    db_path_shared: Path, monkeypatch, caplog
 ) -> None:
     # A bug inside the metric function (TypeError here — KeyError behaves the same) is
     # not a malformed stored row, and the degraded card must not claim one.
@@ -291,7 +311,7 @@ def test_a_metric_code_fault_does_not_claim_a_malformed_row(
 
     monkeypatch.setitem(metrics.TABS["Flow"], "wip", boom)
     with caplog.at_level(logging.ERROR, "charlie_work.dashboard"):
-        view = load_tab(db_path, "flow", "7d", NOW)
+        view = load_tab(db_path_shared, "flow", "7d", NOW)
     assert isinstance(view, HistoryView)
     assert view.get("wip").error == "TypeError: bug in the metric"
     assert view.get("wip").error_kind == "internal"
@@ -304,14 +324,14 @@ def test_a_metric_code_fault_does_not_claim_a_malformed_row(
 
 
 def test_a_takeaway_fault_is_logged_and_degrades_its_card(
-    db_path: Path, monkeypatch, caplog
+    db_path_shared: Path, monkeypatch, caplog
 ) -> None:
     def boom(cur, pri):
         raise KeyError("assessment")
 
     monkeypatch.setattr(history_data, "paired_assessments", boom)
     with caplog.at_level(logging.ERROR, "charlie_work.dashboard"):
-        view = load_tab(db_path, "flow", "7d", NOW)
+        view = load_tab(db_path_shared, "flow", "7d", NOW)
     assert isinstance(view, HistoryView)
     assert all(m.error is not None for m in view.metrics)
     assert all(m.error_kind == "takeaway" for m in view.metrics)
@@ -325,10 +345,10 @@ def test_a_takeaway_fault_is_logged_and_degrades_its_card(
     assert "a stored row" not in card and "malformed" not in card
 
 
-def test_every_duration_card_states_median_and_p90(db_path: Path) -> None:
+def test_every_duration_card_states_median_and_p90(db_path_shared: Path) -> None:
     checked = 0
     for tab in ("flow", "capacity", "reliability"):
-        view = load_tab(db_path, tab, "7d", NOW)
+        view = load_tab(db_path_shared, tab, "7d", NOW)
         assert isinstance(view, HistoryView)
         page = _view_page(view, tab)
         charts = _payload(page)["metrics"]
