@@ -83,7 +83,7 @@ def _run_with_fake_kill(
 
     with (
         patch("charlie_work.worker_fate.is_alive", return_value=True),
-        patch("charlie_work.reconcile.kill_process_tree", fake_kill, create=True),
+        patch("charlie_work.reconcile_worker_sweep.kill_process_tree", fake_kill),
         patch("charlie_work.process_utils.kill_process_tree", fake_kill),
     ):
         run()
