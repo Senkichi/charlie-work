@@ -17,7 +17,7 @@ The local merge gate is the asynchronous full-suite check on the Local path. It 
 
 ## 2. What already exists
 
-- **Pure pieces, tested as values.** `local_gate_infra.py` has `SuiteOutcome` and `classify_suite_outcome` (:45-79), which are stdlib-only, and `derived_suite_timeout`, from issue #2127. `local_suite_runner.reusable_gate_result` is the reuse keying rule (issue #2125). `local_approval_carry.approval_survives_head_move` is also pure.
+- **Pure pieces, tested as values.** `local_gate_infra.py` has `SuiteOutcome` and `classify_suite_outcome` (:45-79), which are stdlib-only, and `derived_suite_timeout`, from issue #2127. `local_suite_runner.reusable_gate_result` is the reuse keying rule (issue #2125), though it reads the result file itself rather than taking it as a value. `local_approval_carry.approval_survives_head_move` is the shared carry predicate, but it is not pure: it runs `git diff` and `git patch-id` against the repo.
 - **Detached runner.** `local_suite_runner.launch_suite_gate` returns a value with `ok`/`error` and never waits. Before the spawn it unlinks the prior result, pid file and stderr log (`local_suite_runner.py:224-225`).
 - **Exemplars to copy.**
   - `merge_path/`: gather, pure decide over frozen facts, apply shell. `merge_path/ports.py:8-13` states the rule that a ports value holds only names the suite patches on `charlie_work.workflow`.
@@ -243,7 +243,7 @@ if step.kind is StepKind.RELAUNCH:
     return launch(app, write_gate, subject, entry, reason=step.relaunch_reason, counters=step.counters)
 ```
 
-The caller at `local_lanes.py:161`, `merges = self._local_merge_approved()`, is unchanged. The six class-level patches in `tests/test_local_issues_loop_gates.py` (:427, :449, :473, :497, :538, :561) and the 80 `app._local_merge_approved()` test calls keep intercepting.
+The caller at `local_lanes.py:161`, `merges = self._local_merge_approved()`, is unchanged. The six class-level patches in `tests/test_local_issues_loop_gates.py` (:427, :449, :473, :497, :538, :561) and the 80 `_local_merge_approved()` test calls (79 on `app`, one on `restarted`) keep intercepting.
 
 ## 6. Dependency strategy
 
@@ -311,7 +311,7 @@ The caller at `local_lanes.py:161`, `merges = self._local_merge_approved()`, is 
   The other 16 stay end to end. The file must not grow. `_strip_claim_fields` (:114) moves onto the codec.
 - **`tests/test_local_gate_infra.py`.** The pure tests are untouched. The three bound and timeout integration tests are rewritten in place, and their import (:28) moves to `charlie_work.local_gate`.
 - **`tests/test_local_landed_finalize.py`.** The three patches on `local_gate_finalize.merge_branch_into_base` (:467, :540, :585) are repointed to `charlie_work.local_lane` in step 10. This is the only retargeted patch site. The import at :57 moves.
-- **`tests/test_fleet_repo_retirement_integration.py:174`.** The strict tripwire entry `_local_gate_launch` is replaced by `_local_merge_approved`. The primitive tripwire on `launch_suite_gate` (:186) stays.
+- **`tests/test_fleet_repo_retirement_integration.py:172`.** The strict tripwire entry `_local_gate_launch` is replaced by `_local_merge_approved`. The primitive tripwire on `launch_suite_gate` (:184) stays.
 - **`tests/_instrumentation_kind_scanner.py:611-631`.** The two forwarding-wrapper entries are deleted in step 11, because the scanner fails on a stale entry.
 - **`tests/baselines/post_campaign_surface_additions/`.** 19 marker files are deleted, each in the step that removes its member. `_PRE_CAMPAIGN_MEMBER_SURFACE` stays 132 (`tests/test_workflow_delegation_l00.py:60`, :603-615).
 - **Unchanged:** `test_local_merge_gate_result_reuse.py`, `test_local_merge_gate_env.py`, `test_local_issues_merge_gate.py`, `test_local_lane.py`, `test_local_issues_loop_gates.py`.
@@ -334,7 +334,7 @@ The caller at `local_lanes.py:161`, `merges = self._local_merge_approved()`, is 
 1. **Characterization pins** (section 7, including the direct scrub test).
    - Files: `tests/_local_gate_journal.py`, `tests/test_local_gate_characterization.py`, `tests/test_local_suite_runner.py`, `tests/_local_gate_async_fixtures.py` (`_seed_dead_claim` gains counters).
    - Behaviour change: none. Gates: additions only. Parametrize so the test-module attachment fence holds, and split the table if it exceeds 800 lines.
-2. **Retired-id lists for the two per-path scans that lack one.** Empty `_RETIRED_HOST_READ_MODULES` in `tests/test_host_ports_guard.py`, beside `_RETIRED_LIVENESS_MODULES` (:57), and the same in `tests/test_sink_statuses_no_literal_pair.py`. Fix the stale `_RETIRED_MODULES` mention (:26-28).
+2. **Retired-id lists for the two per-path scans that lack one.** Empty `_RETIRED_HOST_READ_MODULES` in `tests/test_host_ports_guard.py`, beside `_RETIRED_LIVENESS_MODULES` (:57), and the same in `tests/test_sink_statuses_no_literal_pair.py`. Fix the two stale `_RETIRED_MODULES` mentions in `tests/test_host_ports_guard.py` (:26-28 and :55-56).
    - Behaviour change: none. Skip this step if the operator prefers the Escape hatch.
 3. **Move the outcome classifier.** Move `SuiteOutcome`, the summary markers, `classify_suite_outcome` and the infra bound to `local_gate/outcome.py`, re-exported from `local_gate_infra.py`. Create `local_gate/__init__.py`. Add `local_gate` to `SCAN_TARGETS` (`tests/test_host_ports_guard.py:46`) at baseline 0.
    - Behaviour change: none. A verbatim move, so the AST-equivalence gate applies.

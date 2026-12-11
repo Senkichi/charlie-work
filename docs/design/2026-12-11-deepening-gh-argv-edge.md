@@ -52,8 +52,10 @@ What callers pay today:
 - **Doubles emulate a grammar.** `FakeGitHub.run` is 77 lines of substring and regex matching
   on joined argv, with `hasattr(self, "dependencies_response")` and `runs_response` as scripting
   hooks (tests/_fakes_github.py:448-524). Anything it does not recognise falls through to
-  `[]` or `""` (:521-524). The survey counted 21 doubles in 17 test files that define `run`,
-  and 42 test sites that assign or setattr a replacement.
+  `[]` or `""` (:521-524). A recount by AST finds 35 doubles in 26 test modules (shared fixture
+  modules included) that define `run`, and about 11 test sites that assign, setattr or
+  mock-configure a replacement on a GitHub client. (The survey's earlier figures of 21 and 42
+  were off: most `setattr(..., "run", ...)` hits in tests patch `subprocess.run`.)
 
 Survey census (grep and AST over src): 28 sites call `run` on a GitHub client. 25 are live.
 Three are not: `reconcile._fetch_snapshot` (reconcile.py:299, the non-literal caller, which has
@@ -379,8 +381,7 @@ value = result.value   # classification of value below is unchanged
 
 workflow.py:2144, before: `observe_runner_pool(self.gh, ...)`. After:
 `observe_runner_pool(self.gh.fleet_client(), ...)`. The same change applies at every hand-off
-site, including the guard wrapper at fleet_dispatch.py:726, which is converted itself rather
-than only its inner call.
+site, including the guard wrapper `run_allocation_pass_with_ci_fleet_guard` (defined at fleet_dispatch.py:289, called at fleet_dispatch.py:726 and runners_provision_allocate_command.py:289), which is converted itself rather than only its inner call at fleet_dispatch.py:344.
 
 ## 7. Dependency strategy
 
@@ -404,7 +405,7 @@ than only its inner call.
 - **git, processes, clock, filesystem, state.json.** None are new. Owner and repo resolution
   stays behind the guard. No new operation writes state or events. Callers keep recording
   through `_record_event` and `append_event`. The only visible instrumentation change is the
-  spend-ledger capability label, which moves from `gh.<noun>_<verb>` (legacy_run.py:56-60) to
+  spend-ledger capability label, which moves from `gh.<noun>_<verb>` (legacy_run.py:56-60) or the route-derived `rest.<family>` to
   collaborator names.
 
 ## 8. Testing
@@ -473,9 +474,10 @@ The replay is deleted in the step that removes `FakeGitHub.run`.
   `_fetch_issues` or `cancel_superseded_runs` (survey grep), so those names can change freely.
   The wrapper names are kept anyway.
 - Class-level `run` patches: l06:248 and l07:127 are vacuous and get rewritten on
-  `make_github`. l07:253 is rewritten in the blocked-by step. The setattr test at l09:273 and
-  the `autospec(monkeypatch, GitHub, "run", ...)` at tests/test_charlie_work_fleet_status.py:259
-  are rewritten in step 14.
+  `make_github`. l07:253 is rewritten in the blocked-by step. The setattr test at l09:273 probes through
+  `gh._run_bool`, so it is deleted with `_run_bool` in step 2. The
+  `autospec(monkeypatch, GitHub, "run", ...)` at tests/test_charlie_work_fleet_status.py:259
+  is rewritten in step 14.
 - Lexical-def pins: tests/test_githublike_protocol_l06.py:513 and l09:66 and :136 pin GitHub's
   defs to `{"__post_init__", "run"}`. They become `{"__post_init__", "run", "fleet_client"}` in
   step 7 and `{"__post_init__", "fleet_client"}` in step 15.
@@ -528,7 +530,7 @@ The replay is deleted in the step that removes `FakeGitHub.run`.
    the no-remote client and the fake. Converts every hand-off site, starting with an AST census:
    workflow.py:2144; fleet_dispatch.py:344, :726 (the guard wrapper), :954, :996 and :1027;
    runners_pool_command.py:109, :209, :268, :316, :381 and :431;
-   runners_provision_allocate_command.py:113 and :194. Adds the seam test and edits the
+   runners_provision_allocate_command.py:113, :194 and :289 (the second caller of the guard wrapper). Adds the seam test and edits the
    lexical-def pins. Behaviour change: none (same GETs, same refusals). Gates: ADR-0002 is
    respected, since no allocation logic moves. fleet_dispatch.py has 174 lines of headroom.
    LocalFileGitHub goes back to 55.
@@ -552,8 +554,7 @@ The replay is deleted in the step that removes `FakeGitHub.run`.
     `paginate_rest`. Moves the two normalizers verbatim into listings.py and re-exports them
     from reconcile.py (tests import them there at tests/test_reconcile.py:41-42 and via heal).
     Converts reconcile.py:389 and :454 and aggregate_job_heal.py:237, which keeps
-    `max_pages=10`. Rewrites tests/_reconcile_fixtures.py and the "exactly two gh.run list
-    calls" assertions. Behaviour change: none on the wire. Error wording still contains
+    `max_pages=10`. Rewrites tests/_reconcile_fixtures.py and the `gh.run_calls` assertions (the presence checks at tests/test_reconcile_drift_state.py:50-51 and the absence checks at tests/test_reconcile.py:618-619 and :659-660, which would pass vacuously after the move). Behaviour change: none on the wire. Error wording still contains
     "refusing to treat an unreadable". Spend labels `rest.pulls` and `rest.issues` become
     `listings`. Gates: verbatim move for the AST-equivalence gate; reconcile.py shrinks.
 11. **Comments.pr_discussion.** Converts workflow.py:1842, orchestration/helpers_packet.py:49
@@ -570,7 +571,7 @@ The replay is deleted in the step that removes `FakeGitHub.run`.
     disappear, and a rejection lists field names instead of raw error text. Gates: doctor.py
     shrinks by about 100 lines. Transport gains nothing.
 14. **Retarget run-as-vehicle tests.** Test-only work: the guard suites, the vacuous patches,
-    l09:273, tests/test_charlie_work_fleet_status.py:259, and the `request_for_argv` tables.
+    tests/test_charlie_work_fleet_status.py:259, and the `request_for_argv` tables.
     Behaviour change: none. Gates: collect-only after each file. May split into two issues.
 15. **Delete the edge.** Removes `run` from GitHubLike, GitHub, LocalFileGitHub, FakeGitHub and
     the remaining doubles, along with the replay path. Deletes legacy_argv.py, legacy_run.py and
@@ -588,7 +589,7 @@ The replay is deleted in the step that removes `FakeGitHub.run`.
   stays in ci_fleet, and the edge client relays reads only. `EXIT_RESTART_REQUESTED` is not
   involved. No Adapter is touched. External-process errors stay values: `auth_status` is a
   value, and `PassDeadlineExceeded` still propagates by design.
-- **ADR-0006 is followed.** Its statement that run stays because FakeGitHub is unchanged ends
+- **ADR-0006 is followed.** Its rule that FakeGitHub at the GitHubLike seam is unchanged (which legacy_argv.py's docstring cites as the reason run stays) ends
   here, and that needs an addendum. **ADR-0002** is respected. No ADR is contradicted.
 - **CONTEXT.md.** Candidate entries, for the operator to decide: **Workflow run** (a GitHub
   Actions run, distinct from a Repo pass or a Worker), **Listing** (a complete paged read that
@@ -650,7 +651,7 @@ own: the argv grammar never reaches zero while ci_fleet's protocol is `run(argv)
 8. **Vocabulary.** Should Workflow run, Listing and Edge client be added to CONTEXT.md?
 9. **Sequencing against the FakeGitHub scripting candidate.** Ship `OpScript` here, scoped to
    the new operations, or land it first as its own issue?
-10. **Janitor gate.** Its `.run(["api", ...])` arm (janitor.py:103) matches nothing after step
+10. **Janitor gate.** Its `.run(["api", ...])` arm (janitor.py:108) matches nothing after step
     15. Delete it, or repoint it at Request construction?
 11. **Commitment.** Schedule all 15 steps, or only the first tranche (steps 1 to 7) and let the
     call-site ratchet carry the rest?

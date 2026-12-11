@@ -15,8 +15,8 @@ raw entry dict, check `repo_root`, load the layered config with the entry's
 api-worker report (2237), silence per-repo notify with `dataclasses.replace` (2242),
 apply the drain copy (2244), resolve runtime paths (2245), decide the retirement
 disposition (2249), take the per-repo supervisor lock without blocking (2258), build the
-client and the app (2275-2283), submit the Lane body (2284), and release the lock by
-hand if construction fails (2298-2300). The reap sweep repeats the same stack without
+client and the app (2275-2283), submit the Lane body (2285-2300), and release the lock by
+hand if construction fails (2301-2303). The reap sweep repeats the same stack without
 the lock at `src/charlie_work/fleet_lanes.py:245-287`. `fleet status`
 (`src/charlie_work/fleet_status.py:83-86`) and the two queue commands
 (`src/charlie_work/cli.py:1443-1472` and from 1482) are three more copies, and the
@@ -324,7 +324,7 @@ lane-error and reap events stay in the callers.
 
 ### 6.4 Call sites before and after
 
-`fleet_loop`, the per-repo block at `fleet_dispatch.py:2181-2306`. Before: the inline
+`fleet_loop`, the per-repo block at `fleet_dispatch.py:2181-2323`. Before: the inline
 protocol listed in section 2. After:
 
 ```python
@@ -351,7 +351,7 @@ for repo in selected:                                  # registry.select(repos)
         future = lane_pool.submit(_run_fleet_repo_lane, opened, work_only=work_only,
                                   limit=limit, merge=merge, ensure_labels=ensure_labels,
                                   deadline_exceeded=_deadline_exceeded)
-    except Exception as exc:                           # today's containment at 2298-2305
+    except Exception as exc:                           # today's containment at 2301-2308
         opened.close()
         _record_repo_lane_error(repo, exc)
         continue
@@ -395,7 +395,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
   and the existing Host port and `fake_host` fixture. Reused, not duplicated.
 - **Clock:** none in either piece. `pass_clock`, `now` and the deadline predicate stay
   with the callers.
-- **Events:** callers keep `log_event` with their existing write-gate-exempt markers
+- **Events:** callers keep `log_event` with their existing write-gate-exempt markers or baselined raw sites
   (ADR-0005 dual write unchanged). New code calls no gated primitive.
 - **ci_fleet:** untouched. Only the registry walk that picks the allocation prologue's
   gh anchor directory changes type.
@@ -437,7 +437,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
   before loading; OPEN_FAILED carries the error and leaves the lock free; the call shapes
   existing tests read (config as `call_args.args[2]`, `ignore_pause` keyword,
   `GitHub(repo_root=, runtime=, dry_run=)`) are preserved.
-- A single-reader AST guard: only `registered_repos.py`, `fleet_registry.py` and
+- A single-reader AST guard, with an explicit allowlist for the direct readers this design leaves alone (`merge_preflight_hook.py`, `dashboard/sources.py`, `foreman/collect.py`) and for readers not yet converted when it lands (fleet_loop, the reap sweep, `_prune_stale_registry_entries`), each entry removed by the step that converts it: otherwise only `registered_repos.py`, `fleet_registry.py` and
   `fleet_registry_touch.py` read fleet.json; only `open_lane` and the three read-only
   commands build an app from a registered repo.
 
@@ -446,9 +446,9 @@ for repo in read_fleet_registry(args.fleet_dir).select():
 - Never touched (about 380): the supervisor collaborators (`fleet_loop`, `self_deploy`,
   `probe_fleet_watchdog`, `emit_digest` and the rest), the roughly 132 supervisor-side
   `load_layered_config` and `try_acquire_supervisor_lock` sites in the
-  `test_fleet_dispatch_supervise_*` family, `test_fleet_pause.py`,
+  `test_fleet_dispatch_supervise_*` family, `test_fleet_dispatch_supervisor_lifecycle.py`, `test_fleet_dispatch_boot_sync_repair.py`, `test_fleet_pause.py`,
   `test_fleet_stop_supervisor_drain.py` and `test_foreman_pass_spawn.py`, and the
-  prologue `GitHub` sites in `test_fleet_dispatch_allocation.py`,
+  prologue `GitHub` sites in `test_fleet_dispatch_allocation.py` (but its autoscale `_load_registry` test moves with step 9(a)),
   `test_capacity_starvation_escalation.py`, `test_fleet_dir_virtualization.py`.
 - Keep intercepting through the transition, then rewritten one file group per PR (about
   200 lane-side sites on the five names plus the 47 `_load_registry` sites, and the
@@ -456,7 +456,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
   `_deadline`, `test_fleet_lane_overrun.py`, `test_fleet_repo_retirement.py`,
   `test_issue_1372_fleet_registry_stale.py`, `test_fleet_stop.py`,
   `test_fleet_pause_launch_override.py`, `test_github_budget_fleet_wiring.py`,
-  `test_harness_auth_fleet_wiring.py`, `test_fleet_dispatch_notify_freshness.py`,
+  `test_harness_auth_fleet_wiring.py`, `test_config_deprecations_wiring.py` (its fleet_loop test only), `test_fleet_dispatch_notify_freshness.py`,
   `test_fleet_dispatch_api_worker.py`. Constructor-argument assertions move to
   `tests/test_fleet_lane_open.py` under the same leaf names.
 - The 9 direct Lane-body calls (`tests/test_fleet_lane_deadline.py` x5,
@@ -513,7 +513,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
    keeping its own containment and passing its own `load_layered_config`. (b)
    `_iter_registered_repo_contexts` and `count_fleet_runners` keep their signatures and
    their loaded-config retirement rule; `ci_fleet_env_strip` (function-local imports,
-   zero-argument `fleet_provider_key_names`), `doctor`, `config_retirement_sweep`,
+   `fleet_provider_key_names` (called with no arguments by `ci_fleet`, with `fleet_dir_override` by tests)), `doctor`, `config_retirement_sweep`,
    `dashboard/serve`. Behaviour change: none. Gates: ADR-0002 (`run_allocation_pass_with_ci_fleet_guard`
    untouched); add the single-reader guard.
 10. **The Lane body takes a Lane.** Add `Lane` and `Lane.adopt`; `fleet_loop` still does
@@ -541,7 +541,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
     `REAL_LANE_PORTS` and `read_fleet_registry`; delete `late_bound_ports`, `load=`,
     `_select_repos` and `mark_selection_retired` after converting their direct tests
     (`tests/test_fleet_repo_retirement.py:463, 504, 632`,
-    `tests/test_fleet_dispatch_deadline.py:213`, and the `_select_repos` tests in
+    `tests/test_fleet_dispatch_deadline.py:213`, the module-level `_select_repos` import and `SELECTORS` set in `tests/test_fleet_repo_retirement_guard.py`, and the `_select_repos` tests in
     `tests/test_fleet_dispatch_helpers.py`); drop the patch-only imports in `fleet_lanes`
     and the MagicMock comment at `fleet_lanes.py:112-118`. Behaviour change: none.
     `fleet_dispatch` keeps `GitHub`, `runtime_paths`, `load_layered_config`,
@@ -552,7 +552,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
     a config file they ignored.
 15. **Move `_prune_stale_registry_entries` next to `_touch_registry_last_seen`** in
     `fleet_registry_touch.py`. Verbatim (AST-equivalence gate). Its `save_state` call
-    moves the write-gate count out of `fleet_dispatch.py`'s baseline of 11; the new file
+    moves the write-gate count out of `fleet_dispatch.py`'s baseline of 11; `fleet_registry_touch.py`
     has no baseline and is held to 0, so either add the entry or mark the call exempt as
     its sibling is. Refresh the file-size ratchet.
 
@@ -596,7 +596,7 @@ for repo in read_fleet_registry(args.fleet_dir).select():
 - A real fleet.json in tests makes every in-process reader see the repos, including the
   config-retirement sweep and live counts.
 - Lock lifetime: the Lane is opened on the calling thread and closed on a pool thread;
-  the no-`cancel_futures` rule at `fleet_dispatch.py:2335-2340` is what guarantees close
+  the no-`cancel_futures` rule at `fleet_dispatch.py:2338-2341` is what guarantees close
   runs, and any future scheduler must keep it.
 - Concurrent work on `OrchestratorApp` construction (the Mikado program) conflicts with
   step 12.

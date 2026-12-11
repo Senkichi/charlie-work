@@ -23,9 +23,13 @@ path, the GitHub transport in ADR-0006, and the Host ports).
   different constraints (smallest interface, cheapest safe migration, and the
   house gather / decide / apply shape), then a critique of all three against
   the real call sites, then one recommended design.
-- **Fact check.** Each finished doc gets a read against the code by two
-  independent checkers, with corrections committed on top. See section 7 for
-  what that pass does and does not cover.
+- **Fact check.** Each finished doc was then read against the code by two
+  independent checkers, one per half. They opened the code for 918 claims
+  across the eight docs and reported 59 problems: 39 imprecise (a line range
+  or count off without changing the argument), 11 wrong, and 9 where a
+  migration step as written could not have worked (a test or reader the step
+  forgot, a constant it deleted while still in use). All were confirmed and
+  corrected in the docs. See section 7 for what that pass does not cover.
 
 Terms: a module is *deep* when it puts a lot of behaviour behind a small
 interface. The *deletion test* asks whether deleting the module would make its
@@ -119,7 +123,12 @@ share `self` and about 150 names reached back through the workflow module.
 ## 7. Caveats
 
 - The fact check compares statements about today's code against the code. It
-  does not prove a design is right, and it does not run the migration.
+  does not prove a design is right, and it does not run the migration. Nine
+  plan-breaking errors in about 120 steps is a rate, not a floor: expect each
+  step's first Worker to find more.
+- The checkers did not re-run the scratch probes the docs describe, did not
+  check issue status on GitHub, and left projections alone (line counts after
+  a step, ratchet marks after a move).
 - Value and risk rankings are judgments from reading, not measurements.
 - Claims about the installed `ci_fleet` package (in the gh-argv doc) were read
   from the installed copy in the development environment, not from this repo.

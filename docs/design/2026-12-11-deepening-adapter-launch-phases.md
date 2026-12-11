@@ -54,7 +54,7 @@ Counts that shape any change:
 
 - `claude_code.py` is 1798 lines against an 1800 file-size mark, so every step that
   touches it must be net negative within one commit.
-- About 130 tests call the two launch functions directly.
+- About 113 tests (about 133 call sites) call the two launch functions directly.
 - About 69 textual patch sites in 27 test files set `create_worktree`,
   `create_review_checkout`, `remove_worktree` or `remove_review_checkout` on `claude_code`
   or `devin_shell`. These include the two fixture helpers and the per-module loops at
@@ -150,7 +150,7 @@ Its call shapes are kept here as the target of the retarget steps.
 takes a frozen ops value. Each launch function builds that value from its own module
 globals at call time, so the extraction PRs run every existing test unchanged. Named later
 steps delete the scaffolding. This design ranked first because its extraction is proven
-by the existing roughly 130 direct-call tests. It is the base of this design, with the
+by the existing roughly 113 direct-call tests. It is the base of this design, with the
 critique's fixes applied:
 
 - The writer is keyed by view kind.
@@ -323,7 +323,7 @@ class SidecarAccess:
 ```
 
 `AdapterFateProfile.record_failure` stays the caller-facing interface in this round. The
-nine calls and four capability guards do not change:
+nine calls and ten capability guards do not change:
 
 - `dead_sessions.py:312-313`, `:466-470`
 - `apply_stalled.py:116`, `:160-161`
@@ -610,13 +610,13 @@ files.
 13. **Apply `writes_terminal_record` to every harness.** Claude-family launches consult
     the profile through `worker_fate.profile_for` and fail open on a lookup error.
     Behaviour change: with a profile flipped to False, claude-code, api and opencode now
-    skip the watcher too. All shipped profiles declare True. Files: `claude_code.py` and a
+    skip the watcher too. Every Popen-backed profile (devin-shell, claude-code, api, opencode) declares True. Files: `claude_code.py` and a
     test row.
 14. **Retarget the tail patch sites; the `spawn_ops_for` default; delete
     `devin_terminal_record.py`.** The launch functions and the resume path resolve the ops
     before `Popen`. Add `"devin_terminal_record.py"` to `_RETIRED_LIVENESS_MODULES`
     (`tests/test_host_ports_guard.py:57`) in the same PR, so the per-path leaf at `:278`
-    survives as a skipped leaf. Behaviour change: none. Gates: no removed leaf.
+    survives as a skipped leaf. Do the same for the per-path leaf in `tests/test_sink_statuses_no_literal_pair.py:67`, which has no retired-module list today, or apply the collect-gate exemption Escape hatch. Behaviour change: none. Gates: no removed leaf once both scans keep the id.
 15. **Retire the per-Adapter duplicates.** Tests only. Gates: this PR needs the
     collect-gate exemption Escape hatch. The PR body maps each deleted leaf to its matrix
     id.
@@ -687,7 +687,7 @@ functions are the most invariant-laden code in the repo. They carry:
 - `launch_failed` exactly once
 - on-disk Sidecar names read across a self-deploy
 
-About 130 direct-call tests pin their behaviour and would all need rewriting. Some of the
+About 113 direct-call tests pin their behaviour and would all need rewriting. Some of the
 drift between the copies is deliberate: Devin's prompt lives outside the worktree, Devin
 has no tee, and Devin writes review permissions instead of a plan-mode pin. A unified
 protocol with a policy object needs roughly eight hooks. Such an object, called from one
