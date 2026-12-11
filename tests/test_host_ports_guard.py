@@ -24,8 +24,9 @@ Both file scans stay parametrized per scanned path so their leaf names persist
 for the collect-only gate: deleting or renaming a scanned module drops a
 parametrize id, which the gate reads as a removed test leaf (issue #1538).
 The escape hatch is a skipped leaf with the retired id — see
-``_RETIRED_LIVENESS_MODULES`` below and ``_RETIRED_MODULES`` in
-test_sink_statuses_no_literal_pair.py — never an aggregate test, which would
+``_RETIRED_HOST_READ_MODULES`` and ``_RETIRED_LIVENESS_MODULES`` below and
+``_RETIRED_MODULES`` in test_sink_statuses_no_literal_pair.py; a deleted
+module's path goes into all three lists — never an aggregate test, which would
 drop every per-path leaf at once.  A baseline file whose module left the scan
 is reported by ``test_no_orphaned_host_ports_baselines`` instead of silently
 rotting (issue #2237).
@@ -35,6 +36,7 @@ from __future__ import annotations
 
 import ast
 import os
+import sys
 from pathlib import Path
 
 import pytest
@@ -52,8 +54,9 @@ DIRECT_LIVENESS_ALLOWLIST = ("host/liveness.py", "process_utils.py")
 
 # Source modules deleted by issue #2479 (the History-redesign chart cleanup).
 # Their parametrize ids are kept as skipped leaves so the collect-only gate
-# sees no removed leaf -- same mechanism as ``_RETIRED_MODULES`` in
-# test_sink_statuses_no_literal_pair.py.
+# sees no removed leaf. A deleted module's path goes into all three retired
+# lists: ``_RETIRED_HOST_READ_MODULES`` and ``_RETIRED_LIVENESS_MODULES`` here,
+# and ``_RETIRED_MODULES`` in test_sink_statuses_no_literal_pair.py.
 _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/bullet.py",
     "dashboard/charts/line.py",
@@ -61,6 +64,10 @@ _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/multiples.py",
     "dashboard/charts/strip.py",
 )
+
+# POSIX paths relative to ``src/charlie_work``, one per deleted module, kept
+# as skipped leaves so the collect-only gate sees no removed leaf.
+_RETIRED_HOST_READ_MODULES: tuple[str, ...] = ()
 
 # Dotted call names that bypass the host ports. ``is_pid_alive`` also matches
 # any ``*.is_pid_alive`` attribute call — either form bypasses the probe.
@@ -168,6 +175,10 @@ def _baseline_path(rel: str) -> Path:
     return BASELINES / f"{rel}.count"
 
 
+def _host_read_scan_files() -> list[Path]:
+    return [*_scan_files(), *(SRC / rel for rel in _RETIRED_HOST_READ_MODULES)]
+
+
 def _liveness_scan_files() -> list[Path]:
     live = [p for p in source_files(SRC) if _rel(p) not in DIRECT_LIVENESS_ALLOWLIST]
     return [*live, *(SRC / rel for rel in _RETIRED_LIVENESS_MODULES)]
@@ -194,8 +205,10 @@ def test_scan_targets_exist() -> None:
     assert len(files) > 5 and all(f.exists() for f in files)
 
 
-@pytest.mark.parametrize("path", _scan_files(), ids=_rel)
+@pytest.mark.parametrize("path", _host_read_scan_files(), ids=_rel)
 def test_no_new_direct_host_reads(path: Path) -> None:
+    if not path.exists():
+        pytest.skip(f"{_rel(path)} retired; id kept for the collect-only gate")
     rel = _rel(path)
     count = count_direct_host_reads(path.read_text(encoding="utf-8"))
     baseline_file = _baseline_path(rel)
@@ -219,6 +232,13 @@ def test_no_new_direct_host_reads(path: Path) -> None:
         "HOST_PORTS_GUARD_WRITE=1 uv run --no-sync pytest "
         "tests/test_host_ports_guard.py"
     )
+
+
+def test_retired_host_read_id_is_a_skipped_leaf(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys.modules[__name__], "_RETIRED_HOST_READ_MODULES", ("retired/gone.py",))
+    assert _host_read_scan_files()[-1] == SRC / "retired/gone.py"
+    with pytest.raises(pytest.skip.Exception, match="retired"):
+        test_no_new_direct_host_reads(SRC / "retired/gone.py")
 
 
 def test_no_orphaned_host_ports_baselines() -> None:
