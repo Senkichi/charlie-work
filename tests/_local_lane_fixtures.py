@@ -11,6 +11,7 @@ import tempfile
 from pathlib import Path
 
 
+from _worktree_fixtures import _init_repo as _init_repo_templated
 from charlie_work.adapters import SessionDispatchResult, SessionRequest
 from charlie_work.config import OrchestratorConfig, build_config_from_data
 from charlie_work.host.fakes import FakeWorkerLauncher
@@ -49,12 +50,22 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _init_repo(repo_root: Path) -> None:
-    """A fresh git repo on ``main`` with one commit and NO origin remote."""
-    repo_root.mkdir(parents=True, exist_ok=True)
-    _git(repo_root, "init", "--initial-branch=main")
-    _git(repo_root, "config", "user.email", "test@example.test")
-    _git(repo_root, "config", "user.name", "test")
-    _git(repo_root, "commit", "--allow-empty", "-m", "chore: seed")
+    """A fresh git repo on ``main`` with one commit and NO origin remote.
+
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (``shutil.copytree``, no
+    subprocesses -- HS-CW-4, ``tests/_git_templates.py``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per test:
+    the spawn cost, amplified on the Windows CI host, is what the ledger
+    flagged (issue #3436, same fix class as #2425/#2387).
+
+    The produced repo carries a README commit rather than the old body's
+    ``--allow-empty`` one -- no consumer reads the seed tree -- and gets
+    ``core.longpaths`` through ``conftest._isolate_git_env``'s
+    ``GIT_CONFIG_*`` injection on every git child (this module's ``_git``
+    does not scrub the environment).
+    """
+    _init_repo_templated(repo_root)
 
 
 def _commit_file(repo_root: Path, relpath: str, content: str, message: str) -> str:
