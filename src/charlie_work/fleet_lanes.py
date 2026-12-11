@@ -255,9 +255,10 @@ def _run_fleet_reap_sweep(
         if entry.get("retired"):
             continue
         repo_root = Path(entry.get("repo_root") or "")
-        if not repo_root.is_dir():
+        if not entry.get("repo_root") or not repo_root.is_dir():
             # Stale-entry bookkeeping lives in the lane path (issue #1372);
-            # the sweep just has nothing to do here.
+            # the sweep just has nothing to do here. A falsy root is a
+            # stale entry too, never the cwd (issue #3348).
             continue
         try:
             explicit_cfg = entry.get("config_path")
