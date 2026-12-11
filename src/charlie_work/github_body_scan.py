@@ -419,9 +419,9 @@ def _scan_blocker_sections(text: str) -> tuple[list[int], bool]:
     a heading plus a list — rather than an inline sentence. A heading of any
     level whose text is "Blocked by" or "Depends on" (case-insensitive, a
     space or hyphen between the words, optional trailing colon) opens a
-    section that runs to the next heading or the start of a fenced code
-    block. Inside it, each list item contributes the leading run of issue
-    references it starts with — refs joined by ``,`` or ``and`` separators
+    section that runs to the next heading, a thematic break, or the start of
+    a fenced code block. Inside it, each list item contributes the leading
+    run of issue references it starts with — refs joined by ``,`` or ``and`` separators
     all count ("- #12, #13" -> [12, 13]), while refs after non-separator
     prose are ignored, not fatal ("- #14 after #9 lands" -> [14]; the
     foreign-issue-ref guard that voids an inline clause does not apply per
@@ -464,7 +464,10 @@ def _scan_blocker_sections(text: str) -> tuple[list[int], bool]:
         if heading_text is not None:
             in_section = bool(_BLOCKER_HEADING_TEXT_RE.fullmatch(heading_text.strip()))
             continue
-        if not in_section or _is_blockquote_line(line) or _is_thematic_break(line):
+        if not in_section or _is_blockquote_line(line):
+            continue
+        if _is_thematic_break(line):
+            in_section = False
             continue
         item = _LIST_ITEM_RE.match(line)
         candidate = item.group(1).strip() if item is not None else line.strip()

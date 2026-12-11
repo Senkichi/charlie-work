@@ -59,18 +59,20 @@ def intake(self) -> CommandResult:
         # If prose-only dependencies exist without structured blockers, label for human attention
         if prose_deps_hold:
             prose_only_deps_issues.append(issue_number)
-            try:
-                # Issue #2226: gate-bound — state_path/repo auto-bound; dry-run no-ops.
-                self.write_gate.apply_issue_labels(
-                    self.gh,
-                    self.config.labels,
-                    issue_number,
-                    add=(self.config.labels.prose_only_deps,),
-                    cause="intake_prose_only_deps",
-                )
-            except Exception:
-                # Label add failure is non-blocking for intake
-                pass
+            if not holds_prose_deps_label:
+                # A redundant label write still moves the issue's updated_at.
+                try:
+                    # Issue #2226: gate-bound — state_path/repo auto-bound; dry-run no-ops.
+                    self.write_gate.apply_issue_labels(
+                        self.gh,
+                        self.config.labels,
+                        issue_number,
+                        add=(self.config.labels.prose_only_deps,),
+                        cause="intake_prose_only_deps",
+                    )
+                except Exception:
+                    # Label add failure is non-blocking for intake
+                    pass
         elif holds_prose_deps_label:
             # Issue #1902: the hold is re-evaluated, not a one-way ratchet.
             # This pass's re-check no longer trips (the prose trigger was
