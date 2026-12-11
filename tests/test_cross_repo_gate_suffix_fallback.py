@@ -100,7 +100,44 @@ def _swole_layout(root: Path, *, with_shared_settings: bool = False) -> None:
         )
 
 
-def test_real_swole_issue_92_module_relative_citations_resolve(tmp_path: Path) -> None:
+@pytest.fixture
+def _swole_root(tmp_path: Path) -> Path:
+    """Plant the base swole layout as test arrange (issue #3405).
+
+    The ~19-mkdir/write ``_swole_layout`` plant is acquisition, not the
+    property under test, so it is charged to ``setup``: the test ledger's
+    slow-test alert reads the ``call`` phase only, and a host filesystem
+    stall landing mid-plant (the GitHub-runner bursty-write stalls behind
+    issue #3405's 57x flag) is then measured where acquisition belongs
+    instead of against the gate calls the tests actually exercise. The
+    test bodies keep the real ``cross_repo_gate``/``_path_exists_in_repo``
+    calls and every assertion verbatim; extra per-scenario plants stay in
+    ``call``, the same charge split #3327 took.
+    """
+    root = tmp_path / "swole"
+    _swole_layout(root)
+    return root
+
+
+@pytest.fixture
+def _swole_root_shared(tmp_path: Path) -> Path:
+    """``_swole_root`` with the ambiguous ``shared/``-module file planted."""
+    root = tmp_path / "swole"
+    _swole_layout(root, with_shared_settings=True)
+    return root
+
+
+@pytest.fixture
+def _direct_hit_root(tmp_path: Path) -> Path:
+    """A ``swole`` root where ``schemas/coach.py`` exists at the cited path."""
+    root = tmp_path / "swole"
+    _planted_file(root / "schemas" / "coach.py", "# direct\n")
+    return root
+
+
+def test_real_swole_issue_92_module_relative_citations_resolve(
+    _swole_root: Path,
+) -> None:
     """Acceptance criterion: ``cross_repo_gate`` against #92's real body
     and a faithful swole-root fixture stops counting ``schemas/coach.py``
     as missing once the suffix-match fallback is in place -- the gate
@@ -118,8 +155,7 @@ def test_real_swole_issue_92_module_relative_citations_resolve(tmp_path: Path) -
     resolution path). The gate still passes: one existing survivor is
     pass evidence regardless of what else is missing.
     """
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     body = (FIXTURES_DIR / "swole_issue_92_body.txt").read_text(encoding="utf-8")
 
     result = cross_repo_gate(body, root)
@@ -134,25 +170,23 @@ def test_real_swole_issue_92_module_relative_citations_resolve(tmp_path: Path) -
     assert result.missing_paths == ("docs/uat/feedback-2026-08-26.md",)
 
 
-def test_single_suffix_match_resolves_on_the_function(tmp_path: Path) -> None:
+def test_single_suffix_match_resolves_on_the_function(_swole_root: Path) -> None:
     """Function-level single match: a module-relative citation resolves
     against exactly one real nested file, on a path-segment boundary."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
 
     assert cross_repo_gate_module._path_exists_in_repo("schemas/coach.py", root) is True
     assert cross_repo_gate_module._path_exists_in_repo("coach/config.yaml", root) is True
 
 
-def test_kmp_module_relative_citation_resolves(tmp_path: Path) -> None:
+def test_kmp_module_relative_citation_resolves(_swole_root: Path) -> None:
     """The KMP shape from #213/#218: a citation missing only the
     ``swole/app/<module>/`` prefix (e.g. ``ui/design/Motion.kt`` for the
     real ``swole/app/mobile/src/main/kotlin/dev/senki/swole/ui/design/Motion.kt``)
     resolves through the same fallback, fixing the Python-nested-module
     and KMP-module cases with one shared rule and no per-repo
     configuration."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     _planted_file(
         root
         / "swole"
@@ -178,7 +212,7 @@ def test_kmp_module_relative_citation_resolves(tmp_path: Path) -> None:
     assert result.missing_paths == ()
 
 
-def test_ambiguous_suffix_still_counts_as_missing(tmp_path: Path) -> None:
+def test_ambiguous_suffix_still_counts_as_missing(_swole_root_shared: Path) -> None:
     """Acceptance criterion: a candidate whose suffix matches more than
     one real file is still treated as unresolved (missing), not silently
     accepted. Once a real ``shared/`` module exists alongside ``mobile/``,
@@ -186,8 +220,7 @@ def test_ambiguous_suffix_still_counts_as_missing(tmp_path: Path) -> None:
     ``data/repo/SettingsRepository.kt`` is ambiguous, so the fallback
     returns nothing and the gate abstains with the candidate still
     counted in ``missing_paths``."""
-    root = tmp_path / "swole"
-    _swole_layout(root, with_shared_settings=True)
+    root = _swole_root_shared
     body = "Move `data/repo/SettingsRepository.kt` into the shared module."
 
     result = cross_repo_gate(body, root)
@@ -197,9 +230,8 @@ def test_ambiguous_suffix_still_counts_as_missing(tmp_path: Path) -> None:
     assert "abstaining" in result.reason
 
 
-def test_ambiguous_suffix_is_missing_on_the_function(tmp_path: Path) -> None:
-    root = tmp_path / "swole"
-    _swole_layout(root, with_shared_settings=True)
+def test_ambiguous_suffix_is_missing_on_the_function(_swole_root_shared: Path) -> None:
+    root = _swole_root_shared
 
     assert (
         cross_repo_gate_module._path_exists_in_repo("data/repo/SettingsRepository.kt", root)
@@ -207,13 +239,12 @@ def test_ambiguous_suffix_is_missing_on_the_function(tmp_path: Path) -> None:
     )
 
 
-def test_raw_string_suffix_never_crosses_segment_boundary(tmp_path: Path) -> None:
+def test_raw_string_suffix_never_crosses_segment_boundary(_swole_root: Path) -> None:
     """The issue's own example: ``"ngs/coach.py"`` is a raw string suffix of
     ``".../settings/coach.py"`` but must not match it -- a suffix match
     has to start at a path-segment boundary, so the candidate stays
     missing."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     _planted_file(
         root / "server" / "src" / "swole" / "settings" / "coach.py",
         "# settings coach\n",
@@ -247,13 +278,12 @@ def test_segment_boundary_match_helper_semantics() -> None:
 
 
 def test_repos_where_direct_resolution_succeeds_are_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _direct_hit_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Acceptance criterion: repos where the direct repo-root resolution
     already succeeds see no behavior change -- the listing is never even
     computed, so no suffix search can overturn a direct verdict."""
-    root = tmp_path / "swole"
-    _planted_file(root / "schemas" / "coach.py", "# direct\n")
+    root = _direct_hit_root
 
     call_count = 0
     real_repo_tracked_files = cross_repo_gate_module._repo_tracked_files
@@ -272,7 +302,7 @@ def test_repos_where_direct_resolution_succeeds_are_unchanged(
 
 
 def test_listing_computed_once_per_gate_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _swole_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The issue's "cache the full file listing ... to keep this cheap":
     the dispatching root's listing is computed at most once per
@@ -281,8 +311,7 @@ def test_listing_computed_once_per_gate_call(
     call, the same per-call memoization the sibling search uses for its
     roots (review finding 1: an uncached listing per candidate was the
     37-second-per-call liveness hazard)."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     _planted_file(
         root
         / "swole"
@@ -349,7 +378,7 @@ def _record_listing_calls(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     ],
 )
 def test_uncontained_candidates_never_reach_the_suffix_fallback(
-    candidate: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    candidate: str, _swole_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Containment gates the suffix fallback: a candidate that does not
     resolve inside ``root`` is "not in this repo" even though ``root``
@@ -362,8 +391,7 @@ def test_uncontained_candidates_never_reach_the_suffix_fallback(
     absolute path from ``_is_confirmed_foreign_absolute_path`` (the
     founding #1010/#953 protection). The ``..``-escaping candidate must not
     even trigger the listing, shared cache included."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     listing_calls = _record_listing_calls(monkeypatch)
     cache: dict[Path, list[str]] = {}
 
@@ -375,14 +403,13 @@ def test_uncontained_candidates_never_reach_the_suffix_fallback(
 
 
 def test_contained_absolute_candidate_that_misses_directly_is_missing(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _swole_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """The suffix fallback is for module-relative citations only: an
     absolute candidate that IS contained in ``root`` but absent on disk is
     anchored, so it is "missing" -- it never reaches the tracked-file
     listing, even when ``root`` holds a same-named file elsewhere."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     listing_calls = _record_listing_calls(monkeypatch)
     absent_but_contained = (root / "schemas" / "coach.py").as_posix()
 
@@ -391,13 +418,12 @@ def test_contained_absolute_candidate_that_misses_directly_is_missing(
 
 
 def test_contained_absolute_candidate_that_exists_still_resolves_directly(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    _swole_root: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Control for the two tests above: the guards must not break the
     direct arm -- an absolute candidate that is contained AND exists is
     still found, without computing a listing."""
-    root = tmp_path / "swole"
-    _swole_layout(root)
+    root = _swole_root
     listing_calls = _record_listing_calls(monkeypatch)
     real_file = (root / "server" / "src" / "swole" / "schemas" / "coach.py").as_posix()
 
