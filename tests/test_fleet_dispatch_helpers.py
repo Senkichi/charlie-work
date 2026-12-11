@@ -659,3 +659,38 @@ def test_idle_fleet_snapshot_parses_config_once_until_a_layer_file_changes(
     (fleet_dir / "config.yaml").write_text("devin:\n  sessions_dir: other\n", encoding="utf-8")
     _take_fleet_snapshot(fleet_dir_override=str(fleet_dir))
     assert len(loads) == 2
+
+
+def test_snapshot_config_cache_sees_a_same_size_same_mtime_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A layer file swapped by rename that keeps mtime and size must re-parse (#3063)."""
+    import os
+
+    from charlie_work import fleet_dispatch
+
+    repo = _make_repo(tmp_path, "repo", api_worker=None)
+    layer = repo / "orchestrator.config.yaml"
+    before = layer.stat()
+    loads: list[Path] = []
+    real_load = fleet_dispatch.load_layered_config
+
+    def counting_load(root: Path, *args: Any, **kwargs: Any) -> Any:
+        loads.append(root)
+        return real_load(root, *args, **kwargs)
+
+    monkeypatch.setattr(fleet_dispatch, "load_layered_config", counting_load)
+    fleet_dispatch._SNAPSHOT_CONFIG_CACHE.clear()
+    fleet_dispatch._snapshot_config(repo, None, None)
+    fleet_dispatch._snapshot_config(repo, None, None)
+    assert len(loads) == 1
+
+    swap = repo / "swap.yaml"
+    swap.write_bytes(layer.read_bytes())
+    os.utime(swap, ns=(before.st_atime_ns, before.st_mtime_ns))
+    os.replace(swap, layer)
+    after = layer.stat()
+    assert (after.st_mtime_ns, after.st_size) == (before.st_mtime_ns, before.st_size)
+
+    fleet_dispatch._snapshot_config(repo, None, None)
+    assert len(loads) == 2

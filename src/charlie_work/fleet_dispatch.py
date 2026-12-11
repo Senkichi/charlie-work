@@ -2608,20 +2608,22 @@ def _repo_state_dirs(
 # parse is a pure function of the layer files, so key it on their stat.
 _SNAPSHOT_CONFIG_CACHE: dict[
     tuple[Path, Path | None, str | None],
-    tuple[tuple[tuple[int, int] | None, ...], OrchestratorConfig],
+    tuple[tuple[tuple[int, int, int, int] | None, ...], OrchestratorConfig],
 ] = {}
 
 
 def _layer_stat_signature(
     repo_root: Path, explicit: Path | None, fleet_dir_override: str | None
-) -> tuple[tuple[int, int] | None, ...]:
-    sig: list[tuple[int, int] | None] = []
+) -> tuple[tuple[int, int, int, int] | None, ...]:
+    sig: list[tuple[int, int, int, int] | None] = []
     for _layer, path in config_layer_paths(
         repo_root, explicit, fleet_dir_override=fleet_dir_override
     ):
         try:
             st = path.stat()
-            sig.append((st.st_mtime_ns, st.st_size))
+            # inode + ctime catch a replacement that preserves mtime and size
+            # (cp -p, rsync -t, restore from backup, rename-over).
+            sig.append((st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns))
         except OSError:
             sig.append(None)
     return tuple(sig)
@@ -2630,7 +2632,7 @@ def _layer_stat_signature(
 def _snapshot_config(
     repo_root: Path, explicit: Path | None, fleet_dir_override: str | None
 ) -> OrchestratorConfig:
-    """``load_layered_config``, re-parsed only when a layer file's mtime/size changes.
+    """``load_layered_config``, re-parsed only when a layer file's mtime/size/inode/ctime changes.
 
     Failures are not cached, so a broken config is retried (and re-raised) each tick.
     """
