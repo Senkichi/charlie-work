@@ -152,7 +152,9 @@ def _reconcile_locked(
                         skip_dead_session_sweep=skip_dead_session_sweep,
                         state_path=self.paths.state_file,
                     )
-                    + detect_aviator_stale_blocked(self.gh, self.config, repo_root=self.repo_root)
+                    + detect_aviator_stale_blocked(
+                        self.gh, self.config, repo_root=self.repo_root, state=state
+                    )
                     + detect_mergequeue_not_approved(
                         self.gh, self.config, repo_root=self.repo_root
                     )
@@ -186,7 +188,10 @@ def _reconcile_locked(
                             state_path=self.paths.state_file,
                         )
                         + detect_aviator_stale_blocked(
-                            self.gh, self.config, repo_root=self.repo_root
+                            self.gh,
+                            self.config,
+                            repo_root=self.repo_root,
+                            state=new_state,
                         )
                         + detect_mergequeue_not_approved(
                             self.gh, self.config, repo_root=self.repo_root
