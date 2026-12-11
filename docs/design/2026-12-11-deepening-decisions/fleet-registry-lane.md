@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-fleet-registry-lane.md`](../2026-12-11-deepening-fleet-registry-lane.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Proposed) replaces the raw `fleet.json` dict reads with one typed Fleet registry of Registered repos, and adds a Lane opener that builds each Lane of a Fleet pass, in a 15-step migration. Along the way it fixes several confirmed defects where a damaged registry entry falls back to the process current working directory (cwd) or crashes fleet-wide commands. Fifteen decisions follow: the doc's twelve open questions (FRL-Q1 to FRL-Q12) and three added ones (FRL-A1 to FRL-A3). Every drafted issue's open choice is already one of these, so there are no D entries. PR means pull request; ADR means architecture decision record.
 
 ### FRL-Q1. Rootless registry entry becomes a stale entry
@@ -23,7 +25,7 @@ The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Pr
 
 **Only you know:** Whether the live `fleet.json` has any entry with an absent, null or blank `repo_root`, and its `last_seen`; if so, its events and state may already sit in the charlie-work checkout's `.var` directory.
 
-**Unblocks:** issue draft `rootless-entry-runs-lane-on-cwd`, `queue-commands-typeerror-null-root`.
+**Unblocks:** `rootless-entry-runs-lane-on-cwd` (filed as issue 3348), `queue-commands-typeerror-null-root` (filed as issue 3338).
 
 ### FRL-Q2. Blank state_dir in the live-count walker
 **Decide:** When a registry entry's `state_dir` is absent, null or blank, whether `_iter_registered_repo_contexts` skips and reports the repo (step 6 as written) or derives the state dir from `repo_root` and the repo's config.
@@ -44,7 +46,7 @@ The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Pr
 
 **Only you know:** Whether any live `fleet.json` entry has a blank or null `state_dir`, and whether an `events.db` or `state.json` has appeared at the root of the charlie-work checkout the fleet process runs in.
 
-**Unblocks:** issue draft `live-count-blank-state-dir-is-cwd` (its Change implements option (a) and must be rewritten to (b) if this recommendation is taken).
+**Unblocks:** `live-count-blank-state-dir-is-cwd` (filed as issue 3349) (its Change implements option (a) and must be rewritten to (b) if this recommendation is taken).
 
 ### FRL-Q3. One meaning for a relative config_path
 **Decide:** Whether a relative `config_path` in `fleet.json` is resolved against the entry's `repo_root` for the registry readers the typed registry serves (read path only), instead of against the cwd as the config loaders do today, and where the anchoring lives.
@@ -65,7 +67,7 @@ The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Pr
 
 **Only you know:** Whether the live `fleet.json` has any non-absolute `config_path`, and whether the host's charlie-work checkout has its own `orchestrator.config.yaml` (gitignored, `.gitignore:14`); if so, pull the fix forward on the raw sites.
 
-**Unblocks:** issue draft `relative-config-path-two-meanings`.
+**Unblocks:** `relative-config-path-two-meanings` (filed as issue 3350).
 
 ### FRL-Q4. Read-only fleet commands honour config_path and fleet dir
 **Decide:** Whether `charlie fleet status`, `fleet review-queue` and `fleet operator-queue` load each repo's config from the entry's recorded `config_path` and pass `fleet_dir_override` into `OrchestratorApp` (step 8).
@@ -101,7 +103,7 @@ The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Pr
 
 **If wrong:** A reader that needs to tell this shape from corrupt JSON reads the UNREADABLE detail; only the writer overwrite is lossy, as it already is for corrupt JSON.
 
-**Unblocks:** issue draft `non-mapping-repos-crashes-readers` (the writer choice between (b) and (c) is its open question).
+**Unblocks:** `non-mapping-repos-crashes-readers` (filed as issue 3344) (the writer choice between (b) and (c) is its open question).
 
 ### FRL-Q6. Glossary terms and whether Lane covers the reap sweep
 **Decide:** Which new terms go into `CONTEXT.md`, and whether Lane is widened to cover the reap sweep or the reap sweep keeps its own term (and loses `LaneMode.REAP`).
@@ -247,7 +249,7 @@ The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Pr
 
 **Only you know:** Whether you want the drafted issues filed now; nothing has been written to GitHub.
 
-**Unblocks:** issue draft `queue-commands-typeerror-null-root`, `non-mapping-repos-crashes-readers`, `live-count-blank-state-dir-is-cwd`, `relative-config-path-two-meanings`, `rootless-entry-runs-lane-on-cwd`.
+**Unblocks:** `queue-commands-typeerror-null-root` (filed as issue 3338), `non-mapping-repos-crashes-readers` (filed as issue 3344), `live-count-blank-state-dir-is-cwd` (filed as issue 3349), `relative-config-path-two-meanings` (filed as issue 3350), `rootless-entry-runs-lane-on-cwd` (filed as issue 3348).
 
 ### FRL-A2. One bad repo config crashes the read-only fleet commands
 **Decide:** Whether `fleet status`, `fleet review-queue` and `fleet operator-queue` widen their per-repo error handling to `except Exception` so a repo with a malformed `orchestrator.config.yaml` becomes an error row.
@@ -266,7 +268,7 @@ The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Pr
 
 **If wrong:** Crashes that surfaced bugs become error rows; narrowing again is one line.
 
-**Unblocks:** issue draft `queue-commands-typeerror-null-root` (its Change says not to widen the except tuple; under this recommendation that line must be dropped, though its explicit rootless check is still needed for the blank-root case).
+**Unblocks:** `queue-commands-typeerror-null-root` (filed as issue 3338) (its Change says not to widen the except tuple; under this recommendation that line must be dropped, though its explicit rootless check is still needed for the blank-root case).
 
 ### FRL-A3. Merge preflight hook fails open on a damaged registry
 **Decide:** Whether the merge preflight hook denies (returns None) when `repos` is not an object, when an entry is not an object, or when an entry's `repo_root` is not a non-empty string, and in which PR.

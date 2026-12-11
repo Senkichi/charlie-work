@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-git-probes.md`](../2026-12-11-deepening-git-probes.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf module, `src/charlie_work/git_probes.py`, that owns the argv, timeout class, retry eligibility and exit-code reading for the git questions the orchestrator asks about its own repository and worktrees. Each read probe answers yes, no or a third "could not tell" value, and the caller keeps its own policy for that third answer. It lands in 20 pull requests (PRs): steps 1 to 12 change no decision, steps 13 to 19 each change one named reading, and step 20 retires leftovers. Five defects in today's code were reproduced with failing tests and independently confirmed, and each has a drafted issue. 19 decisions follow: 16 from the design's open questions and 3 added. No drafted issue waits on a choice outside them, so there are no D entries.
 
 ### GIT-Q1. Reset guard: what a failed commit count does
@@ -21,7 +23,7 @@ The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf modu
 
 **If wrong:** a few-line revert to the other refusal kind, low cost.
 
-**Unblocks:** issue draft `reset-guard-count-fail-open`.
+**Unblocks:** `reset-guard-count-fail-open` (filed as issue 3355).
 
 ### GIT-Q2. Reset guard: remote tip missing from the local store
 **Decide:** When origin has the branch at a tip this clone has never fetched, should the reset guard keep its judgment Escalation, and raise `WorktreeProbeFailedError` only when both commits are present and ancestry still cannot be answered?
@@ -42,7 +44,7 @@ The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf modu
 
 **Only you know:** how often origin branches gain commits this clone has not fetched (GitHub "update branch", Reviewer pushes); `events.db` counts of `worktree_unsafe_local_commits` with "diverged from origin" in the reason would show it.
 
-**Unblocks:** issue draft `reset-guard-ancestry-error-as-diverged`.
+**Unblocks:** `reset-guard-ancestry-error-as-diverged` (filed as issue 3356).
 
 ### GIT-Q3. Rework attach: refuse on a failed ancestry probe
 **Decide:** (a) When the local branch is present and a rework attach ancestry probe fails, should it raise `WorktreeProbeFailedError` instead of moving the branch to origin? (b) Should the origin-only attach stop reporting `reclaimed='reset-origin:different-patch-id'` and get its own value?
@@ -63,7 +65,7 @@ The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf modu
 
 **Only you know:** whether any script or dashboard outside the repository greps dispatch payloads for `reset-origin:different-patch-id`; nothing in `src/`, `scripts/`, `docs/RUNBOOK.md` or `README.md` does.
 
-**Unblocks:** issue draft `rework-attach-ancestry-error-moves-branch` (its Change covers part (a) only and puts part (b) out of scope).
+**Unblocks:** `rework-attach-ancestry-error-moves-branch` (filed as issue 3347) (its Change covers part (a) only and puts part (b) out of scope).
 
 ### GIT-Q4. Recovery: read an undetermined count as "has commits"
 **Decide:** In `create_worktree` recovery, should a failed or non-integer commit count read as "has commits" (rework-style attach) instead of "no commits" (prune)?
@@ -82,7 +84,7 @@ The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf modu
 
 **If wrong:** revert one condition; very low.
 
-**Unblocks:** issue draft `recovery-failed-count-prunes`.
+**Unblocks:** `recovery-failed-count-prunes` (filed as issue 3345).
 
 ### GIT-Q5. Salvage push: name for a failed ancestry probe
 **Decide:** When salvage push cannot answer the remote-tip ancestry question, should it return a new skip reason classed transient, or reuse `remote_probe_failed`?
@@ -103,7 +105,7 @@ The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf modu
 
 **Only you know:** whether any external query or dashboard counts salvage skip reasons by name; nothing in the repository does.
 
-**Unblocks:** issue draft `salvage-push-ancestry-error-as-diverged` (its Change uses the name `ancestry_probe_failed` and skips the docstring update; align before filing).
+**Unblocks:** `salvage-push-ancestry-error-as-diverged` (filed as issue 3346) (its Change uses the name `ancestry_probe_failed` and skips the docstring update; align before filing).
 
 ### GIT-Q6. Local path merge on an inconclusive fast-forward check
 **Decide:** Should step 17 change what `merge_branch_into_base` does when its fast-forward check cannot answer, or should the step be dropped?
@@ -332,7 +334,7 @@ The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf modu
 
 **If wrong:** each fix is a revertable few-line change; low.
 
-**Unblocks:** issue drafts `reset-guard-count-fail-open`, `recovery-failed-count-prunes`.
+**Unblocks:** issue drafts `reset-guard-count-fail-open` (filed as issue 3355), `recovery-failed-count-prunes` (filed as issue 3345).
 
 ### GIT-A3. Assigning the ADR number
 **Decide:** Three proposals (git probes, reconcile-readonly and reviewer-claim) each claim ADR-0011. How is the number assigned?

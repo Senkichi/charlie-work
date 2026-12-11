@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-gh-argv-edge.md`](../2026-12-11-deepening-gh-argv-edge.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubLike.run(argv, ...)`, the last untyped member of the GitHub client. Over 15 steps, callers move to typed operations on new sub-protocols (WorkflowRuns, Lookups, Listings, Diagnostics), ci_fleet gets a dedicated edge client, and then the closed argv table and `run` are deleted. Three defects in today's code were confirmed with failing tests along the way. Sixteen decisions follow: the doc's 11 open questions, 4 added decisions, and 1 decision that a drafted issue waits on.
 
 ### GH-Q1. Which client charlie-work hands to ci_fleet
@@ -42,7 +44,7 @@ The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubL
 
 **Only you know:** whether any repo has runner_scaling or the autoscale prologue on, or whether you run `charlie runners provision` or `scale-down` by hand. If none ever do, the defect is latent and its priority drops, but the answer stands.
 
-**Unblocks:** issue draft `ci-fleet-token-mint-refused`. Its Change adds the rows to the shared argv table, so it must be rewritten for a provisioning-only client if GH-A1 (b) is chosen.
+**Unblocks:** `ci-fleet-token-mint-refused` (filed as issue 3352). Its Change adds the rows to the shared argv table, so it must be rewritten for a provisioning-only client if GH-A1 (b) is chosen.
 
 ### GH-Q3. Keep the gh-shaped GitHubRunResult as the value convention
 **Decide:** Accept that `GitHubRunResult` and its gh-shaped rendering (`to_run_result`, `expect_ok`, `expect_json`, synthetic return codes) stay, and that retiring them becomes a separate candidate.
@@ -114,7 +116,7 @@ The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubL
 
 **Only you know:** whether any notes, dashboards or alert rules outside the repo match on doctor's "gh field list:" row text.
 
-**Unblocks:** issue draft `json-read-allow-failure-raises` (it delivers part (ii) ahead of step 9).
+**Unblocks:** `json-read-allow-failure-raises` (filed as issue 3341) (it delivers part (ii) ahead of step 9).
 
 ### GH-Q7. Give LocalFileGitHub the new members through null mixins
 **Decide:** Should LocalFileGitHub get the new members through null mixins (one per new sub-protocol), or as in-class one-liners with its attachment budget raised to about 69?
@@ -224,7 +226,7 @@ The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubL
 
 **If wrong:** collapsing two clients into one later is trivial, while adding the split after a mint-in-allocation incident would be late.
 
-**Unblocks:** issue draft `ci-fleet-token-mint-refused`.
+**Unblocks:** `ci-fleet-token-mint-refused` (filed as issue 3352).
 
 ### GH-A2. Pull the ci_fleet edge client ahead of steps 4 to 6
 **Decide:** Land step 7 (the edge client plus the GH-Q2 fix) right after the step 3 scaffolding, ahead of WorkflowRuns steps 4 to 6, or land the token-mint fix standalone even earlier.
@@ -243,7 +245,7 @@ The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubL
 
 **If wrong:** very low; ordering only.
 
-**Unblocks:** issue draft `ci-fleet-token-mint-refused` (as drafted, it is the standalone path (c), but through the shared argv table rather than a provisioning-only client).
+**Unblocks:** `ci-fleet-token-mint-refused` (filed as issue 3352) (as drafted, it is the standalone path (c), but through the shared argv table rather than a provisioning-only client).
 
 ### GH-A3. Fix the allow_failure slug-resolution raise standalone now
 **Decide:** `GitHub.run(..., allow_failure=True)` raises when the repo slug cannot be resolved, against its documented never-raises contract. Fix it standalone now, or leave it to step 9.
@@ -264,7 +266,7 @@ The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubL
 
 **Only you know:** whether any managed repo has ever run with a GitHub backend and a missing or non-GitHub origin remote. If never, the fix is low priority, but the answer stands.
 
-**Unblocks:** issue draft `json-read-allow-failure-raises`.
+**Unblocks:** `json-read-allow-failure-raises` (filed as issue 3341).
 
 ### GH-A4. Rewrite two vacuous run-patching protocol tests now
 **Decide:** Two tests patch `GitHub.run` at class level, but the code under test no longer calls `run`, so they pass for the wrong reason. Fix them now as a test-only issue, or wait for step 14.
@@ -302,4 +304,4 @@ The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubL
 
 **Only you know:** whether anything you run gates on doctor's overall verdict, where three extra failing rows on a transient error would be costly.
 
-**Unblocks:** issue draft `doctor-probe-target-failure-read-as-none`.
+**Unblocks:** `doctor-probe-target-failure-read-as-none` (filed as issue 3351).

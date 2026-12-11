@@ -1,190 +1,91 @@
-# Deepening survey: open decisions
+# Deepening survey: decision register
 
-The eight designs in this directory's parent (see [`../2026-12-11-deepening-survey.md`](../2026-12-11-deepening-survey.md)) leave 126 decisions open. This register lists every one with its context, options, a recommendation and the reasoning. Nothing here is decided: each entry is waiting on the Operator.
+The eight designs in this directory's parent (see [`../2026-12-11-deepening-survey.md`](../2026-12-11-deepening-survey.md)) raised 126 decisions. This register lists every one with its context, options, a recommendation and the reasoning.
+
+Status on 2026-12-11: the 22 choices that gated defect fixes are decided (section 2) and every confirmed defect is filed (section 1). The remaining entries shape the refactors and are still open: each is waiting on the Operator.
 
 How each recommendation was produced: one reviewer read the design and the code and wrote a recommendation with evidence; a second reviewer then tried to knock it down. Where the second reviewer disagreed, the recommendation shown is the amended one and the entry's "Best case against" line carries the objection. Of the 126, the second reviewer agreed on 67, amended 51, reversed 1, said 1 was the Operator's alone to call, and 6 were added after the review.
 
 Entry IDs are a design prefix plus `Q` (an open question from the design doc), `A` (a decision the review added) or `D` (a choice that exists only because a defect fix needs it).
 
-## How to answer
+## How to answer the open ones
 
-Reply by ID. "Approve all recommendations except GIT-Q2 and RLD-Q8" is enough. Section 2 is the short list that releases defect fixes; the rest shape the refactors and can wait.
+Reply by ID. "Approve all recommendations except GIT-Q6 and ADP-Q10" is enough.
 
-## 1. Defect issues already filed
+## 1. Defect issues filed
 
-These fixes are the same under every option in this register, so they were filed with the Ready label and need nothing further.
+Thirty defects were reproduced with failing tests while the designs were reviewed. They are filed as the 29 issues below (two were folded into one), all with the Ready label. Each issue quotes a test that fails for the stated reason and that passed with the fix applied in a scratch worktree; 3335 to 3341 were checked against commit 348f641 and the rest against `main` at f8b912b. The exception is 3359, a documentation issue whose test is a pin that passes today. "Lands after" is the `Blocked by` marker on the issue, used where two issues edit the same function.
 
-| Issue | Title |
-|---|---|
-| [3335](https://github.com/Senkichi/charlie-work/issues/3335) | A stale Aviator-blocked approved PR defers every Reconcile because the requeue-cap check re-takes the held state lock |
-| [3336](https://github.com/Senkichi/charlie-work/issues/3336) | One charlie mop-up --fix with drift advances a dead Worker's inconclusive-probe deferral counter twice |
-| [3337](https://github.com/Senkichi/charlie-work/issues/3337) | A suite result written as the runner exits, between the gate's result read and liveness probe, is deleted and the suite reruns as an orphan |
-| [3338](https://github.com/Senkichi/charlie-work/issues/3338) | fleet review-queue and fleet operator-queue crash with TypeError when a registry entry has no repo_root |
-| [3339](https://github.com/Senkichi/charlie-work/issues/3339) | A Sidecar write failure on a launch error path emits launch_failed twice for one failed launch |
-| [3340](https://github.com/Senkichi/charlie-work/issues/3340) | Fresh dispatch dry-run reports would-dispatch for issues the live pass skips as dispatch-blocked |
-| [3341](https://github.com/Senkichi/charlie-work/issues/3341) | GitHub.run with allow_failure=True raises GitHubError for --json reads when the repository slug cannot be resolved |
+| Issue | Title | Lands after |
+|---|---|---|
+| [3335](https://github.com/Senkichi/charlie-work/issues/3335) | A stale Aviator-blocked approved PR defers every Reconcile because the requeue-cap check re-takes the held state lock |  |
+| [3336](https://github.com/Senkichi/charlie-work/issues/3336) | One charlie mop-up --fix with drift advances a dead Worker's inconclusive-probe deferral counter twice | 3335 |
+| [3337](https://github.com/Senkichi/charlie-work/issues/3337) | A suite result written as the runner exits, between the gate's result read and liveness probe, is deleted and the suite reruns as an orphan |  |
+| [3338](https://github.com/Senkichi/charlie-work/issues/3338) | fleet review-queue and fleet operator-queue crash with TypeError when a registry entry has no repo_root |  |
+| [3339](https://github.com/Senkichi/charlie-work/issues/3339) | A Sidecar write failure on a launch error path emits launch_failed twice for one failed launch |  |
+| [3340](https://github.com/Senkichi/charlie-work/issues/3340) | Fresh dispatch dry-run reports would-dispatch for issues the live pass skips as dispatch-blocked |  |
+| [3341](https://github.com/Senkichi/charlie-work/issues/3341) | GitHub.run with allow_failure=True raises GitHubError for --json reads when the repository slug cannot be resolved |  |
+| [3343](https://github.com/Senkichi/charlie-work/issues/3343) | Read-only and dry-run Reconcile kill launch-stalled Workers and stamp, rewrite and unlink Worker Sidecars | 3335, 3336 |
+| [3344](https://github.com/Senkichi/charlie-work/issues/3344) | A fleet.json whose repos field is not a JSON object crashes every Fleet pass, every fleet command and the heartbeat script with AttributeError |  |
+| [3345](https://github.com/Senkichi/charlie-work/issues/3345) | Recovery reads a failed commit count as no commits and prunes a branch that holds a dead Worker's commits |  |
+| [3346](https://github.com/Senkichi/charlie-work/issues/3346) | Salvage push reports a failed ancestry probe as diverged, so the salvage retry hands it to the guards instead of retrying |  |
+| [3347](https://github.com/Senkichi/charlie-work/issues/3347) | Rework attach moves a local branch that is ahead of origin back to origin when the ancestry probe fails | 3345 |
+| [3348](https://github.com/Senkichi/charlie-work/issues/3348) | The Fleet pass runs a Lane on the process cwd for a registry entry with no repo_root instead of treating it as a stale entry | 3344 |
+| [3349](https://github.com/Senkichi/charlie-work/issues/3349) | The fleet live-count walker uses the process cwd as the state dir when a registry entry's state_dir is blank or null |  |
+| [3350](https://github.com/Senkichi/charlie-work/issues/3350) | A relative config_path in fleet.json is read from repo_root by retirement but from the process cwd by the fleet config loaders | 3348, 3349 |
+| [3351](https://github.com/Senkichi/charlie-work/issues/3351) | doctor reports a failed PR or issue lookup as a passing skip with no PR or issue available to probe |  |
+| [3352](https://github.com/Senkichi/charlie-work/issues/3352) | ci_fleet runner registration and remove token mints raise unsupported argv through the client charlie-work hands it |  |
+| [3353](https://github.com/Senkichi/charlie-work/issues/3353) | The worker launch INFO line logs adapter=claude-code for api and opencode launches | 3339 |
+| [3354](https://github.com/Senkichi/charlie-work/issues/3354) | A Sidecar write or watcher start that fails after a successful spawn leaves a live Worker untracked while dispatch reports the launch as failed | 3339, 3353 |
+| [3355](https://github.com/Senkichi/charlie-work/issues/3355) | Reset guard permits the reset when git rev-list --count fails for a branch that is not on origin |  |
+| [3356](https://github.com/Senkichi/charlie-work/issues/3356) | Reset guard reports a failed ancestry probe or an unfetched origin tip as confirmed diverged local commits | 3355 |
+| [3357](https://github.com/Senkichi/charlie-work/issues/3357) | A Rework launch and the dead-Worker restore of the same Worker both stamp redispatch_at, so each Worker death counts as a no-op |  |
+| [3358](https://github.com/Senkichi/charlie-work/issues/3358) | The dead-Worker Rework restore compares its caps against the unwindowed death history and its throttle arm truncates that history in the State cache | 3357 |
+| [3359](https://github.com/Senkichi/charlie-work/issues/3359) | Document that watchdog.max_auto_redispatch 0 disables automatic Rework and which Escalation reason it produces |  |
+| [3361](https://github.com/Senkichi/charlie-work/issues/3361) | The Local path re-dispatches a Reviewer for a pull request already at the max_consecutive_turn_limit_misses backstop |  |
+| [3362](https://github.com/Senkichi/charlie-work/issues/3362) | The Local path launches more Reviewers than review_dispatch.max_local_review_processes allows | 3361 |
+| [3363](https://github.com/Senkichi/charlie-work/issues/3363) | A Local path review_dispatch Event is rolled up as a review_samples row reporting zero launches | 3361, 3362 |
+| [3364](https://github.com/Senkichi/charlie-work/issues/3364) | A merge gate relaunch that fails to attach its worktree leaves the record unclaimed, and the next pass restarts the episode's relaunch counters at 0 | 3337 |
+| [3365](https://github.com/Senkichi/charlie-work/issues/3365) | Orphan and resync relaunches reset each other's counter, so an alternating merge gate episode relaunches the full suite without bound | 3337, 3364 |
 
-Two notes. Issue 3336 carries a `Blocked by` marker on 3335 because both edit `_reconcile_locked`. Issue 3335 turns on a repair that has never run in production (the capped re-add of the merge-queue label on a stale Aviator-blocked approved PR); watch `reconcile` events with payload kind `aviator_stale_blocked` after it lands, and set `auto_merge.mergequeue_requeue_cap` to 0 if it misbehaves.
+Things to watch as these land:
 
-## 2. Defect fixes waiting on a choice
+- 3335 turns on a repair that has never run in production (the capped re-add of the merge-queue label on a stale Aviator-blocked approved PR). Set `auto_merge.mergequeue_requeue_cap` to 0 if it misbehaves.
+- 3362 lowers Local path Reviewer concurrency from 3 to 2 on default config.
+- 3352 makes runner token mints work on provisioning and scale-down hand-offs. It is latent unless `runner_scaling.enabled` or `fleet_autoscale_prologue` is on in a host config.
+- Five issues edit `src/charlie_work/worktree.py` (3345, 3346, 3347, 3355, 3356), which sits 15 lines under its file-size mark; 3345 adds no lines, 3347 carries a reviewed hand-raise of the mark, and 3346, 3355 and 3356 raise it only if they find the file over the mark.
+- 3361, 3362 and 3363 together leave `orchestration/local_lanes.py` one line under its mark.
 
-23 more defects are confirmed with a failing test, but the fix depends on a choice that is yours. Their drafted issues are in [`held-issues/`](held-issues/), unfiled. Once a choice is made the draft is amended as noted, filed with the Ready label, and its file here is deleted.
+## 2. Decided on 2026-12-11
 
-Several designs also ask whether a defect fix should land now, on its own, ahead of the refactor it was found in (FRL-A1, GIT-A2, REC-A3, REC-Q6, LMG-A1, RC-A3, ADP-A1, GH-A2, GH-A3, RLD-Q9). The instruction to file defect issues answers those with yes, so they are not repeated below.
+The Operator approved the recommendation on each of the 22 choices that gated a defect fix. Ten further entries asked only whether a defect fix should land on its own ahead of its refactor (FRL-A1, GIT-A2, REC-A3, REC-Q6, LMG-A1, RC-A3, ADP-A1, GH-A2, GH-A3, RLD-Q9); those were answered yes by the instruction to file the defects.
 
-**1. [GIT-Q1](git-probes.md#git-q1-reset-guard-what-a-failed-commit-count-does)**: Reset guard, branch not on origin, commit count fails: raise a probe failure, return the local-commits refusal, or keep permitting the reset.
+| # | Decision | Decided | Issue | Note |
+|---|---|---|---|---|
+| 1 | [GIT-Q1](git-probes.md#git-q1-reset-guard-what-a-failed-commit-count-does) | Raise `WorktreeProbeFailedError`. | [3355](https://github.com/Senkichi/charlie-work/issues/3355) |  |
+| 2 | [GIT-Q2](git-probes.md#git-q2-reset-guard-remote-tip-missing-from-the-local-store) | Keep the Escalation for a missing remote object; raise a probe failure only when both commits are present and ancestry still cannot be answered. Reword the refusal to say what is known. | [3356](https://github.com/Senkichi/charlie-work/issues/3356) |  |
+| 3 | [GIT-Q3](git-probes.md#git-q3-rework-attach-refuse-on-a-failed-ancestry-probe) | Refuse with `WorktreeProbeFailedError`; resolve the local ref first so the ordinary origin-only attach keeps working; give that attach its own value (for example `fetch-origin:local-absent`). | [3347](https://github.com/Senkichi/charlie-work/issues/3347) | Adds about 28 lines to `worktree.py`, so it carries a reviewed hand-raise of that file's size mark to 6000. |
+| 4 | [GIT-Q4](git-probes.md#git-q4-recovery-read-an-undetermined-count-as-has-commits) | Read it as has-commits at both recovery sites. | [3345](https://github.com/Senkichi/charlie-work/issues/3345) |  |
+| 5 | [GIT-Q5](git-probes.md#git-q5-salvage-push-name-for-a-failed-ancestry-probe) | New transient reason, named like its neighbours (`ancestry_failed`). | [3346](https://github.com/Senkichi/charlie-work/issues/3346) |  |
+| 6 | [FRL-Q1](fleet-registry-lane.md#frl-q1-rootless-registry-entry-becomes-a-stale-entry) | Stale and prunable. | [3348](https://github.com/Senkichi/charlie-work/issues/3348) |  |
+| 7 | [FRL-Q2](fleet-registry-lane.md#frl-q2-blank-state_dir-in-the-live-count-walker) | Derive it; skip and report only if the derived directory is missing. | [3349](https://github.com/Senkichi/charlie-work/issues/3349) | Change rewritten to derive the state dir. |
+| 8 | [FRL-Q3](fleet-registry-lane.md#frl-q3-one-meaning-for-a-relative-config_path) | Anchor at `repo_root` on the registry read sites; the CLI `--config` keeps its cwd meaning. | [3350](https://github.com/Senkichi/charlie-work/issues/3350) |  |
+| 9 | [FRL-Q5](fleet-registry-lane.md#frl-q5-non-mapping-repos-field-is-an-empty-registry) | Zero repos for readers, writers start fresh with a warning that names the discarded shape. | [3344](https://github.com/Senkichi/charlie-work/issues/3344) |  |
+| 10 | [RLD-Q2](rework-launch-decision.md#rld-q2-stop-the-sweep-restore-double-stamping-redispatch_at) | Count once: the restore stops appending. Land as its own behaviour-change issue. | [3357](https://github.com/Senkichi/charlie-work/issues/3357) | On the default cap the number of Worker launches stays at three; the third Worker now runs to its death, so the Escalation reason becomes `worker_death_loop`. |
+| 11 | [RLD-Q4](rework-launch-decision.md#rld-q4-windowed-death-tally-in-the-sweep-restore) | One issue: compare windowed, keep persisting the raw list, write `worker_death_at` only when a death was credited. | [3358](https://github.com/Senkichi/charlie-work/issues/3358) | The two drafts were folded into one issue. |
+| 12 | [RLD-Q8](rework-launch-decision.md#rld-q8-meaning-of-max_auto_redispatch-set-to-zero) | Document it in RUNBOOK and do not file the draft. If a live config does set 0, file the honest-reason fix or the config-load rejection instead. | [3359](https://github.com/Senkichi/charlie-work/issues/3359) | No live config could be checked from the review session; the repo default is 3. Filed as a documentation issue with a pin test. |
+| 13 | [LMG-Q1](local-merge-gate.md#lmg-q1-per-kind-relaunch-caps-or-one-combined-cap), [LMG-Q3](local-merge-gate.md#lmg-q3-unescalate-also-resets-resync-and-orphan-counters) | Keep per-kind caps (worst case 8 relaunches, 9 suite runs); add both counters to the unescalate reset list. | [3365](https://github.com/Senkichi/charlie-work/issues/3365) | Lands after 3364 so `local_merge_gate.py` stays under its 1000-line mark. |
+| 14 | [LMG-D1](local-merge-gate.md#lmg-d1-attach-failure-on-relaunch-escalate-or-carry-counters) | Escalate only when the failure is on a relaunch; a first-launch failure stays a retry. | [3364](https://github.com/Senkichi/charlie-work/issues/3364) |  |
+| 15 | [REC-Q5](reconcile-readonly.md#rec-q5-read-only-reconcile-stops-previewing-worker-repairs), [REC-D1](reconcile-readonly.md#rec-d1-dry-run-repo-pass-stops-reporting-launch-stalls) | Accept the quieter report and point the RUNBOOK mop-up section at `charlie roll-call`. | [3343](https://github.com/Senkichi/charlie-work/issues/3343) |  |
+| 16 | [ADP-Q5](adapter-launch-phases.md#adp-q5-keep-the-launch-info-logger-and-fix-its-adapter-label) | Log `adapter_kind` now, on the same loggers. | [3353](https://github.com/Senkichi/charlie-work/issues/3353) |  |
+| 17 | [ADP-Q6](adapter-launch-phases.md#adp-q6-fix-the-post-spawn-no-sidecar-gap-after-phase-2), [ADP-D1](adapter-launch-phases.md#adp-d1-abort-or-keep-a-worker-whose-post-spawn-step-fails) | Shape: stop the Worker only on a Sidecar-write failure; a watcher failure is logged and the launch continues. Timing: fix now in the three copies unless you are approving the Adapter extraction, in which case file it blocked by step 8. | [3354](https://github.com/Senkichi/charlie-work/issues/3354) | Fixed now in all three copies of the post-spawn tail, since the Adapter extraction is not approved. Net 15 lines under the `claude_code.py` mark. |
+| 18 | [GH-Q2](gh-argv-edge.md#gh-q2-whether-refusing-ci_fleets-runner-token-mints-is-intended), [GH-A1](gh-argv-edge.md#gh-a1-read-only-client-for-allocation-minting-client-for-provisioning) | A defect; fix it with the split (read-only for allocation, minting only on provisioning sites). | [3352](https://github.com/Senkichi/charlie-work/issues/3352) | `runner_scaling.enabled` and `fleet_autoscale_prologue` default to off and nothing committed turns them on; the host config could not be checked. Where they are on, the full scale-down path runs end to end for the first time. |
+| 19 | [GH-D1](gh-argv-edge.md#gh-d1-doctor-rows-after-a-failed-probe-target-lookup) | Failing rows. | [3351](https://github.com/Senkichi/charlie-work/issues/3351) |  |
+| 20 | [RC-Q4 (step 14)](reviewer-claim.md#rc-q4-which-local-path-behaviour-changes-steps-11-to-17) | Yes. | [3361](https://github.com/Senkichi/charlie-work/issues/3361) |  |
+| 21 | [RC-Q4 (step 15)](reviewer-claim.md#rc-q4-which-local-path-behaviour-changes-steps-11-to-17), [RC-D1](reviewer-claim.md#rc-d1-count-basis-for-the-local-process-cap) | Yes, as a standalone fix; clamp the existing claim-based count. | [3362](https://github.com/Senkichi/charlie-work/issues/3362) | On default config, Local path Reviewer concurrency drops from 3 to 2 (the knob's default). Set `review_dispatch.max_local_review_processes: 3` to keep 3. |
+| 22 | [RC-Q4 (step 17)](reviewer-claim.md#rc-q4-which-local-path-behaviour-changes-steps-11-to-17), [RC-D2](reviewer-claim.md#rc-d2-where-to-fix-the-zero-launch-review_dispatch-rollup) | Add `launched`, `failed` and `quota_hit` at the writer. | [3363](https://github.com/Senkichi/charlie-work/issues/3363) |  |
 
-- Recommendation: Raise `WorktreeProbeFailedError`.
-- Why: A failed count is not evidence either way, and every caller already catches this error and fails closed. Today a transient lock can delete the only copy of a Worker's commits.
-- Releases: [`reset-guard-count-fail-open`](held-issues/reset-guard-count-fail-open.md)
-- On your yes: File as drafted, plus a list of the five callers and their outcome.
-
-**2. [GIT-Q2](git-probes.md#git-q2-reset-guard-remote-tip-missing-from-the-local-store)**: Reset guard, origin tip not in the local object store: keep the judgment Escalation, or treat it as a probe failure and redispatch.
-
-- Recommendation: Keep the Escalation for a missing remote object; raise a probe failure only when both commits are present and ancestry still cannot be answered. Reword the refusal to say what is known.
-- Why: A missing object is deterministic, so redispatch would loop to the cap. A fetch inside a safety guard adds a network failure mode.
-- Releases: [`reset-guard-ancestry-error-as-diverged`](held-issues/reset-guard-ancestry-error-as-diverged.md)
-- On your yes: File with one amendment: allow the refusal rewording (the draft forbids it), keeping the substring `local commit`.
-
-**3. [GIT-Q3](git-probes.md#git-q3-rework-attach-refuse-on-a-failed-ancestry-probe)**: Rework attach, ancestry probe fails with the local branch present: refuse, or keep moving the branch to origin. Also whether the origin-only attach gets a truthful `reclaimed` value.
-
-- Recommendation: Refuse with `WorktreeProbeFailedError`; resolve the local ref first so the ordinary origin-only attach keeps working; give that attach its own value (for example `fetch-origin:local-absent`).
-- Why: A transient git error should not move a branch that is ahead of origin.
-- Releases: [`rework-attach-ancestry-error-moves-branch`](held-issues/rework-attach-ancestry-error-moves-branch.md)
-- On your yes: File with the new `reclaimed` value pulled into scope (the draft leaves it out).
-
-**4. [GIT-Q4](git-probes.md#git-q4-recovery-read-an-undetermined-count-as-has-commits)**: `create_worktree` recovery, commit count fails or is not an integer: read it as has-commits (attach) or as no-commits (prune).
-
-- Recommendation: Read it as has-commits at both recovery sites.
-- Why: Reusing a stale branch now and then costs far less than pruning a dead Worker's commits, and the reset guard is a weak backstop because the same git command fails in both places.
-- Releases: [`recovery-failed-count-prunes`](held-issues/recovery-failed-count-prunes.md)
-- On your yes: File as drafted.
-
-**5. [GIT-Q5](git-probes.md#git-q5-salvage-push-name-for-a-failed-ancestry-probe)**: Salvage push, ancestry probe fails: a new transient skip reason, or reuse `remote_probe_failed`.
-
-- Recommendation: New transient reason, named like its neighbours (`ancestry_failed`).
-- Why: Keeps events.db honest about a local failure; two local-failure reasons are already transient.
-- Releases: [`salvage-push-ancestry-error-as-diverged`](held-issues/salvage-push-ancestry-error-as-diverged.md)
-- On your yes: File with the reason renamed (the draft says `ancestry_probe_failed`) and the `salvage_retry` docstring updated.
-
-**6. [FRL-Q1](fleet-registry-lane.md#frl-q1-rootless-registry-entry-becomes-a-stale-entry)**: A `fleet.json` entry with no `repo_root`: stale and prunable after `grace_days`, stale but never pruned, or left meaning the cwd.
-
-- Recommendation: Stale and prunable.
-- Why: Today such an entry runs a real Lane on the charlie-work checkout under another repo's key. The entry holds no root to lose, and undated entries are never pruned.
-- Releases: [`rootless-entry-runs-lane-on-cwd`](held-issues/rootless-entry-runs-lane-on-cwd.md)
-- On your yes: File as drafted, plus the heartbeat script's raw reader; the retirement sweep keeps reporting rootless as blocked.
-
-**7. [FRL-Q2](fleet-registry-lane.md#frl-q2-blank-state_dir-in-the-live-count-walker)**: Blank or null `state_dir` in the live-count walker: skip and report the repo, or derive the state dir from `repo_root` and the repo's config.
-
-- Recommendation: Derive it; skip and report only if the derived directory is missing.
-- Why: Skipping a repo in a cap count fails open: its live Workers stop reserving budget and main-sync stops syncing it.
-- Releases: [`live-count-blank-state-dir-is-cwd`](held-issues/live-count-blank-state-dir-is-cwd.md)
-- On your yes: Rewrite the Change (the draft implements skip-and-report), then file.
-
-**8. [FRL-Q3](fleet-registry-lane.md#frl-q3-one-meaning-for-a-relative-config_path)**: Relative `config_path` in `fleet.json`: anchor at the entry's `repo_root` where registry entries are read, anchor inside the config loader, reject it, or leave two meanings.
-
-- Recommendation: Anchor at `repo_root` on the registry read sites; the CLI `--config` keeps its cwd meaning.
-- Why: Today a Lane can run on defaults while retirement reads the real file. Anchoring in the loader would break a relative `charlie --config`.
-- Releases: [`relative-config-path-two-meanings`](held-issues/relative-config-path-two-meanings.md)
-- On your yes: File as drafted, naming the heartbeat script and foreman reader as known cwd-relative readers.
-
-**9. [FRL-Q5](fleet-registry-lane.md#frl-q5-non-mapping-repos-field-is-an-empty-registry)**: `fleet.json` parses but `repos` is not an object: readers see zero repos and writers start fresh with a warning, or writers refuse to overwrite until a hand fix.
-
-- Recommendation: Zero repos for readers, writers start fresh with a warning that names the discarded shape.
-- Why: Matches the existing corrupt-JSON branch and stops the crash in every Fleet pass. Cost: the first registering command rewrites the damaged file.
-- Releases: [`non-mapping-repos-crashes-readers`](held-issues/non-mapping-repos-crashes-readers.md)
-- On your yes: File as drafted, with the warning and the heartbeat reader's error shape added.
-
-**10. [RLD-Q2](rework-launch-decision.md#rld-q2-stop-the-sweep-restore-double-stamping-redispatch_at)**: A Rework launch and the sweep's restore of that same dead Worker both stamp `redispatch_at`: keep the double count, or count each launch-and-death cycle once.
-
-- Recommendation: Count once: the restore stops appending. Land as its own behaviour-change issue.
-- Why: Later contracts treat the launch stamp as the one attempt record, and the restore (added on purpose by issue 315) is the outlier. Cost: up to one more paid Worker session per death loop.
-- Releases: [`rework-restore-double-stamps-redispatch`](held-issues/rework-restore-double-stamps-redispatch.md)
-- On your yes: File as drafted.
-
-**11. [RLD-Q4](rework-launch-decision.md#rld-q4-windowed-death-tally-in-the-sweep-restore)**: Sweep restore death tally: compare windowed deaths as dispatch does, and stop the throttle arm writing its windowed list back. One issue or two.
-
-- Recommendation: One issue: compare windowed, keep persisting the raw list, write `worker_death_at` only when a death was credited.
-- Why: Fixing one half alone leaves either a wrong tally or a truncating write. Cost: caps trip later on issues with a no-op checkpoint.
-- Releases: [`restore-counts-raw-deaths-outside-window`](held-issues/restore-counts-raw-deaths-outside-window.md), [`throttle-restore-truncates-death-history`](held-issues/throttle-restore-truncates-death-history.md)
-- On your yes: Fold the two drafts into one issue, then file.
-
-**12. [RLD-Q8](rework-launch-decision.md#rld-q8-meaning-of-max_auto_redispatch-set-to-zero)**: `watchdog.max_auto_redispatch: 0`: document that 0 disables automatic Rework, guard the pre-check, give cap 0 one honest Escalation reason, or reject 0 at config load.
-
-- Recommendation: Document it in RUNBOOK and do not file the draft. If a live config does set 0, file the honest-reason fix or the config-load rejection instead.
-- Why: The drafted guard swaps one misleading reason for another and adds a paid launch on one route. Nothing in the repo sets 0.
-- Releases: [`zero-cap-escalates-as-blocked-environment`](held-issues/zero-cap-escalates-as-blocked-environment.md)
-- On your yes: Drop the draft, or replace it, depending on whether any live config sets 0.
-
-**13. [LMG-Q1](local-merge-gate.md#lmg-q1-per-kind-relaunch-caps-or-one-combined-cap), [LMG-Q3](local-merge-gate.md#lmg-q3-unescalate-also-resets-resync-and-orphan-counters)**: After the counter fix, keep the three per-kind relaunch caps (3 orphan, 3 resync, 2 infra) or add one combined cap per gate episode. Also whether `charlie unescalate` resets the resync and orphan counters.
-
-- Recommendation: Keep per-kind caps (worst case 8 relaunches, 9 suite runs); add both counters to the unescalate reset list.
-- Why: Smallest change, and existing tests pin each cap's own Escalation reason. Today the episode is unbounded, so either option is a large gain.
-- Releases: [`gate-relaunch-counters-reset-on-alternation`](held-issues/gate-relaunch-counters-reset-on-alternation.md)
-- On your yes: File with three amendments from the review: carry the counters into the reuse settle, add the two reset fields, drop the removal of the counter defaults.
-
-**14. [LMG-D1](local-merge-gate.md#lmg-d1-attach-failure-on-relaunch-escalate-or-carry-counters)**: A gate relaunch cannot attach its worktree: escalate (ends the episode), escalate on every launch, or retry silently with counters carried.
-
-- Recommendation: Escalate only when the failure is on a relaunch; a first-launch failure stays a retry.
-- Why: Closes this reset route in a few lines and makes the failure visible. Cost: one transient `git worktree` failure on a relaunch reaches the Operator queue.
-- Releases: [`gate-counters-reset-after-attach-failure`](held-issues/gate-counters-reset-after-attach-failure.md)
-- On your yes: File as drafted.
-
-**15. [REC-Q5](reconcile-readonly.md#rec-q5-read-only-reconcile-stops-previewing-worker-repairs), [REC-D1](reconcile-readonly.md#rec-d1-dry-run-repo-pass-stops-reporting-launch-stalls)**: Read-only and dry-run Reconcile stop killing and stamping, so they also stop previewing what would happen to dead or launch-stalled Workers: accept the quieter report, or build a pure-read preview.
-
-- Recommendation: Accept the quieter report and point the RUNBOOK mop-up section at `charlie roll-call`.
-- Why: The preview only ever existed as a mutation. A real one needs the sweep's decide stage to run without side effects, which the design leaves alone.
-- Releases: [`readonly-reconcile-mutates-host`](held-issues/readonly-reconcile-mutates-host.md)
-- On your yes: File as drafted, with the RUNBOOK edit added.
-
-**16. [ADP-Q5](adapter-launch-phases.md#adp-q5-keep-the-launch-info-logger-and-fix-its-adapter-label)**: The `worker launch:` INFO line logs `adapter=claude-code` for api and opencode launches: log the real Adapter now, defer to step 16, or keep `claude-code` for api as the name of the CLI.
-
-- Recommendation: Log `adapter_kind` now, on the same loggers.
-- Why: The line exists to answer which Adapters were running; today an api launch cannot be told apart from a claude-code launch.
-- Releases: [`launch-info-line-misnames-adapter`](held-issues/launch-info-line-misnames-adapter.md)
-- On your yes: File as drafted, plus the one stale comment next to it.
-
-**17. [ADP-Q6](adapter-launch-phases.md#adp-q6-fix-the-post-spawn-no-sidecar-gap-after-phase-2), [ADP-D1](adapter-launch-phases.md#adp-d1-abort-or-keep-a-worker-whose-post-spawn-step-fails)**: A Sidecar write or watcher start fails after a successful spawn. Shape: stop the Worker on any failure, keep it, or stop it only when the Sidecar write fails. Timing: fix the three copies now, or once after the extraction reaches step 8.
-
-- Recommendation: Shape: stop the Worker only on a Sidecar-write failure; a watcher failure is logged and the launch continues. Timing: fix now in the three copies unless you are approving the Adapter extraction, in which case file it blocked by step 8.
-- Why: A Worker that runs and is recorded nowhere is worse than a lost launch. The review preferred waiting for step 8 because `claude_code.py` is 2 lines under its size mark; waiting only makes sense if the extraction is actually scheduled.
-- Releases: [`post-spawn-sidecar-failure-strands-live-worker`](held-issues/post-spawn-sidecar-failure-strands-live-worker.md)
-- On your yes: Rewrite the watcher handling to log-and-continue (the draft aborts on both), then file.
-
-**18. [GH-Q2](gh-argv-edge.md#gh-q2-whether-refusing-ci_fleets-runner-token-mints-is-intended), [GH-A1](gh-argv-edge.md#gh-a1-read-only-client-for-allocation-minting-client-for-provisioning)**: ci_fleet's runner token mints raise `unsupported argv` through the charlie-work client: intended refusal, or a defect. If a defect, one client that can mint everywhere, or a read-only client for allocation and a minting client only for provisioning and scale-down.
-
-- Recommendation: A defect; fix it with the split (read-only for allocation, minting only on provisioning sites).
-- Why: README says `runner_scaling` mints tokens, and in scale-down the listener is already stopped when the mint raises, leaving a runner stopped but registered. The split makes the allocation-never-mints rule something the client enforces.
-- Releases: [`ci-fleet-token-mint-refused`](held-issues/ci-fleet-token-mint-refused.md)
-- On your yes: Rewrite the Change for the split (the draft adds rows to the shared argv table), then file.
-
-**19. [GH-D1](gh-argv-edge.md#gh-d1-doctor-rows-after-a-failed-probe-target-lookup)**: `charlie doctor` cannot list a PR or issue to probe: the dependent rows fail, or stay passing warnings.
-
-- Recommendation: Failing rows.
-- Why: A probe doctor could not run should never show as passing. Cost: a transient rate limit can add up to three failing rows.
-- Releases: [`doctor-probe-target-failure-read-as-none`](held-issues/doctor-probe-target-failure-read-as-none.md)
-- On your yes: File as drafted.
-
-**20. [RC-Q4 (step 14)](reviewer-claim.md#rc-q4-which-local-path-behaviour-changes-steps-11-to-17)**: Local path honours `max_consecutive_turn_limit_misses` before re-dispatching a Reviewer: yes or no.
-
-- Recommendation: Yes.
-- Why: The knob is honoured on the PR path and ignored on the Local path; on defaults it also fixes the Escalation reason that un-escalation resets by.
-- Releases: [`local-turn-limit-miss-backstop-ignored`](held-issues/local-turn-limit-miss-backstop-ignored.md)
-- On your yes: File as drafted.
-
-**21. [RC-Q4 (step 15)](reviewer-claim.md#rc-q4-which-local-path-behaviour-changes-steps-11-to-17), [RC-D1](reviewer-claim.md#rc-d1-count-basis-for-the-local-process-cap)**: Local path honours `review_dispatch.max_local_review_processes`: yes or no, and counted against live Reviewer sessions or against the Local path's existing claim count.
-
-- Recommendation: Yes, as a standalone fix; clamp the existing claim-based count.
-- Why: The config comment promises a bound the Local path never applies. The claim-based clamp is the smaller edit and keeps one in-flight basis until the shared selection lands.
-- Releases: [`local-max-local-review-processes-ignored`](held-issues/local-max-local-review-processes-ignored.md)
-- On your yes: Rewrite the Change and its test for the claim-based clamp (the draft counts live sessions), then file.
-
-**22. [RC-Q4 (step 17)](reviewer-claim.md#rc-q4-which-local-path-behaviour-changes-steps-11-to-17), [RC-D2](reviewer-claim.md#rc-d2-where-to-fix-the-zero-launch-review_dispatch-rollup)**: Local `review_dispatch` Events roll up as zero launches: add the three keys at the writer, fall back in the reader, or exclude Local Events from the rollup.
-
-- Recommendation: Add `launched`, `failed` and `quota_hit` at the writer.
-- Why: The only option that makes all three columns true, and it is additive, so existing readers ignore it.
-- Releases: [`local-review-dispatch-event-zero-launches`](held-issues/local-review-dispatch-event-zero-launches.md)
-- On your yes: File as drafted.
+Three facts could not be checked from the review session, which had no access to the host: whether any live repo config sets `watchdog.max_auto_redispatch` away from its default, whether `runner_scaling` or the autoscale prologue is on, and whether the live `fleet.json` has entries with a blank `repo_root`, a blank `state_dir` or a relative `config_path`. None changes a fix; they change how urgent 3348, 3349, 3350 and 3352 are.
 
 ## 3. Every decision, by design
 

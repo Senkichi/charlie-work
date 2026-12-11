@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-reconcile-readonly.md`](../2026-12-11-deepening-reconcile-readonly.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, not accepted) makes Reconcile's detection read-only by construction. It stops read-only and dry-run Reconcile from killing Workers and touching Sidecars, fixes a self-deadlock on the state lock, moves the launch-stall Tripwire into the Supervisor, gives dead-Worker disposition a single owner (the dead-worker sweep), deletes Reconcile's weaker second copy of that disposition, and collapses four pull request (PR) list walks into one snapshot per round, across 13 migration steps. Sixteen decisions follow: the doc's twelve open questions (REC-Q1 to REC-Q12), three added decisions (REC-A1 to REC-A3) and one choice that a drafted issue waits on (REC-D1).
 
 ### REC-Q1. Launch-stall Tripwire follows the watchdog master switch
@@ -99,7 +101,7 @@ The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, 
 
 **Only you know:** Whether you run read-only `charlie mop-up` to decide whether to run `--fix` on dead Workers.
 
-**Unblocks:** issue draft `readonly-reconcile-mutates-host`.
+**Unblocks:** `readonly-reconcile-mutates-host` (filed as issue 3343).
 
 ### REC-Q6. Land the requeue-cap lock fix now, standalone
 **Decide:** Should step 3 (the requeue-cap check reads the State cache already in hand instead of re-taking the state lock) land first as its own issue, or be held?
@@ -118,7 +120,7 @@ The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, 
 
 **If wrong:** At most `cap` extra merge-queue labels per head; one small revert, or set `auto_merge.mergequeue_requeue_cap` to 0.
 
-**Unblocks:** issue draft `requeue-cap-reenters-state-lock`.
+**Unblocks:** `requeue-cap-reenters-state-lock` (filed as issue 3335).
 
 ### REC-Q7. Evidence-based soak between steps 5 and 7
 **Decide:** How long, and on what evidence, should step 5 (Supervisor owns the launch-stall kill) soak before step 7 (Reconcile stops killing)?
@@ -264,7 +266,7 @@ The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, 
 
 **If wrong:** Docs only.
 
-**Unblocks:** issue draft `readonly-reconcile-mutates-host` (its Change makes no docs edit; under this recommendation it also corrects the help text and the RUNBOOK read-only paragraph).
+**Unblocks:** `readonly-reconcile-mutates-host` (filed as issue 3343) (its Change makes no docs edit; under this recommendation it also corrects the help text and the RUNBOOK read-only paragraph).
 
 ### REC-A3. File the two live defects now, independent of the design
 **Decide:** Should defects 2.1 (detection kills and reaps under read-only and dry run) and 2.2 (Reconcile waits out its own state lock) be filed and fixed as standalone issues now, whatever you decide about the rest of the design?
@@ -283,7 +285,7 @@ The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, 
 
 **If wrong:** Low; the fixes stand on their own if the design is rejected.
 
-**Unblocks:** issue drafts `readonly-reconcile-mutates-host`, `requeue-cap-reenters-state-lock`.
+**Unblocks:** issue drafts `readonly-reconcile-mutates-host` (filed as issue 3343), `requeue-cap-reenters-state-lock` (filed as issue 3335).
 
 ### REC-D1. Dry-run Repo pass stops reporting launch stalls
 **Decide:** Once dry-run Reconcile stops killing, should a dry-run periodic Repo pass simply stop reporting launch stalls, or keep reporting them through a report-only path?
@@ -304,4 +306,4 @@ The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, 
 
 **Only you know:** Whether you rely on dry-run Repo passes to spot launch-stalled Workers.
 
-**Unblocks:** issue draft `readonly-reconcile-mutates-host`.
+**Unblocks:** `readonly-reconcile-mutates-host` (filed as issue 3343).

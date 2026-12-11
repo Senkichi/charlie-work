@@ -59,7 +59,7 @@ operator can decline one without unpicking the rest.
 The 126 decisions these designs leave open, each with options, a recommendation
 and the reasoning, are in the
 [decision register](2026-12-11-deepening-decisions/README.md). It also lists the
-defect issues already filed and the drafted ones waiting on a choice.
+defect issues filed and the choices already decided.
 
 ## 4. Defects found along the way
 

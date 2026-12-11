@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-local-merge-gate.md`](../2026-12-11-deepening-local-merge-gate.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures the Local path merge gate into a gather, decide and apply package: a claim codec, a pure `decide_claim`, a gather step, and in steps 9 to 12 the launch chain, settle half and walk moved out of `OrchestratorApp`. Along the way it fixes a confirmed defect: orphan and resync relaunches reset each other's counter, so an alternating gate episode relaunches the full suite without bound and never reaches the Operator queue. Seventeen decisions follow: thirteen open questions from the doc (Q), three added decisions (A) and one choice raised by a drafted issue (D).
 
 ### LMG-Q1. Per-kind relaunch caps or one combined cap
@@ -23,7 +25,7 @@ The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures
 
 **Only you know:** Typical full-suite duration on your Local path repos and how many suite-hours per PR (pull request) you tolerate before an Escalation.
 
-**Unblocks:** issue draft `gate-relaunch-counters-reset-on-alternation`.
+**Unblocks:** `gate-relaunch-counters-reset-on-alternation` (filed as issue 3365).
 
 ### LMG-Q2. Remaining counter resets: close here or file separately
 **Decide:** Three routes still zero the counters after the fix (a relaunch whose worktree attach fails, a stale green pairing relaunched as new, a crash between claim clear and the relaunch's claim write). Close them in this work, or pin them and file separate issues.
@@ -44,7 +46,7 @@ The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures
 
 **Only you know:** Whether worktree attach failures happen on your Local path repos (for example a Windows junction or locked path); if so, raise issue (ii).
 
-**Unblocks:** issue draft `gate-counters-reset-after-attach-failure`.
+**Unblocks:** `gate-counters-reset-after-attach-failure` (filed as issue 3364).
 
 ### LMG-Q3. Unescalate also resets resync and orphan counters
 **Decide:** Add `local_suite_resync_count` and `local_suite_orphan_count` to `UNESCALATE_PR_RESET_FIELDS`, as `local_suite_infra_relaunch_count` already is.
@@ -63,7 +65,7 @@ The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures
 
 **If wrong:** Nothing material; a two-line deletion reverses it.
 
-**Unblocks:** issue draft `gate-relaunch-counters-reset-on-alternation` (its Change omits these two entries; add them).
+**Unblocks:** `gate-relaunch-counters-reset-on-alternation` (filed as issue 3365) (its Change omits these two entries; add them).
 
 ### LMG-Q4. Redesign end state: how far to go
 **Decide:** Take the full end state (steps 1 to 12, gate in one `local_gate/` package with app facades), or stop earlier.
@@ -260,7 +262,7 @@ The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures
 
 **If wrong:** Low; a few-line revert.
 
-**Unblocks:** issue draft `gate-relaunch-counters-reset-on-alternation`.
+**Unblocks:** `gate-relaunch-counters-reset-on-alternation` (filed as issue 3365).
 
 ### LMG-A2. File the side defects as separate issues
 **Decide:** Which defects found alongside the design to file now as one-PR issues, and in what order.
@@ -315,4 +317,4 @@ The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures
 
 **Only you know:** How often `git worktree add` or `list` fails transiently on your Local path hosts (timeouts, locked worktree registry).
 
-**Unblocks:** issue draft `gate-counters-reset-after-attach-failure`.
+**Unblocks:** `gate-counters-reset-after-attach-failure` (filed as issue 3364).

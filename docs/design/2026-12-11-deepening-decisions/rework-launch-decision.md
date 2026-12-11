@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-rework-launch-decision.md`](../2026-12-11-deepening-rework-launch-decision.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts the per-PR (pull request) Rework classification, today written twice as a dry-run loop and a live loop in `_dispatch_rework_impl`, behind one pure function, turns the mid-classification foreign-writer reap and Salvage into remedy requests, and gives every Restart intensity cap comparison (15 sites in six files) one owner module, `restart_intensity`. It runs as migration steps 0 to 11, all behaviour-neutral except step 10 (the fresh dispatch dry-run). Sixteen decisions follow: the doc's 13 open questions (RLD-Q1 to RLD-Q13) and 3 added ones (RLD-A1 to RLD-A3). No RLD-D entries are needed: the two drafted issues that wait on an operator choice wait on RLD-Q2 and RLD-Q8.
 
 ### RLD-Q1. Allow the collect-gate exemption to retire 13 tests
@@ -42,7 +44,7 @@ The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts t
 
 **Only you know:** Whether `watchdog.max_auto_redispatch` on your host was tuned with the double count in mind; if it was raised to compensate, lower it when the fix lands.
 
-**Unblocks:** issue draft `rework-restore-double-stamps-redispatch`.
+**Unblocks:** `rework-restore-double-stamps-redispatch` (filed as issue 3357).
 
 ### RLD-Q3. Order of no-op and death-loop cap checks
 **Decide:** When both the no-op tally and the paired death tally are over the cap, dispatch reports `redispatch_cap_exceeded` and the sweep reports `worker_death_loop`. Keep both orders, or unify later?
@@ -78,7 +80,7 @@ The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts t
 
 **If wrong:** Death loops escalate slightly later; reverting is one call.
 
-**Unblocks:** issue drafts `restore-counts-raw-deaths-outside-window`, `throttle-restore-truncates-death-history` (file or land them as one PR).
+**Unblocks:** issue drafts `restore-counts-raw-deaths-outside-window` (filed as issue 3358), `throttle-restore-truncates-death-history` (filed as issue 3358) (file or land them as one PR).
 
 ### RLD-Q5. Throttle death escalating at the no-open-PR reclaim
 **Decide:** At the no-open-PR reclaim, a provider-throttle death skips the stamp but still escalates when stored history is already over the cap. Keep that, or make a throttle death never the one that escalates there?
@@ -150,7 +152,7 @@ The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts t
 
 **Only you know:** Whether any live repo config on your host sets `watchdog.max_auto_redispatch` to 0, and what you meant it to do.
 
-**Unblocks:** issue draft `zero-cap-escalates-as-blocked-environment` (under the recommendation it is replaced, not filed as drafted).
+**Unblocks:** `zero-cap-escalates-as-blocked-environment` (filed as issue 3359) (under the recommendation it is replaced, not filed as drafted).
 
 ### RLD-Q9. Fix the fresh dry-run's dispatch-blocked overreport
 **Decide:** Approve step 10, so `dispatch --dry-run` stops reporting "would dispatch" for issues the State cache marks `escalated` or `dispatch_failed` past the cap, and decide whether it lands before or after step 9's extraction.
@@ -171,7 +173,7 @@ The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts t
 
 **Only you know:** Whether you read "would dispatch" counts from fresh dry-runs in any personal script outside the repo.
 
-**Unblocks:** issue draft `fresh-dry-run-ignores-dispatch-blocked` (add the claim-set change to it).
+**Unblocks:** `fresh-dry-run-ignores-dispatch-blocked` (filed as issue 3340) (add the claim-set change to it).
 
 ### RLD-Q10. Collapse the three cap Escalation write blocks later
 **Decide:** After this round, should a later round fold the three cap Escalation write blocks and repeated result dicts into a shared apply step, or does the work stop at classification plus remedy requests?
@@ -283,7 +285,7 @@ The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts t
 
 **Only you know:** Whether any of these is already filed or deliberately accepted on your side.
 
-**Unblocks:** issue drafts `restore-counts-raw-deaths-outside-window`, `throttle-restore-truncates-death-history`, `rework-restore-double-stamps-redispatch`, `fresh-dry-run-ignores-dispatch-blocked`.
+**Unblocks:** issue drafts `restore-counts-raw-deaths-outside-window` (filed as issue 3358), `throttle-restore-truncates-death-history` (filed as issue 3358), `rework-restore-double-stamps-redispatch` (filed as issue 3357), `fresh-dry-run-ignores-dispatch-blocked` (filed as issue 3340).
 
 ### RLD-A3. Rename ReworkDecision before step 4
 **Decide:** The design names its new union `ReworkDecision` and tells new code to say "outcome". Rename before step 4?

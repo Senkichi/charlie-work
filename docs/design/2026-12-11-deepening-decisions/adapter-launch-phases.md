@@ -2,6 +2,8 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-adapter-launch-phases.md`](../2026-12-11-deepening-adapter-launch-phases.md).
 
+Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+
 The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts the three blocks that `claude_code.launch_claude_worker`, `devin_shell.launch_devin_session` and `devin_review_resume` duplicate (checkout preparation and its failure mapping, the post-spawn tail, and the fate-side classify-and-rewrite writer) into an `adapter_launch/` package and a root `sidecar_failure.py`, in 15 serial pull requests (PRs) plus a later 16th round that needs an architecture decision record (ADR). Fourteen decisions follow: the doc's 11 open questions (Q), 2 added decisions (A), and 1 choice that a drafted issue waits on (D). A third drafted issue, a double `launch_failed` when an error-path Sidecar write fails, waits on no design choice beyond the line budget in ADP-A2.
 
 ### ADP-Q1. Keep call-time reach-back to Adapter globals during extraction
@@ -95,7 +97,7 @@ The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts 
 
 **Only you know:** Whether any log query, dashboard or personal script outside the repo greps `worker launch: adapter=claude-code` or filters on those logger names.
 
-**Unblocks:** issue draft `launch-info-line-misnames-adapter`.
+**Unblocks:** `launch-info-line-misnames-adapter` (filed as issue 3353).
 
 ### ADP-Q6. Fix the post-spawn no-Sidecar gap after phase 2
 **Decide:** File the "live process with no Sidecar" defect as its own issue, and land its fix before phase 2 (in all three copies) or after step 8 (once, in `complete_launch`)?
@@ -116,7 +118,7 @@ The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts 
 
 **Only you know:** Whether you have ever seen a Worker or Reviewer running with no Sidecar on the host; that would argue for (b).
 
-**Unblocks:** issue draft `post-spawn-sidecar-failure-strands-live-worker`.
+**Unblocks:** `post-spawn-sidecar-failure-strands-live-worker` (filed as issue 3354).
 
 ### ADP-Q7. Add three launch artefacts to the CONTEXT.md glossary
 **Decide:** Which of Terminal record, Writer marker, Review checkout and Launch phase should become canonical terms in CONTEXT.md?
@@ -222,7 +224,7 @@ The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts 
 
 **If wrong:** Small; each fix is independently revertible.
 
-**Unblocks:** issue drafts `launch-info-line-misnames-adapter`, `post-spawn-sidecar-failure-strands-live-worker`.
+**Unblocks:** issue drafts `launch-info-line-misnames-adapter` (filed as issue 3353), `post-spawn-sidecar-failure-strands-live-worker` (filed as issue 3354).
 
 ### ADP-A2. Share the claude_code.py line headroom and reorder step 13
 **Decide:** `claude_code.py` is 1798 lines against an 1800-line file-size mark; how do the PRs that add lines there share the headroom, and where does step 13 go given that the mark lowers automatically?
@@ -241,7 +243,7 @@ The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts 
 
 **If wrong:** A Worker PR fails the ratchet check and needs a rework round; no behaviour risk.
 
-**Unblocks:** issue drafts `sidecar-write-failure-double-launch-failed`, `launch-info-line-misnames-adapter`, `post-spawn-sidecar-failure-strands-live-worker`.
+**Unblocks:** issue drafts `sidecar-write-failure-double-launch-failed` (filed as issue 3339), `launch-info-line-misnames-adapter` (filed as issue 3353), `post-spawn-sidecar-failure-strands-live-worker` (filed as issue 3354).
 
 ### ADP-D1. Abort or keep a Worker whose post-spawn step fails
 **Decide:** When the Sidecar write or the watcher start fails after a successful spawn, should the launch stop the spawned Worker and return an error record, or keep it and return the success record without a Sidecar?
@@ -260,4 +262,4 @@ The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts 
 
 **If wrong:** Rare either way; the choice lives in one guarded block and is revertible, but an invisible Worker needs manual cleanup while a lost launch recovers on its own.
 
-**Unblocks:** issue draft `post-spawn-sidecar-failure-strands-live-worker`.
+**Unblocks:** `post-spawn-sidecar-failure-strands-live-worker` (filed as issue 3354).
