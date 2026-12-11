@@ -149,6 +149,29 @@ def _release_held_thread_lock(state_file: Path, release: threading.Timer) -> Non
         held.release()
 
 
+class _ScriptedTime:
+    """``time``-module stand-in patched over ``state_module.time``.
+
+    ``monotonic()`` returns the scripted values in order, then keeps
+    returning the last one; ``sleep()`` advances the clock instantly. Any
+    other attribute delegates to the real ``time`` module so unrelated
+    uses inside the patched function keep working.
+    """
+
+    def __init__(self, script: list[float]) -> None:
+        self._script = iter(script)
+        self.now = script[-1]
+
+    def monotonic(self) -> float:
+        return next(self._script, self.now)
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(time, name)
+
+
 def test_fleet_live_review_census_does_not_wait_on_a_held_state_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -310,12 +333,24 @@ def test_thread_and_file_lock_stages_share_one_timeout_budget(
 ) -> None:
     """Total wait across BOTH stages never exceeds ``_LOCK_TIMEOUT_SECONDS``:
     a thread-lock wait that consumes most of the budget leaves the file-lock
-    retry loop only the remainder -- not a fresh full budget."""
+    retry loop only the remainder -- not a fresh full budget.
+
+    Pinned through a scripted clock instead of wall time: a bound on real
+    elapsed time has only the gap between the shared- and fresh-budget
+    totals as headroom, which a loaded CI runner can overshoot with a
+    single slow ``sleep(0.1)`` or ``lock_path.open()``. ``start`` reads
+    0.0 and the next read is 0.7, which is exactly what a held thread
+    lock releasing 70% into the budget looks like to the file stage;
+    every ``sleep`` advances the clock instantly.
+    """
     timeout = 1.0
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", timeout)
     state_path = tmp_path / "state.json"
 
+    attempts: list[int] = []
+
     def _always_busy(*_a: Any, **_k: Any) -> None:
+        attempts.append(1)
         raise OSError("lock held (test stub)")
 
     if sys.platform == "win32":
@@ -327,27 +362,23 @@ def test_thread_and_file_lock_stages_share_one_timeout_budget(
 
         monkeypatch.setattr(fcntl, "flock", _always_busy)
 
-    # Hold the thread lock for ~70% of the budget; the file stage then has
-    # only ~30% left, so the raise lands near ``timeout`` after entry -- not
-    # at ``hold + timeout`` as a two-budget implementation would produce.
-    hold_seconds = 0.7
-    release = _hold_thread_lock_briefly(state_path, hold_seconds)
-    try:
-        started = time.monotonic()
-        with pytest.raises(state_module.StateLockBusy):
-            with state_module.advisory_file_lock(state_path):
-                pass
-        elapsed = time.monotonic() - started
-    finally:
-        _release_held_thread_lock(state_path, release)
+    monkeypatch.setattr(state_module, "time", _ScriptedTime([0.0, 0.7]))
 
-    assert elapsed >= 0.9 * timeout, (
-        f"timed out after only {elapsed:.2f}s -- the waiter must still get "
-        "the whole shared budget before failing"
-    )
-    assert elapsed < timeout + hold_seconds, (
-        f"total wait {elapsed:.2f}s exceeded one shared budget -- the file "
-        "stage must reuse the thread stage's start, not get its own timeout"
+    with pytest.raises(state_module.StateLockBusy):
+        with state_module.advisory_file_lock(state_path):
+            pass
+
+    # The file stage enters at fake-time 0.7 of a 1.0s budget, so its
+    # attempt-then-check loop runs at 0.7, 0.8, 0.9 and 1.0 -- four
+    # attempts (three for a check-first variant). A stage given its own
+    # fresh timeout instead of the shared ``start`` fits ~timeout / 0.1
+    # attempts (~10-11), so the bound sits well between the two.
+    assert 3 <= len(attempts) <= 6, (
+        f"file-lock stage made {len(attempts)} attempts on the 0.3s left "
+        f"of the shared {timeout}s budget -- the shared-start "
+        "implementation makes 4 (fake-time 0.7, 0.8, 0.9, 1.0); more means "
+        "the file stage started its own timeout, fewer means it gave up "
+        "before the budget ran out"
     )
 
 
