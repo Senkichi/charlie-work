@@ -280,6 +280,14 @@ def test_defer_emits_one_drift_event_per_distinct_reason() -> None:
 
 # ---------------------------------------------------------------------------
 # park_backstop_due_local_orphans skip guards: each fails if removed.
+#
+# The drain tests' arrange -- a fresh no-origin repo, a committed-then-removed
+# worktree, the issue file, the seeded dispatched entry -- is ~7 git
+# subprocess spawns whose cost is set by the runner's spawn/AV speed, not by
+# the code under test (issue #3375: the ledger reads the ``call`` phase only).
+# Every fixture below runs that acquisition in ``setup``; indirect
+# parametrization feeds the parameters through the fixtures so the nodeids
+# keep their ``[done]`` / ``[0]`` / ``[slot]`` ids byte-identical.
 # ---------------------------------------------------------------------------
 
 
@@ -292,17 +300,15 @@ def _drain_setup(tmp_path: Path, shallow_wts: Path, number: int, labels: tuple[s
     return repo_root, config, gh, paths, state
 
 
-def _drain(
+def _drain_call(
+    env,
     number: int,
-    tmp_path: Path,
-    shallow_wts: Path,
     *,
-    labels: tuple[str, ...] = (),
     escalations: tuple[frozenset[int], ...] = (),
     reclaim_results: dict[int, dict[str, Any]] | None = None,
     park_verdicts: dict[int, LocalParkResult] | None = None,
 ) -> tuple[dict[int, str], MagicMock]:
-    repo_root, config, gh, paths, state = _drain_setup(tmp_path, shallow_wts, number, labels)
+    repo_root, config, gh, paths, state = env
     with patch(
         "charlie_work.local_work_park.park_salvageable_local_orphan",
         return_value=LocalParkResult("parked"),
@@ -327,46 +333,69 @@ def _drain(
     return deferred, park
 
 
-def test_drain_control_parks_an_unguarded_due_orphan(tmp_path: Path, shallow_wts: Path) -> None:
-    deferred, park = _drain(1990, tmp_path, shallow_wts)
+@pytest.fixture
+def _unguarded_due(tmp_path: Path, shallow_wts: Path):
+    return _drain_setup(tmp_path, shallow_wts, 1990, ())
+
+
+def test_drain_control_parks_an_unguarded_due_orphan(_unguarded_due) -> None:
+    deferred, park = _drain_call(_unguarded_due, 1990)
     assert park.call_count == 1  # the positive control: the mock path is live
     assert deferred == {}
 
 
-@pytest.mark.parametrize("terminal", ["human_needed", "done"])
-def test_drain_skips_terminal_labeled_issue(
-    tmp_path: Path, shallow_wts: Path, terminal: str
-) -> None:
-    label = getattr(LabelConfig(), terminal)
-    _, park = _drain(1991, tmp_path, shallow_wts, labels=(label,))
+@pytest.fixture
+def _terminal_labeled_due(tmp_path: Path, shallow_wts: Path, request: pytest.FixtureRequest):
+    label = getattr(LabelConfig(), request.param)
+    return _drain_setup(tmp_path, shallow_wts, 1991, (label,))
+
+
+@pytest.mark.parametrize("_terminal_labeled_due", ["human_needed", "done"], indirect=True)
+def test_drain_skips_terminal_labeled_issue(_terminal_labeled_due) -> None:
+    _, park = _drain_call(_terminal_labeled_due, 1991)
     park.assert_not_called()
 
 
-@pytest.mark.parametrize("slot", [0, 1, 2])
-def test_drain_skips_same_pass_escalations(tmp_path: Path, shallow_wts: Path, slot: int) -> None:
+@pytest.fixture
+def _escalation_slot_due(tmp_path: Path, shallow_wts: Path, request: pytest.FixtureRequest):
+    return _drain_setup(tmp_path, shallow_wts, 1992, ()), request.param
+
+
+@pytest.mark.parametrize("_escalation_slot_due", [0, 1, 2], indirect=True)
+def test_drain_skips_same_pass_escalations(_escalation_slot_due) -> None:
+    env, slot = _escalation_slot_due
     groups = [frozenset(), frozenset(), frozenset()]
     groups[slot] = frozenset({1992})
-    _, park = _drain(1992, tmp_path, shallow_wts, escalations=tuple(groups))
+    _, park = _drain_call(env, 1992, escalations=tuple(groups))
     park.assert_not_called()
 
 
-def test_drain_skips_reclaimed_issue(tmp_path: Path, shallow_wts: Path) -> None:
-    _, park = _drain(1993, tmp_path, shallow_wts, reclaim_results={1993: {"label_write_ok": True}})
+@pytest.fixture
+def _reclaimed_due(tmp_path: Path, shallow_wts: Path):
+    return _drain_setup(tmp_path, shallow_wts, 1993, ())
+
+
+def test_drain_skips_reclaimed_issue(_reclaimed_due) -> None:
+    _, park = _drain_call(_reclaimed_due, 1993, reclaim_results={1993: {"label_write_ok": True}})
     park.assert_not_called()
 
 
-def test_drain_skips_prior_verdict_and_forwards_failed_ones(
-    tmp_path: Path, shallow_wts: Path
-) -> None:
-    deferred, park = _drain(
-        1994, tmp_path, shallow_wts, park_verdicts={1994: LocalParkResult("parked")}
+@pytest.fixture
+def _verdict_due_pair(tmp_path: Path, shallow_wts: Path):
+    return (
+        _drain_setup(tmp_path, shallow_wts, 1994, ()),
+        _drain_setup(tmp_path, shallow_wts, 1995, ()),
     )
+
+
+def test_drain_skips_prior_verdict_and_forwards_failed_ones(_verdict_due_pair) -> None:
+    prior_env, failed_env = _verdict_due_pair
+    deferred, park = _drain_call(prior_env, 1994, park_verdicts={1994: LocalParkResult("parked")})
     park.assert_not_called()
     assert deferred == {}
-    deferred, park = _drain(
+    deferred, park = _drain_call(
+        failed_env,
         1995,
-        tmp_path,
-        shallow_wts,
         park_verdicts={1995: LocalParkResult("probe_failed", "boom")},
     )
     park.assert_not_called()  # never re-probed in the same pass...
@@ -552,41 +581,24 @@ def test_probe_branch_ref_true_false_and_none(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_drain_rechecks_due_against_fresh_state(tmp_path: Path, shallow_wts: Path) -> None:
+@pytest.fixture
+def _drift_cleared_due(tmp_path: Path, shallow_wts: Path):
+    env = _drain_setup(tmp_path, shallow_wts, 2004, ())
+    # An earlier pre-lock lane cleared the drift under its own state_lock:
+    # the snapshot still shows it armed (due), disk does not.
+    paths = env[3]
+    fresh = load_state(paths.state_file)
+    fresh["issues"]["2004"].pop("orphan_drift_at", None)
+    save_state(paths.state_file, fresh)
+    return env
+
+
+def test_drain_rechecks_due_against_fresh_state(_drift_cleared_due) -> None:
     """Drift cleared between the sweep's pre-lock snapshot and the drain
     must not be probed: the in-lock backstop re-reads the entry before
     escalating, so the drain re-verifies due-ness on a fresh locked read --
     the snapshot-only check would park an already-resolved entry."""
-    number = 2004
-    repo_root, config, gh, paths, state = _drain_setup(tmp_path, shallow_wts, number, ())
-    # An earlier pre-lock lane cleared the drift under its own state_lock:
-    # the snapshot still shows it armed (due), disk does not.
-    fresh = load_state(paths.state_file)
-    fresh["issues"][str(number)].pop("orphan_drift_at", None)
-    save_state(paths.state_file, fresh)
-
-    with patch(
-        "charlie_work.local_work_park.park_salvageable_local_orphan",
-        return_value=LocalParkResult("parked"),
-    ) as park:
-        deferred = park_backstop_due_local_orphans(
-            gh=gh,
-            config=config,
-            repo_root=repo_root,
-            worktrees_dir=None,
-            state=state,
-            state_file=paths.state_file,
-            no_pr_orphans=[number],
-            issues_by_number={number: gh.issue_view(number)},
-            worker_outcomes={},
-            reclaim_results={},
-            escalations=(),
-            park_verdicts={},
-            dead_dispatched_reap_minutes=config.watchdog.dead_dispatched_reap_minutes,
-            now=datetime.now(UTC),
-            write_gate=_wg(paths.state_file),
-        )
-
+    deferred, park = _drain_call(_drift_cleared_due, 2004)
     park.assert_not_called()
     assert deferred == {}
 
