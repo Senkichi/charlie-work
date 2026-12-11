@@ -56,6 +56,11 @@ Every plan starts with characterization tests that pin today's behaviour and
 change no source. Every intended behaviour change is its own named step, so the
 operator can decline one without unpicking the rest.
 
+The 126 decisions these designs leave open, each with options, a recommendation
+and the reasoning, are in the
+[decision register](2026-12-11-deepening-decisions/README.md). It also lists the
+defect issues already filed and the drafted ones waiting on a choice.
+
 ## 4. Defects found along the way
 
 These came out of reading the code for the designs. Each is described in the
