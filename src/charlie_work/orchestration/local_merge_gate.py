@@ -65,6 +65,7 @@ from charlie_work.local_gate_infra import (
     SuiteOutcome,
     classify_suite_outcome,
     effective_suite_timeout,
+    gate_episode_counters,
 )
 from charlie_work.local_lane import (
     _iso_dt,
@@ -638,6 +639,7 @@ def _local_gate_poll(
         decision=decision,
         reason="orphaned_gate",
         orphan_count=orphans,
+        resync_count=int(record.get("local_suite_resync_count") or 0),
         infra_relaunch_count=int(record.get("local_suite_infra_relaunch_count") or 0),
     )
 
@@ -687,6 +689,7 @@ def _local_gate_resolve_result(
             decision=decision,
             reason="resync",
             resync_count=resyncs,
+            orphan_count=int(record.get("local_suite_orphan_count") or 0),
             infra_relaunch_count=int(record.get("local_suite_infra_relaunch_count") or 0),
         )
 
@@ -878,6 +881,8 @@ def _local_gate_launch(
         )
     argv = list(selection.argv)
 
+    counters = gate_episode_counters(resync_count, orphan_count, infra_relaunch_count)
+    record = record | counters  # a reused result settles against this launch's counters
     reused = self._local_gate_try_reuse(
         pr_key, record, entry, branch, base_ref, decision, argv, reason, gate_head, gate_base
     )
@@ -914,9 +919,7 @@ def _local_gate_launch(
             "local_suite_head": gate_head,
             "local_suite_base_sha": gate_base,
             "local_suite_argv": list(argv),
-            "local_suite_resync_count": resync_count,
-            "local_suite_orphan_count": orphan_count,
-            "local_suite_infra_relaunch_count": infra_relaunch_count,
+            **counters,
         },
         event=(
             "local_suite_launched",
