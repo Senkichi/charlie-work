@@ -14,8 +14,13 @@ from __future__ import annotations
 
 import subprocess
 from pathlib import Path
+from typing import Any
 
+import pytest
+
+from charlie_work import repo_toplevel
 from charlie_work.repo_toplevel import _repo_is_toplevel
+from charlie_work.subprocess_runner import RunResult
 
 
 def _git(repo: Path, *args: str) -> None:
@@ -94,3 +99,77 @@ def test_repo_is_toplevel_false_for_non_repo_dir(tmp_path: Path) -> None:
     plain.mkdir()
 
     assert _repo_is_toplevel(plain) is False
+
+
+def _counting_run_captured(monkeypatch: pytest.MonkeyPatch) -> list[list[str] | str]:
+    """Wrap ``repo_toplevel.run_captured`` around the real implementation
+    and return the list it appends each probed command to — the list's
+    length is the number of ``git rev-parse`` subprocess executions, not
+    of ``_repo_is_toplevel`` invocations."""
+    probes: list[list[str] | str] = []
+    real_run_captured = repo_toplevel.run_captured
+
+    def _wrapper(command: list[str] | str, **kwargs: Any) -> RunResult:
+        probes.append(command)
+        return real_run_captured(command, **kwargs)
+
+    monkeypatch.setattr(repo_toplevel, "run_captured", _wrapper)
+    return probes
+
+
+def test_repo_is_toplevel_probes_once_per_root_with_shared_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #3373: ``cache`` memoizes the verdict for the caller's
+    lifetime — two calls sharing one dict pay one ``git rev-parse
+    --show-toplevel`` spawn, not two. The probe itself runs for real
+    (the wrapper delegates to ``run_captured``), so the verdict stored
+    in the cache is the production code path's answer, not a stub's."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    probes = _counting_run_captured(monkeypatch)
+
+    cache: dict[Path, bool] = {}
+    assert _repo_is_toplevel(repo, cache) is True
+    assert _repo_is_toplevel(repo, cache) is True
+
+    assert len(probes) == 1
+    assert cache == {repo: True}
+
+
+def test_repo_is_toplevel_serves_cached_false_without_second_probe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #3373: a ``False`` verdict is cached too — the lookup must
+    distinguish "cached False" from "no entry" (a truthiness check would
+    fall through and re-probe), so a second call on a non-toplevel root
+    is served from the cache without spawning ``git rev-parse`` again."""
+    plain = tmp_path / "plain"
+    plain.mkdir()
+    probes = _counting_run_captured(monkeypatch)
+
+    cache: dict[Path, bool] = {}
+    assert _repo_is_toplevel(plain, cache) is False
+    assert len(probes) == 1
+    assert _repo_is_toplevel(plain, cache) is False
+
+    assert len(probes) == 1
+    assert cache == {plain: False}
+
+
+def test_repo_is_toplevel_without_cache_probes_each_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """``cache=None`` (the default) is the standalone-call path: a fresh
+    probe per call, so a caller that needs the verdict re-checked is not
+    silently served a memoized one."""
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    probes = _counting_run_captured(monkeypatch)
+
+    assert _repo_is_toplevel(repo) is True
+    assert _repo_is_toplevel(repo) is True
+
+    assert len(probes) == 2
