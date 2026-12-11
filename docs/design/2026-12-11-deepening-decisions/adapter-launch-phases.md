@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-adapter-launch-phases.md`](../2026-12-11-deepening-adapter-launch-phases.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (docs/design/2026-12-11-deepening-adapter-launch-phases.md) extracts the three blocks that `claude_code.launch_claude_worker`, `devin_shell.launch_devin_session` and `devin_review_resume` duplicate (checkout preparation and its failure mapping, the post-spawn tail, and the fate-side classify-and-rewrite writer) into an `adapter_launch/` package and a root `sidecar_failure.py`, in 15 serial pull requests (PRs) plus a later 16th round that needs an architecture decision record (ADR). Fourteen decisions follow: the doc's 11 open questions (Q), 2 added decisions (A), and 1 choice that a drafted issue waits on (D). A third drafted issue, a double `launch_failed` when an error-path Sidecar write fails, waits on no design choice beyond the line budget in ADP-A2.
 

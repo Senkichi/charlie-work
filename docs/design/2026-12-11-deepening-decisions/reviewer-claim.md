@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-reviewer-claim.md`](../2026-12-11-deepening-reviewer-claim.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-reviewer-claim.md`) gives the hold a PR (pull request) head has on a Reviewer one owner: a `reviewer_claim/` package with a pure `step` function, shared predicates (`claimable`, `reap_view`, `cap_reached`) and one apply shell that both the PR path (`dispatch_reviews`) and the Local path (`_local_dispatch_reviewers`) adopt over 18 steps. Steps 1 to 10 are meant to change no behaviour; steps 11 to 17 converge the Local path on the PR path's rules. Thirteen decisions follow: eight open questions from the design, three added decisions, and two choices that drafted defect issues wait on.
 

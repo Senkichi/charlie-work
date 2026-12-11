@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-rework-launch-decision.md`](../2026-12-11-deepening-rework-launch-decision.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-rework-launch-decision.md`) puts the per-PR (pull request) Rework classification, today written twice as a dry-run loop and a live loop in `_dispatch_rework_impl`, behind one pure function, turns the mid-classification foreign-writer reap and Salvage into remedy requests, and gives every Restart intensity cap comparison (15 sites in six files) one owner module, `restart_intensity`. It runs as migration steps 0 to 11, all behaviour-neutral except step 10 (the fresh dispatch dry-run). Sixteen decisions follow: the doc's 13 open questions (RLD-Q1 to RLD-Q13) and 3 added ones (RLD-A1 to RLD-A3). No RLD-D entries are needed: the two drafted issues that wait on an operator choice wait on RLD-Q2 and RLD-Q8.
 

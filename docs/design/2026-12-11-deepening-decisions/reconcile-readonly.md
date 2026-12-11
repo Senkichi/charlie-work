@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-reconcile-readonly.md`](../2026-12-11-deepening-reconcile-readonly.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-reconcile-readonly.md`, proposed, not accepted) makes Reconcile's detection read-only by construction. It stops read-only and dry-run Reconcile from killing Workers and touching Sidecars, fixes a self-deadlock on the state lock, moves the launch-stall Tripwire into the Supervisor, gives dead-Worker disposition a single owner (the dead-worker sweep), deletes Reconcile's weaker second copy of that disposition, and collapses four pull request (PR) list walks into one snapshot per round, across 13 migration steps. Sixteen decisions follow: the doc's twelve open questions (REC-Q1 to REC-Q12), three added decisions (REC-A1 to REC-A3) and one choice that a drafted issue waits on (REC-D1).
 

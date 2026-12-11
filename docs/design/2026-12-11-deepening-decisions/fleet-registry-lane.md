@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-fleet-registry-lane.md`](../2026-12-11-deepening-fleet-registry-lane.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-fleet-registry-lane.md`, status Proposed) replaces the raw `fleet.json` dict reads with one typed Fleet registry of Registered repos, and adds a Lane opener that builds each Lane of a Fleet pass, in a 15-step migration. Along the way it fixes several confirmed defects where a damaged registry entry falls back to the process current working directory (cwd) or crashes fleet-wide commands. Fifteen decisions follow: the doc's twelve open questions (FRL-Q1 to FRL-Q12) and three added ones (FRL-A1 to FRL-A3). Every drafted issue's open choice is already one of these, so there are no D entries. PR means pull request; ADR means architecture decision record.
 

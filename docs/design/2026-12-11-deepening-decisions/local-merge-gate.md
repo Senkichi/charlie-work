@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-local-merge-gate.md`](../2026-12-11-deepening-local-merge-gate.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-local-merge-gate.md`) restructures the Local path merge gate into a gather, decide and apply package: a claim codec, a pure `decide_claim`, a gather step, and in steps 9 to 12 the launch chain, settle half and walk moved out of `OrchestratorApp`. Along the way it fixes a confirmed defect: orphan and resync relaunches reset each other's counter, so an alternating gate episode relaunches the full suite without bound and never reaches the Operator queue. Seventeen decisions follow: thirteen open questions from the doc (Q), three added decisions (A) and one choice raised by a drafted issue (D).
 

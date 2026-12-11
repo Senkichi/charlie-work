@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-gh-argv-edge.md`](../2026-12-11-deepening-gh-argv-edge.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-gh-argv-edge.md`) retires `GitHubLike.run(argv, ...)`, the last untyped member of the GitHub client. Over 15 steps, callers move to typed operations on new sub-protocols (WorkflowRuns, Lookups, Listings, Diagnostics), ci_fleet gets a dedicated edge client, and then the closed argv table and `run` are deleted. Three defects in today's code were confirmed with failing tests along the way. Sixteen decisions follow: the doc's 11 open questions, 4 added decisions, and 1 decision that a drafted issue waits on.
 

@@ -2,15 +2,15 @@
 
 The eight designs in this directory's parent (see [`../2026-12-11-deepening-survey.md`](../2026-12-11-deepening-survey.md)) raised 126 decisions. This register lists every one with its context, options, a recommendation and the reasoning.
 
-Status on 2026-12-11: the 22 choices that gated defect fixes are decided (section 2) and every confirmed defect is filed (section 1). The remaining entries shape the refactors and are still open: each is waiting on the Operator.
+Status on 2026-12-11: every entry is decided. The Operator approved the recommendation on all 126, first on the 22 choices that gated defect fixes (section 2), then on the rest, which shape the refactors. Every confirmed defect is filed (section 1). The refactor steps of the eight designs, as amended by these decisions, are being filed as issues with the Ready label; this file will list them once they are filed.
 
 How each recommendation was produced: one reviewer read the design and the code and wrote a recommendation with evidence; a second reviewer then tried to knock it down. Where the second reviewer disagreed, the recommendation shown is the amended one and the entry's "Best case against" line carries the objection. Of the 126, the second reviewer agreed on 67, amended 51, reversed 1, said 1 was the Operator's alone to call, and 6 were added after the review.
 
 Entry IDs are a design prefix plus `Q` (an open question from the design doc), `A` (a decision the review added) or `D` (a choice that exists only because a defect fix needs it).
 
-## How to answer the open ones
+## Reading an entry now that it is decided
 
-Reply by ID. "Approve all recommendations except GIT-Q6 and ADP-Q10" is enough.
+The "Recommendation" line of each entry is the decision. The other fields (options, the best case against, what could not be checked) are kept as the record of why.
 
 ## 1. Defect issues filed
 

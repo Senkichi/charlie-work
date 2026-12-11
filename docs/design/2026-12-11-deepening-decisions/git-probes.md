@@ -2,7 +2,7 @@
 
 Part of the [decision register](README.md). Design: [`../2026-12-11-deepening-git-probes.md`](../2026-12-11-deepening-git-probes.md).
 
-Status on 2026-12-11: the entries listed in section 2 of the README are decided and their defect issues are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
+Status on 2026-12-11: the Operator approved the recommendation on every entry in this file, so each "Recommendation" line is the decision. The defect issues for the entries listed in section 2 of the README are filed. The text below is as written at review time, so a mention of a drafted issue means the issue now named on the entry's Unblocks line.
 
 The design (`docs/design/2026-12-11-deepening-git-probes.md`) adds one leaf module, `src/charlie_work/git_probes.py`, that owns the argv, timeout class, retry eligibility and exit-code reading for the git questions the orchestrator asks about its own repository and worktrees. Each read probe answers yes, no or a third "could not tell" value, and the caller keeps its own policy for that third answer. It lands in 20 pull requests (PRs): steps 1 to 12 change no decision, steps 13 to 19 each change one named reading, and step 20 retires leftovers. Five defects in today's code were reproduced with failing tests and independently confirmed, and each has a drafted issue. 19 decisions follow: 16 from the design's open questions and 3 added. No drafted issue waits on a choice outside them, so there are no D entries.
 
