@@ -2158,7 +2158,7 @@ class WatchdogConfig:
     # ``redispatch_window_minutes``) so it eventually clears once the
     # underlying cause is gone. 0 disables auto-reaping entirely (always
     # escalate at cap exhaustion), consistent with ``max_auto_redispatch``
-    # where 0 means "never redispatch." The default of 2 provides the bound
+    # where 0 disables automatic Rework (see RUNBOOK). The default of 2 is the bound
     # the reviewer requested.
     max_foreign_writer_reaps: int = 2
     # Issue #1867: PID-independent finalize for a completed worker handoff.
