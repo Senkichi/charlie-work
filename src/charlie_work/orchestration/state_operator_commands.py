@@ -30,6 +30,7 @@ from charlie_work.state import (
 from charlie_work.unescalate_reset_fields import (
     UNESCALATE_VERDICT_VOIDED_AT_KEY,
     stamp_unescalate_cleared_markers,
+    stamp_unescalate_released_head,
 )
 from charlie_work.worktree import (
     OPERATOR_MARKER_KIND,
@@ -712,12 +713,26 @@ def unescalate(
     cleared_escalation_reason: str | None = None
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
-        if pr_number is not None and pr_status_target is not None:
-            fresh_pr = state["prs"].get(str(pr_number), {})
-            state["prs"][str(pr_number)] = {
-                **_apply_pr_reset(fresh_pr if isinstance(fresh_pr, dict) else {}),
-                "number": pr_number,
-            }
+        if pr_number is not None:
+            fresh_pr = state["prs"].get(str(pr_number))
+            # Issue #3247: only a ``review_blocked`` re-entry re-stamps; any other re-arm drops the stamp.
+            released_head = (
+                (local_record_head if local_lane_record else live_pr.get("headRefOid"))
+                if pr_status_target in _PR_REENTRY_TARGETS
+                and "review_blocked"
+                in (issue_state.get("escalation_reason"), pr_state.get("escalation_reason"))
+                else None
+            )
+            if pr_status_target is not None:
+                state["prs"][str(pr_number)] = {
+                    **stamp_unescalate_released_head(
+                        _apply_pr_reset(fresh_pr if isinstance(fresh_pr, dict) else {}),
+                        released_head,
+                    ),
+                    "number": pr_number,
+                }
+            elif isinstance(fresh_pr, dict):
+                stamp_unescalate_released_head(fresh_pr, released_head)
         if still_valid_verdict is not None:
             voided_decision, _reason = still_valid_verdict
             # Compare-and-swap against the pre-lock snapshot (same guard
