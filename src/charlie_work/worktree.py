@@ -3711,7 +3711,7 @@ def create_worktree(
                         cwd=repo_root,
                         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
                     )
-                    has_commits = rev_list_result.ok and int(rev_list_result.stdout.strip()) > 0
+                    has_commits = rev_list_result.stdout.strip() != "0" or not rev_list_result.ok
                 else:
                     # If merge-base fails, assume has commits to be safe
                     has_commits = True
@@ -3775,7 +3775,7 @@ def create_worktree(
                                 timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
                             )
                             has_commits = (
-                                rev_list_result.ok and int(rev_list_result.stdout.strip()) > 0
+                                rev_list_result.stdout.strip() != "0" or not rev_list_result.ok
                             )
                         else:
                             has_commits = True
