@@ -588,13 +588,11 @@ def test_take_fleet_snapshot_skips_repo_with_malformed_config(
 def test_take_fleet_snapshot_skips_repo_with_null_repo_root(
     tmp_path: Path,
 ) -> None:
-    """A corrupted registry entry with repo_root: null does not crash _take_fleet_snapshot.
+    """A registry entry with repo_root: null is a stale entry and is skipped.
 
-    Regression for the review of issue #707: ``Path(entry.get("repo_root", ""))``
-    returns ``Path(None)`` when the key is present with a null value (``.get``'s
-    default only applies when the key is *absent*), raising TypeError. The same
-    bug class existed in compute_api_worker_fleet_report and the autoscale
-    prologue; all three now use ``entry.get("repo_root") or ""``.
+    Issue #3348: a null root must never be loaded against the process cwd —
+    the entry stays in the snapshot keyed by its state_dir with config=None,
+    exactly like a root that is not a directory.
     """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
@@ -609,9 +607,11 @@ def test_take_fleet_snapshot_skips_repo_with_null_repo_root(
     }
     _make_fleet_json(tmp_path, fleet_dir, repos_map)
 
-    result = _take_fleet_snapshot(fleet_dir_override=str(fleet_dir))
+    with patch("charlie_work.fleet_dispatch._snapshot_config") as mock_snapshot_config:
+        result = _take_fleet_snapshot(fleet_dir_override=str(fleet_dir))
 
     assert isinstance(result, FleetLocalSnapshot)
+    mock_snapshot_config.assert_not_called()
 
 
 def test_idle_fleet_snapshot_parses_config_once_until_a_layer_file_changes(
