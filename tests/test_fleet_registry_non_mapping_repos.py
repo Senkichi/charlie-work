@@ -10,8 +10,8 @@ from _fleet_dispatch_fixtures import (  # noqa: F401  (autouse hermeticity)
     _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests,
 )
+from _fleet_registry_fixtures import _run
 from _heartbeat_check_fixtures import _load_heartbeat_check
-from test_fleet_dir_flag_registry import _run
 from charlie_work import fleet_registry
 from charlie_work.fleet_dispatch import fleet_loop
 from charlie_work.fleet_registry import _load_registry, touch_repo
