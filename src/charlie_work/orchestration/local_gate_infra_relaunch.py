@@ -2,8 +2,10 @@
 
 Split out of ``local_merge_gate.py`` (shrink-only file-size ratchet). The
 classification and the derived timeout are pure and live in
-``charlie_work.local_gate_infra``; this is the one ``OrchestratorApp``
-delegate that acts on them.
+``charlie_work.local_gate_infra``. Two ``OrchestratorApp`` delegates live
+here: ``_local_gate_infra_relaunch`` acts on that classification, and
+``_local_gate_attach_failed`` handles the one ``_local_gate_launch``
+failure that nothing else sees -- a relaunch whose worktree attach fails.
 """
 
 from __future__ import annotations
@@ -74,3 +76,20 @@ def _local_gate_infra_relaunch(
         orphan_count=int(record.get("local_suite_orphan_count") or 0),
         infra_relaunch_count=relaunches,
     )
+
+
+def _local_gate_attach_failed(
+    self, pr_number: int, issue_number: int, entry: dict[str, Any], branch: str, reason: str
+) -> bool:
+    """A gate launch could not attach the branch worktree; nothing is in flight.
+
+    A first launch (``reason="new"``) retries on the next pass. A relaunch has
+    already cleared its claim, so a retry would come back as a ``"new"`` launch
+    that restarts the episode's relaunch counters at 0: escalate instead.
+    """
+    entry["outcome"] = "error"
+    entry["detail"] = f"could not attach a worktree for {branch!r}"
+    if reason != "new":
+        detail = f"{entry['detail']} on a {reason} relaunch of the merge gate for pr-{pr_number}"
+        self._local_merge_error_escalate(pr_number, issue_number, branch, detail)
+    return False
