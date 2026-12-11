@@ -1,0 +1,8 @@
+issue #3337: the epoch-filtered result read shared by both of
+``_local_gate_poll``'s result checks (the top-of-function read and the
+re-read just before the orphan arm), extracted so the ``head_sha``
+filter cannot drift between the two sites. Installed from
+``orchestration/local_gate_current_result.py`` (split out of
+``local_merge_gate.py`` under the shrink-only file-size ratchet).
+Net-new OrchestratorApp member added after the Track 2 Phase B surface
+baseline was pinned.
