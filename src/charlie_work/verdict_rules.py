@@ -47,6 +47,7 @@ from typing import Any
 
 from charlie_work import rescue as rescue_helpers
 from charlie_work.labels import TransitionOutcome
+from charlie_work.unescalate_reset_fields import UNESCALATE_RELEASED_HEAD_KEY
 
 
 def _workflow() -> Any:
@@ -198,7 +199,7 @@ def record_verdict(
     )
     if outcome.rescue_dispatched:
         rescue_fields["rescue_dispatched_at"] = utc_now()
-    state["prs"][str(pr_number)] = {
+    pr_record = {
         **pr_state,
         "number": pr_number,
         "issue_number": issue_number,
@@ -244,6 +245,13 @@ def record_verdict(
             {"escalation_reason": pr_escalation_reason} if pr_escalation_reason is not None else {}
         ),
     }
+    # Issue #3247: the unescalate release stamp is single-use per recorded
+    # verdict. This merge is the one point every recorded verdict on either
+    # lane passes through under the state lock, so the first verdict to land
+    # spends it whatever its decision or head; a verdict refused earlier in
+    # the call never reaches here and spends nothing.
+    pr_record.pop(UNESCALATE_RELEASED_HEAD_KEY, None)
+    state["prs"][str(pr_number)] = pr_record
     wf = _workflow()
     # Update the linked issue's status to reconcile out of rework_requested: the previous
     # worker session is definitionally finished, so the issue status must reflect the

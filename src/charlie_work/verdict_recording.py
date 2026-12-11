@@ -23,10 +23,11 @@ in :mod:`charlie_work.verdict_rules`. Each path describes the
 thing under review once, as a :class:`VerdictSubject` (its live head, how to refuse a
 terminal or escalated record, how to post the verdict comment), and states every
 difference between the two paths in a :class:`VerdictDifferences`; nothing is inferred
-from which path is calling. Nothing here writes ``state.json`` (bar the gated single-use release stamp
-of issue #3247): each path writes state
+from which path is calling. Nothing here writes ``state.json``: each path writes state
 through its own route (``_wf.save_state`` on the PR path, ``write_gate.save_state`` on
-the Local path).
+the Local path). The #3247 unescalate release stamp is read here (``operator_release_lookup``)
+but spent there too: ``verdict_rules.record_verdict`` drops it under the caller's lock
+when the verdict lands, so a refused verdict spends nothing.
 """
 
 from __future__ import annotations
@@ -207,6 +208,9 @@ def derive_verdict(
     #
     # Issue #3247: this is also the single place the operator's release is honored, so
     # the lookup is lazy -- it costs nothing unless a request_changes verdict is at stake.
+    # The lookup only reads; the stamp is spent by ``verdict_rules.record_verdict``
+    # when the verdict lands (single-use per recorded verdict), so a verdict refused
+    # downstream of this call leaves it behind for the next recorded attempt.
     released = (
         operator_released_head is not None
         and decision == "request_changes"
@@ -500,7 +504,6 @@ def operator_release_lookup(
     state_file: Path,
     pr_number: int,
     resolve_head: Callable[[Mapping[str, Any]], str | None],
-    save: Callable[[dict[str, Any]], Any],
 ) -> Callable[[], bool]:
     """Lazy "did ``charlie unescalate`` release this record at the head under review" (issue #3247).
 
@@ -508,8 +511,11 @@ def operator_release_lookup(
     live-head lookup (a ``gh`` call on the PR lane, a git call on the local
     lane) is skipped for every PR that was never unescalated.
 
-    The release is single-use: when it matches, ``consume`` runs so only the
-    first verdict at the released head is exempt from reclassification.
+    Read-only. The release is single-use per *recorded* verdict:
+    ``verdict_rules.record_verdict`` drops the stamp under the state lock when
+    the verdict lands, whatever its decision or head. Spending it here --
+    before the recordable/head-pinning guards run -- would let a verdict that
+    is then refused consume the release meant for a verdict that lands.
     """
 
     def _released() -> bool:
@@ -517,23 +523,6 @@ def operator_release_lookup(
         if not isinstance(pr_record, Mapping):
             return False
         stamped = pr_record.get(UNESCALATE_RELEASED_HEAD_KEY)
-        if not stamped or stamped != resolve_head(pr_record):
-            return False
-        consume_operator_release(state_file, pr_number, save)
-        return True
+        return bool(stamped) and stamped == resolve_head(pr_record)
 
     return _released
-
-
-def consume_operator_release(
-    state_file: Path, pr_number: int, save: Callable[[dict[str, Any]], Any]
-) -> None:
-    """Drop the release stamp under the state lock (issue #3247: single-use)."""
-    from charlie_work.state import load_state, state_lock
-
-    with state_lock(state_file):
-        state = load_state(state_file)
-        pr_record = (state.get("prs") or {}).get(str(pr_number))
-        if isinstance(pr_record, dict) and UNESCALATE_RELEASED_HEAD_KEY in pr_record:
-            del pr_record[UNESCALATE_RELEASED_HEAD_KEY]
-            save(state)

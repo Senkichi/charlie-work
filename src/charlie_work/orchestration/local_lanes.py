@@ -1095,7 +1095,6 @@ def record_local_review(
                 reviewed_head
                 or branch_head_sha(self.repo_root, verdict_recording.record_branch_name(r))
             ),
-            self.write_gate.save_state,
         ),
     )
     if isinstance(verdict, CommandResult):

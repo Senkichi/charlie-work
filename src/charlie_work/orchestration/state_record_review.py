@@ -78,7 +78,6 @@ def record_review(
             self.paths.state_file,
             pr_number,
             lambda _record: reviewed_head or (self.gh.pr_view(pr_number) or {}).get("headRefOid"),
-            self.write_gate.save_state,
         ),
     )
     if isinstance(verdict, CommandResult):
