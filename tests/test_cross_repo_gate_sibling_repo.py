@@ -467,9 +467,11 @@ def test_sibling_file_listing_computed_once_per_root_per_gate_call(
     call_roots: list[Path] = []
     real_repo_tracked_files = cross_repo_gate_module._repo_tracked_files
 
-    def _counting_repo_tracked_files(repo_root: Path) -> list[str]:
+    def _counting_repo_tracked_files(
+        repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
+    ) -> list[str]:
         call_roots.append(repo_root)
-        return real_repo_tracked_files(repo_root)
+        return real_repo_tracked_files(repo_root, toplevel_cache)
 
     monkeypatch.setattr(
         cross_repo_gate_module, "_repo_tracked_files", _counting_repo_tracked_files

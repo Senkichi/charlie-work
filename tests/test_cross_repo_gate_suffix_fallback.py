@@ -288,10 +288,12 @@ def test_repos_where_direct_resolution_succeeds_are_unchanged(
     call_count = 0
     real_repo_tracked_files = cross_repo_gate_module._repo_tracked_files
 
-    def _counting_repo_tracked_files(repo_root: Path) -> list[str]:
+    def _counting_repo_tracked_files(
+        repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
+    ) -> list[str]:
         nonlocal call_count
         call_count += 1
-        return real_repo_tracked_files(repo_root)
+        return real_repo_tracked_files(repo_root, toplevel_cache)
 
     monkeypatch.setattr(
         cross_repo_gate_module, "_repo_tracked_files", _counting_repo_tracked_files
@@ -332,13 +334,22 @@ def test_listing_computed_once_per_gate_call(
     call_count = 0
     real_repo_tracked_files = cross_repo_gate_module._repo_tracked_files
 
-    def _counting_repo_tracked_files(repo_root: Path) -> list[str]:
+    def _counting_repo_tracked_files(
+        repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
+    ) -> list[str]:
         nonlocal call_count
         call_count += 1
-        return real_repo_tracked_files(repo_root)
+        return real_repo_tracked_files(repo_root, toplevel_cache)
 
     monkeypatch.setattr(
         cross_repo_gate_module, "_repo_tracked_files", _counting_repo_tracked_files
+    )
+    # The listing is what this test pins, not the toplevel probe behind it:
+    # stubbing _repo_is_toplevel keeps the run on _all_repo_files' walk of
+    # the planted tree, so the measured cost stays independent of the
+    # host's git-subprocess spawn time (the ledger regression of #3373).
+    monkeypatch.setattr(
+        cross_repo_gate_module, "_repo_is_toplevel", lambda root, cache=None: False
     )
 
     # Two candidates, both requiring the suffix fallback against the SAME
@@ -352,6 +363,43 @@ def test_listing_computed_once_per_gate_call(
     assert call_count == 1
 
 
+def test_toplevel_probe_once_per_gate_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Issue #3373: the ``_repo_is_toplevel`` verdict is a property of the
+    root, not of the candidate, so one :func:`cross_repo_gate` call probes
+    each root at most once -- the same per-call memoization the tracked-file
+    listings already get. Before the cache, a two-candidate call on a
+    non-repo root spawned three identical ``git rev-parse
+    --show-toplevel`` probes (one per ``_is_gitignored`` check plus one
+    inside ``_repo_tracked_files``); the probe is a subprocess spawn, so
+    the whole call's cost scaled with the host's per-spawn time."""
+    root = tmp_path / "swole"
+    _swole_layout(root)
+
+    probe_calls: list[Path] = []
+
+    # Honors the cache contract like the real probe: a hit serves from the
+    # caller's dict, a miss counts once and populates it -- so the count
+    # measures actual probe executions, not function invocations.
+    def _counting_repo_is_toplevel(repo_root: Path, cache: dict[Path, bool] | None = None) -> bool:
+        if cache is not None and repo_root in cache:
+            return cache[repo_root]
+        probe_calls.append(repo_root)
+        if cache is not None:
+            cache[repo_root] = False
+        return False
+
+    monkeypatch.setattr(cross_repo_gate_module, "_repo_is_toplevel", _counting_repo_is_toplevel)
+
+    body = "Fix `schemas/coach.py` and review `ui/design/Motion.kt`."
+
+    result = cross_repo_gate(body, root)
+
+    assert result.passed is True
+    assert probe_calls == [root]
+
+
 def _record_listing_calls(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     """Wrap ``_repo_tracked_files`` and return the list it appends each
     ``repo_root`` to -- an empty list afterwards proves no listing was ever
@@ -359,9 +407,11 @@ def _record_listing_calls(monkeypatch: pytest.MonkeyPatch) -> list[Path]:
     calls: list[Path] = []
     real_repo_tracked_files = cross_repo_gate_module._repo_tracked_files
 
-    def _recording_repo_tracked_files(repo_root: Path) -> list[str]:
+    def _recording_repo_tracked_files(
+        repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
+    ) -> list[str]:
         calls.append(repo_root)
-        return real_repo_tracked_files(repo_root)
+        return real_repo_tracked_files(repo_root, toplevel_cache)
 
     monkeypatch.setattr(
         cross_repo_gate_module, "_repo_tracked_files", _recording_repo_tracked_files
