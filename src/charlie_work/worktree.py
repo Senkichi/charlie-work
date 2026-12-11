@@ -2212,8 +2212,10 @@ def _worktree_refuse_to_reset_reason(
 
     Raises:
         WorktreeProbeFailedError: if a probe (``git status --porcelain``,
-            ``git rev-parse --verify`` on the local tip, ``git ls-remote``, or
-            ``git rev-list --count`` for a branch not on origin) itself fails.
+            ``git rev-parse --verify`` on the local tip, ``git ls-remote``,
+            ``git rev-list --count`` for a branch not on origin, or
+            ``git merge-base --is-ancestor`` against origin's tip when that
+            tip is in the local object store) itself fails.
             The reset is still refused (we cannot confirm the
             worktree is clean), but this is classified distinctly from a
             confirmed-dirty worktree — see the class docstring for why callers
@@ -2343,9 +2345,12 @@ def _worktree_refuse_to_reset_reason(
     if local_sha == remote_sha:
         return None
 
-    # local_sha != remote_sha. If local_sha is an ancestor of remote_sha, the local
-    # branch is behind the remote and has no local commits not on remote. Otherwise
-    # local is ahead or has diverged, which means local commits not on remote.
+    # local_sha != remote_sha. The ancestry probe has three outcomes: exit 0
+    # means local is an ancestor of remote (behind origin, nothing to lose);
+    # exit 1 means both objects are local and local is not an ancestor (a
+    # confirmed divergence); anything else means git could not answer -- a
+    # probe failure when remote_sha is in the local object store, or an
+    # unfetched origin tip when it is not.
     ancestor_result = run_captured(
         ["git", "merge-base", "--is-ancestor", local_sha, remote_sha],
         cwd=repo_root,
@@ -2353,7 +2358,18 @@ def _worktree_refuse_to_reset_reason(
     )
     if ancestor_result.ok:
         return None
-
+    if ancestor_result.returncode != 1:
+        if _object_exists(repo_root, remote_sha):
+            raise WorktreeProbeFailedError(
+                f"git merge-base --is-ancestor {local_sha[:12]} {remote_sha[:12]} probe failed: "
+                f"{ancestor_result.error or ancestor_result.stderr.strip()}"
+            )
+        return (
+            f"worktree has local commits not confirmed on origin (refs/heads/{branch} @ "
+            f"{local_sha[:12]}; origin/{branch} at {remote_sha[:12]} is not in the local object "
+            f"store, so it cannot be confirmed that the local commits are on origin); push to a "
+            f"salvage ref with: git push origin {local_sha}:{salvage_ref_for_branch(branch)}"
+        )
     return (
         f"worktree has local commits not on remote branch "
         f"(refs/heads/{branch} @ {local_sha[:12]} diverged from origin/{branch} "
