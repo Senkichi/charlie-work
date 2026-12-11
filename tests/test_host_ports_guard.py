@@ -45,7 +45,7 @@ from _src_ast import parsed, source_files
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "charlie_work"
 BASELINES = Path(__file__).resolve().parent / "baselines" / "host_ports"
-SCAN_TARGETS = ("workflow.py", "orchestration", "merge_path", "dead_worker_sweep")
+SCAN_TARGETS = ("workflow.py", "orchestration", "merge_path", "dead_worker_sweep", "local_gate")
 
 # Files allowed to call ``is_pid_alive`` directly: the primitive's own module
 # and the late-binding host adapter.  Every other consumer reads liveness
