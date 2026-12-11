@@ -1153,34 +1153,42 @@ def _validate_gh_field_lists(add: Any, gh: GitHubLike) -> None:
     """
 
     # Discover probe targets dynamically instead of hardcoding item #1
-    def _find_pr_number() -> int | None:
-        """Find a real PR number to probe, or None if no PRs exist."""
+    def _find_pr_number() -> tuple[int | None, str | None]:
+        """Find a real PR number to probe as ``(number, error)``.
+
+        ``(None, None)`` means the list succeeded and was empty; a non-None
+        error means the lookup itself failed.
+        """
         try:
             result = gh.run(
                 ["pr", "list", "--state", "all", "--limit", "1", "--json", PROBE_NUMBER_FIELDS],
                 json_output=True,
             )
             if result and isinstance(result, list) and result:
-                return result[0].get("number")
-        except GitHubError:
-            pass
-        return None
+                return result[0].get("number"), None
+        except GitHubError as exc:
+            return None, str(exc)
+        return None, None
 
-    def _find_issue_number() -> int | None:
-        """Find a real issue number to probe, or None if no issues exist."""
+    def _find_issue_number() -> tuple[int | None, str | None]:
+        """Find a real issue number to probe as ``(number, error)``.
+
+        ``(None, None)`` means the list succeeded and was empty; a non-None
+        error means the lookup itself failed.
+        """
         try:
             result = gh.run(
                 ["issue", "list", "--state", "all", "--limit", "1", "--json", PROBE_NUMBER_FIELDS],
                 json_output=True,
             )
             if result and isinstance(result, list) and result:
-                return result[0].get("number")
-        except GitHubError:
-            pass
-        return None
+                return result[0].get("number"), None
+        except GitHubError as exc:
+            return None, str(exc)
+        return None, None
 
-    pr_number = _find_pr_number()
-    issue_number = _find_issue_number()
+    pr_number, pr_lookup_error = _find_pr_number()
+    issue_number, issue_lookup_error = _find_issue_number()
 
     # Map of field list name to (command, fields) tuples
     # Commands that need specific item numbers use placeholders
@@ -1216,9 +1224,19 @@ def _validate_gh_field_lists(add: Any, gh: GitHubLike) -> None:
     }
 
     for list_name, (base_cmd, fields) in field_lists.items():
-        # Skip if no probe target available
+        # No probe target: a failed lookup is a failing row; only a
+        # successful, empty list is "nothing to probe".
         if base_cmd is None:
-            if list_name in ("ISSUE_VIEW_FIELDS",):
+            lookup_error = (
+                issue_lookup_error if list_name == "ISSUE_VIEW_FIELDS" else pr_lookup_error
+            )
+            if lookup_error is not None:
+                add(
+                    f"gh field list: {list_name}",
+                    False,
+                    f"probe failed (could not find a target to probe): {lookup_error}",
+                )
+            elif list_name in ("ISSUE_VIEW_FIELDS",):
                 add(
                     f"gh field list: {list_name}",
                     True,
