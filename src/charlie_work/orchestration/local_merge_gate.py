@@ -495,6 +495,23 @@ def _local_gate_adopt(
     return True
 
 
+def _local_gate_read_current_result(
+    self,
+    paths: local_suite_runner.SuiteGatePaths,
+    gate_head: Any,
+) -> dict[str, Any] | None:
+    """A ``suite-result.json`` belonging to this gate epoch, else None.
+
+    Single owner of the epoch filter both of ``_local_gate_poll``'s reads
+    apply: an artifact whose ``head_sha`` is not the head under test is an
+    earlier epoch's leftover -- never resolves this claim.
+    """
+    result = local_suite_runner.read_gate_result(paths)
+    if result is not None and result.get("head_sha") != gate_head:
+        return None
+    return result
+
+
 def _local_gate_poll(
     self,
     *,
@@ -517,10 +534,7 @@ def _local_gate_poll(
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, pr_number)
     gate_head = record.get("local_suite_head")
 
-    result = local_suite_runner.read_gate_result(paths)
-    if result is not None and result.get("head_sha") != gate_head:
-        # Artifact of an earlier gate epoch -- never resolves this claim.
-        result = None
+    result = self._local_gate_read_current_result(paths, gate_head)
     if result is not None:
         return self._local_gate_resolve_result(
             pr_key=pr_key,
@@ -600,6 +614,24 @@ def _local_gate_poll(
         entry["outcome"] = "suite_running"
         entry["pid"] = meta_pid
         return True
+
+    # The wrapper writes its result and then exits, so a result landing
+    # between this pass's first read and the liveness probes above still
+    # belongs to this claim -- read once more before the orphan verdict
+    # (issue #3337).
+    result = self._local_gate_read_current_result(paths, gate_head)
+    if result is not None:
+        return self._local_gate_resolve_result(
+            pr_key=pr_key,
+            record=record,
+            entry=entry,
+            branch=branch,
+            base_ref=base_ref,
+            live_head=live_head,
+            decision=decision,
+            result=result,
+            paths=paths,
+        )
 
     # Dead pid + no usable result: the wrapper exited without reporting --
     # never green. Relaunch bounded, then escalate the anomaly.
