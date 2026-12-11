@@ -1232,12 +1232,13 @@ def detect_drift(
     defaults to False and keeps today's full behavior.
 
     ``host_effects`` (issue #3343): when False, the Worker sweep
-    (``reconcile_worker_sweep.sweep_worker_sessions``) only records live
-    Workers — no Worker process is signalled and no Sidecar is
-    written, stamped or unlinked, so the launch-stall and confirmed-dead
-    blocks (and the drift items only they emit) are skipped entirely.
-    Read-only and dry-run Reconcile pass False; the default True keeps
-    today's behaviour for every other caller.
+    (``reconcile_worker_sweep.sweep_worker_sessions``) only reads Worker
+    Sidecars, recording live Workers and which issues still have one. No
+    Worker process is signalled and no Sidecar is written, stamped or
+    unlinked, so the launch-stall and confirmed-dead blocks (and the drift
+    items only they emit) are skipped entirely. Read-only and dry-run
+    Reconcile pass False; the default True keeps today's behaviour for
+    every other caller.
     """
     threshold = config.runtime.graphql_rate_limit_threshold
     sufficient, remaining, reset_at = gh.check_graphql_rate_limit(threshold)
@@ -1364,6 +1365,7 @@ def detect_drift(
     # Track issues with live sessions to avoid false-positive drift detection
     # (issue #214: don't strip labels from workers that are still running)
     live_session_issue_numbers: set[int] = set()
+    sidecar_issue_numbers: set[int] = set()
     # Track issues whose status was already recomputed by
     # issue_active_label_with_open_pr below, so the status-normalization sweep
     # doesn't also emit a second, duplicate drift item for the same issue in
@@ -1709,6 +1711,7 @@ def detect_drift(
             issues_by_number=issues_by_number,
             labels_cfg=labels_cfg,
             live_session_issue_numbers=live_session_issue_numbers,
+            sidecar_issue_numbers=sidecar_issue_numbers,
             issues_handled_by_session_relabel=issues_handled_by_session_relabel,
             host_effects=host_effects,
             skip_dead_session_sweep=skip_dead_session_sweep,
@@ -1890,8 +1893,11 @@ def detect_drift(
             continue
 
         # Skip issue_active_label_no_open_pr if already handled by session relabel
-        # (both fire for dead-session-with-no-PR-ever scenario) or if the session
-        # is still alive (issue #214: don't strip labels from running workers).
+        # (both fire for dead-session-with-no-PR-ever scenario), if the session
+        # is still alive (issue #214: don't strip labels from running workers),
+        # or if the issue's Worker Sidecar still exists: the dead-worker sweep
+        # owns that Worker's disposition, so this backstop must not return the
+        # issue to Ready behind it.
         # Terminal-labeled issues are excluded: a repair pass must never make a
         # human-needed/done issue dispatchable again by adding `ready` back.
         if (
@@ -1900,14 +1906,14 @@ def detect_drift(
             and not prs_linking_issue.get(issue_number)
             and issue_number not in issues_handled_by_session_relabel
             and issue_number not in live_session_issue_numbers
+            and issue_number not in sidecar_issue_numbers
             and _issue_state(issue) == "OPEN"
         ):
-            # Issue #417: this is the only re-entrant, sidecar-independent
-            # path capable of ever revisiting a session that was already
-            # reaped before this drift check ran. Removing the stale active
-            # label without also ensuring `ready` is present left the issue
-            # with no dispatch-eligible label at all -- fixed here to mirror
-            # the sibling `session_failed_relabeled` kind below.
+            # Issue #417: this is the label-keyed backstop for an issue whose
+            # Sidecar is already gone. Removing the stale active label without
+            # also ensuring `ready` is present left the issue with no
+            # dispatch-eligible label at all -- fixed here to mirror the
+            # sibling `session_failed_relabeled` kind below.
             needs_ready = labels_cfg.ready not in issue_labels
             fix_actions = [
                 f"remove label '{label}' from issue #{issue_number}"
