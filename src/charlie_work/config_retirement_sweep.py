@@ -48,6 +48,7 @@ from .global_config import config_layer_paths, describe_config_file
 from .instrumentation import log_event
 from .labels import transition
 from .local_issue_files import write_text_atomic
+from .repo_retirement import entry_config_path
 from .state import utc_now
 from .subprocess_runner import run_captured
 
@@ -196,10 +197,9 @@ def _enumerate_layer_slots(
                 }
             )
             continue
-        explicit = entry.get("config_path")
         for layer, path in config_layer_paths(
             repo_root,
-            Path(explicit) if explicit else None,
+            entry_config_path(repo_root, entry),
             fleet_dir_override=fleet_dir_override,
         ):
             if layer == "user-global":

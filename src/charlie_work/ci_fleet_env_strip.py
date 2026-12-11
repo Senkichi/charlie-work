@@ -88,9 +88,10 @@ def _registered_repos(registry_path: Path) -> dict[str, Any]:
 
 def _load_repo_config(entry: dict[str, Any], fleet_dir_override: str | None) -> OrchestratorConfig:
     from .global_config import load_layered_config
+    from .repo_retirement import entry_config_path
 
     root = Path(entry["repo_root"])
-    explicit = Path(entry["config_path"]) if entry.get("config_path") else None
+    explicit = entry_config_path(root, entry)
     # A missing path loads as plain defaults, which would look like a repo that
     # configures no keys rather than one whose names couldn't be read.
     for path in (root, explicit):
