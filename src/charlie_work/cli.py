@@ -1472,7 +1472,7 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
             app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
             result = app.review_queue()
             per_repo[repo_key] = result.data
-        except (RepoNotFoundError, ConfigError, GitHubError, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row
             errors.append({"repo_key": repo_key, "error": str(exc)})
 
     return CommandResult(
@@ -1514,7 +1514,7 @@ def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
             app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
             result = app.operator_queue()
             per_repo[repo_key] = result.data
-        except (RepoNotFoundError, ConfigError, GitHubError, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row
             errors.append({"repo_key": repo_key, "error": str(exc)})
 
     return CommandResult(
