@@ -115,7 +115,7 @@ class SessionRecord:
     error: str | None = None
     failure_kind: str | None = None  # "rate_limited" | "quota_exhausted" | ...
     process_start_time: float | None = None  # Unix timestamp in seconds (process creation time)
-    reclaimed: str | None = None  # "fetch-fallback" | "pruned" | "salvaged" | None
+    reclaimed: str | None = None  # WorktreeInfo.reclaimed: see the value list in worktree.py
     last_activity_at: str | None = None  # ISO timestamp from log_path.stat().st_mtime
     log_bytes: int | None = None  # log_path.stat().st_size
     attempt_ref: str | None = None  # refs/charlie/attempts/issue-<n>/attempt-<k> (issue #261)

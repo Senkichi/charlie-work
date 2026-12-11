@@ -376,7 +376,8 @@ class WorktreeInfo:
     path: Path
     branch: str
     venv_junction: Path | None
-    # "fetch-fallback" | "pruned" | "salvaged" | "reset-origin:*" | None
+    # One of "fetch-fallback" | "pruned" | "salvaged" | "reset-origin:*"
+    # | "fetch-origin:local-absent" | None
     reclaimed: str | None = None
     # Set when a redispatch reset a branch tip that had commits worth
     # preserving (issue #261) — see attempt_refs.snapshot_attempt_ref.
@@ -1329,6 +1330,15 @@ def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     return result.ok
+
+
+def _ancestry_or_raise(repo_root: Path, ancestor: str, descendant: str) -> bool:
+    """``_is_ancestor`` that raises ``WorktreeProbeFailedError`` unless git answered 0 or 1."""
+    argv = ["git", "merge-base", "--is-ancestor", ancestor, descendant]
+    result = run_captured(argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS)
+    if result.returncode not in (0, 1):
+        raise WorktreeProbeFailedError(command_failure_message(argv, result, "probe failed"))
+    return result.returncode == 0
 
 
 def _resolve_merge_base_ref(repo_root: Path, base_ref: str) -> str:
@@ -4053,8 +4063,22 @@ def create_worktree(
                 # origin/branch is an ancestor of branch -> local is ahead/equal,
                 # so keep the local tip (it contains the origin work). Otherwise
                 # branch is behind or diverged; trust origin and reset the ref.
-                origin_is_ancestor = _is_ancestor(repo_root, f"origin/{branch}", branch)
-                branch_is_ancestor = _is_ancestor(repo_root, branch, f"origin/{branch}")
+                # An absent local branch is created from origin; a probe that
+                # cannot answer between two present tips refuses (no move).
+                local_argv = ["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"]
+                local_ref = run_captured(
+                    local_argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS
+                )
+                local_absent = _is_confirmed_missing_ref(local_ref)
+                if not local_absent and not local_ref.ok:
+                    raise WorktreeProbeFailedError(
+                        command_failure_message(local_argv, local_ref, "probe failed")
+                    )
+                origin_is_ancestor = branch_is_ancestor = False
+                if not local_absent:
+                    origin_is_ancestor = _ancestry_or_raise(repo_root, f"origin/{branch}", branch)
+                if not local_absent and not origin_is_ancestor:
+                    branch_is_ancestor = _ancestry_or_raise(repo_root, branch, f"origin/{branch}")
                 if not origin_is_ancestor and not branch_is_ancestor:
                     # Diverged: snapshot, guard, and hard-reset the local ref.
                     _snapshot_before_delete(branch)
@@ -4068,7 +4092,11 @@ def create_worktree(
                             ["git", "fetch", "origin", base_branch],
                             cwd=repo_root,
                         )
-                    reclaimed = _rework_reset_reason(repo_root, branch, resolved_base_ref)
+                    reclaimed = (
+                        "fetch-origin:local-absent"
+                        if local_absent
+                        else _rework_reset_reason(repo_root, branch, resolved_base_ref)
+                    )
                 if not origin_is_ancestor:
                     # Local is behind or diverged: set branch to origin tip.
                     # When diverged this is a hard reset; when behind it is a
