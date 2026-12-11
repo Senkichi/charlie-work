@@ -33,6 +33,7 @@ which is the whole reason adapters return errors as values (CLAUDE.md).
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -140,3 +141,23 @@ def emit_launch_failed(
         log_event(state_path, "launch_failed", payload)
     except Exception:  # noqa: BLE001 - instrumentation must never break a launch
         logger.debug("emit_launch_failed swallowed an error", exc_info=True)
+
+
+def write_launch_sidecar(
+    write: Callable[[Path, dict[str, Any]], None], path: Path, value: dict[str, Any]
+) -> None:
+    """Best-effort Sidecar write for a launch record that carries an error.
+
+    A launch error path has already emitted its one ``launch_failed`` event by
+    the time its error record reaches the Sidecar write; if that write then
+    raises (e.g. the Windows rename lock ``atomic_write`` retries past), the
+    exception escapes a function documented to never raise and the adapter
+    boundary emits a second, misleading ``internal`` event for the same
+    launch. Swallowing ``OSError`` here keeps the error on the returned record
+    and the event count at one. The writer is passed in so callers keep their
+    module-level seam (tests monkeypatch it).
+    """
+    try:
+        write(path, value)
+    except OSError as exc:
+        logger.warning("launch Sidecar write failed for %s: %s", path, exc)

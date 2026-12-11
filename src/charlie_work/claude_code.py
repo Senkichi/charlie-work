@@ -633,10 +633,11 @@ def _write_json_atomic(path: Path, value: dict[str, Any]) -> None:
 
 
 def _write_record(sessions_dir: Path, record: ClaudeWorkerRecord) -> ClaudeWorkerRecord:
-    _write_json_atomic(
-        _sidecar_path(sessions_dir, record.issue_number, record.adapter_kind),
-        record.to_dict(),
-    )
+    path = _sidecar_path(sessions_dir, record.issue_number, record.adapter_kind)
+    if record.error is None:
+        _write_json_atomic(path, record.to_dict())
+    else:
+        launch_events.write_launch_sidecar(_write_json_atomic, path, record.to_dict())
     return record
 
 

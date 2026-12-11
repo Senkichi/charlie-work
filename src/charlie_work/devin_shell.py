@@ -408,7 +408,9 @@ def launch_devin_session(
             if isinstance(exc, LiveWorkerRedispatchError)
             else 0,
         )
-        _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
+        launch_events.write_launch_sidecar(
+            _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
+        )
         _emit_launch_failed(
             launch_events.LAUNCH_ERR_WORKTREE,
             record.error or "",
@@ -456,7 +458,9 @@ def launch_devin_session(
             log_path=str(log_path),
             error=error,
         )
-        _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
+        launch_events.write_launch_sidecar(
+            _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
+        )
         _emit_launch_failed(error_class, error)
         return record
 
@@ -637,7 +641,12 @@ def launch_devin_session(
         xdist_cap=xdist_cap if pid is not None and error is None else None,
         uv_no_sync=uv_no_sync if pid is not None and error is None else None,
     )
-    _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
+    if error is None:
+        _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
+    else:
+        launch_events.write_launch_sidecar(
+            _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
+        )
     return record
 
 
