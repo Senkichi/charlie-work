@@ -520,7 +520,12 @@ def _pr_review_approved_at_head(
 
 
 def _mergequeue_requeue_capped(
-    config: OrchestratorConfig, repo_root: Path | None, pr_number: int, head_sha: str
+    config: OrchestratorConfig,
+    repo_root: Path | None,
+    pr_number: int,
+    head_sha: str,
+    *,
+    state: dict[str, Any] | None = None,
 ) -> bool:
     """Issue #2743: this head's mergequeue re-add budget is already spent.
 
@@ -539,8 +544,10 @@ def _mergequeue_requeue_capped(
     if not (config.auto_merge.mergequeue_label and cap > 0 and head_sha and repo_root):
         return False
     try:
-        paths = runtime_paths(repo_root, config.runtime.state_dir)
-        entry = load_state_locked(paths.state_file).get("prs", {}).get(str(pr_number), {})
+        if state is None:
+            paths = runtime_paths(repo_root, config.runtime.state_dir)
+            state = load_state_locked(paths.state_file)
+        entry = state.get("prs", {}).get(str(pr_number), {})
         if not isinstance(entry, dict):
             return False
         persisted = persisted_from(entry)
@@ -552,7 +559,11 @@ def _mergequeue_requeue_capped(
 
 
 def detect_aviator_stale_blocked(
-    gh: GitHubLike, config: OrchestratorConfig, *, repo_root: Path | None = None
+    gh: GitHubLike,
+    config: OrchestratorConfig,
+    *,
+    repo_root: Path | None = None,
+    state: dict[str, Any] | None = None,
 ) -> list[DriftItem]:
     """Detect PRs stuck behind a stale Aviator ``blocked`` label.
 
@@ -585,6 +596,9 @@ def detect_aviator_stale_blocked(
     reintroduce the exact worker-self-merge-without-review gap issue #502's
     unauthorized-merge tripwire exists to catch -- and only while the head's
     queue-revert budget (#2743) is unspent.
+
+    Callers that already hold the state lock must pass the state they loaded,
+    because the fallback cap-counter read takes the lock.
     """
     drift: list[DriftItem] = []
     for pr in _fetch_prs(gh):
@@ -650,7 +664,9 @@ def detect_aviator_stale_blocked(
             mergequeue_label
             and mergequeue_label not in label_names(pr)
             and _pr_review_approved_at_head(config, repo_root, pr_number, str(head_sha))
-            and not _mergequeue_requeue_capped(config, repo_root, pr_number, str(head_sha))
+            and not _mergequeue_requeue_capped(
+                config, repo_root, pr_number, str(head_sha), state=state
+            )
         ):
             add_labels = (mergequeue_label,)
 
