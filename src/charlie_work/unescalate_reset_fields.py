@@ -81,6 +81,8 @@ UNESCALATE_PR_RESET_FIELDS = (
     "local_merge_conflict_rework_attempts",
     "local_suite_failed_rework_attempts",
     "local_suite_infra_relaunch_count",
+    "local_suite_resync_count",
+    "local_suite_orphan_count",
     "local_merge_rework_reason",
     # Issue #2739: the gate's "record left approved" abort streak and its
     # patch-id companion. A re-arm that left them behind would re-escalate
