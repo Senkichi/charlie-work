@@ -1,4 +1,4 @@
-# ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
+# ruff: noqa: F811  (the imported fixtures are re-bound as test parameters)
 """Drill-down read models (``dashboard/drill``) over DBs built by the real writers."""
 
 from __future__ import annotations
@@ -7,7 +7,7 @@ import sqlite3
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
-from _dashboard_rollup_fixtures import ALPHA, BETA, NOW, fleet  # noqa: F401
+from _dashboard_rollup_fixtures import ALPHA, BETA, NOW, fleet, fleet_module  # noqa: F401
 
 from charlie_work import instrumentation
 from charlie_work.config import LabelConfig
@@ -26,9 +26,7 @@ L = LabelConfig()
 TZ = timezone(timedelta(hours=-7))
 
 
-@pytest.fixture
-def built(fleet):
-    """Rolled-up dashboard.db plus alpha events carrying the loop pass's correlation id."""
+def _emit_pass_events(f) -> None:
     for i, (kind, payload) in enumerate(
         [
             ("loop_started", {"pass": 1}),
@@ -36,22 +34,41 @@ def built(fleet):
             ("merge_failed", {"error": "boom\x1b[31m\nline2" + "x" * 300}),
         ]
     ):
-        fleet.monkeypatch.setattr(
-            instrumentation, "_now_iso", lambda i=i: f"2026-10-01T08:00:0{i}Z"
-        )
-        instrumentation.log_event(fleet.alpha / "state.json", kind, payload, correlation_id=CID)
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(instrumentation, "_now_iso", lambda i=i: f"2026-10-01T08:00:0{i}Z")
+            instrumentation.log_event(f.alpha / "state.json", kind, payload, correlation_id=CID)
+
+
+@pytest.fixture
+def built(fleet):
+    """Rolled-up dashboard.db plus alpha events carrying the loop pass's correlation id."""
+    _emit_pass_events(fleet)
     result = rollup.run_rollup(fleet.sources(), NOW)
     assert result.errors == ()
     return fleet
+
+
+@pytest.fixture(scope="module")
+def built_module(fleet_module):
+    """Module-scoped twin of ``built`` for read-only drill consumers.
+
+    Tests that ``emit`` or write into the shared events.db/dashboard.db still
+    take the function-scoped ``built``; the fleet + rollup previously rebuilt
+    for every reader (ledger #3381 flagged the shard carrying this file).
+    """
+    _emit_pass_events(fleet_module)
+    result = rollup.run_rollup(fleet_module.sources(), NOW)
+    assert result.errors == ()
+    return fleet_module
 
 
 def _snapshot(data: dict | None) -> SnapshotRead:
     return SnapshotRead(NOW, 5.0, data, None)
 
 
-def test_issue_timeline_stage_times_and_approx(built) -> None:
+def test_issue_timeline_stage_times_and_approx(built_module) -> None:
     got = drill.issue_drill(
-        ALPHA, 2199, built.sources().db_path, None, NOW + timedelta(hours=1), tz=TZ
+        ALPHA, 2199, built_module.sources().db_path, None, NOW + timedelta(hours=1), tz=TZ
     )
     assert isinstance(got, drill.IssueDrill)
     assert got.kind == "issue" and got.prs == (2208,) and got.approx is True
@@ -66,9 +83,9 @@ def test_issue_timeline_stage_times_and_approx(built) -> None:
     assert got.known and got.history_from is not None
 
 
-def test_issue_with_dispatch_open_stage_and_worker_exit(built) -> None:
+def test_issue_with_dispatch_open_stage_and_worker_exit(built_module) -> None:
     now = NOW + timedelta(hours=1)  # 2h after the 08:00 dispatch... 09:xx later
-    got = drill.issue_drill(ALPHA, 2195, built.sources().db_path, None, now)
+    got = drill.issue_drill(ALPHA, 2195, built_module.sources().db_path, None, now)
     assert isinstance(got, drill.IssueDrill)
     kinds = [e.event_kind for e in got.timeline]
     assert kinds == ["dispatch_rework", "session_exited"]
@@ -133,14 +150,14 @@ def test_exact_path_once_lifecycle_transitions_exist(built) -> None:
     assert ip.visits == 2 and ip.seconds == 1800 + 600  # accumulated across revisits
 
 
-def test_escalations_show_reason_and_current_state_from_snapshot(built) -> None:
+def test_escalations_show_reason_and_current_state_from_snapshot(built_module) -> None:
     snap = _snapshot(
         {
             "issues": [{"number": 2060, "title": "No-op cap", "labels": [L.human_needed]}],
             "prs": [{"number": 70, "issue_number": 2060, "is_draft": True, "reviewDecision": ""}],
         }
     )
-    got = drill.issue_drill(ALPHA, 2060, built.sources().db_path, snap, NOW, labels=L)
+    got = drill.issue_drill(ALPHA, 2060, built_module.sources().db_path, snap, NOW, labels=L)
     assert isinstance(got, drill.IssueDrill)
     esc = [e for e in got.timeline if e.category == "escalation"]
     assert [(e.label, e.detail) for e in esc] == [("Escalated", "no_op_rework_cap_exceeded")]
@@ -152,22 +169,22 @@ def test_escalations_show_reason_and_current_state_from_snapshot(built) -> None:
         True,
     )
     # snapshot-only item: unknown to history, still known via the snapshot
-    only = drill.pr_drill(ALPHA, 70, built.sources().db_path, snap, NOW)
+    only = drill.pr_drill(ALPHA, 70, built_module.sources().db_path, snap, NOW)
     assert isinstance(only, drill.IssueDrill) and only.issue == 2060 and only.known
 
 
-def test_verdict_missed_entry_prefers_detail_then_reason(built) -> None:
+def test_verdict_missed_entry_prefers_detail_then_reason(built_module) -> None:
     """Issue #2476: the timeline's missed-verdict entry shows the
     human-readable ``detail`` when present -- ``reason`` is now a stable
     token -- and falls back to ``reason`` for rows with no detail."""
-    got = drill.issue_drill(ALPHA, 2084, built.sources().db_path, None, NOW)
+    got = drill.issue_drill(ALPHA, 2084, built_module.sources().db_path, None, NOW)
     assert isinstance(got, drill.IssueDrill)
     missed = [e for e in got.timeline if e.event_kind == "review_verdict_missed"]
     assert [(e.label, e.detail) for e in missed] == [
         ("Review verdict missed", "reviewer exited before writing a verdict (API error 429)")
     ]
 
-    bare = drill.issue_drill(ALPHA, 2081, built.sources().db_path, None, NOW)
+    bare = drill.issue_drill(ALPHA, 2081, built_module.sources().db_path, None, NOW)
     assert isinstance(bare, drill.IssueDrill)
     bare_missed = [e for e in bare.timeline if e.event_kind == "review_verdict_missed"]
     assert [(e.label, e.detail) for e in bare_missed] == [
@@ -175,8 +192,8 @@ def test_verdict_missed_entry_prefers_detail_then_reason(built) -> None:
     ]
 
 
-def test_unknown_item_is_a_value_not_an_error(built) -> None:
-    got = drill.issue_drill(ALPHA, 424242, built.sources().db_path, None, NOW)
+def test_unknown_item_is_a_value_not_an_error(built_module) -> None:
+    got = drill.issue_drill(ALPHA, 424242, built_module.sources().db_path, None, NOW)
     assert isinstance(got, drill.IssueDrill) and not got.known and got.timeline == ()
 
 
@@ -215,8 +232,8 @@ def test_missing_dashboard_db_is_unavailable(tmp_path) -> None:
     assert isinstance(got, drill.DrillError) and got.code == "unavailable"
 
 
-def test_naive_now_rejected(built) -> None:
-    got = drill.issue_drill(ALPHA, 1, built.sources().db_path, None, datetime(2026, 10, 1))
+def test_naive_now_rejected(built_module) -> None:
+    got = drill.issue_drill(ALPHA, 1, built_module.sources().db_path, None, datetime(2026, 10, 1))
     assert isinstance(got, drill.DrillError) and got.code == "invalid"
 
 
@@ -243,9 +260,9 @@ def _model(*keys: str):
     return build_now_model(SourcesRead(repos=repos, global_worker_cap=4), NOW)
 
 
-def test_repo_drill_live_and_history(built) -> None:
+def test_repo_drill_live_and_history(built_module) -> None:
     model = _model(ALPHA, BETA)
-    got = drill.repo_drill(ALPHA, model, built.sources().db_path, tz=TZ)
+    got = drill.repo_drill(ALPHA, model, built_module.sources().db_path, tz=TZ)
     assert isinstance(got, drill.RepoDrill)
     assert got.freshness is not None and got.freshness.repo == ALPHA
     assert next(s for s in got.stages if s.name == "Queued").count == 1
@@ -262,7 +279,7 @@ def test_repo_drill_live_and_history(built) -> None:
     assert {e.issue for e in got.escalations} == {2060, 2200}
     assert got.history_error is None and got.history_from is not None
     # per-repo scoping: beta's escalations/merges never leak into alpha's page
-    beta = drill.repo_drill(BETA, model, built.sources().db_path)
+    beta = drill.repo_drill(BETA, model, built_module.sources().db_path)
     assert isinstance(beta, drill.RepoDrill) and beta.passes == () and beta.merges == ()
 
 
@@ -272,8 +289,8 @@ def test_repo_drill_degrades_without_history(tmp_path) -> None:
     assert got.history_error is not None and got.passes == () and got.stages
 
 
-def test_repo_drill_errors(built) -> None:
-    db = built.sources().db_path
+def test_repo_drill_errors(built_module) -> None:
+    db = built_module.sources().db_path
     assert drill.repo_drill("bad slug", _model(ALPHA), db) == drill.DrillError(
         "invalid", "not a repo slug (expected owner/name)"
     )
@@ -404,8 +421,8 @@ def test_history_drill_down_and_now_agree_on_a_repos_merges(fleet) -> None:
 # --- loop pass ------------------------------------------------------------------------------
 
 
-def test_pass_drill_full_ordered_sequence_read_only(built) -> None:
-    repos = sources.enumerate_repos(str(built.dir))
+def test_pass_drill_full_ordered_sequence_read_only(built_module) -> None:
+    repos = sources.enumerate_repos(str(built_module.dir))
     got = drill.pass_drill(ALPHA, CID, repos, tz=TZ)
     assert isinstance(got, drill.PassDrill)
     assert [e.kind for e in got.events] == ["loop_started", "dispatch_deferred", "merge_failed"]
@@ -429,15 +446,15 @@ def test_pass_drill_full_ordered_sequence_read_only(built) -> None:
     assert "x" * 100 not in failed  # a long value is cut, never the whole blob
 
 
-def test_pass_drill_does_not_write(built) -> None:
-    repo = next(r for r in sources.enumerate_repos(str(built.dir)) if r.key == ALPHA)
+def test_pass_drill_does_not_write(built_module) -> None:
+    repo = next(r for r in sources.enumerate_repos(str(built_module.dir)) if r.key == ALPHA)
     before = repo.events_db.stat().st_mtime_ns
     assert isinstance(drill.pass_drill(ALPHA, CID, [repo]), drill.PassDrill)
     assert repo.events_db.stat().st_mtime_ns == before
 
 
-def test_pass_drill_errors(built, tmp_path) -> None:
-    repos = sources.enumerate_repos(str(built.dir))
+def test_pass_drill_errors(built_module, tmp_path) -> None:
+    repos = sources.enumerate_repos(str(built_module.dir))
     for bad in ("", "a b", "x;DROP", "../x", "a" * 65, "id'--"):
         got = drill.pass_drill(ALPHA, bad, repos)
         assert isinstance(got, drill.DrillError) and got.code == "invalid"

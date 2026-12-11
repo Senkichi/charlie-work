@@ -6,6 +6,7 @@ import html
 import json
 import re
 import sqlite3
+from collections.abc import Iterator
 from datetime import timedelta
 from pathlib import Path
 
@@ -31,16 +32,26 @@ from charlie_work.dashboard.pages.now_progress import headline, payload, render_
 from charlie_work.dashboard.read_model import ModelState
 
 
-@pytest.fixture
-def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp_path / "fleet"))
-    f = Fleet(tmp_path, monkeypatch)
+@pytest.fixture(scope="module")
+def db_path(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """The rolled-up dashboard.db, built once for the module.
+
+    Every consumer only reads the db (``load_progress``/``open_dashboard_ro``/
+    ``ProgressCache``), so the Fleet + ``build_base``/``build_quality`` +
+    ``run_rollup`` chain runs once in module setup instead of per test
+    (ledger #3381 flagged the shard carrying this file).
+    """
+    tmp = tmp_path_factory.mktemp("now-progress")
+    mp = pytest.MonkeyPatch()
+    mp.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp / "fleet"))
+    f = Fleet(tmp, mp)
     build_base(f)
     build_quality(f)
     assert rollup.run_rollup(f.sources(), NOW).errors == ()
     path = f.sources().db_path
     f.close()
-    return path
+    yield path
+    mp.undo()
 
 
 def _data(db_path: Path) -> ProgressData:

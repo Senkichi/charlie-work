@@ -1,4 +1,4 @@
-# ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
+# ruff: noqa: F811  (the imported ``fleet_module`` fixture is re-bound as a test parameter)
 """Drill-down routes over real HTTP on synthetic fleets (rolled-up dashboard.db, events.db)."""
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ from typing import Any
 
 import pytest
 from _dashboard_page_fixtures import _parse
-from _dashboard_rollup_fixtures import ALPHA, BETA, NOW, fleet  # noqa: F401
+from _dashboard_rollup_fixtures import ALPHA, BETA, NOW, fleet_module  # noqa: F401
 
 from charlie_work import instrumentation
 from charlie_work.config import LabelConfig
@@ -59,18 +59,25 @@ def _collect(now):
     return SourcesRead(repos=repos, global_worker_cap=4, done_24h=1), ()
 
 
-@pytest.fixture
-def served(fleet) -> Iterator[Any]:
+@pytest.fixture(scope="module")
+def served(fleet_module) -> Iterator[Any]:
+    """The served fleet, built once for the whole module.
+
+    Every consumer issues GETs only, so one fleet + rollup + server covers all
+    of them; the ~40 seed events, rollup and listener previously rebuilt per
+    test (ledger #3381 flagged the shard carrying this file).
+    """
     for i, (kind, payload) in enumerate(
         [
             ("loop_started", {"pass": 1}),
             ("merge_failed", {"error": HOSTILE, f"k{HOSTILE}": "x\x1b[31m"}),
         ]
     ):
-        fleet.monkeypatch.setattr(
-            instrumentation, "_now_iso", lambda i=i: f"2026-10-01T08:00:0{i}Z"
-        )
-        instrumentation.log_event(fleet.alpha / "state.json", kind, payload, correlation_id=CID)
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(instrumentation, "_now_iso", lambda i=i: f"2026-10-01T08:00:0{i}Z")
+            instrumentation.log_event(
+                fleet_module.alpha / "state.json", kind, payload, correlation_id=CID
+            )
     for ts, kind, p in [  # issue 900: dispatched, PR opened, review claimed (still reviewing)
         ("2026-10-01T09:00:00Z", "dispatch", {"issue_numbers": [900]}),
         (
@@ -80,15 +87,15 @@ def served(fleet) -> Iterator[Any]:
         ),
         ("2026-10-01T10:00:00Z", "review_dispatch_claim", {"pr_numbers": [901]}),
     ]:
-        fleet.emit(fleet.alpha, ts, kind, p)
-    assert rollup.run_rollup(fleet.sources(), NOW).errors == ()
-    fleet.close()
-    fleet_dir = str(fleet.dir)
+        fleet_module.emit(fleet_module.alpha, ts, kind, p)
+    assert rollup.run_rollup(fleet_module.sources(), NOW).errors == ()
+    fleet_module.close()
+    fleet_dir = str(fleet_module.dir)
     server = make_server(
         DashboardConfig(port=0),
         DashboardSources(
             _collect,
-            history_db=fleet.sources().db_path,
+            history_db=fleet_module.sources().db_path,
             repos=lambda: sources.enumerate_repos(fleet_dir),
         ),
         clock=lambda: NOW,
@@ -235,7 +242,7 @@ def test_flow_page_lists_the_issues_now_counts(served) -> None:
     assert 'href="/issue/owner/alpha/2199"' in done and 'class="dnote"' not in done
 
 
-def test_drill_routes_say_unavailable_before_the_first_model(fleet) -> None:
+def test_drill_routes_say_unavailable_before_the_first_model(fleet_module) -> None:
     server = make_server(DashboardConfig(port=0), DashboardSources(_collect), clock=lambda: NOW)
     assert not isinstance(server, ServerError)
     threading.Thread(target=server.httpd.serve_forever, daemon=True).start()
