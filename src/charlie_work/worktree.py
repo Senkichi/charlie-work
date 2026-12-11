@@ -1231,9 +1231,18 @@ def salvage_push_stranded_commits(
                 skip_reason="remote_head_not_local",
                 old_remote_sha=old_remote_sha,
             )
-        if not _is_ancestor(worktree_path, old_remote_sha, local_sha):
+        ancestry = run_captured(
+            ["git", "merge-base", "--is-ancestor", old_remote_sha, local_sha],
+            cwd=worktree_path,
+            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
+        )
+        if ancestry.returncode == 1:  # git's "not an ancestor": a real divergence
             return SalvagePushResult(
                 pushed=False, skip_reason="diverged", old_remote_sha=old_remote_sha
+            )
+        if not ancestry.ok:  # timeout, lock, exit 128: the probe could not answer
+            return SalvagePushResult(
+                pushed=False, skip_reason="ancestry_failed", old_remote_sha=old_remote_sha
             )
         count_result = run_captured(
             ["git", "rev-list", "--count", f"{old_remote_sha}..{local_sha}"],
