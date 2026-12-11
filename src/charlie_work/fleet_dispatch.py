@@ -80,6 +80,7 @@ from .foreman_pass_spawn import (  # noqa: F401  (deliberate re-export)
 from . import harness_auth_block, launchd_probe, layout
 from .github import GitHub, GitHubError
 from .global_config import (
+    config_layer_paths,
     describe_config_file,
     load_fleet_global_config,
     load_layered_config,
@@ -2602,6 +2603,47 @@ def _repo_state_dirs(
     return sessions_dir, prs_dir, worktrees_dir
 
 
+# Layered config per repo for the idle-poll snapshot (#3063). Parsing the YAML
+# layers for every repo on every tick dominated an idle supervisor's CPU; the
+# parse is a pure function of the layer files, so key it on their stat.
+_SNAPSHOT_CONFIG_CACHE: dict[
+    tuple[Path, Path | None, str | None],
+    tuple[tuple[tuple[int, int] | None, ...], OrchestratorConfig],
+] = {}
+
+
+def _layer_stat_signature(
+    repo_root: Path, explicit: Path | None, fleet_dir_override: str | None
+) -> tuple[tuple[int, int] | None, ...]:
+    sig: list[tuple[int, int] | None] = []
+    for _layer, path in config_layer_paths(
+        repo_root, explicit, fleet_dir_override=fleet_dir_override
+    ):
+        try:
+            st = path.stat()
+            sig.append((st.st_mtime_ns, st.st_size))
+        except OSError:
+            sig.append(None)
+    return tuple(sig)
+
+
+def _snapshot_config(
+    repo_root: Path, explicit: Path | None, fleet_dir_override: str | None
+) -> OrchestratorConfig:
+    """``load_layered_config``, re-parsed only when a layer file's mtime/size changes.
+
+    Failures are not cached, so a broken config is retried (and re-raised) each tick.
+    """
+    key = (repo_root, explicit, fleet_dir_override)
+    sig = _layer_stat_signature(repo_root, explicit, fleet_dir_override)
+    cached = _SNAPSHOT_CONFIG_CACHE.get(key)
+    if cached is not None and cached[0] == sig:
+        return cached[1]
+    config = load_layered_config(repo_root, explicit, fleet_dir_override=fleet_dir_override)
+    _SNAPSHOT_CONFIG_CACHE[key] = (sig, config)
+    return config
+
+
 def _take_fleet_snapshot(
     *,
     fleet_dir_override: str | None = None,
@@ -2625,10 +2667,10 @@ def _take_fleet_snapshot(
         if repo_root.is_dir():
             try:
                 explicit_cfg = entry.get("config_path")
-                config = load_layered_config(
+                config = _snapshot_config(
                     repo_root,
                     Path(explicit_cfg) if explicit_cfg else None,
-                    fleet_dir_override=fleet_dir_override,
+                    fleet_dir_override,
                 )
             except Exception:  # noqa: BLE001 - match count_fleet_live_sessions containment
                 config = None
