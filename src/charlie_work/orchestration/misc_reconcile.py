@@ -150,6 +150,7 @@ def _reconcile_locked(
                         self.config,
                         repo_root=self.repo_root,
                         skip_dead_session_sweep=skip_dead_session_sweep,
+                        host_effects=fix and not dry_run,
                         state_path=self.paths.state_file,
                     )
                     + detect_aviator_stale_blocked(

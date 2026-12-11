@@ -239,7 +239,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help=(
             "Apply label/state repairs for detected drift. Without this flag "
-            "reconcile is strictly read-only."
+            "reconcile repairs nothing and never signals or reaps a Worker."
         ),
     )
 
