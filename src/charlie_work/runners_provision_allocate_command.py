@@ -27,6 +27,7 @@ from ci_fleet.charlie_work_adapter import (
     plan_summary,
 )
 
+from .ci_fleet_provisioning_client import ProvisioningGitHubClient
 from .command_result import CommandResult
 from .config import ConfigError
 from .fleet_dispatch import run_allocation_pass_with_ci_fleet_guard
@@ -192,7 +193,7 @@ def run_runners_provision(args: argparse.Namespace) -> CommandResult:
     # Affinity knobs sourced from runner_allocation, same as autoscale.
     # 0/0 (the section's defaults) is a no-op downstream.
     result = provision_runner(
-        ctx.gh,
+        ProvisioningGitHubClient(ctx.gh),
         ctx.config.runner_scaling,
         state.busy_runners,
         dry_run=False,

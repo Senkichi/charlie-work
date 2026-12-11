@@ -29,6 +29,7 @@ from ci_fleet.charlie_work_adapter import (
     scale_down_idle_runners,
 )
 
+from .ci_fleet_provisioning_client import ProvisioningGitHubClient
 from .command_result import CommandResult
 from .fleet_registry import count_fleet_runners
 from .github import GitHubError
@@ -268,7 +269,7 @@ def run_runners_scale_down(args: argparse.Namespace) -> CommandResult:
     removed_count, errors = scale_down_idle_runners(
         managed_root,
         ctx.config.runner_scaling.runner_dir_prefix,
-        ctx.gh,
+        ProvisioningGitHubClient(ctx.gh),
         ctx.config.runner_scaling,
         ctx.paths.root,
         dry_run=dry_run,
@@ -379,7 +380,7 @@ def run_runners_autoscale(args: argparse.Namespace) -> CommandResult:
         # Requires ci_runners #92 merged and deployed: the currently installed
         # ci_fleet.provision_runner does not yet accept these kwargs.
         result = provision_runner(
-            ctx.gh,
+            ProvisioningGitHubClient(ctx.gh),
             ctx.config.runner_scaling,
             state.busy_runners,
             dry_run=False,
@@ -431,7 +432,7 @@ def run_runners_autoscale(args: argparse.Namespace) -> CommandResult:
         removed_count, errors = scale_down_idle_runners(
             managed_root,
             ctx.config.runner_scaling.runner_dir_prefix,
-            ctx.gh,
+            ProvisioningGitHubClient(ctx.gh),
             ctx.config.runner_scaling,
             ctx.paths.root,
             dry_run=False,

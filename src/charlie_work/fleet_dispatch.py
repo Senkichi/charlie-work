@@ -109,6 +109,7 @@ from .repo_retirement import (
 )
 from .venv_anchor import verify_interpreter_anchored_editables
 from .ci_fleet_anchor import ci_fleet_provenance_payload, ci_fleet_provenance_snapshot
+from .ci_fleet_provisioning_client import ProvisioningGitHubClient
 from .supervise import (
     LocalSnapshot,
     orchestrator_root,
@@ -997,7 +998,7 @@ def _run_fleet_autoscale_prologue(
         # Requires ci_runners #92 merged and deployed: the currently installed
         # ci_fleet.provision_runner does not yet accept these kwargs.
         result = provision_runner(
-            gh,
+            ProvisioningGitHubClient(gh),
             config.runner_scaling,
             state.busy_runners,
             dry_run=False,
@@ -1030,7 +1031,7 @@ def _run_fleet_autoscale_prologue(
             removed_count, errors = scale_down_idle_runners(
                 managed_root,
                 config.runner_scaling.runner_dir_prefix,
-                gh,
+                ProvisioningGitHubClient(gh),
                 config.runner_scaling,
                 paths.root,
                 dry_run=False,
