@@ -1040,6 +1040,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
                 {
                     "pr_numbers": sorted(launched_prs),
                     "local": True,
+                    "launched": [x["pr"] for x in launched],
+                    "failed": [x["pr"] for x in failed],
+                    "quota_hit": quota_hit,
                 },
             )
         self.write_gate.save_state(state)
