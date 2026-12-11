@@ -943,16 +943,19 @@ defined but not yet returned by `classify_worker_health` (reserved for B6a).
 `charlie roll-call` surfaces these under a `workers` section (health per live
 sidecar) so a STALLED / RUNAWAY / DEAD worker is visible on the next pass.
 
-**Tripwires** (all under `watchdog.*` in `orchestrator.config.yaml`, WARN-first
-by default so nothing kills a worker until you opt in):
+**Tripwires** (all under `watchdog.*` in `orchestrator.config.yaml`; the Stall
+and Launch stall rows kill by default, the others are WARN-first until you opt in):
 
 | Tripwire | Config knob | Default | Kill? |
 |---|---|---|---|
 | Stall (log mtime idle) | `watchdog.stall_minutes` | `20` | redispatch (see cap) |
+| Launch stall (log frozen at the shim marker) | `watchdog.launch_stall_grace_minutes` | `5` | yes; only while the log is quiet for at most `stall_minutes`, and only when `watchdog.enabled` |
 | Wall-clock age cap | `watchdog.wall_clock_minutes` / `wall_clock_kill` | `240` / `false` | only if `wall_clock_kill` |
 | Loop / no-progress | `watchdog.loop_stall_multiplier` / `loop_kill` | `2` / `false` | only if `loop_kill` |
 | Cost budget | `watchdog.cost_budget_usd` / `cost_budget_action` | `null` (off) / `warn` | only if action `kill` |
 | Token budget | `watchdog.token_budget` / `cost_budget_action` | `null` (off) / `warn` | only if action `kill` |
+
+The Supervisor kills a launch-stalled Worker and records `failure_kind` `launch_stalled`; the dead-worker sweep reaps it and returns the issue to Ready on a later pass, and Reconcile's older launch-stall kill logs `reconcile_launch_stall_kill` whenever it still fires.
 
 The cost/token tripwires read cumulative usage from Claude Code's tee'd
 `events.jsonl` stream (session-status API); they are inert for adapters that
