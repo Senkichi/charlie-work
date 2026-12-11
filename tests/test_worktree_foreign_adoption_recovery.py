@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -40,7 +41,7 @@ from charlie_work.config import (
     WorkerRoleConfig,
 )
 from charlie_work.devin_shell import launch_devin_session
-from charlie_work.subprocess_runner import RunResult
+from charlie_work.subprocess_runner import RunResult, run_captured
 from charlie_work.worktree import (
     OPERATOR_MARKER_KIND,
     OPERATOR_MARKER_SESSION_ID,
@@ -431,9 +432,9 @@ def test_recovery_adoption_keeps_marker_after_post_gate_failure(
     # Fail only the rework fetch — a post-gate failure AFTER the marker guard
     # has already run. ls-remote still works so the branch resolves on origin.
     fetch_fails = {"enabled": True}
-    real_run_remote = worktree_mod._run_remote_captured
+    real_run_captured = run_captured
 
-    def flaky_remote(command: list[str], cwd: Path, **kwargs: object) -> RunResult:
+    def flaky_remote(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
         if fetch_fails["enabled"] and command[:3] == ["git", "fetch", "origin"]:
             return RunResult(
                 returncode=128,
@@ -441,9 +442,9 @@ def test_recovery_adoption_keeps_marker_after_post_gate_failure(
                 stderr="fatal: simulated fetch outage",
                 error="command exited 128",
             )
-        return real_run_remote(command, cwd, **kwargs)
+        return real_run_captured(command, *args, **kwargs)
 
-    monkeypatch.setattr(worktree_mod, "_run_remote_captured", flaky_remote)
+    monkeypatch.setattr(worktree_mod, "run_captured", flaky_remote)
 
     with pytest.raises(RuntimeError, match="Fetch failed"):
         create_worktree(
@@ -495,13 +496,13 @@ def test_recovery_routes_unpushed_branch_at_foreign_path_to_rework(
     write_worktree_marker(foreign_wt, 99999999, "dead-session")
 
     remote_calls: list[list[str]] = []
-    real_run_remote = worktree_mod._run_remote_captured
+    real_run_captured = run_captured
 
-    def recording_remote(command: list[str], cwd: Path, **kwargs: object) -> RunResult:
+    def recording_remote(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
         remote_calls.append(list(command))
-        return real_run_remote(command, cwd, **kwargs)
+        return real_run_captured(command, *args, **kwargs)
 
-    monkeypatch.setattr(worktree_mod, "_run_remote_captured", recording_remote)
+    monkeypatch.setattr(worktree_mod, "run_captured", recording_remote)
 
     info = create_worktree(
         repo_root,

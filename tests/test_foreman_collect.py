@@ -284,9 +284,6 @@ def test_collect_makes_no_network_or_gh_call(
 
     monkeypatch.setattr(tree_mod, "run_captured", spy)
     monkeypatch.setattr(worktree_mod, "run_captured", spy)
-    monkeypatch.setattr(
-        worktree_mod, "_run_remote_captured", lambda *a, **k: pytest.fail("remote git call")
-    )
     # A transport that fails on use: constructing either GitHub backend aborts.
     monkeypatch.setattr(
         "charlie_work.github.GitHub.__init__",
