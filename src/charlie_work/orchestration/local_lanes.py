@@ -145,11 +145,7 @@ def _local_lane(self, *, now: Any = None, limit: int | None = None) -> CommandRe
             {"local": False},
         )
     if self.dry_run:
-        return CommandResult(
-            True,
-            "dry run",
-            {"local": True, "dry_run": True},
-        )
+        return CommandResult(True, "dry run", {"local": True, "dry_run": True})
     resolved_now = now
     self._local_kill_switch_stall_alarm(now=resolved_now)
     packets = self._local_review_packets()
@@ -754,7 +750,7 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
 
     state = _wf.load_state_locked(self.paths.state_file)
     selected: list[int] = []
-    escalated: list[int] = []
+    escalated: list[tuple[int, bool]] = []
     in_flight = 0
     for pr_key, record in sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0])):
         if record.get("status") != "reviewing":
@@ -781,9 +777,11 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         prompt_path = self.paths.prs / f"pr-{pr_key}" / "review-prompt.md"
         if not prompt_path.exists():
             continue
+        miss_streak = int(record.get("review_turn_limit_miss_streak", 0))
+        at_miss_backstop = 0 < cfg.max_consecutive_turn_limit_misses <= miss_streak
         attempt_count = int(record.get("review_dispatch_attempt_count", 0))
-        if attempt_count >= cfg.max_review_dispatch_attempts:
-            escalated.append(int(pr_key))
+        if at_miss_backstop or attempt_count >= cfg.max_review_dispatch_attempts:
+            escalated.append((int(pr_key), at_miss_backstop))
             continue
         selected.append(int(pr_key))
 
@@ -792,7 +790,10 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         result["skipped"] = selected[capacity:]
         selected = selected[:capacity]
 
-    for pr_number in escalated:
+    for pr_number, at_miss_backstop in escalated:
+        escalation_reason = "max_review_dispatch_attempts_exceeded"
+        if at_miss_backstop:
+            escalation_reason = "max_consecutive_turn_limit_misses_exceeded"
         record = state["prs"].get(str(pr_number), {})
         issue_number = int(record.get("issue_number") or pr_number)
         with _wf.state_lock(self.paths.state_file):
@@ -804,12 +805,12 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
             locked["prs"][str(pr_number)] = {
                 **(locked["prs"].get(str(pr_number)) or {}),
                 "status": status,
-                "escalation_reason": "max_review_dispatch_attempts_exceeded",
+                "escalation_reason": escalation_reason,
             }
             locked = _wf._escalate_issue(
                 locked,
                 issue_number,
-                reason="max_review_dispatch_attempts_exceeded",
+                reason=escalation_reason,
                 reason_class="mechanical",
             )
             locked = self._record_event(
@@ -818,7 +819,7 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
                 {
                     "pr_number": pr_number,
                     "issue_number": issue_number,
-                    "reason": "max_review_dispatch_attempts_exceeded",
+                    "reason": escalation_reason,
                     "local": True,
                 },
             )
