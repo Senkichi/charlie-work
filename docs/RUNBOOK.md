@@ -197,12 +197,17 @@ directly) whose issue is still labeled `agent:in-progress` because the
 `merged` label transition never ran.
 
 ```powershell
-charlie mop-up          # read-only: reports every drift item, mutates nothing
+charlie mop-up          # read-only: reports label and State cache drift, repairs nothing
 charlie mop-up --fix    # repairs labels/state for the detected drift
 ```
 
-Without `--fix` it is strictly read-only (two `gh` list queries, zero
-writes). With `--fix` it repairs labels through the same `labels.transition`
+Without `--fix` (and under `--dry-run`, with or without `--fix`) it repairs
+nothing and has no host effects: it sends no signal to any Worker process and
+does not write, stamp or unlink any Worker Sidecar. Read-only mop-up
+therefore reports label and State cache drift only; it does not list dead or
+launch-stalled Workers. Use `charlie roll-call` to see dead Workers (its
+`workers` section shows health for every live Sidecar). With `--fix` it
+repairs labels through the same `labels.transition`
 edges the normal pipeline uses and rewrites `state.json` from a fresh copy
 (never an in-place mutation). Drift kinds detected: PR merged outside the
 orchestrator, PR closed-unmerged with active labels still set, a `state.json`
