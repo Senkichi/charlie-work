@@ -606,7 +606,8 @@ def launch_devin_session(
         # Issue #646: launch-time INFO log so a reader can answer "how many
         # suites were running at <time>, from which worktrees, at what cap"
         # without process forensics. Paired with the exit-side census log in
-        # workflow.py (_log_worker_census) — join on session_id/pid/worktree.
+        # dead_worker_sweep/effects_sessions.py (_log_worker_census) — join on
+        # session_id/pid/worktree.
         logger.info(
             "worker launch: adapter=devin-shell issue=%s worktree=%s pid=%s session_id=%s "
             "xdist_cap=%s(%s) uv_no_sync=%s(%s) at=%s",
