@@ -345,6 +345,8 @@ def _dispatch_impl(
             # Same dispatchability logic as the real dispatch, but read-only
             # Issue #5: also check worker liveness for "dispatched" status
             live_dispatched = set()
+            dispatch_blocked: set[int] = set()
+            now = self.host.clock.now()
             for number, entry in state.get("issues", {}).items():
                 if not isinstance(entry, dict):
                     continue
@@ -366,6 +368,21 @@ def _dispatch_impl(
                         or issue_number in pr_by_issue
                     ):
                         live_dispatched.add(issue_number)
+                elif status in ("dispatch_failed", "escalated"):
+                    # Issue #461: bound dispatch_failed retries using the same
+                    # redispatch-window cap that rework uses. A status already
+                    # marked ``escalated`` should also drop out of dispatch.
+                    issue_number = int(number)
+                    if status == "escalated":
+                        dispatch_blocked.add(issue_number)
+                    else:
+                        recent = _wf._recent_dispatch_failed_attempts(
+                            entry,
+                            now,
+                            self.config.watchdog.redispatch_window_minutes,
+                        )
+                        if len(recent) > self.config.watchdog.max_auto_redispatch:
+                            dispatch_blocked.add(issue_number)
             issues_with_open_tracked_prs = set(pr_by_issue.keys())
             # Issue #1336: lift the mention-only exclusion for re-armed
             # issues (read-only detection for dry-run parity with the
@@ -392,6 +409,7 @@ def _dispatch_impl(
             and int(issue["number"]) not in stalled_issues
             and int(issue["number"]) not in issues_with_open_tracked_prs
             and int(issue["number"]) not in merged_pr_issue_numbers
+            and int(issue["number"]) not in dispatch_blocked
         ]
 
         # Apply dependency gate: skip issues with open blockers (dry-run)

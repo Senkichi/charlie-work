@@ -643,6 +643,9 @@ def load_repos() -> tuple[list[RepoInfo], str | None]:
     fleet_config, _fleet_err = load_orchestrator_config(fleet_dir() / FLEET_GLOBAL_CONFIG_FILENAME)
     repos: list[RepoInfo] = []
     for slug, entry in repos_map.items():
+        # A blank, null or absent repo_root is a stale entry, never the cwd.
+        if not entry.get("repo_root"):
+            continue
         try:
             config_path = Path(entry.get("config_path", ""))
             repo_config, _config_err = load_orchestrator_config(config_path)

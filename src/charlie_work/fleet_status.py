@@ -123,14 +123,27 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
 
     live: dict[str, Path] = {}
     for repo_key, entry in _select_repos(registry, None):
-        repo_root = Path(entry.get("repo_root") or "")
+        repo_root_str = entry.get("repo_root") or ""
+        repo_root = Path(repo_root_str)
         if entry.get("retired"):
-            retired.append({"repo_key": repo_key, "repo_root": str(repo_root)})
+            # Issue #3348: an unrecorded root reports "", never the cwd.
+            retired.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_root": str(repo_root) if repo_root_str else "",
+                }
+            )
             continue
-        if not repo_root.exists():
+        if not repo_root_str or not repo_root.exists():
             # Issue #1372: a stale entry is not a live failing lane —
             # report it separately so it does not affect the exit code.
-            stale.append({"repo_key": repo_key, "repo_root": str(repo_root)})
+            # Issue #3348: an unrecorded root reports "", never the cwd.
+            stale.append(
+                {
+                    "repo_key": repo_key,
+                    "repo_root": str(repo_root) if repo_root_str else "",
+                }
+            )
             continue
         live[repo_key] = repo_root
 

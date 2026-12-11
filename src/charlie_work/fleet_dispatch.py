@@ -462,7 +462,8 @@ def compute_api_worker_fleet_report(
 
     for repo_key, entry in repos.items():
         repo_root = Path(entry.get("repo_root") or "")
-        if not repo_root.is_dir():
+        # Issue #3348: no recorded root is a stale entry, never the cwd.
+        if not entry.get("repo_root") or not repo_root.is_dir():
             continue
         config = preloaded_configs.get(repo_key) if preloaded_configs else None
         if config is None:
@@ -673,7 +674,8 @@ def _run_fleet_allocation_prologue(
     anchor_root: Path | None = None
     for entry in registry.get("repos", {}).values():
         candidate = Path(entry.get("repo_root") or "")
-        if candidate.is_dir():
+        # Issue #3348: no recorded root is a stale entry, never the cwd.
+        if entry.get("repo_root") and candidate.is_dir():
             anchor_root = candidate
             break
 
@@ -916,7 +918,8 @@ def _run_fleet_autoscale_prologue(
     representative_repo = None
     for repo_key, entry in repos_map.items():
         repo_root = Path(entry.get("repo_root") or "")
-        if not repo_root.exists():
+        # Issue #3348: no recorded root is a stale entry, never the cwd.
+        if not entry.get("repo_root") or not repo_root.exists():
             continue
 
         try:
@@ -2180,11 +2183,13 @@ def fleet_loop(
                 continue
 
             repo_lane_start = pass_clock()
-            # Default to "" rather than None: a registry entry missing repo_root
-            # entirely would make Path(None) raise, where the is_dir() check below
-            # already has the right answer for a bad path.
-            repo_root = Path(entry.get("repo_root") or "")
-            if not repo_root.is_dir():
+            # Issue #3348: an entry with no recorded repo_root (absent, null or
+            # blank) is stale too -- Path("") resolves to the process cwd, which
+            # always passes is_dir(), so a missing root must be detected before
+            # the path check, never defaulted into a lane against the cwd.
+            repo_root_str = entry.get("repo_root")
+            repo_root = Path(repo_root_str or "")
+            if not repo_root_str or not repo_root.is_dir():
                 # Issue #1372: a registry entry whose repo_root no longer exists is
                 # STALE, not a live failing lane. Emit ONE warning-level
                 # fleet_registry_stale_entry event into the DAEMON's own events.db
@@ -2195,7 +2200,14 @@ def fleet_loop(
                 # %TEMP% on every pass. Skip the lane without making the pass fail
                 # (ok=True, pass_skipped=True) so one corpse cannot degrade
                 # fleet-wide tooling. The entry is collected for prune-after-grace.
-                stale_message = f"repo_root missing, stale entry skipped: {repo_root}"
+                if repo_root_str:
+                    stale_message = f"repo_root missing, stale entry skipped: {repo_root}"
+                    stale_reason = "repo_root_missing"
+                    stale_repo_root = str(repo_root)
+                else:
+                    stale_message = f"repo_root not recorded, stale entry skipped: {repo_key}"
+                    stale_reason = "repo_root_unrecorded"
+                    stale_repo_root = ""
                 per_repo_results[repo_key] = CommandResult(
                     True, stale_message, {"stale": True, "pass_skipped": True}
                 )
@@ -2206,8 +2218,8 @@ def fleet_loop(
                         "fleet_registry_stale_entry",
                         {
                             "repo_key": repo_key,
-                            "repo_root": str(repo_root),
-                            "reason": "repo_root_missing",
+                            "repo_root": stale_repo_root,
+                            "reason": stale_reason,
                         },
                         repo=repo_key,
                     )
@@ -2666,7 +2678,8 @@ def _take_fleet_snapshot(
             continue
         repo_root = Path(entry.get("repo_root") or "")
         config: OrchestratorConfig | None = None
-        if repo_root.is_dir():
+        # Issue #3348: no recorded root is a stale entry, never the cwd.
+        if entry.get("repo_root") and repo_root.is_dir():
             try:
                 explicit_cfg = entry.get("config_path")
                 config = _snapshot_config(
