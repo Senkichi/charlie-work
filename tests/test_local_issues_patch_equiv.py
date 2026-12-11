@@ -26,6 +26,7 @@ from pathlib import Path
 import pytest
 
 from _git_leak_guard import scrubbed_git_env
+from _worktree_fixtures import _init_repo as _init_repo_templated
 import charlie_work.local_lane as local_lane
 from charlie_work.config import OrchestratorConfig
 from charlie_work.instrumentation import query_events
@@ -46,14 +47,37 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 def _init_repo(repo_root: Path) -> None:
     """A fresh git repo with one commit on ``main`` -- the same shape
-    ``test_local_issues_merge_gate._init_repo`` builds (``core.longpaths``
-    for Windows basetemp paths, repo-local identity, ``GIT_*`` env scrub)."""
-    repo_root.mkdir(parents=True, exist_ok=True)
-    _git(repo_root, "init", "--initial-branch=main")
+    ``test_local_issues_merge_gate._init_repo`` builds.
+
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (``shutil.copytree``, no
+    subprocesses -- HS-CW-4, ``tests/_git_templates.py``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per test:
+    the spawn cost, amplified on the Windows CI host, is what the ledger
+    flagged (issue #3436, same fix class as #2425/#2387).
+
+    ``core.longpaths`` is still written in-repo because this module's
+    ``_git`` scrubs ``GIT_CONFIG_*`` -- conftest's env injection cannot
+    reach the children it spawns.
+    """
+    _init_repo_templated(repo_root)
     _git(repo_root, "config", "core.longpaths", "true")
-    _git(repo_root, "config", "user.email", "test@example.test")
-    _git(repo_root, "config", "user.name", "test")
-    _git(repo_root, "commit", "--allow-empty", "-m", "chore: seed")
+
+
+def test_init_repo_goes_through_the_git_template(tmp_path: Path) -> None:
+    """Issue #3436 regression pin: ``_init_repo`` must materialize through
+    the per-process ``plain`` git template (``_git_templates``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per call --
+    the ledger flagged ``Tests shard 3/6`` at ~1.3x baseline with the
+    local merge-gate family its dominant content on the Windows CI
+    host. Mirrors ``test_local_issues_loop_gates``'s #2425 pin."""
+    import _git_templates
+
+    before = _git_templates._REGISTRY.materialized["plain"]
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    assert _git_templates._REGISTRY.materialized["plain"] == before + 1
+    assert _git(repo, "rev-parse", "--verify", "main").stdout.strip()
 
 
 def _write_issue(issues_dir: Path, number: int, *, state: str, body: str = "Body.") -> Path:

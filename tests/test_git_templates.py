@@ -271,3 +271,37 @@ def test_helpers_init_git_repo_goes_through_the_template(tmp_path: Path) -> None
     _helpers._init_git_repo(repo)
     assert _git_templates._REGISTRY.materialized["plain"] == before + 1
     assert wf._git(repo, "rev-parse", "--verify", "main").stdout.strip()
+
+
+def test_local_lane_fixtures_init_repo_goes_through_the_template(tmp_path: Path) -> None:
+    """Issue #3436: ``_local_lane_fixtures._init_repo`` must materialize
+    through the per-process ``plain`` git template instead of re-running
+    the ``init``/``config``/``commit`` spawn sequence per call — the ledger
+    flagged ``Tests shard 3/6`` at ~1.3x baseline with ``test_local_lane``
+    among its dominant content, and every repo paid the full spawn
+    cost on the Windows CI host (same fix class as #2425/#2387)."""
+    import _local_lane_fixtures
+
+    before = _git_templates._REGISTRY.materialized["plain"]
+    repo = tmp_path / "repo"
+    _local_lane_fixtures._init_repo(repo)
+    assert _git_templates._REGISTRY.materialized["plain"] == before + 1
+    assert wf._git(repo, "rev-parse", "--verify", "main").stdout.strip()
+
+
+def test_local_gate_async_fixtures_init_repo_goes_through_the_template(
+    tmp_path: Path,
+) -> None:
+    """Issue #3436: ``_local_gate_async_fixtures._init_repo`` must
+    materialize through the per-process ``plain`` git template instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per call —
+    the ledger flagged ``Tests shard 3/6`` at ~1.3x baseline with
+    ``test_local_merge_gate_async`` its dominant content (same fix
+    class as #2425/#2387)."""
+    import _local_gate_async_fixtures
+
+    before = _git_templates._REGISTRY.materialized["plain"]
+    repo = tmp_path / "repo"
+    _local_gate_async_fixtures._init_repo(repo)
+    assert _git_templates._REGISTRY.materialized["plain"] == before + 1
+    assert wf._git(repo, "rev-parse", "--verify", "main").stdout.strip()

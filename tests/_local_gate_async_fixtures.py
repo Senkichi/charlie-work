@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 
 from _git_leak_guard import scrubbed_git_env
+from _worktree_fixtures import _init_repo as _init_repo_templated
 from charlie_work import local_suite_runner
 from charlie_work.config import OrchestratorConfig, build_config_from_data
 from charlie_work.labels import transition
@@ -37,13 +38,23 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _init_repo(repo_root: Path) -> None:
-    """Fresh repo with one commit on ``main`` (same as the sibling fixtures)."""
-    repo_root.mkdir(parents=True, exist_ok=True)
-    _git(repo_root, "init", "--initial-branch=main")
+    """Fresh repo with one commit on ``main`` (same as the sibling fixtures).
+
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (``shutil.copytree``, no
+    subprocesses -- HS-CW-4, ``tests/_git_templates.py``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per test:
+    the spawn cost, amplified on the Windows CI host, is what the ledger
+    flagged (issue #3436, same fix class as #2425/#2387).
+
+    The produced repo carries a README commit rather than the old body's
+    ``--allow-empty`` one and bakes the ``Test User`` committer identity
+    into its config. ``core.longpaths`` is still written in-repo: this
+    module's ``_git`` scrubs ``GIT_CONFIG_*``, so conftest's env injection
+    cannot reach the children it spawns.
+    """
+    _init_repo_templated(repo_root)
     _git(repo_root, "config", "core.longpaths", "true")
-    _git(repo_root, "config", "user.email", "test@example.test")
-    _git(repo_root, "config", "user.name", "test")
-    _git(repo_root, "commit", "--allow-empty", "-m", "chore: seed")
 
 
 def _write_issue(

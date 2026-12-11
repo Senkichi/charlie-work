@@ -20,6 +20,7 @@ from pathlib import Path
 import pytest
 
 from _git_leak_guard import scrubbed_git_env
+from _worktree_fixtures import _init_repo as _init_repo_templated
 from _local_gate_helpers import drive_merge_gate
 from charlie_work.backlog_reachability import _get_open_blockers_for_issue
 from charlie_work.config import OrchestratorConfig, build_config_from_data
@@ -55,21 +56,40 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 def _init_repo(repo_root: Path) -> None:
     """A fresh git repo with one commit on ``main``.
 
-    ``core.longpaths`` because pytest's basetemp under this repo's
-    ``.var/worker-tmp`` pushes ``.git/objects`` paths past the Windows
-    MAX_PATH limit; the ``GIT_*`` scrub stops an ambient ``GIT_DIR`` from
-    redirecting the commands at the *outer* repo (same reasons as
-    ``test_local_issues_loop_gates._init_repo``).
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (``shutil.copytree``, no
+    subprocesses -- HS-CW-4, ``tests/_git_templates.py``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per test:
+    the spawn cost, amplified on the Windows CI host, is what the ledger
+    flagged (issue #3436, same fix class as #2425/#2387).
+
+    The produced repo carries a README commit rather than the old body's
+    ``--allow-empty`` one and bakes the committer identity ``git merge
+    -m`` needs into its config (``Test User`` -- no test here asserts the
+    name). ``core.longpaths`` is still written in-repo: pytest's basetemp
+    under this repo's ``.var/worker-tmp`` pushes ``.git/objects`` paths
+    past the Windows MAX_PATH limit, and this module's ``_git`` scrubs
+    ``GIT_CONFIG_*``, so conftest's env injection cannot reach the
+    children it spawns.
     """
-    repo_root.mkdir(parents=True, exist_ok=True)
-    _git(repo_root, "init", "--initial-branch=main")
+    _init_repo_templated(repo_root)
     _git(repo_root, "config", "core.longpaths", "true")
-    # Repo-local identity, matching every other real-git fixture in the
-    # suite: ``git merge -m`` creates a commit and needs a committer, and
-    # a fresh CI runner has no global user.name/user.email to fall back on.
-    _git(repo_root, "config", "user.email", "test@example.test")
-    _git(repo_root, "config", "user.name", "test")
-    _git(repo_root, "commit", "--allow-empty", "-m", "chore: seed")
+
+
+def test_init_repo_goes_through_the_git_template(tmp_path: Path) -> None:
+    """Issue #3436 regression pin: ``_init_repo`` must materialize through
+    the per-process ``plain`` git template (``_git_templates``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per call --
+    the ledger flagged ``Tests shard 3/6`` at ~1.3x baseline with the
+    local merge-gate family its dominant content on the Windows CI
+    host. Mirrors ``test_local_issues_loop_gates``'s #2425 pin."""
+    import _git_templates
+
+    before = _git_templates._REGISTRY.materialized["plain"]
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    assert _git_templates._REGISTRY.materialized["plain"] == before + 1
+    assert _git(repo, "rev-parse", "--verify", "main").stdout.strip()
 
 
 def _write_issue(
