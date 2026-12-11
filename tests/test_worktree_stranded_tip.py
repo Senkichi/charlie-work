@@ -488,16 +488,19 @@ def test_no_push_is_ever_routed_through_run_remote(wt_scratch: Path) -> None:
 def test_dispatch_never_pushes_through_the_production_remote_chokepoint(
     wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same property at the wiring: ``create_worktree`` hands the helper
-    ``worktree._run_remote_captured``, and nothing it runs there is a push."""
+    """The same property at the wiring, checked at ``worktree.run_captured`` --
+    the runner behind ``worktree._run_remote_captured``. The push is made
+    through ``worktree_stranded_tip``'s own runner binding, so it is still
+    proven not to go through the retrying remote runner."""
     remote, repo, branch, tip = _stranded_branch(wt_scratch)
     seen: list[list[str]] = []
+    real_run_captured = run_captured
 
-    def recording_chokepoint(command: list[str], cwd: Path, **kwargs: Any) -> RunResult:
+    def recording_chokepoint(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
         seen.append(list(command))
-        return _run_remote_captured(command, cwd, **kwargs)
+        return real_run_captured(command, *args, **kwargs)
 
-    monkeypatch.setattr("charlie_work.worktree._run_remote_captured", recording_chokepoint)
+    monkeypatch.setattr("charlie_work.worktree.run_captured", recording_chokepoint)
 
     info = create_worktree(repo, branch, base_ref="HEAD", issue_number=ISSUE)
 
@@ -586,14 +589,14 @@ def test_unverifiable_readback_keeps_dispatch_refusing_and_the_branch_intact(
     remote, repo, branch, tip = _stranded_branch(wt_scratch)
     salvage_ref = _salvage_ref(branch)
     config = OrchestratorConfig()
-    unverifiable = _RecordingRemote(
-        lambda cmd: _readback_empty(salvage_ref) if _is_readback(cmd, salvage_ref) else None
-    )
+    real_run_captured = run_captured
 
-    def chokepoint(command: list[str], cwd: Path, **kwargs: Any) -> RunResult:
-        return unverifiable(command, cwd)
+    def chokepoint(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
+        if _is_readback(command, salvage_ref):
+            return _readback_empty(salvage_ref)
+        return real_run_captured(command, *args, **kwargs)
 
-    monkeypatch.setattr("charlie_work.worktree._run_remote_captured", chokepoint)
+    monkeypatch.setattr("charlie_work.worktree.run_captured", chokepoint)
 
     with pytest.raises(WorktreeUnsafeError) as excinfo:
         create_worktree(repo, branch, base_ref="HEAD", issue_number=ISSUE, config=config)
