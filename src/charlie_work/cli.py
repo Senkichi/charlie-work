@@ -1459,7 +1459,10 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
         if entry.get("retired"):
             continue
         try:
-            repo_root = Path(entry.get("repo_root"))
+            repo_root_str = entry.get("repo_root")
+            if not repo_root_str:
+                raise RepoNotFoundError(f"Repo root not recorded for {repo_key}")
+            repo_root = Path(repo_root_str)
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
@@ -1498,7 +1501,10 @@ def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
         if entry.get("retired"):
             continue
         try:
-            repo_root = Path(entry.get("repo_root"))
+            repo_root_str = entry.get("repo_root")
+            if not repo_root_str:
+                raise RepoNotFoundError(f"Repo root not recorded for {repo_key}")
+            repo_root = Path(repo_root_str)
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 

@@ -370,11 +370,11 @@ def test_compute_api_worker_fleet_report_skips_repo_with_malformed_config(
 def test_compute_api_worker_fleet_report_skips_repo_with_null_repo_root(
     tmp_path: Path,
 ) -> None:
-    """A corrupted registry entry with repo_root: null does not crash compute_api_worker_fleet_report.
+    """A registry entry with repo_root: null is a stale entry and is skipped.
 
-    ``entry.get("repo_root") or ""`` makes a null value behave like a missing
-    key (fall back to cwd), matching the pre-existing behavior — the fix is
-    about preventing the TypeError crash, not changing the missing-key path.
+    Issue #3348: a null root must never be loaded against the process cwd —
+    the entry's config_path names a repo with api_worker enabled, so a cwd
+    fallback would return a report; skipping it returns None.
     """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
@@ -389,10 +389,9 @@ def test_compute_api_worker_fleet_report_skips_repo_with_null_repo_root(
     }
     _make_fleet_json(tmp_path, fleet_dir, repos_map)
 
-    # Must not raise TypeError; the call completes and returns a value.
     report = compute_api_worker_fleet_report(fleet_dir_override=str(fleet_dir))
 
-    assert report is None or isinstance(report, ApiWorkerFleetReport)
+    assert report is None
 
 
 def test_compute_api_worker_fleet_report_uses_preloaded_configs(
