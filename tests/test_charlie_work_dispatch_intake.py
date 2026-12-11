@@ -260,12 +260,13 @@ def test_intake_clears_prose_only_deps_label_once_structured_blockers_declared(
     assert list(fake_gh.labels_removed) == [(908, config.labels.prose_only_deps)]
 
 
-def test_intake_keeps_reapplying_prose_only_deps_label_while_trigger_persists(
+def test_intake_does_not_reapply_prose_only_deps_label_already_present(
     tmp_path: Path,
 ) -> None:
-    """Issue #1902: the removal path fires only when the re-check is clean.
-    While the body still trips the heuristic, the existing #225 behavior is
-    unchanged: the label is (re)applied and never removed."""
+    """Issue #3439: the removal path fires only when the re-check is clean.
+    While the body still trips the heuristic, the hold remains in effect, but
+    intake must not rewrite a label the issue already carries — a redundant
+    GitHub label write moves the issue's ``updated_at`` on every pass."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -288,7 +289,7 @@ def test_intake_keeps_reapplying_prose_only_deps_label_while_trigger_persists(
     assert result.ok is True
     assert result.data["prose_only_deps_issues"] == [908]
     assert result.data["prose_only_deps_cleared_issues"] == []
-    assert (908, config.labels.prose_only_deps) in fake_gh.labels_added
+    assert (908, config.labels.prose_only_deps) not in fake_gh.labels_added
     assert (908, config.labels.prose_only_deps) not in fake_gh.labels_removed
 
 
