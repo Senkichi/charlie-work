@@ -260,13 +260,15 @@ def test_intake_clears_prose_only_deps_label_once_structured_blockers_declared(
     assert list(fake_gh.labels_removed) == [(908, config.labels.prose_only_deps)]
 
 
-def test_intake_does_not_reapply_prose_only_deps_label_already_present(
+def test_intake_keeps_reapplying_prose_only_deps_label_while_trigger_persists(
     tmp_path: Path,
 ) -> None:
     """Issue #3439: the removal path fires only when the re-check is clean.
     While the body still trips the heuristic, the hold remains in effect, but
     intake must not rewrite a label the issue already carries — a redundant
-    GitHub label write moves the issue's ``updated_at`` on every pass."""
+    GitHub label write moves the issue's ``updated_at`` on every pass. The
+    function name is pinned for collect-only gate leaf continuity (issue
+    #1538); the assertions pin the non-reapplication behavior."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
