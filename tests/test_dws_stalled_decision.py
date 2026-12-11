@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import copy
 from dataclasses import replace
+from datetime import timedelta
 from typing import Any
 
 import pytest
@@ -274,3 +275,67 @@ def test_commits_are_a_growing_prefix_as_results_arrive() -> None:
             break
         (request,) = plan.requests
         observed[request] = answers[type(request)]
+
+
+@pytest.mark.parametrize("health", [WorkerHealth.HEALTHY, WorkerHealth.SLOW])
+def test_a_launch_stalled_healthy_worker_is_killed_and_recorded_as_launch_stalled(
+    health,
+) -> None:
+    answers = _answers(health=health)
+    answers[ProbeHealth] = HealthProbe(None, health, 0, True)
+    plan, asked = _drive(_facts(), answers)
+    assert plan.entry == {"issue": ISSUE, "pid": 4242}
+    assert [type(r) for r in asked] == [
+        ReadAdapterProfile,
+        ProbeHealth,
+        KillTree,
+        KillOrphans,
+        RecordFailure,
+        ReadLogTail,
+    ]
+    assert RecordFailure(ISSUE, "launch_stalled") in asked
+    assert _kinds(plan) == ["session_stalled"]
+
+
+def test_a_dead_worker_ignores_the_launch_stall_flag() -> None:
+    answers = _answers(health=WorkerHealth.DEAD)
+    answers[ProbeHealth] = HealthProbe(None, WorkerHealth.DEAD, 0, True)
+    plan, asked = _drive(_facts(), answers)
+    assert RecordFailure(ISSUE, "stalled") in asked
+    assert _kinds(plan) == ["session_exited"]
+
+
+def test_a_stored_defer_window_spares_a_launch_stalled_worker() -> None:
+    defer_until = (NOW + timedelta(hours=1)).isoformat()
+    answers = _answers(health=WorkerHealth.HEALTHY)
+    answers[ProbeHealth] = HealthProbe(None, WorkerHealth.HEALTHY, 0, True)
+    plan, asked = _drive(_facts(rate_limit_defer_until=defer_until), answers)
+    assert plan.entry is None
+    assert [type(r) for r in asked] == [ReadAdapterProfile, ProbeHealth]
+
+
+def test_dry_run_launch_stall_kills_through_the_gate_but_records_nothing() -> None:
+    answers = _answers(health=WorkerHealth.HEALTHY)
+    answers[ProbeHealth] = HealthProbe(None, WorkerHealth.HEALTHY, 0, True)
+    plan, asked = _drive(_facts(dry_run=True), answers)
+    assert KillTree in [type(r) for r in asked]
+    assert KillOrphans in [type(r) for r in asked]
+    assert RecordFailure not in [type(r) for r in asked]
+    assert not [c for c in plan.commits if isinstance(c, StampSidecar)]
+    assert not [c for c in plan.commits if isinstance(c, RecordPostMortem)]
+
+
+def test_over_budget_wins_over_the_launch_stall_row() -> None:
+    answers = _answers(health=WorkerHealth.HEALTHY, over_budget=True)
+    answers[ProbeHealth] = HealthProbe(None, WorkerHealth.HEALTHY, 0, True)
+    plan, asked = _drive(_facts(), answers)
+    assert _kinds(plan) == ["session_budget_exceeded"]
+    assert RecordFailure not in [type(r) for r in asked]
+
+
+def test_a_launch_stalled_worker_skips_the_rate_limit_probe() -> None:
+    cfg = sweep_config(rate_limit_defer_enabled=True)
+    answers = _answers(health=WorkerHealth.HEALTHY, defer=(NOW + timedelta(hours=1)).isoformat())
+    answers[ProbeHealth] = HealthProbe(None, WorkerHealth.HEALTHY, 0, True)
+    _, asked = _drive(_facts(config=cfg), answers)
+    assert ProbeRateLimitDefer not in [type(r) for r in asked]
