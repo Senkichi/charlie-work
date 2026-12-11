@@ -785,8 +785,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
             continue
         selected.append(int(pr_key))
 
-    if cfg.max_concurrent_reviews > 0:
-        capacity = max(0, cfg.max_concurrent_reviews - in_flight)
+    limits = [n for n in (cfg.max_concurrent_reviews, cfg.max_local_review_processes) if n > 0]
+    if limits:
+        capacity = max(0, min(limits) - in_flight)
         result["skipped"] = selected[capacity:]
         selected = selected[:capacity]
 
