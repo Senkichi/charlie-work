@@ -12,6 +12,7 @@ pruned after grace) in ``fleet_loop``, ``fleet status``, and the heartbeat's
 from __future__ import annotations
 
 import json
+import logging
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -21,15 +22,29 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from _fleet_dispatch_fixtures import (  # noqa: F401  (autouse hermeticity)
+    _allocation_config,
     _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests,
+    _per_repo_runtime_paths,
 )
 from _fleet_registry_fixtures import _run
 from _heartbeat_check_fixtures import _load_heartbeat_check
-from charlie_work.config import OrchestratorConfig, RuntimeConfig
-from charlie_work.fleet_dispatch import fleet_loop
+from charlie_work.config import (
+    OrchestratorConfig,
+    RunnersConfig,
+    RunnerScalingConfig,
+    RuntimeConfig,
+)
+from charlie_work.fleet_dispatch import (
+    _run_fleet_allocation_prologue,
+    _run_fleet_autoscale_prologue,
+    _run_fleet_reap_sweep,
+    fleet_loop,
+)
 from charlie_work.fleet_registry import _load_registry
 from charlie_work.instrumentation import query_events
+from ci_fleet.charlie_work_adapter import ScaleAction
+from ci_fleet.runners import ScaleDecision
 
 _ROOTLESS_VALUES = [None, "", "__absent__"]
 
@@ -168,3 +183,160 @@ def test_heartbeat_load_repos_skips_rootless_entry(
 
     assert error is None
     assert [r.slug for r in repos] == ["owner/live"]
+
+
+@pytest.mark.parametrize("root_value", _ROOTLESS_VALUES)
+def test_fleet_status_reports_stored_retired_rootless_entry_as_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_value: object
+) -> None:
+    """A stored ``retired: true`` flag does not survive derivation on a
+    rootless entry -- ``entry_is_retired`` cannot consult a config without a
+    root, so the row reports as *stale* with ``""``, never ``"."``
+    (``str(Path(""))``) in either status bucket."""
+    fleet_dir = tmp_path / "override-fleet"
+    _supervisor_cwd(tmp_path, monkeypatch)
+    entry = _rootless_entry(root_value)
+    entry["retired"] = True
+    _write_fleet(fleet_dir, {"owner/rootless": entry})
+
+    result = _run("status", str(fleet_dir))
+
+    assert "owner/rootless" not in result.data["repos"]
+    assert result.data["retired"] == []
+    assert result.data["stale"] == [{"repo_key": "owner/rootless", "repo_root": ""}]
+
+
+@pytest.mark.parametrize("root_value", _ROOTLESS_VALUES)
+def test_allocation_prologue_rootless_registry_never_anchors_on_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_value: object
+) -> None:
+    """A rootless-only registry leaves the prologue with no gh anchor.
+
+    ``Path("")`` passes ``is_dir()`` against the process cwd, so the anchor
+    loop used to adopt the supervisor's own checkout and run the allocation
+    pass against it. The only acceptable outcome for a registry with no
+    recorded root is the recorded "no usable repo root" skip — the GitHub
+    client and the delegated pass must never run.
+    """
+    fleet_dir = tmp_path / "fleet"
+    _supervisor_cwd(tmp_path, monkeypatch)
+    _write_fleet(fleet_dir, {"owner/rootless": _rootless_entry(root_value)})
+
+    with (
+        patch("charlie_work.fleet_dispatch.GitHub") as mock_gh,
+        patch("charlie_work.fleet_dispatch.run_allocation_pass") as mock_pass,
+    ):
+        events = _run_fleet_allocation_prologue(
+            str(fleet_dir),
+            _allocation_config(enabled=True, managed_root="C:/actions-runners"),
+            dry_run=True,
+        )
+
+    assert events == [
+        {
+            "repo_key": "fleet",
+            "type": "runner_allocation_skipped",
+            "reason": "no usable repo root in the fleet registry",
+        }
+    ]
+    mock_gh.assert_not_called()
+    mock_pass.assert_not_called()
+
+
+@pytest.mark.parametrize("root_value", _ROOTLESS_VALUES)
+def test_autoscale_prologue_rootless_registry_finds_no_representative(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    root_value: object,
+) -> None:
+    """A rootless-only registry yields no representative repo from the cwd.
+
+    ``Path("").exists()`` is true under any cwd, so a rootless entry used to
+    resolve the process working directory as the representative repo and run
+    the fleet-wide autoscale decision against it. The prologue must skip the
+    entry instead — ``load_layered_config`` is never reached for it, no
+    GitHub client is built, and the pass logs its decline.
+    """
+    fleet_dir = tmp_path / "fleet"
+    _supervisor_cwd(tmp_path, monkeypatch)
+    _write_fleet(fleet_dir, {"owner/rootless": _rootless_entry(root_value)})
+
+    global_config = OrchestratorConfig(
+        runners=RunnersConfig(fleet_autoscale_prologue=True),
+        runner_scaling=RunnerScalingConfig(enabled=True, managed_root=str(tmp_path)),
+    )
+    repo_config = OrchestratorConfig(
+        runner_scaling=RunnerScalingConfig(enabled=True, managed_root=str(tmp_path)),
+    )
+
+    with (
+        patch(
+            "charlie_work.fleet_dispatch.load_layered_config", return_value=repo_config
+        ) as mock_cfg,
+        patch("charlie_work.fleet_dispatch.runtime_paths") as mock_paths,
+        patch("charlie_work.fleet_dispatch.GitHub") as mock_gh,
+        patch("charlie_work.fleet_dispatch.count_fleet_runners", return_value=(0, 0, [])),
+        patch("charlie_work.fleet_dispatch.observe_runner_pool", return_value=MagicMock()),
+        patch("charlie_work.fleet_dispatch.is_in_cooldown", return_value=False),
+        patch("charlie_work.fleet_dispatch.is_pool_idle_for_minutes", return_value=False),
+        patch("charlie_work.fleet_dispatch.decide_autoscale") as mock_decide,
+        caplog.at_level(logging.INFO, logger="charlie_work.fleet_dispatch"),
+    ):
+        mock_decide.return_value = ScaleDecision(action=ScaleAction.NONE, count=0, reason="t")
+        events = _run_fleet_autoscale_prologue(str(fleet_dir), global_config, False)
+
+    assert events == []
+    mock_cfg.assert_not_called()
+    mock_paths.assert_not_called()
+    mock_gh.assert_not_called()
+    assert "no repo with runner_scaling enabled found" in caplog.text
+
+
+@pytest.mark.parametrize("root_value", _ROOTLESS_VALUES)
+def test_fleet_reap_sweep_skips_rootless_entry_never_sweeps_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_value: object
+) -> None:
+    """A rootless entry is skipped by the sweep; only the live repo is reaped.
+
+    The sibling test covers a repo_root pointing at a nonexistent path; this
+    pins the falsy-root guard — ``load_layered_config``/``OrchestratorApp``
+    must only ever see the recorded live root, never the process cwd that
+    ``Path("")`` would resolve to.
+    """
+    _supervisor_cwd(tmp_path, monkeypatch)
+    live_root = tmp_path / "live"
+    live_root.mkdir()
+    registry = {
+        "repos": {
+            "owner/rootless": _rootless_entry(root_value),
+            "owner/live": {"repo_root": str(live_root)},
+        }
+    }
+
+    app = MagicMock()
+    app._run_review_reap_sweeps.return_value = {
+        "verdict_result": {"recorded": [], "missed": []},
+        "reconciled_verdicts": [],
+        "stalled": [],
+        "reaped_checkouts": [],
+        "orphaned_checkouts": [],
+    }
+
+    with (
+        patch("charlie_work.fleet_lanes._load_registry", return_value=registry),
+        patch("charlie_work.fleet_lanes.load_layered_config") as mock_cfg,
+        patch("charlie_work.fleet_lanes.runtime_paths") as mock_paths,
+        patch("charlie_work.fleet_lanes.GitHub"),
+        patch("charlie_work.fleet_lanes.OrchestratorApp", return_value=app) as mock_app,
+    ):
+        mock_cfg.return_value = OrchestratorConfig()
+        mock_paths.side_effect = _per_repo_runtime_paths
+        results = _run_fleet_reap_sweep(fleet_dir_override=str(tmp_path / "fleet"))
+
+    assert set(results) == {"owner/live"}
+    assert mock_cfg.call_count == 1
+    assert mock_cfg.call_args.args[0] == live_root
+    mock_app.assert_called_once()
+    assert mock_app.call_args.args[0] == live_root
+    app._run_review_reap_sweeps.assert_called_once()
