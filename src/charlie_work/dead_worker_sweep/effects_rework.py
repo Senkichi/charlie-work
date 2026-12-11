@@ -252,16 +252,13 @@ def _reap_restore_rework_requested(
         # restored below and re-dispatches once the window opens.
         provider_throttled = is_provider_throttle_failure(failure_kind)
 
-        # Issue #315 finding 2: same window-filtered redispatch_at bookkeeping
-        # the sibling lanes use (~line 950-961, ~4186-4194), so the cap below
-        # is actually consulted instead of silently never growing.
+        # Issue #3357: the launch stamp ``_dispatch_rework_impl`` wrote when
+        # this worker was dispatched (issue #165) is the one record of this
+        # attempt; this lane only reads it (windowed), so one
+        # launch-and-death cycle is one redispatch and one death.
         redispatch_at = _windowed_redispatch_at(
             entry, window_minutes=config.watchdog.redispatch_window_minutes
         )
-        if not provider_throttled:
-            redispatch_at = redispatch_at + [
-                _host_current().clock.now().isoformat().replace("+00:00", "Z")
-            ]
 
         terminal_failure = failure_kind in DETERMINISTIC_ESCALATION_FAILURE_KINDS
         # Issue #807: a deterministic judgment failure (e.g. genuine local
