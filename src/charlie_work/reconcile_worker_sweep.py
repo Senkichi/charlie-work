@@ -55,6 +55,7 @@ def sweep_worker_sessions(
     issues_by_number: dict[int, Any],
     labels_cfg: LabelConfig,
     live_session_issue_numbers: set[int],
+    sidecar_issue_numbers: set[int],
     issues_handled_by_session_relabel: set[int],
     host_effects: bool,
     skip_dead_session_sweep: bool,
@@ -76,10 +77,11 @@ def sweep_worker_sessions(
     the confirmed-dead block; see ``detect_drift``'s docstring for why the
     periodic in-loop caller passes it.
 
-    Mutates ``drift`` and the two sets in place and returns the freshest
+    Mutates ``drift`` and the three sets in place and returns the freshest
     ``now`` — the launch-stall probe rebinds it to the wall clock — so the
     caller's post-sweep computations see the same value this code would have
-    left behind inline.
+    left behind inline. ``sidecar_issue_numbers`` records every Sidecar the
+    walk found, minus the ones this sweep reaped.
     """
     from .post_mortem import classify_and_record
     from .reconcile import DriftItem, _issue_state
@@ -97,6 +99,7 @@ def sweep_worker_sessions(
     state_dir_root = runtime_paths(repo_root, config.runtime.state_dir).root
     if sessions_dir.is_dir():
         for w in iter_workers(sessions_dir):
+            sidecar_issue_numbers.add(w.issue_number)
             # Track live sessions to avoid false-positive drift detection (issue #214)
             if w.is_alive():
                 live_session_issue_numbers.add(w.issue_number)
@@ -133,6 +136,7 @@ def sweep_worker_sessions(
                         api_config=config.api_worker,
                         state_dir=state_dir_root,
                     )
+                    sidecar_issue_numbers.discard(w.issue_number)
 
                     # Reconcile labels for launch_stalled sessions with no open PR
                     if w.issue_number not in open_prs_by_issue:
@@ -294,6 +298,7 @@ def sweep_worker_sessions(
                     api_config=config.api_worker,
                     state_dir=state_dir_root,
                 )
+                sidecar_issue_numbers.discard(w.issue_number)
 
                 # Issue #118: reconcile labels for dead sessions with no open PR
                 # A dead worker with no open PR is recoverable and should be relabeled
