@@ -31,7 +31,7 @@ from .subprocess_runner import run_captured
 _TOPLEVEL_TIMEOUT_SECONDS = 5
 
 
-def _repo_is_toplevel(repo_root: Path) -> bool:
+def _repo_is_toplevel(repo_root: Path, cache: dict[Path, bool] | None = None) -> bool:
     """Return ``True`` when ``repo_root`` is itself the toplevel of a git
     worktree.
 
@@ -55,17 +55,35 @@ def _repo_is_toplevel(repo_root: Path) -> bool:
     ``.git`` lives above it) does not. ``normcase``/``normpath`` on both
     sides keeps the comparison stable across git's forward-slash output,
     drive-letter case, and symlink/junction resolution.
+
+    ``cache`` memoizes each root's verdict for the caller's lifetime —
+    the same per-call memoization ``cross_repo_gate`` already gives the
+    tracked-file listings, because the probe is itself a ``git``
+    subprocess spawn and one :func:`cross_repo_gate` call otherwise pays
+    it once per candidate plus once per listing (issue #3373). A
+    ``False`` verdict is cached too: "not a toplevel" is the common case
+    for fixture roots, and within a single gate call a root cannot become
+    a worktree toplevel underneath the caller. ``None`` (the default) is
+    the standalone-call path — a fresh probe per call.
     """
+    if cache is not None:
+        cached = cache.get(repo_root)
+        if cached is not None:
+            return cached
     result = run_captured(
         ["git", "rev-parse", "--show-toplevel"],
         cwd=repo_root,
         timeout_seconds=_TOPLEVEL_TIMEOUT_SECONDS,
     )
-    if not result.ok:
-        return False
-    try:
-        toplevel = os.path.normcase(os.path.normpath(result.stdout.strip()))
-        root = os.path.normcase(os.path.normpath(str(repo_root.resolve())))
-    except OSError:
-        return False
-    return toplevel == root
+    if result.ok:
+        try:
+            toplevel = os.path.normcase(os.path.normpath(result.stdout.strip()))
+            root = os.path.normcase(os.path.normpath(str(repo_root.resolve())))
+            verdict = toplevel == root
+        except OSError:
+            verdict = False
+    else:
+        verdict = False
+    if cache is not None:
+        cache[repo_root] = verdict
+    return verdict

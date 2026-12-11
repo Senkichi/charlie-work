@@ -574,6 +574,7 @@ def _path_exists_in_repo(
     path_str: str,
     repo_root: Path,
     listing_cache: dict[Path, list[str]] | None = None,
+    toplevel_cache: dict[Path, bool] | None = None,
 ) -> bool:
     """Return ``True`` when ``path_str`` names a file inside ``repo_root``.
 
@@ -629,7 +630,11 @@ def _path_exists_in_repo(
     one :func:`cross_repo_gate` call, the same per-call memoization pattern
     :func:`_find_owning_repo` uses for sibling roots (one ``git ls-files``
     per gate call, not one per candidate). Standalone callers that pass no
-    cache get a fresh, correct listing per call.
+    cache get a fresh, correct listing per call. ``toplevel_cache`` is the
+    same memoization for ``repo_root``'s :func:`_repo_is_toplevel` verdict
+    (issue #3373) — the listing compute inside :func:`_repo_tracked_files`
+    gates on it, and sharing the caller's verdict keeps one probe per root
+    per gate call rather than one per listing on top of one per candidate.
     """
     resolved = _resolve_within_root(repo_root, path_str)
     if resolved is None:
@@ -648,7 +653,7 @@ def _path_exists_in_repo(
     if listing_cache is not None:
         files = listing_cache.get(repo_root)
     if files is None:
-        files = _repo_tracked_files(repo_root)
+        files = _repo_tracked_files(repo_root, toplevel_cache)
         if listing_cache is not None:
             listing_cache[repo_root] = files
     return _segment_boundary_suffix_match(path_str, files) is not None
@@ -742,7 +747,9 @@ def _all_repo_files(repo_root: Path) -> list[str]:
     return files
 
 
-def _repo_tracked_files(repo_root: Path) -> list[str]:
+def _repo_tracked_files(
+    repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
+) -> list[str]:
     """Return every git-tracked file under ``repo_root``, POSIX-separated
     and relative to it.
 
@@ -762,7 +769,7 @@ def _repo_tracked_files(repo_root: Path) -> list[str]:
     noisier, never wrong — see its docstring) when ``git ls-files`` fails
     or ``repo_root`` is not a git toplevel (:func:`_repo_is_toplevel`).
     """
-    if not _repo_is_toplevel(repo_root):
+    if not _repo_is_toplevel(repo_root, toplevel_cache):
         return _all_repo_files(repo_root)
     result = run_captured(
         ["git", "ls-files"],
@@ -837,6 +844,7 @@ def _find_owning_repo(
     exclude: str,
     dispatching_repo_root: Path,
     file_listings: dict[str, list[str]],
+    toplevel_cache: dict[Path, bool] | None = None,
 ) -> str | None:
     """Return the name of the single *other* managed repo that owns ``path_str``.
 
@@ -858,7 +866,9 @@ def _find_owning_repo(
     per root per :func:`cross_repo_gate` call, not one per (missing
     candidate, root) pair (review finding 1). Callers share one dict across
     every missing candidate checked in a single :func:`cross_repo_gate`
-    call.
+    call. ``toplevel_cache`` is the same memoization one level down —
+    each root's :func:`_repo_is_toplevel` verdict is a subprocess probe,
+    so one gate call pays it at most once per root (issue #3373).
 
     Returns the owning repo's name when exactly one *other* managed repo
     matches; ``None`` when zero or 2+ repos match. Ambiguous ownership is
@@ -878,7 +888,7 @@ def _find_owning_repo(
             continue
         files = file_listings.get(repo_name)
         if files is None:
-            files = _repo_tracked_files(root)
+            files = _repo_tracked_files(root, toplevel_cache)
             file_listings[repo_name] = files
         if _segment_boundary_suffix_match(path_str, files) is not None:
             owners.add(repo_name)
@@ -959,7 +969,9 @@ def _is_context_neutral(before: str, after: str) -> bool:
     return bool(_WRITE_DESTINATION_MARKER_RE.search(clause_before))
 
 
-def _is_gitignored(candidate: str, repo_root: Path) -> bool:
+def _is_gitignored(
+    candidate: str, repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
+) -> bool:
     """Return ``True`` when ``git check-ignore`` reports ``candidate`` as
     ignored by ``repo_root``'s gitignore rules.
 
@@ -970,8 +982,14 @@ def _is_gitignored(candidate: str, repo_root: Path) -> bool:
     candidate outside the repository, missing git binary, a timeout —
     falls back to ``False``, "not ignored": the *narrower* neutral set,
     never wider — a candidate that should escalate keeps escalating.
+
+    ``toplevel_cache`` memoizes the ``_repo_is_toplevel`` probe for the
+    caller's lifetime (issue #3373): the verdict is a property of
+    ``repo_root``, not of ``candidate``, so a caller checking several
+    candidates against one root pays one ``git rev-parse`` spawn for the
+    whole call, not one per candidate.
     """
-    if not _repo_is_toplevel(repo_root):
+    if not _repo_is_toplevel(repo_root, toplevel_cache):
         return False
     result = run_captured(
         ["git", "check-ignore", "-q", "--", candidate],
@@ -982,7 +1000,7 @@ def _is_gitignored(candidate: str, repo_root: Path) -> bool:
 
 
 def _split_survivors_and_neutral(
-    issue_body: str, repo_root: Path
+    issue_body: str, repo_root: Path, toplevel_cache: dict[Path, bool] | None = None
 ) -> tuple[list[tuple[str, str]], list[str]]:
     """Partition extracted candidates into survivors and neutral candidates.
 
@@ -1013,7 +1031,7 @@ def _split_survivors_and_neutral(
         if (
             _is_context_neutral(before, after)
             or _is_in_citation_section(stripped[:start])
-            or _is_gitignored(effective, repo_root)
+            or _is_gitignored(effective, repo_root, toplevel_cache)
         ):
             neutral.append(raw)
         else:
@@ -1073,7 +1091,13 @@ def cross_repo_gate(
             reason="no file paths referenced in issue body",
             neutral_paths=(),
         )
-    survivors, neutral = _split_survivors_and_neutral(issue_body, repo_root)
+    # One ``git rev-parse --show-toplevel`` verdict per root for this whole
+    # call (issue #3373): the probe is a subprocess spawn, and an uncached
+    # call paid it once per candidate in _is_gitignored plus once per
+    # listing in _repo_tracked_files -- the same per-call memoization
+    # pattern as the file listings themselves.
+    toplevel_verdicts: dict[Path, bool] = {}
+    survivors, neutral = _split_survivors_and_neutral(issue_body, repo_root, toplevel_verdicts)
     if not survivors:
         # Every candidate was neutral (a gitignored runtime artifact or an
         # evidence/authority citation, see the module docstring) — the same
@@ -1100,7 +1124,7 @@ def cross_repo_gate(
     missing_pairs = [
         (raw, effective)
         for raw, effective in survivors
-        if not _path_exists_in_repo(effective, repo_root, repo_listings)
+        if not _path_exists_in_repo(effective, repo_root, repo_listings, toplevel_verdicts)
     ]
     missing = tuple(raw for raw, _ in missing_pairs)
     # Pass when at least one survivor exists here — the worker has something
@@ -1150,6 +1174,7 @@ def cross_repo_gate(
                 dispatching_repo_name,
                 repo_root,
                 file_listings,
+                toplevel_verdicts,
             )
             if owner is not None:
                 found_in_repo = owner
