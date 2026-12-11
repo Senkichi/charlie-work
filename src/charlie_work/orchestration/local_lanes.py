@@ -1089,14 +1089,13 @@ def record_local_review(
         human_decision_markers=self.config.review.human_decision_markers,
         differences=_LOCAL_DIFFERENCES,
         operator_released_head=verdict_recording.operator_release_lookup(
-            lambda: _wf.load_state_locked(self.paths.state_file),
+            self.paths.state_file,
             pr_number,
-            lambda rec: (
+            lambda r: (
                 reviewed_head
-                or branch_head_sha(
-                    self.repo_root, str(rec.get("branch") or rec.get("headRefName") or "")
-                )
+                or branch_head_sha(self.repo_root, verdict_recording.record_branch_name(r))
             ),
+            self.write_gate.save_state,
         ),
     )
     if isinstance(verdict, CommandResult):

@@ -89,3 +89,25 @@ def test_reviewers_own_blocked_verdict_after_unescalate_still_parks(tmp_path: Pa
 
     assert result.ok is True, result.message
     assert result.data["decision"] == "blocked"
+
+
+def test_release_is_single_use_at_the_released_head(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    _park_blocked(app)
+    assert app.unescalate(pr_number=456).ok is True
+
+    assert _review(app) == "request_changes"
+    assert _review(app) == "blocked"
+
+
+def test_non_review_blocked_unescalate_does_not_release(tmp_path: Path) -> None:
+    app = _app(tmp_path)
+    _park_blocked(app)
+    with state_lock(app.paths.state_file):
+        state = load_state(app.paths.state_file)
+        state["prs"]["456"]["escalation_reason"] = "rework_budget"
+        state["issues"]["123"]["escalation_reason"] = "rework_budget"
+        save_state(app.paths.state_file, state)
+    assert app.unescalate(pr_number=456).ok is True
+
+    assert _review(app) == "blocked"

@@ -722,7 +722,14 @@ def unescalate(
             # Issue #3247: the release is a decision about this head; the
             # human-decision reclassification must not undo it.
             released_head = local_record_head if local_lane_record else live_pr.get("headRefOid")
-            if pr_status_target in _PR_REENTRY_TARGETS and released_head:
+            # Narrow on purpose: only releasing a ``review_blocked`` escalation is a
+            # decision about a reviewer's human-call verdict. Any other reason
+            # (rework budget, CI, environment) must not switch the gate off.
+            released_review_block = "review_blocked" in (
+                issue_state.get("escalation_reason"),
+                pr_state.get("escalation_reason"),
+            )
+            if pr_status_target in _PR_REENTRY_TARGETS and released_head and released_review_block:
                 state["prs"][str(pr_number)][UNESCALATE_RELEASED_HEAD_KEY] = released_head
         if still_valid_verdict is not None:
             voided_decision, _reason = still_valid_verdict
