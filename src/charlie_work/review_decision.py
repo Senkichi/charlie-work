@@ -493,6 +493,7 @@ def reclassify_human_call_verdict(
     *,
     markers: Iterable[str],
     verdict_provenance: str,
+    operator_released_head: bool = False,
 ) -> tuple[str, tuple[str, str] | None]:
     """Reclassify a ``request_changes`` verdict to ``blocked`` when its findings call for a human decision (issue #1642).
 
@@ -509,9 +510,20 @@ def reclassify_human_call_verdict(
     it keeps the verdict-recording choke point as the enforcement site while
     this pure function owns the decision, so the policy is testable without
     orchestrator fixtures.
+
+    ``operator_released_head`` (issue #3247) says the operator already ran
+    ``charlie unescalate`` at the head this verdict reviews. That release is a
+    decision about this head, so the substring match -- which also fires on a
+    reviewer quoting the phrase in order to have it removed -- must not park
+    the PR again. Only this reclassification is skipped: a reviewer's own
+    ``blocked`` verdict still parks, and a new head is evaluated fresh.
     """
     match = None
-    if decision == "request_changes" and verdict_provenance in AUTHORED_VERDICT_PROVENANCES:
+    if (
+        decision == "request_changes"
+        and verdict_provenance in AUTHORED_VERDICT_PROVENANCES
+        and not operator_released_head
+    ):
         match = human_decision_marker_match(required_changes, markers)
     if match is not None:
         return "blocked", match
