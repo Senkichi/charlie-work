@@ -25,7 +25,7 @@ from ci_fleet.github import GitHubError
 from ..github_transport.capability import capability_scope
 from ..github_transport.json_read import JsonRead, RunListRead
 from ..github_transport.legacy_argv import request_for_argv
-from ..github_transport.outcome import Outcome
+from ..github_transport.outcome import FailureKind, Outcome, TransportFailure
 from ..github_transport.pagination import paginate_rest
 from ..github_transport.request import RestRequest
 from ._outcome import expect_json, expect_ok, to_run_result
@@ -60,8 +60,14 @@ def run_legacy(
     )
     with scope:
         if isinstance(request, (JsonRead, RunListRead)):
-            owner, name = gh._repo_owner_name()
-            outcome = request.execute(transport, owner, name)
+            try:
+                owner, name = gh._repo_owner_name()
+            except GitHubError as exc:
+                outcome = TransportFailure(
+                    FailureKind.ADAPTER_DEFECT, f"{type(exc).__name__}: {exc}", "guard"
+                )
+            else:
+                outcome = request.execute(transport, owner, name)
         elif translated.paginate and isinstance(request, RestRequest):
             outcome = paginate_rest(transport, request)
         else:
