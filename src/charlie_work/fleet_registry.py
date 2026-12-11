@@ -92,6 +92,13 @@ def _load_registry(fleet_json_path: Path) -> dict[str, Any]:
         return _empty_registry()
     if not isinstance(data, dict):
         return _empty_registry()
+    if not isinstance(data.get("repos", {}), dict):
+        logger.warning(
+            "fleet registry %s has a non-mapping 'repos' (%s); treating it as empty",
+            fleet_json_path,
+            type(data.get("repos")).__name__,
+        )
+        return _empty_registry()
     data.setdefault("version", FLEET_REGISTRY_VERSION)
     data.setdefault("repos", {})
     return data

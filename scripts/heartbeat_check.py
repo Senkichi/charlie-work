@@ -636,10 +636,13 @@ def load_repos() -> tuple[list[RepoInfo], str | None]:
         data = json.loads(fleet_json.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as exc:
         return [], f"fleet.json unreadable: {exc}"
+    repos_map = data.get("repos", {}) if isinstance(data, dict) else data
+    if not isinstance(repos_map, dict):
+        return [], f"fleet.json has no usable repos object (found {type(repos_map).__name__})"
     # local_issues.enabled may live in the fleet layer, not the repo's own config (#1861).
     fleet_config, _fleet_err = load_orchestrator_config(fleet_dir() / FLEET_GLOBAL_CONFIG_FILENAME)
     repos: list[RepoInfo] = []
-    for slug, entry in data.get("repos", {}).items():
+    for slug, entry in repos_map.items():
         try:
             config_path = Path(entry.get("config_path", ""))
             repo_config, _config_err = load_orchestrator_config(config_path)
