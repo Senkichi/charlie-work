@@ -35,15 +35,15 @@ def test_classify_dead_rework_session_returns_to_rework_requested(
     decision (matching production: _write_rework_prompt and the
     decision/reviewed_head_sha state write happen in the same review() call)
     so it keeps exercising the restore path under the corrected semantics.
-    It also exercises finding 2's window-filtered redispatch_at bookkeeping
-    (previously this lane preserved redispatch_at unchanged and never grew
-    it, which is exactly why the escalation cap could never trip).
+    It also exercises the window-filtered redispatch_at read: the launch
+    stamp written by ``_dispatch_rework_impl`` is the attempt record, and
+    this lane only windows it (issue #3357).
 
     Mutation gate: dropping the request_changes check or the rework_requested
     status rollback from _reap_restore_rework_requested fails this test.
     """
     import json
-    from datetime import UTC, datetime
+    from datetime import UTC, datetime, timedelta
 
     from charlie_work.config import DevinConfig
     from charlie_work.devin_shell import SessionRecord
@@ -68,6 +68,10 @@ def test_classify_dead_rework_session_returns_to_rework_requested(
     # Issue is stuck in the dispatched state with the rework worker label.
     fake_gh.issues[0]["labels"] = [{"name": config.labels.in_progress}]
 
+    # The dying worker's own Rework launch stamp (issue #3357): the launch
+    # already recorded this attempt, so the restore only windows it.
+    launch_stamp = (datetime.now(UTC) - timedelta(minutes=1)).isoformat().replace("+00:00", "Z")
+
     # PR state records a LIVE request_changes decision matching the PR's
     # current head (fake_gh.prs[0]["headRefOid"] == "sha-abc123" by default) —
     # the only signal _reap_restore_rework_requested now honors (issue #315
@@ -85,7 +89,7 @@ def test_classify_dead_rework_session_returns_to_rework_requested(
             "worker_process_start_time": 1234567890.0,
             "branch_name": "agent/issue-123-fix-search",
             "prompt_path": str(paths.prs / "pr-456" / "rework-prompt.md"),
-            "redispatch_at": ["2020-01-01T00:00:00Z"],
+            "redispatch_at": ["2020-01-01T00:00:00Z", launch_stamp],
         }
         state["prs"]["456"] = {
             "number": 456,
@@ -147,15 +151,13 @@ def test_classify_dead_rework_session_returns_to_rework_requested(
     assert entry is not None
     assert entry.get("status") == "rework_requested"
     assert entry.get("dispatched_at") is None
-    # Issue #315 finding 2: the old 2020 entry is outside the redispatch
-    # window (default 240 minutes) and is dropped; a fresh entry is appended
-    # in its place — proof the cap bookkeeping this lane previously skipped
-    # now actually runs, while staying under config.watchdog.max_auto_redispatch
-    # (default 3) so the restore (not escalation) path is taken.
-    redispatch_at = entry.get("redispatch_at")
-    assert redispatch_at is not None
-    assert len(redispatch_at) == 1
-    assert redispatch_at[0] != "2020-01-01T00:00:00Z"
+    # Issue #3357: the launch stamp written by ``_dispatch_rework_impl`` is
+    # the attempt record; this lane only windows it. The 2020 stamp falls
+    # outside the redispatch window (default 240 minutes) and is dropped,
+    # nothing new is appended — the count stays under
+    # config.watchdog.max_auto_redispatch (default 3) so the restore (not
+    # escalation) path is taken.
+    assert entry.get("redispatch_at") == [launch_stamp]
     # Liveness fingerprint preserved for recovery path (issue #282)
     assert entry.get("worker_pid") == 99999
     assert entry.get("worker_process_start_time") == 1234567890.0
@@ -287,9 +289,12 @@ def test_classify_dead_rework_session_escalates_at_death_cap(
     escalated (not restored to rework_requested) once its death history hits
     config.watchdog.max_auto_redispatch.  Since every reap from this lane is
     a worker death (non-terminal failure), the prior redispatches are all
-    deaths — seeded in ``worker_death_at`` to match.  The fourth death trips
-    the death cap and escalates with ``worker_death_loop`` (not
-    ``redispatch_cap_exceeded``), because a death is not a no-op.
+    deaths — seeded in ``worker_death_at`` to match.  The ``redispatch_at``
+    seed includes the dying worker's own launch stamp (issue #3357: the
+    launch is the one record of an attempt, the restore only reads it), so
+    the fourth death trips the death cap and escalates with
+    ``worker_death_loop`` (not ``redispatch_cap_exceeded``), because a death
+    is not a no-op.
 
     Mutation gate: dropping the ``death_loop`` half of
     _reap_restore_rework_requested's ``should_escalate`` check makes this
@@ -322,9 +327,14 @@ def test_classify_dead_rework_session_escalates_at_death_cap(
     # fake_gh.prs[0]["headRefOid"] defaults to "sha-abc123".
 
     now = datetime.now(UTC)
-    # Three recent deaths, all inside the default 240-minute window --
-    # max_auto_redispatch defaults to 3, so a fourth death trips the cap.
-    recent = [(now - timedelta(minutes=m)).isoformat().replace("+00:00", "Z") for m in (6, 4, 2)]
+    # Four launches (the last is the dying worker's own launch stamp, issue
+    # #3357) and three prior deaths, all inside the default 240-minute
+    # window -- max_auto_redispatch defaults to 3, so this death trips the
+    # cap.
+    redispatches = [
+        (now - timedelta(minutes=m)).isoformat().replace("+00:00", "Z") for m in (8, 6, 4, 2)
+    ]
+    deaths = redispatches[1:]
 
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
@@ -334,8 +344,8 @@ def test_classify_dead_rework_session_escalates_at_death_cap(
             "worker_pid": 99999,
             "worker_process_start_time": 1234567890.0,
             "branch_name": "agent/issue-123-fix-search",
-            "redispatch_at": recent,
-            "worker_death_at": recent,  # all prior redispatches were deaths
+            "redispatch_at": redispatches,
+            "worker_death_at": deaths,  # all prior redispatches were deaths
         }
         # Live request_changes decision matching the current head, so this
         # test isolates the cap check rather than finding 1's gate.
@@ -408,8 +418,9 @@ def test_classify_dead_rework_session_no_op_cap_with_prior_no_ops(
 ) -> None:
     """Issue #1134: when there are enough prior *genuine* no-op redispatches
     (no worker deaths), the no-op cap still fires even though the current
-    reap is a death.  With 4 prior no-op redispatches (no ``worker_death_at``)
-    and cap=3, the reap adds 1 redispatch + 1 death, making no_op_count = 4
+    reap is a death.  With 5 seeded redispatch stamps — 4 prior no-ops plus
+    this launch's own stamp (issue #3357) — no ``worker_death_at``, and
+    cap=3, the reap adds 1 death, making no_op_count = 4
     (5 redispatches - 1 death) which exceeds the cap → ``redispatch_cap_exceeded``.
     """
     import json
@@ -437,11 +448,12 @@ def test_classify_dead_rework_session_no_op_cap_with_prior_no_ops(
     fake_gh.issues[0]["labels"] = [{"name": config.labels.in_progress}]
 
     now = datetime.now(UTC)
-    # Four recent no-op redispatches (no worker_death_at — these were genuine
-    # no-ops from the dispatch path, not deaths).  cap=3, so after the reap
-    # adds 1 redispatch + 1 death: no_op_count = 5-1 = 4 > 3.
+    # Five recent no-op redispatch stamps (no worker_death_at — these were
+    # genuine no-ops from the dispatch path, not deaths); the last is this
+    # launch's own stamp (issue #3357).  cap=3, so after the reap adds 1
+    # death: no_op_count = 5-1 = 4 > 3.
     recent_no_ops = [
-        (now - timedelta(minutes=m)).isoformat().replace("+00:00", "Z") for m in (8, 6, 4, 2)
+        (now - timedelta(minutes=m)).isoformat().replace("+00:00", "Z") for m in (10, 8, 6, 4, 2)
     ]
 
     with state_lock(paths.state_file):
