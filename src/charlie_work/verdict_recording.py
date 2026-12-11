@@ -31,7 +31,7 @@ the Local path).
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +39,7 @@ from typing import Any
 from charlie_work import review_interdiff
 from charlie_work.command_result import CommandResult
 from charlie_work.review_decision import reclassify_human_call_verdict, record_decision
+from charlie_work.unescalate_reset_fields import UNESCALATE_RELEASED_HEAD_KEY
 
 
 def _workflow() -> Any:
@@ -132,6 +133,7 @@ def derive_verdict(
     required_changes: Sequence[Any] | None,
     human_decision_markers: Any,
     differences: VerdictDifferences,
+    operator_released_head: Callable[[], bool] | None = None,
 ) -> DerivedVerdict | CommandResult:
     """Validate the call and derive what the decision file will carry."""
     wf = _workflow()
@@ -201,11 +203,20 @@ def derive_verdict(
     # single choke point every verdict write passes through, so the verdict takes the
     # exact ``blocked`` path: operator queue, no rework brief, no rework budget. Runs on
     # the post-derivation list, so a human call written into ``summary`` is caught too.
+    #
+    # Issue #3247: this is also the single place the operator's release is honored, so
+    # the lookup is lazy -- it costs nothing unless a request_changes verdict is at stake.
+    released = (
+        operator_released_head is not None
+        and decision == "request_changes"
+        and operator_released_head()
+    )
     decision, reclassified = reclassify_human_call_verdict(
         decision,
         effective,
         markers=human_decision_markers,
         verdict_provenance=verdict_provenance,
+        operator_released_head=released,
     )
     return DerivedVerdict(decision, summary_text, effective, findings_channel, reclassified)
 
@@ -471,3 +482,25 @@ def with_comment_error(label_error: dict[str, Any] | None, error: str) -> dict[s
         return {"comment_error": error}
     label_error["comment_error"] = error
     return label_error
+
+
+def operator_release_lookup(
+    load_state: Callable[[], Mapping[str, Any]],
+    pr_number: int,
+    resolve_head: Callable[[Mapping[str, Any]], str | None],
+) -> Callable[[], bool]:
+    """Lazy "did ``charlie unescalate`` release this record at the head under review" (issue #3247).
+
+    ``resolve_head`` only runs when the record carries a release stamp, so the
+    live-head lookup (a ``gh`` call on the PR lane, a git call on the local
+    lane) is skipped for every PR that was never unescalated.
+    """
+
+    def _released() -> bool:
+        pr_record = (load_state().get("prs") or {}).get(str(pr_number))
+        if not isinstance(pr_record, Mapping):
+            return False
+        stamped = pr_record.get(UNESCALATE_RELEASED_HEAD_KEY)
+        return bool(stamped) and stamped == resolve_head(pr_record)
+
+    return _released

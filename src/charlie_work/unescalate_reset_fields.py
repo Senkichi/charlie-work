@@ -259,6 +259,13 @@ UNESCALATE_CLEARED_AT_KEY = "unescalate_cleared_at"
 # absent from UNESCALATE_PR_RESET_FIELDS.
 UNESCALATE_VERDICT_VOIDED_AT_KEY = "unescalate_verdict_voided_at"
 
+# Issue #3247: the head the operator released the PR at. The human-decision
+# reclassification (#1642) reads it so a verdict recorded at this head is not
+# parked again for the same call the operator just made. Written BY the
+# re-arm, so deliberately absent from UNESCALATE_PR_RESET_FIELDS; a later
+# unescalate overwrites it, and a head change makes it inert.
+UNESCALATE_RELEASED_HEAD_KEY = "unescalate_released_head"
+
 
 def stamp_unescalate_cleared_markers(
     updated: dict[str, Any], entry: Mapping[str, Any], *, now: str
