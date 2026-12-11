@@ -74,6 +74,12 @@ def record_review(
         required_changes=required_changes,
         human_decision_markers=self.config.review.human_decision_markers,
         differences=_PR_DIFFERENCES,
+        operator_released_head=verdict_recording.operator_release_lookup(
+            self.paths.state_file,
+            pr_number,
+            lambda _record: reviewed_head or (self.gh.pr_view(pr_number) or {}).get("headRefOid"),
+            self.write_gate.save_state,
+        ),
     )
     if isinstance(verdict, CommandResult):
         return verdict
