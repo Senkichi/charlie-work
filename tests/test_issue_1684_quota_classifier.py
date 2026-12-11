@@ -751,12 +751,18 @@ def test_rework_restore_quota_death_does_not_burn_caps(tmp_path: Path) -> None:
 
 
 def test_rework_restore_stalled_death_counts_caps(tmp_path: Path) -> None:
-    """Control for the rework-restore gate: an ordinary death still records
-    both counters."""
+    """Control for the rework-restore gate: an ordinary death credits
+    worker_death_at and keeps the launch's redispatch_at stamp."""
     issue_number, pr_number, branch = 1685, 501, "agent/issue-1685"
     state_file, open_prs = _seed_dispatched_rework(tmp_path, issue_number, pr_number, branch)
     config = OrchestratorConfig()
     gh = FakeGitHub()
+    # Issue #3357: the launch stamped redispatch_at when this worker was
+    # dispatched; the restore reads that stamp instead of adding its own.
+    now = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    state = load_state(state_file)
+    state["issues"][str(issue_number)].update(redispatch_at=[now])
+    state_file.write_text(json.dumps(state), encoding="utf-8")
 
     _reap_restore_rework_requested(
         state_file,
