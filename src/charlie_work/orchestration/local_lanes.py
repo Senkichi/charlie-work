@@ -1088,6 +1088,14 @@ def record_local_review(
         required_changes=required_changes,
         human_decision_markers=self.config.review.human_decision_markers,
         differences=_LOCAL_DIFFERENCES,
+        operator_released_head=verdict_recording.operator_release_lookup(
+            self.paths.state_file,
+            pr_number,
+            lambda r: (
+                reviewed_head
+                or branch_head_sha(self.repo_root, verdict_recording.record_branch_name(r))
+            ),
+        ),
     )
     if isinstance(verdict, CommandResult):
         return verdict

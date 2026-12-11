@@ -25,13 +25,15 @@ terminal or escalated record, how to post the verdict comment), and states every
 difference between the two paths in a :class:`VerdictDifferences`; nothing is inferred
 from which path is calling. Nothing here writes ``state.json``: each path writes state
 through its own route (``_wf.save_state`` on the PR path, ``write_gate.save_state`` on
-the Local path).
+the Local path). The #3247 unescalate release stamp is read here (``operator_release_lookup``)
+but spent there too: ``verdict_rules.record_verdict`` drops it under the caller's lock
+when the verdict lands, so a refused verdict spends nothing.
 """
 
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -39,6 +41,7 @@ from typing import Any
 from charlie_work import review_interdiff
 from charlie_work.command_result import CommandResult
 from charlie_work.review_decision import reclassify_human_call_verdict, record_decision
+from charlie_work.unescalate_reset_fields import UNESCALATE_RELEASED_HEAD_KEY
 
 
 def _workflow() -> Any:
@@ -132,6 +135,7 @@ def derive_verdict(
     required_changes: Sequence[Any] | None,
     human_decision_markers: Any,
     differences: VerdictDifferences,
+    operator_released_head: Callable[[], bool] | None = None,
 ) -> DerivedVerdict | CommandResult:
     """Validate the call and derive what the decision file will carry."""
     wf = _workflow()
@@ -201,11 +205,23 @@ def derive_verdict(
     # single choke point every verdict write passes through, so the verdict takes the
     # exact ``blocked`` path: operator queue, no rework brief, no rework budget. Runs on
     # the post-derivation list, so a human call written into ``summary`` is caught too.
+    #
+    # Issue #3247: this is also the single place the operator's release is honored, so
+    # the lookup is lazy -- it costs nothing unless a request_changes verdict is at stake.
+    # The lookup only reads; the stamp is spent by ``verdict_rules.record_verdict``
+    # when the verdict lands (single-use per recorded verdict), so a verdict refused
+    # downstream of this call leaves it behind for the next recorded attempt.
+    released = (
+        operator_released_head is not None
+        and decision == "request_changes"
+        and operator_released_head()
+    )
     decision, reclassified = reclassify_human_call_verdict(
         decision,
         effective,
         markers=human_decision_markers,
         verdict_provenance=verdict_provenance,
+        operator_released_head=released,
     )
     return DerivedVerdict(decision, summary_text, effective, findings_channel, reclassified)
 
@@ -471,3 +487,42 @@ def with_comment_error(label_error: dict[str, Any] | None, error: str) -> dict[s
         return {"comment_error": error}
     label_error["comment_error"] = error
     return label_error
+
+
+def record_branch_name(record: Mapping[str, Any]) -> str:
+    """The branch a PR record names (``branch``, else ``headRefName``)."""
+    return str(record.get("branch") or record.get("headRefName") or "")
+
+
+def _read_state(state_file: Path) -> Mapping[str, Any]:
+    from charlie_work.state_snapshot import read_state_snapshot
+
+    return read_state_snapshot(state_file) or {}
+
+
+def operator_release_lookup(
+    state_file: Path,
+    pr_number: int,
+    resolve_head: Callable[[Mapping[str, Any]], str | None],
+) -> Callable[[], bool]:
+    """Lazy "did ``charlie unescalate`` release this record at the head under review" (issue #3247).
+
+    ``resolve_head`` only runs when the record carries a release stamp, so the
+    live-head lookup (a ``gh`` call on the PR lane, a git call on the local
+    lane) is skipped for every PR that was never unescalated.
+
+    Read-only. The release is single-use per *recorded* verdict:
+    ``verdict_rules.record_verdict`` drops the stamp under the state lock when
+    the verdict lands, whatever its decision or head. Spending it here --
+    before the recordable/head-pinning guards run -- would let a verdict that
+    is then refused consume the release meant for a verdict that lands.
+    """
+
+    def _released() -> bool:
+        pr_record = (_read_state(state_file).get("prs") or {}).get(str(pr_number))
+        if not isinstance(pr_record, Mapping):
+            return False
+        stamped = pr_record.get(UNESCALATE_RELEASED_HEAD_KEY)
+        return bool(stamped) and stamped == resolve_head(pr_record)
+
+    return _released

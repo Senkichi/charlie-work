@@ -259,6 +259,17 @@ UNESCALATE_CLEARED_AT_KEY = "unescalate_cleared_at"
 # absent from UNESCALATE_PR_RESET_FIELDS.
 UNESCALATE_VERDICT_VOIDED_AT_KEY = "unescalate_verdict_voided_at"
 
+# Issue #3247: the head the operator released the PR at. The human-decision
+# reclassification (#1642) reads it so a ``request_changes`` verdict recorded
+# at this head is not parked again for the same call the operator just made.
+# Written BY a ``review_blocked`` re-arm, so deliberately absent from
+# UNESCALATE_PR_RESET_FIELDS. Single-use per recorded verdict: the first
+# verdict recorded through ``verdict_rules.record_verdict`` drops it,
+# whatever its decision or head, and any ``unescalate`` that does not
+# re-stamp it drops it too -- only a ``request_changes`` verdict ever
+# consults it while present.
+UNESCALATE_RELEASED_HEAD_KEY = "unescalate_released_head"
+
 
 def stamp_unescalate_cleared_markers(
     updated: dict[str, Any], entry: Mapping[str, Any], *, now: str
@@ -289,6 +300,29 @@ def stamp_unescalate_cleared_markers(
     if isinstance(cleared_reason, str) and cleared_reason:
         updated[UNESCALATE_CLEARED_REASON_KEY] = cleared_reason
         updated[UNESCALATE_CLEARED_AT_KEY] = now
+    return updated
+
+
+def stamp_unescalate_released_head(
+    updated: dict[str, Any], released_head: str | None
+) -> dict[str, Any]:
+    """End ``updated`` without the #3247 release stamp unless ``released_head`` re-stamps it.
+
+    ``unescalate()`` runs this on every PR record it leaves behind inside the
+    state lock -- the record it rebuilds for a status target and the record it
+    does not rewrite because the PR was never stuck -- so a stamp survives the
+    call only when the call itself minted it: a stale stamp can no longer
+    exempt a later human-call finding from reclassification. ``released_head``
+    is the head a ``review_blocked`` release applies to, ``None`` on every
+    other unescalate. A call that returns before the lock (nothing to
+    unescalate, live worker, unsafe worktree, dry run) changes nothing and
+    leaves the stamp alone. Between re-arms the stamp is single-use per
+    recorded verdict: ``verdict_rules.record_verdict`` drops it when the first
+    verdict lands.
+    """
+    updated.pop(UNESCALATE_RELEASED_HEAD_KEY, None)
+    if released_head:
+        updated[UNESCALATE_RELEASED_HEAD_KEY] = released_head
     return updated
 
 
