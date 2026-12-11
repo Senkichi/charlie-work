@@ -485,7 +485,7 @@ def with_comment_error(label_error: dict[str, Any] | None, error: str) -> dict[s
 
 
 def operator_release_lookup(
-    load_state: Callable[[], Mapping[str, Any]],
+    read_state: Callable[[], Mapping[str, Any]],
     pr_number: int,
     resolve_head: Callable[[Mapping[str, Any]], str | None],
 ) -> Callable[[], bool]:
@@ -497,7 +497,7 @@ def operator_release_lookup(
     """
 
     def _released() -> bool:
-        pr_record = (load_state().get("prs") or {}).get(str(pr_number))
+        pr_record = (read_state().get("prs") or {}).get(str(pr_number))
         if not isinstance(pr_record, Mapping):
             return False
         stamped = pr_record.get(UNESCALATE_RELEASED_HEAD_KEY)
