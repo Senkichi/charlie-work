@@ -2193,8 +2193,9 @@ def _worktree_refuse_to_reset_reason(
 
     Raises:
         WorktreeProbeFailedError: if a probe (``git status --porcelain``,
-            ``git rev-parse --verify`` on the local tip, or ``git ls-remote``)
-            itself fails. The reset is still refused (we cannot confirm the
+            ``git rev-parse --verify`` on the local tip, ``git ls-remote``, or
+            ``git rev-list --count`` for a branch not on origin) itself fails.
+            The reset is still refused (we cannot confirm the
             worktree is clean), but this is classified distinctly from a
             confirmed-dirty worktree — see the class docstring for why callers
             must not conflate the two under the same ``failure_kind``. The
@@ -2303,12 +2304,13 @@ def _worktree_refuse_to_reset_reason(
             cwd=repo_root,
             timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
         )
-        if (
-            rev_list_result.ok
-            and rev_list_result.stdout.strip().isdigit()
-            and int(rev_list_result.stdout.strip()) > 0
-        ):
-            count = rev_list_result.stdout.strip()
+        count = rev_list_result.stdout.strip()
+        if not (rev_list_result.ok and count.isdigit()):
+            raise WorktreeProbeFailedError(
+                f"git rev-list --count {merge_base[:12]}..{local_sha[:12]} probe failed: "
+                f"{rev_list_result.error or rev_list_result.stderr.strip() or repr(count)}"
+            )
+        if int(count) > 0:
             return (
                 f"worktree has {count} local commit(s) not on remote branch "
                 f"(refs/heads/{branch} @ {local_sha[:12]}); push to a "
