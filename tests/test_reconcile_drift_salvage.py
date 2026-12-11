@@ -484,6 +484,23 @@ def test_reconcile_dry_run_never_reaches_salvage_push_branch(
     # ``push_branch`` name with no dry_run threading.
     monkeypatch.setattr("charlie_work.reconcile_salvage.push_branch", _spy_push_branch)
 
+    # Issue #3343: under dry-run the detection round now passes
+    # ``host_effects=False`` to ``detect_drift``, so the dead-Worker block
+    # that emits ``session_unpublished_work_salvaged`` no longer runs. This
+    # test's subject is the ``apply_drift_fixes`` dry-run gate, not the
+    # host-effects gate, so wrap ``detect_drift`` to force
+    # ``host_effects=True`` and keep the fixture's drift item live.
+    real_detect_drift = detect_drift
+
+    def _detect_drift_with_host_effects(*args: object, **kwargs: object) -> list[DriftItem]:
+        kwargs["host_effects"] = True
+        return real_detect_drift(*args, **kwargs)
+
+    monkeypatch.setattr(
+        "charlie_work.orchestration.misc_reconcile.detect_drift",
+        _detect_drift_with_host_effects,
+    )
+
     paths = runtime_paths(repo_root, config.runtime.state_dir)
     app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
     result = app.reconcile(fix=True)

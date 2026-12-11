@@ -1197,6 +1197,7 @@ def detect_drift(
     *,
     repo_root: Path | None = None,
     skip_dead_session_sweep: bool = False,
+    host_effects: bool = True,
     state_path: Path | None = None,
     now: datetime | None = None,
 ) -> list[DriftItem]:
@@ -1236,6 +1237,13 @@ def detect_drift(
     silently halving it every 30 minutes. The periodic in-loop caller passes
     True for this reason; ``mop-up --fix`` (and every existing caller/test)
     defaults to False and keeps today's full behavior.
+
+    ``host_effects`` (issue #3343): when False, the Worker loop below only
+    records live Workers — no Worker process is signalled and no Sidecar is
+    written, stamped or unlinked, so the launch-stall and confirmed-dead
+    blocks (and the drift items only they emit) are skipped entirely.
+    Read-only and dry-run Reconcile pass False; the default True keeps
+    today's behaviour for every other caller.
     """
     threshold = config.runtime.graphql_rate_limit_threshold
     sufficient, remaining, reset_at = gh.check_graphql_rate_limit(threshold)
@@ -1723,7 +1731,7 @@ def detect_drift(
 
                 # Issue #221: detect launch_stalled sessions (alive but hung at shim marker)
                 # Issue #280: corroborate against real-session activity before killing.
-                if w.error is None and w.is_alive():
+                if host_effects and w.error is None and w.is_alive():
                     now = datetime.now(UTC)
                     log_path = Path(w.log_path)
                     probe = real_activity_probe_for(w, config, now)
@@ -1797,7 +1805,8 @@ def detect_drift(
                                     issues_handled_by_session_relabel.add(w.issue_number)
 
                 if (
-                    not skip_dead_session_sweep
+                    host_effects
+                    and not skip_dead_session_sweep
                     and w.error is None
                     and is_worker_confirmed_dead(
                         w,
