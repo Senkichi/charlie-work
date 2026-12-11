@@ -1,1 +1,3 @@
-36
+20
+# Issue #3584: lowered from 36 to the live count so the ratchet guards the
+# Rework classification refactor; no source change.
