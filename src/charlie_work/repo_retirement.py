@@ -55,6 +55,21 @@ class LiveWork:
         return self.total == 0
 
 
+def entry_config_path(repo_root: Path, entry: Mapping[str, Any]) -> Path | None:
+    """Return a registry entry's explicit config path, anchored at repo_root.
+
+    ``config_path`` may be absolute (what ``touch_repo`` writes) or relative
+    to ``repo_root`` (older fixtures and hand-written registries). Returns
+    None when the entry records no config_path. Registry readers use this;
+    a ``--config`` typed on the command line still means the shell cwd.
+    """
+    raw = entry.get("config_path")
+    if not raw:
+        return None
+    path = Path(str(raw))
+    return path if path.is_absolute() else repo_root / path
+
+
 def _config_path(repo_root: Path, explicit: Path | None) -> Path | None:
     """Resolve the repo's own config slot, mapping a relative explicit path."""
     if explicit is not None and not explicit.is_absolute():
@@ -120,9 +135,7 @@ def entry_is_retired(entry: Mapping[str, Any]) -> bool:
     if not repo_root_str:
         return False
     repo_root = Path(str(repo_root_str))
-    config_path = entry.get("config_path")
-    explicit = Path(str(config_path)) if config_path else None
-    state = repo_retirement_state(repo_root, explicit)
+    state = repo_retirement_state(repo_root, entry_config_path(repo_root, entry))
     if state is not None:
         return state
     # Unreadable or absent config: preserve the last recorded flag rather
@@ -270,10 +283,7 @@ def mark_selection_retired(selected: list[tuple[str, dict[str, Any]]]) -> None:
 def touched_retired_flag(entry: Mapping[str, Any]) -> bool:
     """Derive the flag ``touch_repo`` persists, preserving an unreadable entry."""
     repo_root = Path(str(entry["repo_root"]))
-    candidate = entry.get("config_path") or str(repo_root / "orchestrator.config.yaml")
-    config_path = Path(str(candidate))
-    if not config_path.is_absolute():
-        config_path = repo_root / config_path
+    config_path = entry_config_path(repo_root, entry) or repo_root / "orchestrator.config.yaml"
     state = repo_retirement_state(repo_root, config_path)
     return state if state is not None else bool(entry.get(RETIRED_FIELD, False))
 

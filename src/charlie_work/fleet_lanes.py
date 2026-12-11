@@ -29,7 +29,7 @@ from .instrumentation import log_event
 from .local_issues import github_client_for
 from .pass_deadline import PassDeadlineExceeded, set_pass_deadline_exceeded
 from .paths import runtime_paths
-from .repo_retirement import run_wind_down
+from .repo_retirement import entry_config_path, run_wind_down
 from .command_result import CommandResult
 from .budget_gates import budget_deferral
 from .workflow import OrchestratorApp
@@ -261,10 +261,9 @@ def _run_fleet_reap_sweep(
             # stale entry too, never the cwd (issue #3348).
             continue
         try:
-            explicit_cfg = entry.get("config_path")
             config = load_layered_config(
                 repo_root,
-                Path(explicit_cfg) if explicit_cfg else None,
+                entry_config_path(repo_root, entry),
                 fleet_dir_override=fleet_dir_override,
             )
             # Fleet mode owns notification emission; keep the sweep's per-repo

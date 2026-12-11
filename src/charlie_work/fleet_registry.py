@@ -403,11 +403,10 @@ def _iter_registered_repo_contexts(
         # "devin"). Use load_layered_config so both layers are merged and an
         # explicit override is resolved against repo_root via the single
         # sentinel resolver in layout.py.
-        explicit_cfg = entry.get("config_path")
         try:
             repo_config = load_layered_config(
                 repo_root,
-                Path(explicit_cfg) if explicit_cfg else None,
+                _retirement.entry_config_path(repo_root, entry),
                 fleet_dir_override=fleet_dir_override,
             )
         except Exception as exc:  # noqa: BLE001 - containment is deliberate
@@ -653,12 +652,11 @@ def count_fleet_runners(
         # fleet's global layer, because a bare load_config on the repo path
         # can return defaults that read as "disabled" when the knob lives in
         # the fleet layer.
-        explicit_cfg = entry.get("config_path")
         repo_config: OrchestratorConfig | None
         try:
             repo_config = load_layered_config(
                 repo_root,
-                Path(explicit_cfg) if explicit_cfg else None,
+                _retirement.entry_config_path(repo_root, entry),
                 fleet_dir_override=fleet_dir_override,
             )
         except Exception as exc:  # noqa: BLE001 - deliberate fallback

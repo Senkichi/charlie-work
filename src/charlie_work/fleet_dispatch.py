@@ -102,6 +102,7 @@ from .pending_sync import (
     heal_pending_sync_at_boot,
 )
 from .repo_retirement import (
+    entry_config_path,
     entry_is_retired,
     retired_pass_disposition,
     retired_repo_is_quiescent,
@@ -468,10 +469,9 @@ def compute_api_worker_fleet_report(
         config = preloaded_configs.get(repo_key) if preloaded_configs else None
         if config is None:
             try:
-                explicit_cfg = entry.get("config_path")
                 config = load_layered_config(
                     repo_root,
-                    Path(explicit_cfg) if explicit_cfg else None,
+                    entry_config_path(repo_root, entry),
                     fleet_dir_override=fleet_dir_override,
                 )
             except Exception:  # noqa: BLE001 - match _take_fleet_snapshot / count_fleet_live_sessions containment
@@ -924,10 +924,9 @@ def _run_fleet_autoscale_prologue(
 
         try:
             # Load per-repo config to check if runner_scaling is enabled
-            explicit_cfg = entry.get("config_path")
             config = load_layered_config(
                 repo_root,
-                Path(explicit_cfg) if explicit_cfg else None,
+                entry_config_path(repo_root, entry),
                 fleet_dir_override=fleet_dir_override,
             )
             if config.runner_scaling.enabled:
@@ -2239,10 +2238,9 @@ def fleet_loop(
                 # default (e.g. fleet.global_max_concurrent_sessions, watchdog knobs)
                 # set once in <fleet_dir>/config.yaml applies here too; the per-repo
                 # orchestrator.config.yaml still wins on any overlapping key.
-                explicit_cfg = entry.get("config_path")
                 config = load_layered_config(
                     repo_root,
-                    Path(explicit_cfg) if explicit_cfg else None,
+                    entry_config_path(repo_root, entry),
                     fleet_dir_override=fleet_dir_override,
                 )
                 # Cache the raw layered config for the api-worker fleet report
@@ -2681,10 +2679,9 @@ def _take_fleet_snapshot(
         # Issue #3348: no recorded root is a stale entry, never the cwd.
         if entry.get("repo_root") and repo_root.is_dir():
             try:
-                explicit_cfg = entry.get("config_path")
                 config = _snapshot_config(
                     repo_root,
-                    Path(explicit_cfg) if explicit_cfg else None,
+                    entry_config_path(repo_root, entry),
                     fleet_dir_override,
                 )
             except Exception:  # noqa: BLE001 - match count_fleet_live_sessions containment
