@@ -42,7 +42,7 @@ class SessionDispatchResult:
     stdout: str = ""
     stderr: str = ""
     error: str | None = None
-    reclaimed: str | None = None  # "fetch-fallback" | "pruned" | "salvaged" | None
+    reclaimed: str | None = None  # WorktreeInfo.reclaimed: see the value list in worktree.py
     pid: int | None = None  # Worker process PID for state-based liveness detection
     process_start_time: float | None = None  # Process creation time for PID recycling protection
     failure_kind: str | None = None  # stable machine-readable classification of a failure
