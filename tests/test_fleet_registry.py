@@ -347,10 +347,10 @@ def test_count_fleet_live_sessions_skips_repo_with_null_state_dir(
     present with a null value (``.get``'s default only applies when the key is
     *absent*), raising TypeError. The same bug class was already fixed in this
     PR for ``repo_root`` across fleet_dispatch.py but missed for ``state_dir``
-    in this exact function. The fix ``entry.get("state_dir") or ""`` makes null
-    behave identically to a missing key (fall back to cwd), and the repo is
-    then reported in skipped_repos because the resolved sessions_dir under cwd
-    does not exist.
+    in this exact function. A null ``state_dir`` is now derived from
+    ``repo_root`` and ``runtime.state_dir`` -- the value ``touch_repo``
+    records -- and this repo is reported in skipped_repos because that
+    derived state dir does not exist.
     """
     from charlie_work.fleet_registry import count_fleet_live_sessions
 
@@ -362,9 +362,9 @@ def test_count_fleet_live_sessions_skips_repo_with_null_state_dir(
     repo.mkdir()
     (repo / ".git").mkdir()
 
-    # Pin cwd to tmp_path so the cwd-fallback (Path("") == Path(".")) resolves
-    # deterministically: sessions_dir_default(tmp_path) = tmp_path/dispatches/
-    # sessions, which does not exist, so the repo is skipped + reported.
+    # The derived state dir -- repo/.var/charlie-work, from repo_root and the
+    # default runtime.state_dir -- does not exist, so the repo is skipped +
+    # reported no matter where the process cwd points.
     monkeypatch.chdir(tmp_path)
 
     registry_data = {

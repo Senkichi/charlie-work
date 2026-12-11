@@ -23,7 +23,7 @@ from .fleet_paths import warn_fleet_dir_virtualization_on_write
 # late-binds to this module.
 from .fleet_live_counts import count_fleet_live_sessions_with_adapter_kinds
 from .github import GitHub, GitHubError, GitHubLike
-from .paths import RepoNotFoundError, RuntimePaths, find_repo_root
+from .paths import RepoNotFoundError, RuntimePaths, find_repo_root, runtime_paths
 from . import repo_retirement as _retirement
 from .safe_path import contains
 from .state import save_state, state_lock
@@ -342,12 +342,16 @@ def _iter_registered_repo_contexts(
     """Yield ``(name_with_owner, repo_root, state_dir, repo_config)`` per registered repo.
 
     The shared per-repo resolution the fleet walkers all use:
-    ``count_fleet_live_sessions`` (via the combined walker it wraps) and
-    ``count_fleet_live_reviews``. A repo that cannot be resolved is
-    appended to ``skipped_repos`` (the caller's operator-visibility list) and
-    not yielded: ``repo_root`` missing or not a git worktree, ``state_dir``
-    missing, or a config load failure (missing/unreadable/malformed/invalid).
-    Entries with no ``repo_root`` are ignored without being reported.
+    ``count_fleet_live_sessions`` (via the combined walker it wraps),
+    ``count_fleet_live_reviews`` and ``main_sync._run_pass``. A repo that
+    cannot be resolved is appended to ``skipped_repos`` (the caller's
+    operator-visibility list) and not yielded: ``repo_root`` missing or not a
+    git worktree, the recorded or derived ``state_dir`` missing, or a config
+    load failure (missing/unreadable/malformed/invalid). An absent, null or
+    blank recorded ``state_dir`` is derived as
+    ``runtime_paths(repo_root, repo_config.runtime.state_dir).root`` -- the
+    value ``touch_repo`` records -- never the process cwd. Entries with no
+    ``repo_root`` are ignored without being reported.
     """
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     data = _load_registry(fleet_json_path)
@@ -377,19 +381,19 @@ def _iter_registered_repo_contexts(
             continue
 
         # The registry's state_dir is the .var/charlie-work root for that repo.
-        # ``or ""`` (not ``.get(key, default)``): a present-but-null state_dir
-        # returns None from .get — the default only applies when the key is
-        # *absent* — and Path(None) raises TypeError. Same bug class fixed for
-        # repo_root across fleet_dispatch.py; null here behaves like a missing
-        # key (cwd fallback), then the state_dir.exists() check skips + reports
-        # the repo.
-        state_dir = Path(entry.get("state_dir") or "")
-        if not state_dir.exists():
-            logger.warning(
-                f"Skipping fleet live-count for {name_with_owner}: state_dir {state_dir} does not exist"
-            )
-            skipped_repos.append(name_with_owner)
-            continue
+        # A recorded value is checked before the config load, as before. An
+        # absent, null or blank value is NOT the cwd: it is derived below from
+        # repo_root and the repo's config, the same value touch_repo records.
+        state_dir_str = entry.get("state_dir")
+        state_dir: Path | None = None
+        if state_dir_str:
+            state_dir = Path(state_dir_str)
+            if not state_dir.exists():
+                logger.warning(
+                    f"Skipping fleet live-count for {name_with_owner}: state_dir {state_dir} does not exist"
+                )
+                skipped_repos.append(name_with_owner)
+                continue
 
         # Resolve dirs from the repo's effective layered config.
         # The registry's state_dir is the resolved state root, but the repo's
@@ -413,6 +417,19 @@ def _iter_registered_repo_contexts(
             )
             skipped_repos.append(name_with_owner)
             continue
+
+        if state_dir is None:
+            # Derive rather than skip: skipping a repo here fails open (its
+            # live Workers stop reserving fleet budget and main-sync stops
+            # syncing it). Skip and report only if the derived dir is missing.
+            state_dir = runtime_paths(repo_root, repo_config.runtime.state_dir).root
+            if not state_dir.exists():
+                logger.warning(
+                    f"Skipping fleet live-count for {name_with_owner}: state_dir not "
+                    f"recorded and derived state_dir {state_dir} does not exist"
+                )
+                skipped_repos.append(name_with_owner)
+                continue
 
         # Issue #2754: a retired repo is out of the fleet. Its live work is
         # winding down in its own lane, and this is the one place where the
