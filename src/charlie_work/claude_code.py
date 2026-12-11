@@ -68,6 +68,7 @@ from .throttle_signatures import (
 )
 from .attempt_resume import apply_resume_notice
 from .iso_timestamp import parse_iso_timestamp
+from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .worktree import (
     LiveWorkerRedispatchError,
     ReworkBranchConflictError,
@@ -1434,6 +1435,26 @@ def launch_claude_worker(
     xdist_cap, xdist_cap_source = resolve_pytest_cap(sanitized_env, env)
     uv_no_sync, uv_no_sync_source = resolve_uv_no_sync(worktree.path, sanitized_env, env)
 
+    def _spawn_failed(error: str, error_class: str) -> ClaudeWorkerRecord:
+        # Shared spawn-stage failure path: teardown, error record, Sidecar.
+        _teardown_on_launch_failure()
+        record = _error_record(
+            issue_number=issue_number,
+            branch=branch,
+            worktree_path=str(worktree.path),
+            prompt_path=str(prompt_path),
+            command=command,
+            log_path=str(log_path),
+            error=error,
+            adapter_kind=adapter_kind,
+            provider=provider,
+            state_path=launch_state_path,
+            role=launch_role,
+            model=pinned_model,
+            error_class=error_class,
+        )
+        return _write_record(sessions_dir, record)
+
     try:
         # If tee_stream_json is enabled, the tee is a separate splitter child
         # process (``tee_splitter.py``) that owns the pipe's read end: the
@@ -1456,23 +1477,7 @@ def launch_claude_worker(
                 worker_env=worker_env,
             )
             if isinstance(tee_result, TeeLaunchError):
-                _teardown_on_launch_failure()
-                record = _error_record(
-                    issue_number=issue_number,
-                    branch=branch,
-                    worktree_path=str(worktree.path),
-                    prompt_path=str(prompt_path),
-                    command=command,
-                    log_path=str(log_path),
-                    error=tee_result.error,
-                    adapter_kind=adapter_kind,
-                    provider=provider,
-                    state_path=launch_state_path,
-                    role=launch_role,
-                    model=pinned_model,
-                    error_class=launch_events.LAUNCH_ERR_SPAWN,
-                )
-                return _write_record(sessions_dir, record)
+                return _spawn_failed(tee_result.error, launch_events.LAUNCH_ERR_SPAWN)
             process = tee_result.process
         else:
             # Original behavior: direct stdout to log file
@@ -1501,44 +1506,18 @@ def launch_claude_worker(
                         start_new_session=(os.name != "nt"),
                     )
     except OSError as exc:
-        _teardown_on_launch_failure()
-        record = _error_record(
-            issue_number=issue_number,
-            branch=branch,
-            worktree_path=str(worktree.path),
-            prompt_path=str(prompt_path),
-            command=command,
-            log_path=str(log_path),
-            error=f"failed to launch claude: {exc}",
-            adapter_kind=adapter_kind,
-            provider=provider,
-            state_path=launch_state_path,
-            role=launch_role,
-            model=pinned_model,
-            error_class=launch_events.LAUNCH_ERR_SPAWN,
-        )
-        return _write_record(sessions_dir, record)
+        return _spawn_failed(f"failed to launch claude: {exc}", launch_events.LAUNCH_ERR_SPAWN)
 
     # Capture process creation time immediately after spawn to verify identity later
     process_start_time = _get_process_start_time(process.pid)
 
-    # Issue #773: persist this worker's terminal status (exit code + duration)
-    # once it exits, so a later orphan-detection pass can tell a clean exit-0
-    # no-op apart from a genuine crash instead of inferring it from PID
-    # liveness alone. Does not block this function's return; see
-    # start_terminal_status_watcher's docstring.
-    #
-    # Issue #1354: extended to review launches too. A reviewer that dies
-    # mid-session leaves no terminal signal in its events.jsonl (the stream
-    # is cut before the ``result`` event), so the exit code captured here is
-    # the only durable record of HOW the process ended. The review-verdict
-    # reaper (``_reap_review_verdicts``) reads it back via
-    # ``find_worker_terminal_status`` and folds it into the
-    # ``review_verdict_missed`` payload's ``cause`` field. Review sessions
-    # pass ``worktree_path=None`` because they use an isolated review
-    # checkout (not a worker worktree) whose outcome file is not relevant
-    # here -- only the exit code is.
-    start_terminal_status_watcher(
+    # Terminal record of this worker's exit code and duration, written at
+    # exit without blocking (#773); tells a clean exit 0 from a crash and is
+    # the only exit evidence for a Reviewer whose stream was cut, read back
+    # by ``_reap_review_verdicts`` (#1354). Review checkouts hold no outcome
+    # file, hence ``worktree_path=None``. Best-effort: the Sidecar still records the pid.
+    start_watcher_best_effort(
+        start_terminal_status_watcher,
         process,
         worker_terminal_status_path(sessions_dir, issue_number, _sidecar_suffix(adapter_kind)),
         worktree_path=worktree.path if not review else None,
@@ -1592,7 +1571,14 @@ def launch_claude_worker(
         xdist_cap=xdist_cap,
         uv_no_sync=uv_no_sync,
     )
-    return _write_record(sessions_dir, record)
+    try:
+        return _write_record(sessions_dir, record)
+    except OSError as exc:
+        # Never leave a running Worker that no Sidecar records.
+        abort_spawned_worker(process.pid, process_start_time, worktree.path, session_id)
+        return _spawn_failed(
+            f"post-spawn Sidecar write failed: {exc}", launch_events.LAUNCH_ERR_INTERNAL
+        )
 
 
 def read_worker_records(

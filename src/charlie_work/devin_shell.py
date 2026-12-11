@@ -27,7 +27,7 @@ import logging
 import re
 import subprocess
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -54,6 +54,7 @@ from .devin_review_mode import (  # noqa: F401 (deliberate re-export; #2069-rewo
 )
 from .devin_terminal_record import maybe_start_terminal_status_watcher
 from .env_sanitize import resolve_pytest_cap, resolve_uv_no_sync, sanitize_env
+from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .post_mortem import merge_attempt_snapshot
 from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, run_captured
@@ -585,8 +586,9 @@ def launch_devin_session(
         # the durable exit evidence ``worker_fate.resolve_fate`` reads back
         # adapter-agnostically. Review launches pass ``worktree_path=None``
         # (claude_code's #1354 parity: a review checkout holds no worker
-        # outcome file).
-        maybe_start_terminal_status_watcher(
+        # outcome file). Best-effort: the Sidecar still records the pid.
+        start_watcher_best_effort(
+            maybe_start_terminal_status_watcher,
             process,
             sessions_dir,
             issue_number,
@@ -643,11 +645,19 @@ def launch_devin_session(
         uv_no_sync=uv_no_sync if pid is not None and error is None else None,
     )
     if error is None:
-        _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
-    else:
-        launch_events.write_launch_sidecar(
-            _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
-        )
+        try:
+            _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
+            return record
+        except OSError as exc:
+            # Never leave a running Worker that no Sidecar records.
+            abort_spawned_worker(process.pid, process_start_time, worktree.path, session_id)
+            _teardown_worktree()
+            error = f"post-spawn Sidecar write failed: {exc}"
+            _emit_launch_failed(launch_events.LAUNCH_ERR_INTERNAL, error)
+            record = replace(record, pid=None, error=error, xdist_cap=None, uv_no_sync=None)
+    launch_events.write_launch_sidecar(
+        _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
+    )
     return record
 
 

@@ -51,6 +51,7 @@ from .devin_shell import (
 )
 from .devin_terminal_record import maybe_start_terminal_status_watcher
 from .env_sanitize import sanitize_env
+from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .process_utils import CpuPriority, popen_worker, worker_terminal_status_path
 from .state import utc_now
 from .subprocess_runner import run_captured
@@ -262,6 +263,18 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
     _write_review_permissions(checkout)
     _rotate_old_log(log_path)
     worker_terminal_status_path(reviews_dir, pr_number, "devin").unlink(missing_ok=True)
+
+    def _restore_original_log() -> None:
+        # The miss path classifies the cause from this log, so put the original
+        # session's log back rather than leave the empty one we just opened.
+        rotated = log_path.with_suffix(log_path.suffix + ".1")
+        try:
+            if rotated.exists():
+                log_path.unlink(missing_ok=True)
+                rotated.rename(log_path)
+        except OSError:
+            pass
+
     try:
         with log_path.open("w", encoding="utf-8") as handle:
             process = popen_worker(
@@ -274,37 +287,39 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
                 env=env,
             )
     except OSError as exc:
-        # The miss path classifies the cause from this log, so put the original
-        # session's log back rather than leave the empty one we just opened.
-        rotated = log_path.with_suffix(log_path.suffix + ".1")
-        try:
-            if rotated.exists():
-                log_path.unlink(missing_ok=True)
-                rotated.rename(log_path)
-        except OSError:
-            pass
+        _restore_original_log()
         return _fail(f"launch_failed: {exc}", error_class=launch_events.LAUNCH_ERR_SPAWN)
 
     pid = process.pid
     start_time = _get_process_start_time(pid)
-    maybe_start_terminal_status_watcher(process, reviews_dir, pr_number, worktree_path=None)
+    start_watcher_best_effort(
+        maybe_start_terminal_status_watcher, process, reviews_dir, pr_number, worktree_path=None
+    )
+    marker_session_id = record.session_id or str(uuid.uuid4())
     try:
-        write_worktree_marker(
-            checkout, pid, record.session_id or str(uuid.uuid4()), process_start_time=start_time
-        )
+        write_worktree_marker(checkout, pid, marker_session_id, process_start_time=start_time)
     except OSError:
         pass
-    _write_json(
-        _sidecar_path(reviews_dir, pr_number),
-        replace(
-            record,
-            command=command,
-            pid=pid,
-            started_at=utc_now(),
-            process_start_time=start_time,
-            error=None,
-        ).to_dict(),
-    )
+    try:
+        _write_json(
+            _sidecar_path(reviews_dir, pr_number),
+            replace(
+                record,
+                command=command,
+                pid=pid,
+                started_at=utc_now(),
+                process_start_time=start_time,
+                error=None,
+            ).to_dict(),
+        )
+    except OSError as exc:
+        # Never leave a running Reviewer that no Sidecar records.
+        abort_spawned_worker(pid, start_time, checkout, marker_session_id)
+        _restore_original_log()
+        return _fail(
+            f"post-spawn Sidecar write failed: {exc}",
+            error_class=launch_events.LAUNCH_ERR_INTERNAL,
+        )
 
     relaunched_at = utc_now()
 
