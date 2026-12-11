@@ -1,0 +1,8 @@
+The local merge gate's worktree attach-failure delegate (a relaunch that cannot
+attach its worktree escalates as local_merge_error instead of leaving the record
+to restart its relaunch counters through a new launch; a first launch retries).
+Net-new OrchestratorApp member added after the Track 2 Phase B surface baseline
+was pinned, split out of local_merge_gate.py to keep that file under its
+file-size ratchet mark; declared here so the member-surface conservation check
+in tests/test_workflow_delegation_l00.py subtracts it before comparing moved
+delegates against the pre-campaign total (133).
