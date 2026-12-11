@@ -102,10 +102,14 @@ class Fleet:
         self.fleet_state = self.dir / sources.HEARTBEAT_FILENAME
 
     def emit(self, state: Path, ts: str, kind: str, payload: dict) -> None:
-        self.monkeypatch.setattr(instrumentation, "_now_iso", lambda: ts)
         # state dirs hold state.json; the fleet dir is addressed via the heartbeat file
         path = state if state == self.fleet_state else state / "state.json"
-        instrumentation.log_event(path, kind, payload, repo="WRONG/column")
+        # The ts pin is scoped to this call: a persistent patch would leak the
+        # last seeded ts into every later ``log_event`` in the same scope, which
+        # is what makes a module-scoped Fleet safe to share.
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr(instrumentation, "_now_iso", lambda: ts)
+            instrumentation.log_event(path, kind, payload, repo="WRONG/column")
 
     def close(self) -> None:
         self.release()
@@ -127,10 +131,8 @@ class Fleet:
         self.conns.clear()
 
 
-@pytest.fixture
-def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp_path / "fleet"))
-    f = Fleet(tmp_path, monkeypatch)
+def _seed_base(f: Fleet) -> None:
+    """The standard event seed: two repos plus the global DB, all real writers."""
     a, b, g = f.alpha, f.beta, f.fleet_state
     e = f.emit
     e(
@@ -325,8 +327,37 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         review_count=3,
         sink_population=9,
     )
+
+
+@pytest.fixture
+def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp_path / "fleet"))
+    f = Fleet(tmp_path, monkeypatch)
+    _seed_base(f)
     yield f
     f.close()
+
+
+@pytest.fixture(scope="module")
+def fleet_module(tmp_path_factory: pytest.TempPathFactory):
+    """Module-scoped twin of ``fleet`` for read-only consumers.
+
+    Building the two-repo seed (~40 real ``log_event`` / ``record_loop_pass``
+    writes plus a repo registration) costs ~1s on a quiet box and inflates
+    under CI load (ledger #3381 flagged the shard carrying the per-test
+    rebuilders). A module-scoped Fleet is safe to share only for tests that
+    never ``emit`` / ``run_rollup`` / ``db()``-write against it — per-test
+    writers still need ``fleet``. ``emit``'s ts pin is per-call (see
+    ``Fleet.emit``), so nothing it seeds leaks into the sharing tests.
+    """
+    tmp = tmp_path_factory.mktemp("fleet-module")
+    mp = pytest.MonkeyPatch()
+    mp.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp / "fleet"))
+    f = Fleet(tmp, mp)
+    _seed_base(f)
+    yield f
+    f.close()
+    mp.undo()
 
 
 def _all(db: sqlite3.Connection, sql: str, *args) -> list[tuple]:
