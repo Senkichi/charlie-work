@@ -2,7 +2,7 @@
 
 ## 1. Status
 
-**Status:** Proposed, not yet accepted by the operator · 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/fleet-registry-lane.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#fleet-registry-and-lane-opener), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. The behaviour changes of steps 3, 5, 6 and the anchoring half of step 14 landed first as defect fixes; the Lane opener's ADR is number 0014.
 
 No tracking issue exists yet.
 

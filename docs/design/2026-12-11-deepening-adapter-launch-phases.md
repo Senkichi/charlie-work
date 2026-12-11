@@ -2,7 +2,7 @@
 
 ## 1. Status
 
-**Status:** Proposed, not yet accepted by the operator · 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/adapter-launch-phases.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#adapter-launch-phases), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. Step 16 is deferred to its own round, and its ADR is drafted when that round opens; step 12 moves to right after step 4.
 
 ## 2. Problem
 
@@ -594,8 +594,8 @@ files.
     delegates.** The Claude delegate keeps its `ValueError` for an unknown kind. The four
     shims are unchanged, so every existing patch still intercepts. Add
     `test_sidecar_failure.py`. Behaviour change: none. Gates: `claude_code.py` about 110
-    lines lower, after which `scripts/refresh_file_size_ratchet.py` may lower the mark to
-    1600. The stale-facade sweep may list the delegates; step 11 is named as their
+    lines lower; the PR that takes the file to 1600 lines or fewer must lower the mark to
+    1600 in the same diff (the ratchet test fails a lowerable mark left unlowered). The stale-facade sweep may list the delegates; step 11 is named as their
     removal.
 11. **One factory replaces the four shims; delete the old writer names.** This also
     deletes the `devin_shell` re-export and the `__all__` entries, updates the docstrings

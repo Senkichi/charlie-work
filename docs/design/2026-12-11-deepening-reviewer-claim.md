@@ -2,7 +2,7 @@
 
 ## 1. Status
 
-**Status:** Proposed, not yet accepted by the operator. 2026-12-11.
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/reviewer-claim.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#review-claim), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. Steps 14 and 15 landed as defect fixes, step 16 is dropped and step 17 was replaced by additive Event keys; steps 4 onward sit behind a gate; the ADR is number 0015.
 
 No tracking issue exists. Issue numbers below are ones already cited in the code or in open issues.
 
@@ -332,7 +332,7 @@ This design answers the first half by encoding the irregular shapes as data (no 
 ## 12. Open questions for the operator
 
 1. Vocabulary: accept **Reviewer claim** and **Claimable** in `CONTEXT.md` before any code, or choose other words?
-2. A new ADR-0011 for the shared claim policy, or an amendment extending ADR-0009 to the Local path?
+2. A new ADR (number 0015, assigned across the eight designs) for the shared claim policy, or an amendment extending ADR-0009 to the Local path?
 3. #2089: give the Local path the reviewer quota gate, keep `LEDGER_ONLY` as a declared difference, or decide separately after step 10?
 4. Each Local behaviour change is a separate yes or no: step 11 (stale and orphaned claims reclaimable), 12 (`failed_at` None claimable), 13 (live-Reviewer in-flight counting and escalated-issue skip), 14 (turn-limit backstop), 15 (process cap, a lower default concurrency), 16 (cap Escalation preconditions), 17 (Event payload convergence, which changes dashboard means and experiment reports).
 5. Shell adoption order: Local path first, as proposed, or PR path first for deployment reasons?

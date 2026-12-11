@@ -1,6 +1,6 @@
 # Git probes: typed, three-valued git questions for the orchestrator's own repository
 
-**Status:** Proposed, not yet accepted by the operator · **Date:** 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/git-probes.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#git-probes), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. The probe's third answer is called inconclusive (not unknown); `Relation` and `tip_relation` are not built, because step 15 landed another way and step 17 is dropped; the ADR is number 0011.
 
 ## 1. Summary
 

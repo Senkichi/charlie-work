@@ -1,6 +1,6 @@
 # Rework launch decision per PR, with the Restart intensity cap rule stated once: Design
 
-**Status:** Proposed, not yet accepted by the operator · **Date:** 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/rework-launch-decision.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#rework-launch-decision), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. Step 6 is dropped and step 10 landed as a defect fix; steps 4 and 5 sit behind a gate; the Restart intensity ADR is number 0012.
 
 ## 1. Summary
 

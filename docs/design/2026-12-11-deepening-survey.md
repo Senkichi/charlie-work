@@ -2,10 +2,11 @@
 
 ## 1. Status
 
-Proposed, 2026-12-11. Nothing here is accepted by the operator and nothing is
-scheduled. No source, test or config file changed. There is no tracking issue;
-each design doc below carries its own migration plan in Worker-sized steps so
-issues can be cut from it once the operator picks.
+Approved by the Operator on 2026-12-11, as amended by the
+[decision register](2026-12-11-deepening-decisions/README.md). This survey changed
+no source, test or config file. The defects it found are filed and fixed, and each
+design's migration plan is filed as Worker-sized issues, listed in
+[the step list](2026-12-11-deepening-decisions/steps.md).
 
 This is a follow-on to the September to October deepening program (waves A to
 D: Worker fate, the dead-worker sweep, config validation in ADR-0007, the merge
@@ -104,6 +105,12 @@ Janitor gate route ladder inside `review()`, a state.json transaction helper
 (about 211 lock blocks in 70 files), and Stranded work publication (two full
 copies of the push, PR-create and label protocol).
 
+Added when the decisions were taken: retiring the gh-shaped `GitHubRunResult`
+(its `to_run_result`, `expect_ok` and `expect_json` rendering and synthetic
+return codes; 23 `isinstance` checks in 12 modules outside
+`github_capabilities`) is a separate candidate. The gh-argv design keeps it as
+the value convention for its new operations.
+
 ## 6. What the survey talked down
 
 Recorded so the next survey does not re-propose them without new evidence.
@@ -141,4 +148,6 @@ share `self` and about 150 names reached back through the workflow module.
   were confirmed by reading only.
 - Each doc ends with open questions that are the operator's to decide. Several
   designs touch a decision record (ADR-0002 for the gh-argv edge, a proposed
-  ADR-0011 for git probes) and say so.
+  ADR-0011 for git probes) and say so. New ADR numbers 0011 to 0016 were
+  assigned across the designs when the steps were filed, so parallel pull
+  requests do not collide; the step list says which issue carries which.

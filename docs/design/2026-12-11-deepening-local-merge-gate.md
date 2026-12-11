@@ -1,6 +1,14 @@
 # Local merge gate: one package with a typed claim and a pure decide for the claimed record
 
-**Status:** Proposed, not yet accepted by the operator · 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/local-merge-gate.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#local-merge-gate), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. Step 5 landed as a defect fix; steps 7 and 8 sit behind a gate; steps 9 to 11 and the non-test half of step 12 are deferred. Corrections to this document's facts are listed under the status line.
+
+Corrections made on 2026-12-11, before any issue was cut from this document:
+
+- The bound for an alternating episode is 8 relaunches and at most 9 suite runs, not eight runs (the Operator kept the per-kind caps).
+- The real-process tests number 18, not sixteen.
+- The side finding about `merge_alert` was wrong: `merge_alert` is a health latch that `_escalate_issue` deliberately forces to "OK", so no detail is lost. The gate Escalation still moves to `_escalate_issue(pr_number=...)`, and the dead `merge_alert` argument is dropped.
+- The level file in step 9 is not a consequence of the move: `local_merge_gate_result_reused` is unregistered today and the Event kind scanner never covered the gate's forwarding wrapper. Both are fixed on their own (register the kind; teach the scanner the wrapper, honouring an explicit level).
+
 
 ## 1. Problem
 
@@ -383,7 +391,7 @@ Steps 7 and 10 are the largest. If either is too big for one Worker, split it at
 
 ## 10. Risks
 
-- **Crash ordering.** It is the gate's real correctness, and steps 7 to 11 are rewrites with no AST cover. The journal sees order at the save, kill and spawn boundary, but not every interleaving with a runner that exits mid-pass. Sixteen real-process tests stay for that reason.
+- **Crash ordering.** It is the gate's real correctness, and steps 7 to 11 are rewrites with no AST cover. The journal sees order at the save, kill and spawn boundary, but not every interleaving with a runner that exits mid-pass. Eighteen real-process tests stay for that reason.
 - **A race this design keeps.** The result is read before liveness. A runner that writes its result and exits between the two reads is treated as an orphan, and a red result is then scrubbed and the suite reruns. The staged gather keeps this window exactly. Closing it is a separate behaviour change.
 - **Decode normalization.** A stored `True`, string or float pid must decode as "claimed, never probed". Getting this wrong either strands a claim or kills an unrelated pid.
 - **More Escalations after step 5.** Operators will see `local_merge_error` Escalations that never fired before. That is intended, but it will look like a regression on deploy day.
@@ -399,12 +407,12 @@ The plan answers this partly by sequencing: steps 1 to 5 alone fix the defect at
 
 ## 11. Open questions for the operator
 
-1. **The bound in step 5.** Is eight full suite runs (3 + 3 + 2) the bound you want for an alternating episode, or should there be one combined relaunch bound per gate episode?
+1. **The bound in step 5.** Is 8 relaunches (3 + 3 + 2), so at most 9 suite runs, the bound you want for an alternating episode, or should there be one combined relaunch bound per gate episode?
 2. **The three remaining resets.** Close them in this work, or pin them and file separately? They are: attach failure without Escalation, a stale green pairing relaunched as new, and a crash between clear and relaunch.
 3. **`charlie unescalate`.** Should it reset the resync and orphan counts by name, as it does the infra count, now that they survive relaunches?
 4. **End state.** Two facades with apply in the package (recommended), or stop after step 8 with apply app-bound under `orchestration/`, which keeps every patch site?
 5. **Collect-only gate.** Retired skipped ids (step 2), or `collect-gate-exempt` on the PRs that delete modules (steps 8 to 10), and if so, batched into one PR?
-6. **Real-process tests.** Is it acceptable to rewrite seven slow real-process tests onto the fake Host port, and which of the remaining sixteen must stay real?
+6. **Real-process tests.** Is it acceptable to rewrite seven slow real-process tests onto the fake Host port, and which of the remaining eighteen must stay real?
 7. **A Host port for the suite launch.** If yes, CONTEXT.md's Host port definition gains it, and its fake must scrub artifacts. Should its Real catch every exception as ADR-0009 does for the reviewer launch?
 8. **Vocabulary.** Add local merge gate, gate claim, gate episode, relaunch counters and green pairing to CONTEXT.md?
 9. **Separate issues.** File the gate Escalation's move to `_escalate_issue(pr_number=...)` and the dropped `merge_alert` detail as separate issues?

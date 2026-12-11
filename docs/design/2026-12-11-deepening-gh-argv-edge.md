@@ -1,11 +1,10 @@
 # Retiring the legacy gh-argv edge on the GitHub client: Design
 
-**Status:** Proposed, not yet accepted by the operator · 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/gh-argv-edge.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#gh-argv-edge), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. Steps 8 to 15 sit behind a gate; the edge-client ADR is number 0013; retiring the gh-shaped `GitHubRunResult` is recorded in the survey index as a separate candidate.
 
 ## 1. Status
 
-Proposed, not yet accepted by the operator. Dated 2026-12-11. No tracking issue exists yet; the
-first step of section 9 is the natural place to file one.
+Approved on 2026-12-11; see the status line at the top. The steps of section 9 are filed as issues.
 
 ## 2. Problem
 

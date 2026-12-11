@@ -2,7 +2,7 @@
 
 ## 1. Status
 
-**Status:** Proposed, not yet accepted by the operator · **Date:** 2026-12-11
+**Status:** Approved by the Operator on 2026-12-11, as amended by the [decision register](2026-12-11-deepening-decisions/reconcile-readonly.md). Where this document and the register differ, the register wins. The migration plan is filed as issues: see [the step list](2026-12-11-deepening-decisions/steps.md#read-only-reconcile), which also says which steps an earlier defect fix already delivered, which were dropped and which sit behind a gate. Steps 3 and 4 landed as defect fixes; steps 12 and 13 are dropped; step 7 sits behind a soak and host-config gate; the ADR is number 0016.
 
 ## 2. Problem
 
@@ -297,4 +297,4 @@ That argument is accepted as the shape of the plan: steps 1 to 11 are exactly "t
 9. **Scope:** stop after step 11, or continue through 12 and 13? Are the "Later" items wanted, and in what order against other work on these files?
 10. **Wedge detector:** keep its fail-open branch validator (this plan) or validate against the round's issue snapshot?
 11. **Vocabulary:** add "Dead-worker sweep", "Stalled sweep" and "Launch stall" to CONTEXT.md? Is the result key `dead_workers_reaped`?
-12. **ADR:** record the outcome as ADR-0011?
+12. **ADR:** record the outcome as an ADR? (Decided: yes, number 0016.)
