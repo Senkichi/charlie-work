@@ -20,7 +20,9 @@ still escalates exactly as before:
 - ``salvage_push_stranded_commits`` still finds a push to make. It re-probes
   the remote every time and only fast-forwards (or creates an absent branch),
   so a remote that moved since the failure surfaces as a ``skip_reason``
-  (``diverged``, ``remote_head_not_local``) rather than a push.
+  (``diverged``, ``remote_head_not_local``) rather than a push. An ancestry
+  probe that could not answer is ``ancestry_failed`` (transient), not
+  ``diverged``.
 
 Transient means a timeout and nothing else, deliberately. ``push_branch``
 records ``result.error or result.stderr`` and ``run_captured`` always sets
@@ -72,7 +74,9 @@ _TIMEOUT_MARKER = "timed out after"
 #
 # The probe itself failed: nothing was learned about the remote, so the work may
 # still be stranded and a later attempt can succeed. Defer while attempts remain.
-TRANSIENT_SKIPS = frozenset({"remote_probe_failed", "count_failed", "base_unresolvable"})
+TRANSIENT_SKIPS = frozenset(
+    {"remote_probe_failed", "count_failed", "base_unresolvable", "ancestry_failed"}
+)
 # The remote already holds the worker's tip (an earlier push landed even though
 # its verification timed out): nothing is stranded any more.
 ON_ORIGIN_SKIPS = frozenset({"up_to_date", "no_stranded_commits"})

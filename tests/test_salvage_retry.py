@@ -459,12 +459,16 @@ def _skipped(reason: str) -> SalvagePushResult:
 @pytest.mark.parametrize(
     ("result", "on_origin", "defer"),
     [
-        *[(_skipped(k), False, True) for k in sorted(TRANSIENT_SKIPS)],
+        *[(_skipped(k), False, True) for k in sorted(TRANSIENT_SKIPS - {"ancestry_failed"})],
         *[(_skipped(k), True, False) for k in sorted(ON_ORIGIN_SKIPS)],
         *[(_skipped(k), False, False) for k in sorted(FALL_THROUGH_SKIPS)],
         (SalvagePushResult(pushed=True, new_remote_sha="a" * 40, commit_count=1), True, False),
         (SalvagePushResult(pushed=False, error=TIMEOUT_ERROR), False, True),
         (SalvagePushResult(pushed=False, error="push_failed: command exited 1"), False, False),
+        # Positional ids: pytest numbers the set-derived cases `result{index}`
+        # and the collect-only gate (#1538) reads a mid-list insertion as a
+        # rename. New members of a *SKIPS set are appended here, not sorted in.
+        pytest.param(_skipped("ancestry_failed"), False, True, id="ancestry_failed"),
     ],
 )
 def test_outcome_is_decided_by_cause(
