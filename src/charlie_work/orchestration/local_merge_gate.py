@@ -815,9 +815,7 @@ def _local_gate_launch(
 
     worktree_path = ensure_branch_worktree(self.repo_root, branch, self._layout.worktrees)
     if worktree_path is None:
-        entry["outcome"] = "error"
-        entry["detail"] = f"could not attach a worktree for {branch!r}"
-        return False
+        return self._local_gate_attach_failed(pr_number, issue_number, entry, branch, reason)
 
     try:
         conflict = _merge_update_rework_branch(
