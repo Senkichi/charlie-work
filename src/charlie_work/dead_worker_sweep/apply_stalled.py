@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -94,6 +94,28 @@ def _completed_handoff(
     return fate.basis.exit_code == 0
 
 
+def _launch_stalled(
+    w: worker.WorkerView, config: OrchestratorConfig, now: datetime, probe: Any
+) -> bool:
+    """True only inside the launch window: alive, error-free, shim-frozen, not yet STALLED."""
+    if w.error is not None or not w.is_alive():
+        return False
+    log_path = Path(w.log_path)
+    try:
+        stat = log_path.stat()
+    except OSError:
+        return False
+    age = now - datetime.fromtimestamp(stat.st_mtime, tz=UTC)
+    if age > timedelta(minutes=config.watchdog.stall_minutes):
+        return False
+    return worker._log_is_stalled_at_shim(
+        log_path,
+        config.watchdog.launch_stall_grace_minutes,
+        now,
+        real_activity_probe=probe,
+    )
+
+
 def _serve(
     request: Any,
     w: worker.WorkerView,
@@ -127,6 +149,7 @@ def _serve(
             next_inconclusive_count=worker._next_inconclusive_probe_deferred_count(
                 w, probe, health
             ),
+            launch_stalled=_launch_stalled(w, config, now, probe),
         )
     if isinstance(request, ProbeRateLimitDefer):
         return devin_shell.get_rate_limit_defer_until(
@@ -159,7 +182,11 @@ def _serve(
         profile = worker_fate.profile_for(w.adapter_kind)
         assert profile is not None and profile.record_failure is not None  # decided upstream
         return profile.record_failure(
-            sessions_dir, w.issue_number, fallback_kind="stalled", config=config, now=now
+            sessions_dir,
+            w.issue_number,
+            fallback_kind=request.fallback_kind,
+            config=config,
+            now=now,
         )
     if isinstance(request, ProbeCompletedHandoff):
         return _completed_handoff(w, state_file=state_file, sessions_dir=sessions_dir, now=now)

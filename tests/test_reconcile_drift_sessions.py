@@ -12,6 +12,7 @@ the worktree-salvage lane lives in ``tests/test_reconcile_drift_salvage.py``.
 from __future__ import annotations
 
 import json
+import logging
 import pytest
 from datetime import (
     UTC,
@@ -575,7 +576,9 @@ def test_detect_drift_launch_stalled_session(tmp_path: Path) -> None:
     assert len(drift) == 0  # No drift for dead sessions without open PRs
 
 
-def test_detect_drift_launch_stalled_calls_kill_process_tree(tmp_path: Path) -> None:
+def test_detect_drift_launch_stalled_calls_kill_process_tree(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Issue #221: launch_stalled path must call kill_process_tree with pid and process_start_time.
 
     Mutation check: this test FAILS against the old inline-kill code (which calls
@@ -668,6 +671,14 @@ def test_detect_drift_launch_stalled_calls_kill_process_tree(tmp_path: Path) -> 
     assert len(kill_calls) == 1, (
         f"Expected kill_process_tree to be called exactly once, got {kill_calls}"
     )
+    warning_records = [
+        record
+        for record in caplog.records
+        if record.name == "charlie_work.reconcile_worker_sweep"
+        and record.levelno == logging.WARNING
+    ]
+    assert len(warning_records) == 1
+    assert warning_records[0].getMessage().startswith("reconcile_launch_stall_kill issue=55")
 
 
 # ---------------------------------------------------------------------------

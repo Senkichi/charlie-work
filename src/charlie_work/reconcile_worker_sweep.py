@@ -21,6 +21,7 @@ up at call time, exactly as it was when this code lived in
 from __future__ import annotations
 
 import json
+import logging
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -44,6 +45,8 @@ from .worktree import (
 
 if TYPE_CHECKING:
     from charlie_work.reconcile import DriftItem
+
+logger = logging.getLogger(__name__)
 
 
 def sweep_worker_sessions(
@@ -129,6 +132,12 @@ def sweep_worker_sessions(
                     # Kill the process tree to free the slot
                     if w.pid is not None:
                         kill_process_tree(w.pid, w.process_start_time)
+                        logger.warning(
+                            "reconcile_launch_stall_kill issue=%s pid=%s open_pr=%s",
+                            w.issue_number,
+                            w.pid,
+                            w.issue_number in open_prs_by_issue,
+                        )
 
                     # Reap the sidecar to prevent phantom sessions
                     w.reap_sidecar(

@@ -146,7 +146,9 @@ def _release_flow(facts: StalledFacts) -> Flow:
     return True
 
 
-def _reap_flow(facts: StalledFacts, health: WorkerHealth, probe: Any, adapter: Any) -> Flow:
+def _reap_flow(
+    facts: StalledFacts, health: WorkerHealth, probe: Any, adapter: Any, fallback_kind: str
+) -> Flow:
     """Kill, classify the sidecar, arm any throttle, and record the reap event."""
     w = facts.worker
     issue = w.issue_number
@@ -157,10 +159,10 @@ def _reap_flow(facts: StalledFacts, health: WorkerHealth, probe: Any, adapter: A
     throttled_until: str | None = None
     # A DEAD worker that already handed off a fresh completed outcome did not
     # stall: the "stalled" fallback would be a false label (#2104), so it is not
-    # classified at all. Only a live, non-progressing (STALLED) worker earns it.
+    # classified at all. Only a live Worker killed by the Supervisor earns it.
     handed_off = health is WorkerHealth.DEAD and (yield ProbeCompletedHandoff(issue))
     if not handed_off and not facts.dry_run and adapter.can_record_failure:
-        failure_kind, throttled_until = yield RecordFailure(issue)
+        failure_kind, throttled_until = yield RecordFailure(issue, fallback_kind)
     if failure_kind and throttled_until:
         yield StateTxn(
             throttle=ThrottleArm(throttled_until, REAP_SOURCE, failure_kind, w.adapter_kind)
@@ -171,10 +173,10 @@ def _reap_flow(facts: StalledFacts, health: WorkerHealth, probe: Any, adapter: A
         if probe is not None
         else {"sources": [], "latest_timestamp": None, "latest_source": "probe unavailable"}
     )
-    # #873: STALLED (a live process that stopped progressing) is a fault; DEAD
-    # (the process is already gone -- also the normal end of a finished worker)
-    # is only a warning-level ``session_exited``.
-    event_kind = "session_stalled" if health is WorkerHealth.STALLED else "session_exited"
+    # #873: a live Worker killed by the Supervisor (STALLED or launch-stalled)
+    # is a fault; DEAD (the process is already gone -- also the normal end of a
+    # finished worker) is only a warning-level ``session_exited``.
+    event_kind = "session_exited" if health is WorkerHealth.DEAD else "session_stalled"
     yield StateTxn(
         stamp=(
             FailureStamp(issue, failure_kind, w.adapter_kind) if failure_kind is not None else None
@@ -225,11 +227,18 @@ def stalled_flow(facts: StalledFacts) -> Flow:
         yield from _budget_flow(facts)
         return entry
 
+    # The Supervisor's launch-stall Tripwire is bounded to the launch window:
+    # once the log has been quiet past ``stall_minutes``, the STALLED row owns it.
+    launch_row = observed_health.launch_stalled and health not in (
+        WorkerHealth.STALLED,
+        WorkerHealth.DEAD,
+    )
+
     # Still inside a stored rate-limit defer window: leave it alone.
-    if health == WorkerHealth.STALLED and _is_deferred(facts):
+    if (health == WorkerHealth.STALLED or launch_row) and _is_deferred(facts):
         return None
 
-    if health not in (WorkerHealth.STALLED, WorkerHealth.DEAD):
+    if health not in (WorkerHealth.STALLED, WorkerHealth.DEAD) and not launch_row:
         return None
 
     # #247: before killing a stalled-looking worker, look for a rate-limit
@@ -261,7 +270,13 @@ def stalled_flow(facts: StalledFacts) -> Flow:
     ):
         return None
 
-    yield from _reap_flow(facts, health, observed_health.probe, adapter)
+    yield from _reap_flow(
+        facts,
+        health,
+        observed_health.probe,
+        adapter,
+        "launch_stalled" if launch_row else "stalled",
+    )
     return entry
 
 
