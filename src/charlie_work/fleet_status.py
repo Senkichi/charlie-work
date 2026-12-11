@@ -47,14 +47,13 @@ from pathlib import Path
 from typing import Any
 
 from . import layout
-from .config import ConfigError
 from .fleet_dispatch import compute_api_worker_fleet_report
 from .fleet_pause import fleet_pause_status
 from .fleet_registry import _load_registry, _select_repos
-from .github import GitHub, GitHubError
+from .github import GitHub
 from .global_config import load_layered_config
 from .local_issues import github_client_for
-from .paths import RepoNotFoundError, runtime_paths
+from .paths import runtime_paths
 from .command_result import CommandResult
 from .workflow import OrchestratorApp
 
@@ -199,7 +198,7 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
             continue
         try:
             result = fut.result()
-        except (RepoNotFoundError, ConfigError, GitHubError, OSError) as exc:
+        except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row
             errors.append({"repo_key": repo_key, "error": str(exc)})
         else:
             per_repo[repo_key] = result.data
