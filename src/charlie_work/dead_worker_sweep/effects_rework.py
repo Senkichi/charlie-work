@@ -278,8 +278,14 @@ def _reap_restore_rework_requested(
         # escalates with worker_death_loop (triage: "check the worktree for
         # stranded work") instead of redispatch_cap_exceeded (triage:
         # "worker is spinning").
-        if not immediate_escalation and not provider_throttled:
-            worker_death_at = _credit_worker_death(entry, kind=failure_kind)
+        death_credited = not immediate_escalation and not provider_throttled
+        # Issue #3358: persist the raw history, compare windowed (#1784 finding 4).
+        if death_credited:
+            worker_death_at_raw = _credit_worker_death(entry, kind=failure_kind)
+            worker_death_at = _windowed_worker_death_at(
+                {**entry, "worker_death_at": worker_death_at_raw},
+                window_minutes=config.watchdog.redispatch_window_minutes,
+            )
         else:
             worker_death_at = _windowed_worker_death_at(
                 entry, window_minutes=config.watchdog.redispatch_window_minutes
@@ -298,16 +304,12 @@ def _reap_restore_rework_requested(
         # ``rate_limited`` death). A throttle death is never the one that
         # escalates; the next non-throttle death re-evaluates both caps.
         death_loop = (
-            not immediate_escalation
-            and not provider_throttled
+            death_credited
             and _paired_death_count(redispatch_at=redispatch_at, worker_death_at=worker_death_at)
             > config.watchdog.max_auto_redispatch
         )
         no_op_loop = (
-            not immediate_escalation
-            and not provider_throttled
-            and not death_loop
-            and no_op_count > config.watchdog.max_auto_redispatch
+            death_credited and not death_loop and no_op_count > config.watchdog.max_auto_redispatch
         )
         should_escalate = immediate_escalation or death_loop or no_op_loop
 
@@ -333,11 +335,11 @@ def _reap_restore_rework_requested(
                 "reason": "dead_rework_session_escalated",
                 "redispatch_count": len(redispatch_at),
             }
-            if not immediate_escalation:
+            if death_credited:
                 # Persist the death record regardless of which cap fired —
                 # the death still happened, and the consumption side
                 # (_dispatch_rework_impl) reads it from state.
-                issue_extra["worker_death_at"] = worker_death_at
+                issue_extra["worker_death_at"] = worker_death_at_raw
             if death_loop:
                 event_payload["reason"] = "worker_death_loop"
                 event_payload["worker_death_count"] = death_count
@@ -368,8 +370,8 @@ def _reap_restore_rework_requested(
             entry["status"] = "rework_requested"
             entry["dispatched_at"] = None
             entry["redispatch_at"] = redispatch_at
-            if not immediate_escalation:
-                entry["worker_death_at"] = worker_death_at
+            if death_credited:
+                entry["worker_death_at"] = worker_death_at_raw
             # Preserve worker_pid (issues #165, #282, #295)
             state["issues"][str(worker.issue_number)] = entry
             # Issue #1106: record the failure_kind and startup-death

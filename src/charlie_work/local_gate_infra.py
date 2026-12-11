@@ -42,6 +42,15 @@ LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES = 2
 MAX_TIMEOUT_SAMPLES = 10
 
 
+def gate_episode_counters(resync: int, orphan: int, infra: int) -> dict[str, int]:
+    """A launch's per gate episode relaunch counters, keyed by their lane-record field names."""
+    return {
+        "local_suite_resync_count": resync,
+        "local_suite_orphan_count": orphan,
+        "local_suite_infra_relaunch_count": infra,
+    }
+
+
 class SuiteOutcome(Enum):
     CODE_FAILURE = "code_failure"
     SUITE_KILLED = "suite_killed"

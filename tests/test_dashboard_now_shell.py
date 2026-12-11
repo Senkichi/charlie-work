@@ -45,21 +45,46 @@ def _powershell() -> str | None:
     return shutil.which("powershell.exe") or shutil.which("powershell")
 
 
-@pytest.mark.skipif(_powershell() is None, reason="powershell.exe not available")
-def test_round_trip_through_real_powershell() -> None:
+@pytest.fixture(scope="module")
+def powershell_round_trip() -> subprocess.CompletedProcess[str]:
+    """The real powershell.exe round-trip, run once per module in ``setup``.
+
+    The spawn is environment cost, not code under test: the test ledger's
+    slow-test median reads the ``call`` phase only, and a cold PS 5.1 launch on a
+    fresh runner is several seconds of CLR warm-up before any quoting is
+    exercised.
+    """
+    exe = _powershell()
+    if exe is None:
+        pytest.skip("powershell.exe not available")
     script = (
         "function f { foreach ($a in $args) { "
         "'' + (($a.ToCharArray() | ForEach-Object { [int]$_ }) -join ',') } }\n"
         "f " + " ".join(ps_quote(a) for a in HOSTILE)
     )
     encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-    run = subprocess.run(
-        [_powershell(), "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+    return subprocess.run(
+        [
+            exe,
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-EncodedCommand",
+            encoded,
+        ],
         capture_output=True,
         text=True,
         timeout=60,
         check=False,
     )
+
+
+@pytest.mark.skipif(_powershell() is None, reason="powershell.exe not available")
+def test_round_trip_through_real_powershell(
+    powershell_round_trip: subprocess.CompletedProcess[str],
+) -> None:
+    run = powershell_round_trip
     assert run.returncode == 0, run.stderr
     lines = run.stdout.splitlines()
     got = [tuple(int(n) for n in ln.split(",")) if ln else () for ln in lines]

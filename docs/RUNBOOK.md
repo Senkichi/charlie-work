@@ -964,6 +964,17 @@ don't emit usage.
 supervisor stops restarting and escalates the issue to `agent:human-needed`
 rather than thrashing a genuinely-stuck worker indefinitely.
 
+Setting `watchdog.max_auto_redispatch: 0` disables automatic Rework:
+every Rework candidate is escalated before a Worker is launched, to the
+Operator queue, with reason `dispatch_blocked_environment`. That reason
+is misleading here: no blocked environment was recorded, so there is no
+stale checkout to remove. It appears because the blocked-environment
+pre-check in `_dispatch_rework_impl` trips when the recorded blocks
+reach the cap, and at 0 an empty list already does. To turn automatic
+Rework back on, set the knob to `1` or more (or remove it to get the
+default `3`), then re-queue each issue still escalated this way with
+`charlie unescalate --issue <n>`.
+
 ## Scheduled invocation
 
 The orchestrator is not a daemon — it is invoke-per-pass. Detection latency equals
