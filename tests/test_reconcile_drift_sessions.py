@@ -661,7 +661,7 @@ def test_detect_drift_launch_stalled_calls_kill_process_tree(tmp_path: Path) -> 
 
     with (
         patch("charlie_work.worker_fate.is_alive", return_value=True),
-        patch("charlie_work.reconcile.kill_process_tree", fake_kill),
+        patch("charlie_work.reconcile_worker_sweep.kill_process_tree", fake_kill),
     ):
         detect_drift(gh, state, config, repo_root=tmp_path)
 
