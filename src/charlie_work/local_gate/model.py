@@ -121,7 +121,7 @@ class GateState:
 def _int_or_zero(value: Any) -> int:
     try:
         return int(value or 0)
-    except (TypeError, ValueError, OverflowError):
+    except (TypeError, ValueError):
         return 0
 
 
