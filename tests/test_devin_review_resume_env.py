@@ -16,7 +16,9 @@ from typing import Any
 
 import pytest
 
+import charlie_work.process_utils as process_utils
 from charlie_work import devin_review_resume
+from charlie_work.adapter_launch import spawned as spawned_phase
 from charlie_work.config import (
     ApiProviderConfig,
     ApiWorkerConfig,
@@ -112,10 +114,8 @@ def test_review_resume_strips_configured_provider_key_from_popen_env(
         return FakeProcess()
 
     monkeypatch.setattr(devin_review_resume, "popen_worker", fake_popen_worker)
-    monkeypatch.setattr(devin_review_resume, "_get_process_start_time", lambda *a, **k: 1.0)
-    monkeypatch.setattr(
-        devin_review_resume, "maybe_start_terminal_status_watcher", lambda *a, **k: None
-    )
+    monkeypatch.setattr(process_utils, "get_process_start_time", lambda *a, **k: 1.0)
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", lambda *a, **k: None)
 
     # The config must carry the api provider for the resume env to strip its
     # key. Build the app with that config resolved at construction time —

@@ -13,7 +13,7 @@ from .checkout import (
     prepare_checkout,
     teardown_checkout,
 )
-from .spawned import SidecarWriteFailed, SpawnedWorker, SpawnOps, complete_launch
+from .spawned import SidecarWriteFailed, SpawnedWorker, SpawnOps, complete_launch, spawn_ops_for
 
 __all__ = [
     "CheckoutFailed",
@@ -30,5 +30,6 @@ __all__ = [
     "complete_launch",
     "decide_teardown",
     "prepare_checkout",
+    "spawn_ops_for",
     "teardown_checkout",
 ]

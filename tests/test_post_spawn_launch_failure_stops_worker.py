@@ -17,6 +17,7 @@ import pytest
 from _devin_shell_fixtures import _fake_worktree
 
 from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work.adapter_launch import spawned as spawned_phase
 import charlie_work.process_utils as process_utils
 from charlie_work import claude_code, devin_review_resume, devin_shell, launch_events
 from charlie_work.atomic_write import write_json_atomic
@@ -78,7 +79,7 @@ def _launch(
         launch_checkout, "remove_worktree", lambda _r, path, **k: spy.removed.append(path) or True
     )
     monkeypatch.setattr(module, "popen_worker", lambda *a, **k: _LiveProcess())
-    monkeypatch.setattr(module, "_get_process_start_time", lambda pid: 1.0)
+    monkeypatch.setattr(process_utils, "get_process_start_time", lambda pid: 1.0)
     if adapter == "claude-code":
         record = claude_code.launch_claude_worker(
             41, "agent/issue-41", "prompt", repo_root=repo_root, sessions_dir=sessions_dir
@@ -118,12 +119,7 @@ def test_watcher_start_failure_is_logged_and_launch_succeeds(
     spy: SimpleNamespace,
     adapter: str,
 ) -> None:
-    if adapter == "claude-code":
-        monkeypatch.setattr(claude_code, "start_terminal_status_watcher", _thread_start_fails)
-    else:
-        monkeypatch.setattr(
-            devin_shell, "maybe_start_terminal_status_watcher", _thread_start_fails
-        )
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", _thread_start_fails)
 
     with caplog.at_level(logging.WARNING):
         record, worktree_path = _launch(monkeypatch, tmp_path, adapter, spy)
@@ -180,7 +176,7 @@ def _resume_app(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> tuple[Any, P
     )
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *a, **k: False)
     monkeypatch.setattr(devin_review_resume, "popen_worker", lambda *a, **k: _LiveProcess())
-    monkeypatch.setattr(devin_review_resume, "_get_process_start_time", lambda pid: 1.0)
+    monkeypatch.setattr(process_utils, "get_process_start_time", lambda pid: 1.0)
     config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
@@ -195,10 +191,8 @@ def test_review_resume_sidecar_write_failure_stops_reviewer(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, spy: SimpleNamespace
 ) -> None:
     app, reviews_dir, checkout = _resume_app(monkeypatch, tmp_path)
-    monkeypatch.setattr(devin_review_resume, "_write_json", _locked_success_sidecar)
-    monkeypatch.setattr(
-        devin_review_resume, "maybe_start_terminal_status_watcher", lambda *a, **k: None
-    )
+    monkeypatch.setattr(devin_shell, "_write_json", _locked_success_sidecar)
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", lambda *a, **k: None)
     worker = SimpleNamespace(adapter_kind="devin", log_path=str(reviews_dir / "issue-2087.log"))
 
     resumed = devin_review_resume.resume_exec_rejected_review(app, worker, 2087, reviews_dir)
@@ -216,9 +210,7 @@ def test_review_resume_watcher_start_failure_is_logged_and_resume_succeeds(
     spy: SimpleNamespace,
 ) -> None:
     app, reviews_dir, checkout = _resume_app(monkeypatch, tmp_path)
-    monkeypatch.setattr(
-        devin_review_resume, "maybe_start_terminal_status_watcher", _thread_start_fails
-    )
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", _thread_start_fails)
     worker = SimpleNamespace(adapter_kind="devin", log_path=str(reviews_dir / "issue-2087.log"))
 
     with caplog.at_level(logging.WARNING):

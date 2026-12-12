@@ -18,7 +18,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Generic, Protocol, TypeVar
 
-from .. import launch_post_spawn
+from .. import launch_post_spawn, process_utils
+from ..process_utils import start_terminal_status_watcher, worker_terminal_status_path
+from ..worktree import write_worktree_marker
 
 
 class _HasToDict(Protocol):
@@ -40,6 +42,50 @@ class SpawnOps:
     start_watcher: Callable[[subprocess.Popen[Any], Path | None], object]
     write_marker: Callable[..., object]
     write_sidecar: Callable[[dict[str, Any]], None]
+
+
+def spawn_ops_for(view_kind: str, sessions_dir: Path, number: int) -> SpawnOps:
+    """Build the post-spawn operations for one Adapter view kind.
+
+    The Sidecar access is resolved before a process exists so a harness with
+    no Sidecar cannot leave a spawned Worker unrecorded. The Terminal-record
+    gate is evaluated when the watcher op runs: an unknown profile or a lookup
+    failure fails open and starts the watcher.
+    """
+    from .. import adapter_fate_profile
+
+    profile = adapter_fate_profile.profile_for(view_kind)
+    if profile is None or profile.sidecar is None:
+        raise ValueError(f"no Sidecar access for view kind {view_kind!r}")
+    access = profile.sidecar
+
+    def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> object:
+        try:
+            from .. import worker_fate  # lazy: the profile table reaches back into the Adapters
+
+            watcher_profile = worker_fate.profile_for(view_kind)
+            writes_terminal_record = (
+                watcher_profile is None or watcher_profile.writes_terminal_record
+            )
+        except Exception:
+            writes_terminal_record = True
+        if not writes_terminal_record:
+            return None
+        return start_terminal_status_watcher(
+            process,
+            worker_terminal_status_path(sessions_dir, number, access.terminal_suffix),
+            worktree_path=outcome_worktree,
+        )
+
+    def write_sidecar(payload: dict[str, Any]) -> None:
+        access.write(access.path(sessions_dir, number), payload)
+
+    return SpawnOps(
+        lambda pid: process_utils.get_process_start_time(pid),
+        start_watcher,
+        write_worktree_marker,
+        write_sidecar,
+    )
 
 
 @dataclass(frozen=True)

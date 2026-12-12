@@ -1,7 +1,8 @@
 """Whether the repo a cloud session works on is public, as ``gh`` reports it.
 
 Shared by the watcher, which refuses to publish a worker prompt on a public repo,
-and by the doctor, which reports the same condition ahead of time.
+by the launcher, which reads the visibility for a watcher whose environment has no
+``gh`` login, and by the doctor, which reports the same condition ahead of time.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from ..subprocess_runner import run_captured
 
 VISIBILITY_TIMEOUT_SECONDS = 30
 PUBLIC = "PUBLIC"
+# The values GitHub reports; the watcher accepts no other as ``--repo-visibility``.
+VISIBILITIES = (PUBLIC, "PRIVATE", "INTERNAL")
 
 
 def repo_visibility(repo: Path, *, env: Mapping[str, str] | None = None) -> str | None:

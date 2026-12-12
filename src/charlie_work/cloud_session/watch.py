@@ -51,7 +51,7 @@ from .billing import subscription_env
 from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
 from .secret_env import take_variable
-from .visibility import PUBLIC, repo_visibility
+from .visibility import PUBLIC, VISIBILITIES, repo_visibility
 
 EXIT_OK = 0
 EXIT_START_FAILED = 3
@@ -106,6 +106,9 @@ class WatchConfig:
     max_session_minutes: float = 120.0
     session_label: str = "fleet"
     allow_public_repo: bool = False
+    # Read by the launcher, whose environment has the ``gh`` login this process's
+    # sanitised worker environment lacks; ``None`` leaves the lookup to this process.
+    repo_visibility: str | None = None
 
 
 def _lookup_visibility(repo: Path, env: Mapping[str, str]) -> str | None:
@@ -376,12 +379,13 @@ def _refuses_public_repo(
 
     The prompt branch is readable by anyone when the repo is public, so a public
     repo needs ``cloud.allow_public_repo``; with it the repo is not looked up.
-    A visibility that cannot be read refuses too.
+    The visibility is the launcher's when it gave one, else looked up here. One
+    that cannot be read, or is none of ``VISIBILITIES``, refuses too.
     """
     if cfg.allow_public_repo:
         return False
-    found = visibility(cfg.worktree, env)
-    if found is None:
+    found = cfg.repo_visibility or visibility(cfg.worktree, env)
+    if found not in VISIBILITIES:
         _log_unavailable(
             log,
             "could not read the repo's visibility; a public repo needs cloud.allow_public_repo",
@@ -424,8 +428,8 @@ def run(
     """Drive one cloud session to an outcome. Returns the process exit code.
 
     ``env`` is the environment of every child process the run starts (git, the
-    claude CLI, ``gh``); it must hold no secret. ``visibility`` reads the
-    repo's visibility for the public-repo check.
+    claude CLI, ``gh``); it must hold no secret. ``visibility`` looks the
+    repo's visibility up for the public-repo check when ``cfg`` carries none.
     """
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)
@@ -618,6 +622,11 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--max-session-minutes", type=float, default=120.0)
     start.add_argument("--session-label", default="fleet")
     start.add_argument("--allow-public-repo", action="store_true")
+    start.add_argument(
+        "--repo-visibility",
+        choices=VISIBILITIES,
+        help="the repo's visibility as the launcher read it; looked up here when absent",
+    )
     start.add_argument("--trigger-id")
     start.add_argument(
         "--fire-token-env",
@@ -714,6 +723,7 @@ def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
         max_session_minutes=args.max_session_minutes,
         session_label=args.session_label,
         allow_public_repo=args.allow_public_repo,
+        repo_visibility=args.repo_visibility,
     )
     driver = ClaudeCloudRoutine(
         args.trigger_id, args.fire_token_env, tuple(args.claude_command), token=token

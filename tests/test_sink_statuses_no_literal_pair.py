@@ -43,7 +43,7 @@ _ALLOWED_BASENAMES = frozenset({"state.py"})
 
 # POSIX paths relative to ``src/charlie_work``, one per deleted module, kept
 # as skipped leaves so the collect-only gate sees no removed leaf.
-_RETIRED_MODULES: tuple[str, ...] = ()
+_RETIRED_MODULES: tuple[str, ...] = ("devin_terminal_record.py",)
 
 
 def _literal_pair_findings(path: Path) -> list[int]:
