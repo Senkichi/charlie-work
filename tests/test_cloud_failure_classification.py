@@ -9,6 +9,7 @@ from the fire endpoint is not matched and leaves the marker to classify.
 from __future__ import annotations
 
 import json
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -274,3 +275,31 @@ def test_main_writes_the_banner_as_its_first_line(
     lines = capsys.readouterr().out.splitlines()
     assert lines[0] == watch.WATCHER_BANNER
     assert lines[1].startswith(watch.MARK_WATCHER_ERROR)
+
+
+def test_the_banner_reaches_a_block_buffered_log_before_the_watcher_runs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The log is a file the launcher opened: a banner left in a buffer would not survive a kill."""
+    seen: list[list[str]] = []
+    log = tmp_path / "w.log"
+
+    def peek(args: object, log_line: object) -> int:
+        seen.append(log.read_text(encoding="utf-8").splitlines())
+        return watch.EXIT_OK
+
+    monkeypatch.setattr(watch, "_watch", peek)
+    argv = [
+        "--issue", "7",
+        "--branch", "agent/issue-7-x",
+        "--prompt-path", str(tmp_path / "p.md"),
+        "--sessions-dir", str(tmp_path / "sessions"),
+        "--trigger-id", "trigger-placeholder",
+        "--fire-token-env", "TOKEN_ENV_PLACEHOLDER",
+    ]  # fmt: skip
+
+    with log.open("w", encoding="utf-8", buffering=64 * 1024) as stream:
+        monkeypatch.setattr(sys, "stdout", stream)
+        assert watch.main(argv) == watch.EXIT_OK
+
+    assert seen == [[watch.WATCHER_BANNER]]
