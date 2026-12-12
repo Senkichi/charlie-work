@@ -108,9 +108,9 @@ def test_classify_and_record_no_block_signature_returns_none(tmp_path: Path) -> 
 def test_classify_and_record_writes_failure_kind_to_devin_sidecar(tmp_path: Path) -> None:
     """When worker_blocked is detected, the devin-shell sidecar must be
     updated with failure_kind='worker_blocked' directly (the mechanism that
-    makes update_session_record_with_failure_classification's existing
-    "skip if already classified" short-circuit take over, per the module
-    docstring's integration contract)."""
+    makes sidecar_failure.record_sidecar_failure's existing "skip if already
+    classified" short-circuit take over when reached through
+    AdapterFateProfile.record_failure)."""
     from charlie_work.devin_shell import SessionRecord, _sidecar_path, _write_json
 
     db_path = tmp_path / "sessions.db"

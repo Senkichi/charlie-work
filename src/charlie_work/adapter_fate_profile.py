@@ -51,9 +51,9 @@ class AdapterFateProfile:
     account_error_detection: bool  # api only: provider_suspended / provider_auth
     headless_permission_detection: bool  # issue #2010: permission_denied (claude-code, api)
     record_failure: Callable[..., tuple[str | None, str | None]] | None
-    # (sessions_dir, issue_number, *, fallback_kind, config, now) -> the
-    # existing update_worker_record_with_failure_classification /
-    # update_session_record_with_failure_classification sidecar writer.
+    # (sessions_dir, issue_number, *, fallback_kind, config, now) ->
+    # sidecar_failure.record_sidecar_failure, reached through one late-bound
+    # factory per view kind.
     over_budget: Callable[[WorkerView, OrchestratorConfig], bool] | None  # api only
     # Issue #2052: whether this harness's launcher runs the terminal-status
     # watcher (process_utils.start_terminal_status_watcher) that leaves a
@@ -97,38 +97,17 @@ def _opencode_quota_reset(tail: str) -> timedelta | None:
     return opencode_limits.go_quota_reset(tail)
 
 
-def _devin_record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
-    """Late-bound ``devin_shell.update_session_record_with_failure_classification``."""
-    from . import devin_shell
+def _bound_record_failure(view_kind: str) -> Callable[..., tuple[str | None, str | None]]:
+    """record_failure for one view kind, resolving sidecar_failure.record_sidecar_failure at
+    call time: the registry is cached per process, so a writer bound at build time would
+    freeze whichever implementation (or test patch) was live at the first profile_for call."""
 
-    return devin_shell.update_session_record_with_failure_classification(*args, **kwargs)
+    def record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
+        from . import sidecar_failure
 
+        return sidecar_failure.record_sidecar_failure(view_kind, *args, **kwargs)
 
-def _claude_code_record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
-    """Late-bound ``claude_code.update_worker_record_with_failure_classification``."""
-    from . import claude_code
-
-    return claude_code.update_worker_record_with_failure_classification(
-        *args, adapter_kind="claude-code", **kwargs
-    )
-
-
-def _api_record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
-    """Late-bound ``claude_code.update_worker_record_with_failure_classification`` (api)."""
-    from . import claude_code
-
-    return claude_code.update_worker_record_with_failure_classification(
-        *args, adapter_kind="api", **kwargs
-    )
-
-
-def _opencode_record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
-    """Late-bound ``claude_code.update_worker_record_with_failure_classification`` (opencode)."""
-    from . import claude_code
-
-    return claude_code.update_worker_record_with_failure_classification(
-        *args, adapter_kind="opencode", **kwargs
-    )
+    return record_failure
 
 
 def _devin_sidecar_path(sessions_dir: Path, number: int) -> Path:
@@ -189,18 +168,14 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
     already finished loading, so the cycle risk does not apply to a lazy
     import -- only to a module-level one.
 
-    ``update_worker_record_with_failure_classification`` (claude-code, api)
-    takes an ``adapter_kind`` kwarg that selects both the sidecar filename
-    suffix and account-error detection -- unlike ``update_session_record_
-    with_failure_classification`` (devin), which has no such parameter. The
-    ``_*_record_failure`` shims bind each profile's value so every call site
-    can call ``record_failure`` with the exact same positional/keyword shape
-    regardless of which adapter it resolved to. They resolve the writer at
-    CALL time (see :func:`_api_over_budget`): the registry is cached for the
-    process, so binding the function objects here would freeze whichever
-    implementation -- including a test's ``patch`` mock -- was live at the
-    first ``profile_for`` call. The ``sidecar`` shims are late-bound for the
-    same reason.
+    ``record_failure`` is one ``_bound_record_failure`` closure per view kind:
+    the closure supplies the view kind to ``sidecar_failure.record_sidecar_failure``
+    so every call site can use the exact same positional/keyword shape regardless
+    of which adapter it resolved to. The writer is resolved at CALL time (see
+    :func:`_api_over_budget`): the registry is cached for the process, so binding
+    the function object here would freeze whichever implementation -- including a
+    test's ``patch`` mock -- was live at the first ``profile_for`` call. The
+    ``sidecar`` shims are late-bound for the same reason.
     """
     from .harnesses import WORKER_HARNESSES
     from .opencode_log import provider_error_digest
@@ -211,7 +186,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             view_kinds=frozenset({"devin"}),
             account_error_detection=False,
             headless_permission_detection=False,
-            record_failure=_devin_record_failure,
+            record_failure=_bound_record_failure("devin"),
             over_budget=None,
             writes_terminal_record=True,
             harness_auth_evidence=devin_harness_auth_evidence,
@@ -227,7 +202,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             view_kinds=frozenset({"claude-code"}),
             account_error_detection=False,
             headless_permission_detection=True,
-            record_failure=_claude_code_record_failure,
+            record_failure=_bound_record_failure("claude-code"),
             over_budget=None,
             writes_terminal_record=True,
             sidecar=_claude_record_sidecar("claude-code"),
@@ -237,7 +212,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             view_kinds=frozenset({"api"}),
             account_error_detection=True,
             headless_permission_detection=True,
-            record_failure=_api_record_failure,
+            record_failure=_bound_record_failure("api"),
             over_budget=_api_over_budget,
             writes_terminal_record=True,
             sidecar=_claude_record_sidecar("api"),
@@ -251,7 +226,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             view_kinds=frozenset({"opencode"}),
             account_error_detection=False,
             headless_permission_detection=False,
-            record_failure=_opencode_record_failure,
+            record_failure=_bound_record_failure("opencode"),
             over_budget=None,
             writes_terminal_record=True,
             log_digest=provider_error_digest,

@@ -482,42 +482,12 @@ def test_stale_evidence_events_emit_a_shared_key_once() -> None:
     assert len(stale_evidence_events({}, fate)) == 1
 
 
-@pytest.mark.parametrize(
-    ("view_kind", "module", "attr", "extra_kwargs"),
-    [
-        (
-            "devin",
-            "charlie_work.devin_shell",
-            "update_session_record_with_failure_classification",
-            {},
-        ),
-        (
-            "claude-code",
-            "charlie_work.claude_code",
-            "update_worker_record_with_failure_classification",
-            {"adapter_kind": "claude-code"},
-        ),
-        (
-            "api",
-            "charlie_work.claude_code",
-            "update_worker_record_with_failure_classification",
-            {"adapter_kind": "api"},
-        ),
-        (
-            "opencode",
-            "charlie_work.claude_code",
-            "update_worker_record_with_failure_classification",
-            {"adapter_kind": "opencode"},
-        ),
-    ],
-)
+@pytest.mark.parametrize("view_kind", ["devin", "claude-code", "api", "opencode"])
 @pytest.mark.parametrize("registry_prebuilt", [False, True])
-def test_profile_record_failure_is_late_bound(
-    monkeypatch, view_kind, module, attr, extra_kwargs, registry_prebuilt
-) -> None:
+def test_profile_record_failure_is_late_bound(monkeypatch, view_kind, registry_prebuilt) -> None:
     """Review wf-r2-1 #3: the profile registry is cached per process, so a
     ``record_failure`` bound at build time made a test's ``patch`` of the
-    adapter writer either vacuous (registry already built) or -- when the patch
+    shared writer either vacuous (registry already built) or -- when the patch
     was live during the first ``profile_for`` -- leaked a Mock into every later
     test. The writer is resolved at call time: the patch reaches the call in
     both orders, and nothing outlives it."""
@@ -529,13 +499,15 @@ def test_profile_record_failure_is_late_bound(
     if registry_prebuilt:
         worker_fate.profile_for(view_kind)
 
-    with patch(f"{module}.{attr}", return_value=("patched", None)) as mock_writer:
+    with patch(
+        "charlie_work.sidecar_failure.record_sidecar_failure", return_value=("patched", None)
+    ) as mock_writer:
         profile = worker_fate.profile_for(view_kind)
         assert profile is not None and profile.record_failure is not None
         result = profile.record_failure("sessions", 7, fallback_kind="stalled")
 
     assert result == ("patched", None)
-    mock_writer.assert_called_once_with("sessions", 7, fallback_kind="stalled", **extra_kwargs)
+    mock_writer.assert_called_once_with(view_kind, "sessions", 7, fallback_kind="stalled")
     survivor = worker_fate.profile_for(view_kind)
     assert survivor is not None
     assert not isinstance(survivor.record_failure, MagicMock)

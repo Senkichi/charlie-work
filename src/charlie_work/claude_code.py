@@ -1548,36 +1548,6 @@ def _writes_terminal_record(adapter_kind: str) -> bool:
         return True
 
 
-def update_worker_record_with_failure_classification(
-    sessions_dir: Path,
-    issue_number: int,
-    *,
-    fallback_kind: str | None = None,
-    config: OrchestratorConfig | None = None,
-    adapter_kind: str = "claude-code",
-    session_completed: bool = False,
-    now: datetime | None = None,
-) -> tuple[str | None, str | None]:
-    """Update a worker record with failure classification after the session exits.
-
-    Thin delegate to ``sidecar_failure.record_sidecar_failure``. The suffix
-    lookup runs first so an unknown ``adapter_kind`` still raises ``ValueError``
-    before any file is read.
-    """
-    _sidecar_suffix(adapter_kind)
-    from . import sidecar_failure
-
-    return sidecar_failure.record_sidecar_failure(
-        adapter_kind,
-        sessions_dir,
-        issue_number,
-        fallback_kind=fallback_kind,
-        config=config,
-        session_completed=session_completed,
-        now=now,
-    )
-
-
 __all__ = [
     "PROMPT_FILENAME",
     "ClaudeWorkerRecord",
@@ -1588,7 +1558,6 @@ __all__ = [
     "PROMPTING_PERMISSION_MODES",
     "is_headless_permission_denial",
     "worker_permission_denied",
-    "update_worker_record_with_failure_classification",
     "_sidecar_path",
     "ClaudeProgress",
     "parse_claude_events",

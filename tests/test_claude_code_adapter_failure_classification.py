@@ -1,6 +1,6 @@
 """Session-failure classification: ``worker_fate.classify_for``
 throttle/provider-auth/provider-suspended signatures and
-``update_worker_record_with_failure_classification`` record writes.
+``sidecar_failure.record_sidecar_failure`` record writes.
 
 Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
 Track 1) -- bodies are verbatim relocations; shared helpers live in
@@ -18,7 +18,7 @@ from charlie_work.config import (
     RuntimeConfig,
 )
 from charlie_work import worker_fate
-from charlie_work.claude_code import update_worker_record_with_failure_classification
+from charlie_work.sidecar_failure import record_sidecar_failure
 
 
 def _classify_session_failure(log_path, *args, adapter_kind="claude-code", **kwargs):
@@ -130,9 +130,7 @@ def test_update_worker_record_with_failure_classification(tmp_path: Path) -> Non
         encoding="utf-8",
     )
 
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42
-    )
+    failure_kind, throttled_until = record_sidecar_failure("claude-code", sessions_dir, 42)
 
     assert failure_kind == "rate_limited"
     assert throttled_until is not None
@@ -183,8 +181,8 @@ def test_update_worker_record_with_failure_classification_includes_resume_margin
     config = OrchestratorConfig(runtime=RuntimeConfig(throttle_resume_margin_s=90))
     now = datetime.now(UTC)
     os.utime(log_path, (now.timestamp(), now.timestamp()))
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, config=config, now=now
+    failure_kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, config=config, now=now
     )
 
     assert failure_kind == "rate_limited"
@@ -236,8 +234,8 @@ def test_update_worker_record_with_failure_classification_session_completed_skip
         encoding="utf-8",
     )
 
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="unpublished_work", session_completed=True
+    failure_kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="unpublished_work", session_completed=True
     )
 
     assert failure_kind == "unpublished_work"
@@ -302,8 +300,8 @@ def test_update_worker_record_tool_rejected_is_not_rate_limited(tmp_path: Path) 
     )
     sidecar_path = _make_worker_sidecar(sessions_dir, 42, log_path)
 
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="stalled"
+    failure_kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="stalled"
     )
 
     assert failure_kind == "stalled"
@@ -324,8 +322,8 @@ def test_update_worker_record_unknown_tail_falls_back_to_stalled(tmp_path: Path)
     )
     sidecar_path = _make_worker_sidecar(sessions_dir, 42, log_path)
 
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="stalled"
+    failure_kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="stalled"
     )
 
     assert failure_kind == "stalled"
@@ -349,8 +347,8 @@ def test_update_worker_record_custom_throttle_markers(tmp_path: Path) -> None:
     config = OrchestratorConfig(
         runtime=RuntimeConfig(throttle_error_markers=("frobnicate limit exceeded",))
     )
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, config=config
+    failure_kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, config=config
     )
 
     assert failure_kind == "rate_limited"
@@ -470,8 +468,8 @@ def test_classify_session_failure_provider_auth_cooldown_24h(tmp_path: Path) -> 
 def test_update_worker_record_api_provider_auth_classification(
     tmp_path: Path,
 ) -> None:
-    """Issue #484: update_worker_record_with_failure_classification with
-    adapter_kind='api' reads the api sidecar and classifies an auth failure."""
+    """Issue #484: record_sidecar_failure with the api view kind reads the
+    api sidecar and classifies an auth failure."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
@@ -498,9 +496,7 @@ def test_update_worker_record_api_provider_auth_classification(
     log_path = sessions_dir / "issue-42.claude.log"
     log_path.write_text("Error: 403 Forbidden. Authentication failed.\n", encoding="utf-8")
 
-    failure_kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, adapter_kind="api"
-    )
+    failure_kind, throttled_until = record_sidecar_failure("api", sessions_dir, 42)
 
     assert failure_kind == "provider_auth"
     assert throttled_until is not None
@@ -542,9 +538,7 @@ def test_update_worker_record_api_sidecar_path_correct(tmp_path: Path) -> None:
     log_path = sessions_dir / "issue-42.claude.log"
     log_path.write_text("Error: 401 Unauthorized\n", encoding="utf-8")
 
-    failure_kind, _ = update_worker_record_with_failure_classification(
-        sessions_dir, 42, adapter_kind="api"
-    )
+    failure_kind, _ = record_sidecar_failure("api", sessions_dir, 42)
 
     assert failure_kind == "provider_auth"
     # The api sidecar was updated; the claude-code sidecar was not.

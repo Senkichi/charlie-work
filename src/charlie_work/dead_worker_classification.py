@@ -28,12 +28,12 @@ existing stamp -- see ``classify_and_credit_dead_worker``.
 This module is the single point the sweep's credit sites call so the
 death's own log is classified at credit time rather than relying on a
 stamp another lane may not have written yet. It deliberately does NOT
-reimplement classification: the adapter helpers
-(``devin_shell.update_session_record_with_failure_classification`` /
-``claude_code.update_worker_record_with_failure_classification``) own the
-log-tail matching and write the sidecar's ``failure_kind`` themselves, so
-the classifier lane sees the same resolved kind when it reaches the
-sidecar on a later pass.
+reimplement classification: the shared writer
+``sidecar_failure.record_sidecar_failure`` (reached through
+``AdapterFateProfile.record_failure``) owns the log-tail matching
+and writes the sidecar's ``failure_kind`` itself, so the classifier
+lane sees the same resolved kind when it reaches the sidecar on a
+later pass.
 
 The sweep runs inside the caller's ``state_lock``; every effect here is a
 cheap local read or an in-place mutation of the already-loaded ``entry`` /

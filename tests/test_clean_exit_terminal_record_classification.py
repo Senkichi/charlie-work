@@ -1,8 +1,8 @@
 """A terminal record proving a clean, completed exit suppresses log-tail throttle
 classification (the #656 class, recurred 2026-09-29 on issue #2002).
 
-The stall-reap lane calls ``update_worker_record_with_failure_classification``
-without ``session_completed``; a worker whose issue is *about* rate limits ends
+The stall-reap lane reaches ``sidecar_failure.record_sidecar_failure``
+through ``AdapterFateProfile.record_failure`` without ``session_completed``; a worker whose issue is *about* rate limits ends
 its log with completion prose quoting "rate limit", which armed a 76-minute
 repo throttle. The helper now derives completion from the worker's own
 terminal record -- but only when that record is for the same pid, exited 0,
@@ -17,7 +17,7 @@ from typing import Any
 
 import pytest
 
-from charlie_work.claude_code import update_worker_record_with_failure_classification
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.process_utils import (
     terminal_record_proves_completion,
     worker_terminal_status_path,
@@ -76,8 +76,8 @@ def _terminal(**overrides: Any) -> dict[str, Any]:
 def test_clean_completed_exit_is_not_rate_limited(tmp_path: Path) -> None:
     sessions_dir, sidecar = _setup(tmp_path, _terminal())
 
-    kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="stalled"
+    kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="stalled"
     )
 
     assert kind == "stalled"
@@ -101,8 +101,8 @@ def test_without_completion_proof_real_throttle_still_classified(
 ) -> None:
     sessions_dir, _ = _setup(tmp_path, terminal)
 
-    kind, throttled_until = update_worker_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="stalled"
+    kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="stalled"
     )
 
     assert kind == "rate_limited"

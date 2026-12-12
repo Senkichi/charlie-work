@@ -10,6 +10,7 @@ negative assertion sits next to a planted positive control.
 
 from __future__ import annotations
 
+import functools
 import os
 import sys
 from datetime import UTC, datetime, timedelta
@@ -40,12 +41,13 @@ from charlie_work import harness_auth_block, layout, role_selection
 from charlie_work import fleet_provider_throttle as fpt
 from charlie_work import role_quota_ledger as ledger
 from charlie_work.config import OrchestratorConfig
-from charlie_work.devin_failure_classification import (
-    update_session_record_with_failure_classification as classify_devin_death,
-)
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.instrumentation import query_events
 from charlie_work.subprocess_runner import RunResult, run_captured
 from charlie_work.throttle_signatures import HARNESS_AUTH_FAILED_KIND
+
+
+classify_devin_death = functools.partial(record_sidecar_failure, "devin")
 
 
 @pytest.fixture
