@@ -108,11 +108,13 @@ gate and both per-harness gates in `worker_launch_gates` read it, and nothing el
 `fleet.max_concurrent_sessions_by_harness` directly. `config` is the repo's own layered config,
 so a repo's `cloud.trigger_id` reaches the fleet-level caps through it.
 
-- A harness named in `fleet.max_concurrent_sessions_by_harness` has that cap.
-- Otherwise a harness in the worker chain whose registry entry is `remote` has `0` when
-  `cloud.enabled` is false or `cloud.trigger_id` is blank, else `cloud.max_concurrent_sessions`.
-- Any other harness has no ceiling. A repo whose chain has no remote harness and no map reads an
-  empty mapping, so it takes no fleet walk and no fleet lock because of this.
+- A harness whose registry entry is `remote` (named in the map or in the worker chain) has `0`
+  when `cloud.enabled` is false or `cloud.trigger_id` is blank, whatever the map says: that is the
+  kill switch, and a repo with no task cannot launch. When the cloud is enabled and has a trigger,
+  the cap is the harness's entry in `fleet.max_concurrent_sessions_by_harness`, else
+  `cloud.max_concurrent_sessions`.
+- Any other harness has its map entry, or no ceiling. A repo whose chain has no remote harness and
+  no map reads an empty mapping, so it takes no fleet walk and no fleet lock because of this.
 
 The cap-0 rule makes a role chain that leads with `claude-cloud` move to its next entry in a repo
 with no cloud task, through the same path an exhausted per-harness cap takes.

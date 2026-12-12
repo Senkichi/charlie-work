@@ -132,17 +132,23 @@ def test_local_sessions_do_not_count_against_the_cloud_cap(tmp_path: Path, fake_
 # --- the cloud cap -------------------------------------------------------------------
 
 
-def _assert_cloud_is_passed_over(tmp_path: Path, fake_host, cloud: CloudConfig, live: int) -> None:
+def _assert_cloud_is_passed_over(
+    tmp_path: Path,
+    fake_host,
+    cloud: CloudConfig,
+    live: int,
+    caps: Mapping[str, int] | None = None,
+) -> None:
     """A cloud-first chain moves to its next entry; a lone cloud entry defers."""
     _live(fake_host, cloud=live)
-    chained = _app(tmp_path / "chained", _config(CLOUD, LOCAL, cloud=cloud))
+    chained = _app(tmp_path / "chained", _config(CLOUD, LOCAL, cloud=cloud, caps=caps))
     with _permit(chained) as permit:
         assert permit.role_selection.entry == LOCAL
         assert permit.role_selection.is_fallback
         assert [item.entry for item in permit.role_selection.capped] == [CLOUD]
         assert permit.max_launches == 5
         assert permit.governor.clamped_by is None
-    alone = _app(tmp_path / "alone", _config(CLOUD, cloud=cloud))
+    alone = _app(tmp_path / "alone", _config(CLOUD, cloud=cloud, caps=caps))
     with _permit(alone) as permit:
         assert permit.max_launches == 0
         assert permit.governor.clamped_by == CLAMPED_BY_HARNESS_MAX
@@ -181,6 +187,22 @@ def test_a_whitespace_trigger_is_no_trigger(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(tmp_path, fake_host, CloudConfig(trigger_id="  "), live=0)
 
 
+def test_disabled_cloud_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -> None:
+    _assert_cloud_is_passed_over(
+        tmp_path,
+        fake_host,
+        CloudConfig(enabled=False, trigger_id="t"),
+        live=0,
+        caps={"claude-cloud": 3},
+    )
+
+
+def test_an_empty_trigger_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -> None:
+    _assert_cloud_is_passed_over(
+        tmp_path, fake_host, CloudConfig(trigger_id=""), live=0, caps={"claude-cloud": 3}
+    )
+
+
 def test_explicit_per_harness_cap_overrides_the_section_default(tmp_path: Path, fake_host) -> None:
     _live(fake_host, cloud=1)
     config = _config(
@@ -217,6 +239,19 @@ def test_a_remote_entry_anywhere_in_the_chain_reads_the_section_cap() -> None:
 )
 def test_a_remote_entry_with_no_usable_task_reads_cap_zero(cloud: CloudConfig) -> None:
     assert effective_harness_caps(_config(CLOUD, cloud=cloud)) == {"claude-cloud": 0}
+
+
+@pytest.mark.parametrize(
+    "cloud",
+    [CloudConfig(enabled=False, trigger_id="t"), CloudConfig(trigger_id="")],
+)
+def test_an_unusable_cloud_reads_cap_zero_whatever_the_map_says(cloud: CloudConfig) -> None:
+    named_and_in_chain = _config(
+        CLOUD, LOCAL, caps={"claude-cloud": 3, "devin-shell": 2}, cloud=cloud
+    )
+    assert effective_harness_caps(named_and_in_chain) == {"claude-cloud": 0, "devin-shell": 2}
+    named_only = _config(LOCAL, caps={"claude-cloud": 3}, cloud=cloud)
+    assert effective_harness_caps(named_only) == {"claude-cloud": 0}
 
 
 def test_the_explicit_map_entry_wins_and_other_entries_pass_through() -> None:
