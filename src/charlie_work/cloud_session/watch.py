@@ -51,6 +51,7 @@ from .billing import subscription_env
 from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
 from .secret_env import take_variable
+from .visibility import PUBLIC, repo_visibility
 
 EXIT_OK = 0
 EXIT_START_FAILED = 3
@@ -104,6 +105,11 @@ class WatchConfig:
     poll_seconds: float = 60.0
     max_session_minutes: float = 120.0
     session_label: str = "fleet"
+    allow_public_repo: bool = False
+
+
+def _lookup_visibility(repo: Path, env: Mapping[str, str]) -> str | None:
+    return repo_visibility(repo, env=env)
 
 
 def _now_iso() -> str:
@@ -336,6 +342,37 @@ def _stop_earlier_session(
     return earlier.attempt + 1
 
 
+def _refuses_public_repo(
+    cfg: WatchConfig,
+    env: Mapping[str, str],
+    visibility: Callable[[Path, Mapping[str, str]], str | None],
+    log: Callable[[str], None],
+) -> bool:
+    """Whether the repo may not carry the worker prompt; logs the unavailable marker if so.
+
+    The prompt branch is readable by anyone when the repo is public, so a public
+    repo needs ``cloud.allow_public_repo``; with it the repo is not looked up.
+    A visibility that cannot be read refuses too.
+    """
+    if cfg.allow_public_repo:
+        return False
+    found = visibility(cfg.worktree, env)
+    if found is None:
+        _log_unavailable(
+            log,
+            "could not read the repo's visibility; a public repo needs cloud.allow_public_repo",
+        )
+        return True
+    if found == PUBLIC:
+        _log_unavailable(
+            log,
+            "the repo is public and the worker prompt would be published on a branch of "
+            "origin; set cloud.allow_public_repo to allow it",
+        )
+        return True
+    return False
+
+
 def _write_local_outcome(
     cfg: WatchConfig, outcome: Mapping[str, object], log: Callable[[str], None]
 ) -> bool:
@@ -358,15 +395,17 @@ def run(
     sleep: Callable[[float], None] = time.sleep,
     monotonic: Callable[[], float] = time.monotonic,
     log: Callable[[str], None] = print,
+    visibility: Callable[[Path, Mapping[str, str]], str | None] = _lookup_visibility,
 ) -> int:
     """Drive one cloud session to an outcome. Returns the process exit code.
 
     ``env`` is the environment of every child process the run starts (git, the
-    claude CLI); it must hold no secret.
+    claude CLI, ``gh``); it must hold no secret. ``visibility`` reads the
+    repo's visibility for the public-repo check.
     """
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)
-    if attempt is None:
+    if attempt is None or _refuses_public_repo(cfg, env, visibility, log):
         return EXIT_START_FAILED
     suffix = f"issue-{cfg.issue_number}-a{attempt}"
     prompt_branch = f"{bootstrap.PROMPT_BRANCH_PREFIX}{suffix}"
@@ -551,6 +590,7 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--poll-seconds", type=float, default=60.0)
     start.add_argument("--max-session-minutes", type=float, default=120.0)
     start.add_argument("--session-label", default="fleet")
+    start.add_argument("--allow-public-repo", action="store_true")
     start.add_argument("--trigger-id")
     start.add_argument(
         "--fire-token-env",
@@ -646,6 +686,7 @@ def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
         poll_seconds=args.poll_seconds,
         max_session_minutes=args.max_session_minutes,
         session_label=args.session_label,
+        allow_public_repo=args.allow_public_repo,
     )
     driver = ClaudeCloudRoutine(
         args.trigger_id, args.fire_token_env, tuple(args.claude_command), token=token

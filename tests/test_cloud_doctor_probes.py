@@ -27,7 +27,6 @@ from charlie_work.subprocess_runner import RunResult
 TOKEN_VAR = "CLOUD_FIRE_TOKEN_TEST"
 SENTINEL = "sentinel-token-value-0123"
 TRIGGER = "trig_XXXX"
-_REAL_REPO_VISIBILITY = getattr(doctor_cloud, "_repo_visibility", None)
 BILLING_MESSAGE = (
     "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN is set in the daemon environment; "
     "cloud sessions must run on the subscription login"
@@ -77,7 +76,7 @@ def _subscription_login(monkeypatch: pytest.MonkeyPatch) -> _VersionRuns:
     monkeypatch.setattr(doctor_cloud, "resolve_cli_binary", lambda name: name)
     monkeypatch.setattr(doctor_cloud, "run_captured", fake_run)
     monkeypatch.setattr(
-        doctor_cloud, "_repo_visibility", lambda repo_root: "PRIVATE", raising=False
+        doctor_cloud, "repo_visibility", lambda repo_root: "PRIVATE", raising=False
     )
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
@@ -364,10 +363,10 @@ def test_the_cli_probe_runs_in_the_subscription_environment(
 
 
 def _visibility(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
-    monkeypatch.setattr(doctor_cloud, "_repo_visibility", lambda repo_root: value)
+    monkeypatch.setattr(doctor_cloud, "repo_visibility", lambda repo_root: value)
 
 
-def test_a_public_repo_with_a_cloud_task_is_a_warning(
+def test_a_public_repo_with_a_cloud_task_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     _visibility(monkeypatch, "PUBLIC")
@@ -376,11 +375,24 @@ def test_a_public_repo_with_a_cloud_task_is_a_warning(
 
     check = by_name["claude cloud repo visibility"]
     assert check.ok is False
-    assert check.severity == "warning"
+    assert check.severity == "error"
     assert "public" in check.detail
     assert "prompt branch" in check.detail
-    assert "operator" in check.detail
+    assert "allow_public_repo" in check.detail
     assert TRIGGER not in check.detail
+
+
+def test_a_public_repo_the_operator_allowed_passes_the_visibility_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _visibility(monkeypatch, "PUBLIC")
+    cloud = CloudConfig(trigger_id=TRIGGER, allow_public_repo=True)
+
+    _, by_name = _run(tmp_path, _cloud_config(cloud))
+
+    check = by_name["claude cloud repo visibility"]
+    assert check.ok is True
+    assert "allow_public_repo" in check.detail
 
 
 @pytest.mark.parametrize("value", ["PRIVATE", "INTERNAL"])
@@ -413,41 +425,11 @@ def test_a_repo_with_no_cloud_task_is_not_checked_for_visibility(
     def refuse(repo_root: Path) -> str:
         raise AssertionError("the visibility was looked up for a repo with no cloud task")
 
-    monkeypatch.setattr(doctor_cloud, "_repo_visibility", refuse)
+    monkeypatch.setattr(doctor_cloud, "repo_visibility", refuse)
 
     _, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id="  ")))
 
     assert "claude cloud repo visibility" not in by_name
-
-
-@pytest.mark.parametrize(
-    ("result", "expected"),
-    [
-        (RunResult(returncode=0, stdout='{"visibility":"PUBLIC"}\n', stderr=""), "PUBLIC"),
-        (RunResult(returncode=0, stdout='{"visibility":"private"}', stderr=""), "PRIVATE"),
-        (RunResult(returncode=0, stdout="not json", stderr=""), None),
-        (RunResult(returncode=0, stdout='{"visibility":7}', stderr=""), None),
-        (RunResult(returncode=0, stdout="[]", stderr=""), None),
-        (RunResult(returncode=1, stdout="", stderr="no remote", error="exited 1"), None),
-        (
-            RunResult(returncode=None, stdout="", stderr="", timed_out=True, error="timed out"),
-            None,
-        ),
-    ],
-)
-def test_the_visibility_lookup_reads_gh_as_a_bounded_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: RunResult, expected: str | None
-) -> None:
-    runner = _RecordingRunner(result)
-    monkeypatch.setattr(doctor_cloud, "run_captured", runner)
-
-    assert _REAL_REPO_VISIBILITY(tmp_path) == expected
-
-    ((command, kwargs),) = runner.calls
-    assert command[:3] == ["gh", "repo", "view"]
-    assert "visibility" in command
-    assert kwargs["cwd"] == tmp_path
-    assert 0 < kwargs["timeout_seconds"] <= 60
 
 
 # --- an empty launch prefix ------------------------------------------------------------

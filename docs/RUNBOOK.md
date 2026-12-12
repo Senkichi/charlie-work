@@ -1564,7 +1564,7 @@ failure marker; release mode does not log it.
 
 | Marker | Exit | Meaning |
 |---|---|---|
-| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the earlier attempt's session could not be stopped and may still be running (3; nothing is published or started), or the worker's branch or the prompt branch could not be published because origin was unreachable or the push could not run, or a stale outcome branch was not cleared (5). It is always the last line of the log. |
+| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the earlier attempt's session could not be stopped and may still be running, or the repo is public (or its visibility unreadable) and `cloud.allow_public_repo` is off (3; nothing is published or started), or the worker's branch or the prompt branch could not be published because origin was unreachable or the push could not run, or a stale outcome branch was not cleared (5). It is always the last line of the log. |
 | `CLOUD_BRANCH_REJECTED: could not publish <branch>` | 5 | origin refused the push of the worker's branch (a non-fast-forward, or branch protection). Not an outage: no fallback is selected for it. An unreachable origin at that step is `CLOUD_UNAVAILABLE` instead. |
 | `CLOUD_OUTCOME_INVALID: <problem>` | 4 or 5 | The outcome branch held no usable `worker-outcome.json`, or its `head_sha` never matched the work branch, or the worktree's fast-forward never landed on that head, within the settle window (4); or the worktree could not be fast-forwarded to the work branch (5). |
 | `CLOUD_SESSION_TIMEOUT: no outcome after <n> minutes` | 6 | `cloud.max_session_minutes` passed with no outcome. The watcher sent the stop message; `stop delivered=` says whether it arrived. When it did not, the record stays unfinished and only the prompt branch is removed: a later release removes the outcome branch after it delivers the stop. |
@@ -1642,7 +1642,10 @@ not start while the stop is still undelivered and the session is younger than
 
 Once per repo, by the operator. Cloud workers are for private repos: the prompt
 branch puts the worker prompt on `origin`, where anyone can read it in a public
-repo, so a public repo needs the operator's approval before it gets a task.
+repo, so a public repo needs the operator's approval before it gets a task. The
+approval is `cloud.allow_public_repo: true`: without it the watcher reads the
+repo's visibility before it publishes anything and refuses a public repo, or one
+whose visibility it cannot read, with `CLOUD_UNAVAILABLE`.
 
 1. On claude.ai, create a cloud scheduled task for the repo. Give it no
    schedule (it only ever fires through the API; disabled or not, it still
@@ -1681,7 +1684,7 @@ repo, so a public repo needs the operator's approval before it gets a task.
    | `claude cloud CLI probe` | fails when `claude --version` (the `cloud.command` form, run without the billing variables) does not run |
    | `claude cloud billing` | fails when a billing variable (any case) is in the daemon's environment |
    | `claude cloud task` | fails when `cloud.fire_token_env` is empty, or the variable does not reach a process started through `cloud.launch_prefix`; an empty `cloud.trigger_id` is a warning, the valid "not set up" state |
-   | `claude cloud repo visibility` | warns when the repo is public, or when `gh repo view` cannot say; checked only when `cloud.trigger_id` is set |
+   | `claude cloud repo visibility` | fails when the repo is public and `cloud.allow_public_repo` is off; warns when `gh repo view` cannot say; checked only when `cloud.trigger_id` is set |
    | `claude cloud token exposure` | fails when `cloud.fire_token_env` is set and `cloud.launch_prefix` is empty: claude-cloud is disabled until a prefix supplies the token |
 
    The task check starts a Python no-op through the prefix and reads only its

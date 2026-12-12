@@ -101,6 +101,19 @@ def test_launch_prefix_comes_before_the_interpreter(tmp_path: Path) -> None:
     assert command[command.index("--fire-token-env") + 1] == "FIRE_X"
 
 
+@pytest.mark.parametrize("allowed", [False, True])
+def test_the_watcher_command_carries_the_public_repo_flag_only_when_allowed(
+    tmp_path: Path, allowed: bool
+) -> None:
+    config = _cloud_config(allow_public_repo=allowed)
+
+    command = cloud_worker.watcher_command(tmp_path / "s", tmp_path / "repo", config)
+
+    assert ("--allow-public-repo" in command) is allowed
+    if allowed:
+        assert command.index("--allow-public-repo") < command.index("--claude-command")
+
+
 def test_the_claude_command_stays_last_and_takes_every_configured_part(tmp_path: Path) -> None:
     config = _cloud_config(command=("claude", "--flag", "value"))
     command = cloud_worker.watcher_command(tmp_path / "s", tmp_path / "repo", config)

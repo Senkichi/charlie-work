@@ -363,6 +363,7 @@ it. A repo with another task is not restricted. See
 | `trigger_id` | `""` | The repo's cloud scheduled task, fired to start each session. Empty behaves as a harness cap of 0, as does an empty `fire_token_env`. Per-repo: set it in the repo's own config layer, never in this repo. |
 | `fire_token_env` | `""` | The name of the environment variable that holds that task's token. The token itself never appears in config. A billing variable's name is rejected at config load. Per-repo. |
 | `launch_prefix` | `[]` | argv put before the watcher command, so a secret store can inject the token variable into the watcher alone. Required whenever `fire_token_env` is set: an empty prefix would leave the variable in the daemon's environment, which hands it to every local worker the daemon starts, so the fleet gives `claude-cloud` a cap of 0 and the doctor reports an error. No placeholder is expanded. Per-repo. |
+| `allow_public_repo` | `false` | The watcher publishes the worker prompt on a branch of `origin`, which anyone can read when the repo is public. Before it publishes, the watcher reads the repo's visibility and refuses (`CLOUD_UNAVAILABLE`, the launch falls back) when the repo is public or the visibility cannot be read, unless this is `true`. Setting it is the operator's approval to put worker prompts on a public repo. Per-repo. |
 
 Every `claude` command this feature runs (the watcher, the stop message and the
 release process) is started with `ANTHROPIC_API_KEY` and

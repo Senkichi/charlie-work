@@ -14,9 +14,10 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from charlie_work.cloud_session import aux_branch, state, watch
+from charlie_work.cloud_session import aux_branch, state, visibility, watch
 from charlie_work.cloud_session.driver import ClaudeCloudRoutine
 from charlie_work.cloud_session.secret_env import take_variable
+from charlie_work.subprocess_runner import RunResult
 
 TOKEN_ENV = "TOKEN_ENV_PLACEHOLDER"
 TOKEN = "s3cret-token-value"
@@ -124,8 +125,8 @@ def _holds_token(env: Mapping[str, str] | None) -> bool:
 def started_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     """Run ``watch.main`` against a real origin with an earlier unfinished session.
 
-    Returns the git environments, the CLI environments and the fire headers the
-    run produced. The session never reports, so the run ends at its deadline.
+    Returns the git environments, the CLI environments, the fire headers and the
+    visibility lookup's environments the run produced. The session never reports, so the run ends at its deadline.
     """
     origin = tmp_path / "origin.git"
     worktree = tmp_path / "worktree"
@@ -154,6 +155,7 @@ def started_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     git_envs: list[Mapping[str, str] | None] = []
     cli_envs: list[Mapping[str, str] | None] = []
     fires: list[Mapping[str, str]] = []
+    gh_envs: list[Mapping[str, str] | None] = []
     real_run = subprocess.run
 
     def spy_git(argv: list[str], **kwargs: Any) -> Any:
@@ -168,7 +170,13 @@ def started_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         fires.append(dict(headers))
         return 200, _FIRE_REPLY
 
+    def spy_gh(argv: list[str], **kwargs: Any) -> RunResult:
+        gh_envs.append(kwargs.get("base_env"))
+        return RunResult(returncode=0, stdout='{"visibility":"PRIVATE"}', stderr="")
+
     monkeypatch.setattr(aux_branch.subprocess, "run", spy_git)
+    monkeypatch.setattr(visibility, "run_captured", spy_gh)
+    monkeypatch.setattr(visibility, "repo_slug", lambda repo: "owner-placeholder/repo-placeholder")
     monkeypatch.setattr(
         watch,
         "ClaudeCloudRoutine",
@@ -189,32 +197,39 @@ def started_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
         "--max-session-minutes", "0.0002",
     ]  # fmt: skip
     code = watch.main(argv)
-    return code, git_envs, cli_envs, fires
+    return code, git_envs, cli_envs, fires, gh_envs
 
 
 def test_the_watcher_ran_the_session_to_its_deadline(started_watcher) -> None:
-    code, git_envs, cli_envs, fires = started_watcher
+    code, git_envs, cli_envs, fires, gh_envs = started_watcher
 
     assert code == watch.EXIT_TIMEOUT
+    assert len(gh_envs) == 1
     assert len(git_envs) > 5
     assert len(cli_envs) == 2  # the earlier session's stop, then this session's stop
     assert len(fires) == 1
 
 
 def test_no_git_child_inherits_the_token(started_watcher) -> None:
-    _code, git_envs, _cli, _fires = started_watcher
+    _code, git_envs, _cli, _fires, _gh = started_watcher
 
     assert [env for env in git_envs if _holds_token(env)] == []
 
 
 def test_no_cli_child_inherits_the_token(started_watcher) -> None:
-    _code, _git_envs, cli_envs, _fires = started_watcher
+    _code, _git_envs, cli_envs, _fires, _gh = started_watcher
 
     assert [env for env in cli_envs if _holds_token(env)] == []
 
 
+def test_the_visibility_lookup_does_not_inherit_the_token(started_watcher) -> None:
+    _code, _git, _cli, _fires, gh_envs = started_watcher
+
+    assert gh_envs and all(env and not _holds_token(env) for env in gh_envs)
+
+
 def test_the_fire_still_carries_the_token(started_watcher) -> None:
-    _code, _git, _cli, fires = started_watcher
+    _code, _git, _cli, fires, _gh = started_watcher
 
     assert fires[0]["Authorization"] == f"Bearer {TOKEN}"
 

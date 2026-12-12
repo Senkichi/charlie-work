@@ -89,6 +89,7 @@ def watcher_command(
         _literal(cloud.trigger_id),
         "--fire-token-env",
         _literal(cloud.fire_token_env),
+        *(("--allow-public-repo",) if cloud.allow_public_repo else ()),
         # Last: it takes the rest of the argv.
         "--claude-command",
         *(_literal(part) for part in (cloud.command or ("claude",))),

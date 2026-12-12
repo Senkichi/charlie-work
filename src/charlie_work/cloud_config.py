@@ -57,6 +57,12 @@ class CloudConfig:
     starts, so a ``fire_token_env`` with no prefix behaves as a session cap of
     0 and ``charlie doctor --adapter-probe`` reports it as an error. No
     placeholder is expanded.
+
+    ``allow_public_repo``: the watcher publishes the worker prompt on a branch of
+    ``origin``, which anyone can read when the repo is public. It checks the
+    repo's visibility before it publishes and refuses a public repo (or one it
+    cannot read the visibility of) unless this is true. Off by default; setting
+    it is the operator's approval to put worker prompts on a public repo.
     """
 
     enabled: Annotated[bool, Typed] = True
@@ -68,6 +74,7 @@ class CloudConfig:
     trigger_id: Annotated[str, Typed] = ""
     fire_token_env: Annotated[str, Typed] = ""
     launch_prefix: Annotated[tuple[str, ...], CommandTemplate(())] = ()
+    allow_public_repo: Annotated[bool, Typed] = False
 
     @property
     def has_launch_wrapper(self) -> bool:

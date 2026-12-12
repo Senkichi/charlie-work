@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import json
 import subprocess
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from charlie_work.cloud_session import aux_branch, watch
@@ -15,6 +15,11 @@ from charlie_work.cloud_session.driver import CloudStart
 
 BRANCH = "agent/issue-7-fix-thing"
 BLOCKED = {"outcome": "blocked", "reason_kind": "needs_host", "detail": "needs the host"}
+
+
+def private_repo(repo: Path, env: Mapping[str, str]) -> str | None:
+    """A visibility lookup that finds a private repo, so no test reaches ``gh``."""
+    return "PRIVATE"
 
 
 def git(cwd: Path, *args: str) -> str:
@@ -78,7 +83,12 @@ class Rig:
         return watch.WatchConfig(**{**values, **overrides})
 
     def run(
-        self, driver: FakeDriver, on_sleep: Callable[[], None] | None = None, **overrides: object
+        self,
+        driver: FakeDriver,
+        on_sleep: Callable[[], None] | None = None,
+        *,
+        visibility: Callable[[Path, Mapping[str, str]], str | None] = private_repo,
+        **overrides: object,
     ) -> int:
         def sleep(seconds: float) -> None:
             self.clock += seconds
@@ -92,6 +102,7 @@ class Rig:
             sleep=sleep,
             monotonic=lambda: self.clock,
             log=self.log.append,
+            visibility=visibility,
         )
 
     def session_commits(self) -> str:

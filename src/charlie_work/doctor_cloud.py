@@ -10,7 +10,6 @@ check only asks whether the variable that holds it reaches a child process.
 
 from __future__ import annotations
 
-import json
 import os
 import sys
 from collections.abc import Mapping
@@ -18,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .cloud_session.billing import BILLING_ENV, is_billing_variable, subscription_env
+from .cloud_session.visibility import PUBLIC, repo_visibility
 from .config import OrchestratorConfig
 from .subprocess_runner import resolve_cli_binary, run_captured
 
@@ -30,7 +30,6 @@ _TOKEN_REACH_CODE = "import os, sys; sys.exit(0 if os.environ.get(sys.argv[1]) e
 _TOKEN_PROBE_TIMEOUT_SECONDS = 30
 
 _CLI_PROBE_TIMEOUT_SECONDS = 15
-_VISIBILITY_TIMEOUT_SECONDS = 30
 
 
 def _probe_cloud(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
@@ -161,40 +160,20 @@ def _check_token_exposure(add: Any, config: OrchestratorConfig) -> None:
     )
 
 
-def _repo_visibility(repo_root: Path) -> str | None:
-    """The repo's visibility as ``gh`` reports it (``PUBLIC``, ``PRIVATE``, ``INTERNAL``).
-
-    ``None`` when ``gh`` cannot run, times out, or answers something that is not a
-    visibility string.
-    """
-    result = run_captured(
-        ["gh", "repo", "view", "--json", "visibility"],
-        cwd=repo_root,
-        timeout_seconds=_VISIBILITY_TIMEOUT_SECONDS,
-    )
-    if result.returncode != 0:
-        return None
-    try:
-        payload = json.loads(result.stdout)
-    except ValueError:
-        return None
-    visibility = payload.get("visibility") if isinstance(payload, dict) else None
-    return (
-        visibility.strip().upper() if isinstance(visibility, str) and visibility.strip() else None
-    )
-
-
 def _check_repo_visibility(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
-    """Warn when the repo with a cloud task is public, or when that cannot be told.
+    """Fail when the repo with a cloud task is public and ``allow_public_repo`` is off.
 
     The watcher publishes the worker prompt on a prompt branch of ``origin``, so on
     a public repo anyone can read it. Cloud workers are for private repos; a public
-    one needs the operator's approval. Skipped while the repo has no task.
+    one needs ``cloud.allow_public_repo``, the operator's approval, and the watcher
+    refuses to start without it. A visibility the doctor cannot read is a warning:
+    the watcher would refuse it, but the cause may be this host's ``gh``. Skipped
+    while the repo has no task.
     """
     if not config.cloud.trigger_id.strip():
         return
     name = "claude cloud repo visibility"
-    visibility = _repo_visibility(repo_root)
+    visibility = repo_visibility(repo_root)
     if visibility is None:
         add(
             name,
@@ -202,14 +181,15 @@ def _check_repo_visibility(add: Any, repo_root: Path, config: OrchestratorConfig
             "could not read the repo's visibility from gh; cloud workers are for private repos",
             severity="warning",
         )
-    elif visibility == "PUBLIC":
+    elif visibility == PUBLIC and config.cloud.allow_public_repo:
+        add(name, True, "the repo is public; cloud.allow_public_repo lets the watcher publish")
+    elif visibility == PUBLIC:
         add(
             name,
             False,
             "the repo is public and the watcher publishes the worker prompt on a prompt "
-            "branch of origin; cloud workers are for private repos, so a public repo "
-            "needs the operator's approval",
-            severity="warning",
+            "branch of origin; cloud workers are for private repos, so the watcher refuses "
+            "to start until the operator approves with cloud.allow_public_repo",
         )
     else:
         add(name, True, f"the repo is {visibility.lower()}")
