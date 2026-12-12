@@ -74,7 +74,7 @@ class AdapterFateProfile:
     # could not authenticate (``harness_auth_failed``), else None. A fleet-wide
     # harness fault, distinct from the api harness's ``provider_auth``. None =
     # no detection: a harness declares one only once a real log line has been
-    # captured (devin-shell today), never a guessed string.
+    # captured (devin-shell and claude-code today), never a guessed string.
     harness_auth_evidence: Callable[[str], str | None] | None = None
     # Issue #2794: whether a STALLED worker on this harness may have a tool call
     # blocked on an orphaned process holding the call's output pipe, which the

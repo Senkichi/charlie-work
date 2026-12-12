@@ -330,7 +330,11 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
                                 # distinguish "no cause captured" from
                                 # "cause field absent".
                                 "cause": outcome.terminating_cause,
-                                "harness_auth_evidence": outcome.harness_auth_evidence,
+                                **(
+                                    {"harness_auth_evidence": outcome.harness_auth_evidence}
+                                    if outcome.harness_auth_evidence is not None
+                                    else {}
+                                ),
                                 # Issue #1439: mirror the post-increment
                                 # streak into the event so a downstream
                                 # query can reconstruct the cap escalation

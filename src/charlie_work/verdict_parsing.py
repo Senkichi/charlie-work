@@ -23,6 +23,7 @@ from typing import Any, Callable, Sequence
 from . import markdown_fence, markdown_guard, verdict_log_extraction
 from .claude_code import extract_event_text, iter_stream_json_events, parse_claude_events
 from .config import OrchestratorConfig
+from .review_harness_auth import harness_auth_evidence_from_files
 
 # Sentinel value for the terminating-cause dict when no signal could be
 # captured at all (issue #1354). The ``cause`` key inside the dict is the
@@ -789,19 +790,9 @@ def _extract_review_session_summary(
     tokens = progress.tokens if progress else None
     cost_usd = progress.cost_usd if progress else None
 
-    harness_evidence = None
-    if harness_auth_evidence is not None:
-        try:
-            structured_log = log_path.read_text(encoding="utf-8", errors="replace")
-        except OSError:
-            structured_log = ""
-        if not structured_log and events_path.exists():
-            try:
-                structured_log = events_path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                structured_log = ""
-        if structured_log:
-            harness_evidence = harness_auth_evidence(structured_log)
+    harness_evidence = harness_auth_evidence_from_files(
+        events_path, log_path, harness_auth_evidence
+    )
 
     markers = (
         session_limit_markers

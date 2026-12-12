@@ -9,6 +9,8 @@ harness-auth block and its existing probe/expiry recovery machinery.
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from pathlib import Path
 from typing import Any, NamedTuple
 
 from .role_quota_ledger import record_classified_death
@@ -29,6 +31,26 @@ def session_harness_auth_evidence(profile: Any, log_text: str, *, enabled: bool)
     if not enabled or profile is None or profile.harness_auth_evidence is None:
         return None
     return profile.harness_auth_evidence(log_text)
+
+
+def harness_auth_evidence_from_files(
+    events_path: Path,
+    log_path: Path,
+    matcher: Callable[[str], str | None] | None,
+) -> str | None:
+    """The harness-auth evidence recoverable from a session log or events file."""
+    if matcher is None:
+        return None
+    try:
+        log_text = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        log_text = ""
+    if not log_text and events_path.exists():
+        try:
+            log_text = events_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            log_text = ""
+    return matcher(log_text) if log_text else None
 
 
 def apply_harness_auth_failure(
