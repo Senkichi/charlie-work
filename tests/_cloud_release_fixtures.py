@@ -65,7 +65,7 @@ def sends(monkeypatch: pytest.MonkeyPatch) -> SendRecorder:
 def deleted(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, str]]:
     calls: list[tuple[Path, str]] = []
 
-    def delete_branch(repo: Path, branch: str) -> bool:
+    def delete_branch(repo: Path, branch: str, **_kw: object) -> bool:
         calls.append((repo, branch))
         return True
 

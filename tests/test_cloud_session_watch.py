@@ -280,7 +280,7 @@ def test_the_marker_stays_last_when_the_cleanup_after_a_failed_start_fails(
     real_delete = aux_branch.delete_branch
     calls: list[str] = []
 
-    def delete(repo: Path, branch: str) -> bool:
+    def delete(repo: Path, branch: str, **_kw: object) -> bool:
         calls.append(branch)
         return real_delete(repo, branch) if len(calls) == 1 else False
 
@@ -485,7 +485,7 @@ def test_outcome_branch_that_reads_badly_once_still_completes(
     real_read = aux_branch.read_file_branch
     reads: list[str] = []
 
-    def flaky(repo: Path, branch: str, filename: str) -> str | None:
+    def flaky(repo: Path, branch: str, filename: str, **_kw: object) -> str | None:
         reads.append(branch)
         return None if len(reads) == 1 else real_read(repo, branch, filename)
 
@@ -502,7 +502,7 @@ def test_outcome_branch_that_never_reads_is_rejected_after_the_settle_polls(
 ) -> None:
     reads: list[str] = []
 
-    def unreadable(repo: Path, branch: str, filename: str) -> None:
+    def unreadable(repo: Path, branch: str, filename: str, **_kw: object) -> None:
         reads.append(branch)
 
     monkeypatch.setattr(watch.aux_branch, "read_file_branch", unreadable)
@@ -560,7 +560,7 @@ def test_a_branch_that_cannot_be_deleted_is_logged(
     real_delete = aux_branch.delete_branch
     calls: list[str] = []
 
-    def delete(repo: Path, branch: str) -> bool:
+    def delete(repo: Path, branch: str, **_kw: object) -> bool:
         calls.append(branch)
         return real_delete(repo, branch) if len(calls) == 1 else False
 
@@ -674,7 +674,7 @@ def test_stale_outcome_branch_is_not_read_as_the_result(rig: Rig) -> None:
 def test_stale_outcome_branch_that_cannot_be_cleared_stops_before_the_start(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(watch.aux_branch, "delete_branch", lambda repo, branch: False)
+    monkeypatch.setattr(watch.aux_branch, "delete_branch", lambda repo, branch, **_kw: False)
     driver = FakeDriver()
 
     assert rig.run(driver) == watch.EXIT_BRANCH

@@ -223,7 +223,7 @@ class _Post:
 
 def _routine(post: _Post, run: _Recorder | None = None) -> driver.ClaudeCloudRoutine:
     return driver.ClaudeCloudRoutine(
-        "trig_01Xyz", "FIRE_TOKEN", ("claude",), run=run or _Recorder(), post=post
+        "trig_01Xyz", "FIRE_TOKEN", ("claude",), token="tok", run=run or _Recorder(), post=post
     )
 
 
@@ -234,7 +234,7 @@ def test_start_fires_the_task_with_the_text_and_token(tmp_path: Path) -> None:
         "fleet-prompt/issue-7-a1",
         cwd=tmp_path,
         session_name="fleet-issue-7-a1",
-        env={"FIRE_TOKEN": "tok", "PATH": "p"},
+        env={"PATH": "p"},
     )
 
     url, headers, body, _timeout = post.calls[0]
@@ -265,7 +265,7 @@ def test_fire_without_a_created_session_is_not_ok(
     tmp_path: Path, status: int | None, text: str
 ) -> None:
     start = _routine(_Post(status, text)).start(
-        "fleet-prompt/x", cwd=tmp_path, session_name="n", env={"FIRE_TOKEN": "tok"}
+        "fleet-prompt/x", cwd=tmp_path, session_name="n", env={}
     )
     assert start.ok is False
     assert start.session_id == ""
@@ -274,15 +274,15 @@ def test_fire_without_a_created_session_is_not_ok(
 
 
 @pytest.mark.parametrize(
-    ("trigger_id", "env", "missing"),
-    [("", {"FIRE_TOKEN": "tok"}, "trigger id"), ("trig_01Xyz", {}, "FIRE_TOKEN")],
+    ("trigger_id", "token", "missing"),
+    [("", "tok", "trigger id"), ("trig_01Xyz", "", "FIRE_TOKEN")],
 )
 def test_start_without_trigger_or_token_fires_nothing(
-    tmp_path: Path, trigger_id: str, env: dict[str, str], missing: str
+    tmp_path: Path, trigger_id: str, token: str, missing: str
 ) -> None:
     post = _Post()
-    routine = driver.ClaudeCloudRoutine(trigger_id, "FIRE_TOKEN", post=post)
-    start = routine.start("fleet-prompt/x", cwd=tmp_path, session_name="n", env=env)
+    routine = driver.ClaudeCloudRoutine(trigger_id, "FIRE_TOKEN", token=token, post=post)
+    start = routine.start("fleet-prompt/x", cwd=tmp_path, session_name="n", env={})
     assert start.ok is False
     assert missing in start.output
     assert post.calls == []

@@ -50,6 +50,7 @@ from . import aux_branch, bootstrap, state
 from .billing import subscription_env
 from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
+from .secret_env import take_variable
 
 EXIT_OK = 0
 EXIT_START_FAILED = 3
@@ -124,9 +125,11 @@ def _log_unavailable(log: Callable[[str], None], reason: str, detail: str = "") 
     log(f"{MARK_UNAVAILABLE}: {reason}")
 
 
-def _delete_branches(repo: Path, branches: Sequence[str], log: Callable[[str], None]) -> None:
+def _delete_branches(
+    repo: Path, branches: Sequence[str], log: Callable[[str], None], env: Mapping[str, str]
+) -> None:
     for branch in branches:
-        if not aux_branch.delete_branch(repo, branch):
+        if not aux_branch.delete_branch(repo, branch, env=env):
             log(f"cloud: could not delete branch {branch} on origin")
 
 
@@ -210,7 +213,7 @@ def release_session(
         log(f"{MARK_STOP_UNDELIVERED}: session {recorded.session_id} may still be running")
     elif recorded.session_id:
         log(f"cloud: stop sent to session {recorded.session_id} (delivered=True)")
-    _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log)
+    _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log, env)
     if not stopped:
         return recorded
     return _finish_state(path, recorded, log)
@@ -249,7 +252,11 @@ def run(
     monotonic: Callable[[], float] = time.monotonic,
     log: Callable[[str], None] = print,
 ) -> int:
-    """Drive one cloud session to an outcome. Returns the process exit code."""
+    """Drive one cloud session to an outcome. Returns the process exit code.
+
+    ``env`` is the environment of every child process the run starts (git, the
+    claude CLI); it must hold no secret.
+    """
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)
     suffix = f"issue-{cfg.issue_number}-a{attempt}"
@@ -259,15 +266,15 @@ def run(
     path = state.state_path(cfg.sessions_dir, cfg.issue_number)
 
     try:
-        aux_branch.push_head(repo, cfg.branch)
-        start_head = aux_branch.remote_heads(repo, [cfg.branch]).get(cfg.branch)
+        aux_branch.push_head(repo, cfg.branch, env=env)
+        start_head = aux_branch.remote_heads(repo, [cfg.branch], env=env).get(cfg.branch)
     except aux_branch.AuxBranchError as exc:
         log(f"{MARK_BRANCH_REJECTED}: could not publish {cfg.branch}: {exc}")
         return EXIT_BRANCH
     # The outcome branch is cleared because a stale one would be read as this
     # session's result. The prompt branch is published with force=True, so a
     # stale one cannot reject the push.
-    if not aux_branch.delete_branch(repo, outcome_branch):
+    if not aux_branch.delete_branch(repo, outcome_branch, env=env):
         _log_unavailable(log, f"could not clear {outcome_branch} before starting")
         return EXIT_BRANCH
     try:
@@ -279,6 +286,7 @@ def run(
                 cfg.prompt_text, branch=cfg.branch, outcome_branch=outcome_branch
             ),
             force=True,
+            env=env,
         )
     except aux_branch.AuxBranchError as exc:
         _log_unavailable(log, "could not publish the prompt branch", str(exc))
@@ -294,7 +302,7 @@ def run(
     except Exception as exc:
         start = CloudStart(ok=False, output=f"{type(exc).__name__}: {exc}")
     if not start.ok:
-        _delete_branches(repo, (prompt_branch,), log)
+        _delete_branches(repo, (prompt_branch,), log, env)
         _log_unavailable(
             log, f"no cloud session was created (exit {start.returncode})", start.output
         )
@@ -314,12 +322,12 @@ def run(
             f"{MARK_WATCHER_ERROR}: session {start.session_id or '(no id)'} is running "
             f"unrecorded (stop delivered={stopped})"
         )
-        _delete_branches(repo, aux_branches, log)
+        _delete_branches(repo, aux_branches, log, env)
         return EXIT_WATCHER_ERROR
     log(f"cloud: session {start.session_id or '(no id)'} started {start.url}")
 
     def finish(code: int, *, stopped: bool = True) -> int:
-        _delete_branches(repo, aux_branches, log)
+        _delete_branches(repo, aux_branches, log, env)
         if stopped:
             _finish_state(path, current, log)
         return code
@@ -327,7 +335,7 @@ def run(
     def mirror_branch() -> str | None:
         """Fast-forward the worktree to the work branch; None, after logging, when it cannot."""
         try:
-            return aux_branch.fast_forward(repo, cfg.branch)
+            return aux_branch.fast_forward(repo, cfg.branch, env=env)
         except aux_branch.AuxBranchError as exc:
             log(f"{MARK_OUTCOME_INVALID}: could not fast-forward the worktree: {exc}")
             return None
@@ -343,7 +351,7 @@ def run(
     def decide(heads: Mapping[str, str]) -> int | None:
         """The exit code once the outcome branch holds a usable outcome; None while unsettled."""
         nonlocal unsettled
-        text = aux_branch.read_file_branch(repo, outcome_branch, OUTCOME_FILENAME)
+        text = aux_branch.read_file_branch(repo, outcome_branch, OUTCOME_FILENAME, env=env)
         if text is None:
             problem = f"could not read {OUTCOME_FILENAME} from {outcome_branch}"
         else:
@@ -375,7 +383,7 @@ def run(
     deadline = monotonic() + cfg.max_session_minutes * 60
     while True:
         try:
-            heads = aux_branch.remote_heads(repo, [cfg.branch, outcome_branch])
+            heads = aux_branch.remote_heads(repo, [cfg.branch, outcome_branch], env=env)
         except aux_branch.AuxBranchError as exc:
             log(f"cloud: could not list remote branches, will retry: {exc}")
             heads = {}
@@ -495,6 +503,9 @@ def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
 
 
 def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
+    # The token goes to the driver and out of this process's environment before
+    # any child process starts: a launch prefix put it here for the fire alone.
+    token = take_variable(os.environ, args.fire_token_env)
     cfg = WatchConfig(
         issue_number=args.issue,
         branch=args.branch,
@@ -506,8 +517,10 @@ def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
         max_session_minutes=args.max_session_minutes,
         session_label=args.session_label,
     )
-    driver = ClaudeCloudRoutine(args.trigger_id, args.fire_token_env, tuple(args.claude_command))
-    return run(cfg, driver, env=os.environ, log=log)
+    driver = ClaudeCloudRoutine(
+        args.trigger_id, args.fire_token_env, tuple(args.claude_command), token=token
+    )
+    return run(cfg, driver, env=subscription_env(os.environ), log=log)
 
 
 def main(argv: list[str] | None = None) -> int:

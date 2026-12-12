@@ -81,6 +81,10 @@ class ClaudeCloudRoutine:
     its token belong to the operator's subscription: a fire bills the plan,
     never an API key. ``send`` uses the CLI, which messages an existing
     session without a terminal.
+
+    The caller reads the token out of its environment and hands the value over
+    as ``token`` (``secret_env.take_variable``), so the driver's own children
+    never inherit it: ``token_env`` only names the variable in a message.
     """
 
     name = "claude-cloud"
@@ -91,12 +95,14 @@ class ClaudeCloudRoutine:
         token_env: str,
         command: tuple[str, ...] = ("claude",),
         *,
+        token: str = "",
         timeout_seconds: int = 180,
         run: Callable[..., Any] = subprocess.run,
         post: PostJson = post_json,
     ) -> None:
         self._trigger_id = trigger_id
         self._token_env = token_env
+        self._token = token
         self._command = command
         self._timeout = timeout_seconds
         self._run = run
@@ -105,9 +111,12 @@ class ClaudeCloudRoutine:
     def start(
         self, description: str, *, cwd: Path, session_name: str, env: Mapping[str, str]
     ) -> CloudStart:
-        """Fire the task with ``description`` as its text. ``session_name`` is not used:
-        a fired session carries the task's name."""
-        token = env.get(self._token_env, "") if self._token_env else ""
+        """Fire the task with ``description`` as its text.
+
+        ``session_name`` and ``env`` are not used: a fired session carries the
+        task's name, and the token is the constructor's.
+        """
+        token = self._token
         if not self._trigger_id or not token:
             missing = (
                 "trigger id" if not self._trigger_id else f"token variable {self._token_env!r}"
