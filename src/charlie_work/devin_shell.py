@@ -64,7 +64,6 @@ from .devin_review_mode import (  # noqa: F401 (deliberate re-export; #2069-rewo
 from .devin_terminal_record import maybe_start_terminal_status_watcher
 from .env_sanitize import resolve_pytest_cap, resolve_uv_no_sync, sanitize_env
 from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
-from .post_mortem import merge_attempt_snapshot
 from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, run_captured
 from .attempt_resume import apply_resume_notice
@@ -181,25 +180,6 @@ def _log_path(sessions_dir: Path, issue_number: int, *, rework: bool = False) ->
     return sessions_dir / f"issue-{issue_number}{suffix}"
 
 
-def _read_sidecar_inconclusive_count(sessions_dir: Path, issue_number: int) -> int:
-    """Read the existing sidecar's Signal-1 deferral counter, if any."""
-    sidecar_path = _sidecar_path(sessions_dir, issue_number)
-    try:
-        with sidecar_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, ValueError):
-        return 0
-    if not isinstance(payload, dict):
-        return 0
-    raw = payload.get("inconclusive_probe_deferred_count")
-    if raw is None:
-        return 0
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 0
-
-
 def _write_json(path: Path, value: Any) -> None:
     write_json_atomic(path, value)
 
@@ -304,16 +284,6 @@ def launch_devin_session(
     _rotate_old_log(_events_path(sessions_dir, issue_number, rework=rework, review=review))
     session_id = str(uuid.uuid4())
 
-    # Issue #426: recovery probes carry a Signal-1-style deferral counter. Seed
-    # the recovery dict from the existing sidecar (if any) so consecutive
-    # recovery attempts observe the same counter the reaper does.
-    if recovery is not None:
-        recovery = dict(recovery)
-        recovery.setdefault(
-            "inconclusive_probe_deferred_count",
-            _read_sidecar_inconclusive_count(sessions_dir, issue_number),
-        )
-
     # Issue #2246: every error record produced below emits exactly one
     # launch_failed event at the seam. State-dir resolution is a pure path
     # computation -- no event is written on the success path. A reviewer's
@@ -355,6 +325,9 @@ def launch_devin_session(
                 recovery,
                 base_ref,
                 config,
+                prior_sidecar=_sidecar_path(sessions_dir, issue_number)
+                if recovery is not None
+                else None,
             ),
         ),
         checkout_ops,
@@ -404,13 +377,6 @@ def launch_devin_session(
         )
         _emit_launch_failed(error_class, error)
         return record
-
-    # A redispatch may have just preserved the prior attempt's branch tip
-    # (issue #261) — fold that into whatever post-mortem sidecar already
-    # exists for this issue so the ref is discoverable alongside the block
-    # diagnosis it belongs to. Best-effort: never blocks or fails dispatch.
-    if worktree.attempt_snapshot is not None and worktree.attempt_snapshot.ref_name is not None:
-        merge_attempt_snapshot(sessions_dir, issue_number, worktree.attempt_snapshot)
 
     # The rework pre-merge hit a real conflict (worktree.py's
     # _merge_update_rework_branch): the worktree still launches, but the

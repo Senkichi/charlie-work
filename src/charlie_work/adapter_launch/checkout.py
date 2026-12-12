@@ -9,6 +9,7 @@ those adapter-specific decisions stay in the launch functions.
 
 from __future__ import annotations
 
+import json
 import subprocess
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ from pathlib import Path
 from typing import Any
 
 from ..config import OrchestratorConfig
+from ..post_mortem import merge_attempt_snapshot
 from ..review_checkouts import review_checkout_kwargs
 from ..worktree import (
     LiveWorkerRedispatchError,
@@ -38,6 +40,7 @@ class WorkerCheckout:
     recovery: Mapping[str, Any] | None = None
     base_ref: str = ""
     config: OrchestratorConfig | None = None
+    prior_sidecar: Path | None = None
 
 
 @dataclass(frozen=True)
@@ -143,9 +146,38 @@ def decide_teardown(spec: WorkerCheckout | ReviewCheckout, *, foreign_adopted: b
     return Teardown.REMOVE_WORKTREE_AND_BRANCH
 
 
+def _prior_inconclusive_count(path: Path) -> int:
+    """Read a prior Sidecar's Signal-1 deferral counter, defaulting to zero."""
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            payload = json.load(handle)
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(payload, dict):
+        return 0
+    raw = payload.get("inconclusive_probe_deferred_count")
+    if raw is None:
+        return 0
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        return 0
+
+
 def prepare_checkout(plan: CheckoutPlan, ops: CheckoutOps) -> CheckoutReady | CheckoutFailed:
     """Create the planned checkout, returning failure fields instead of raising."""
     spec = plan.spec
+    recovery = spec.recovery if isinstance(spec, WorkerCheckout) else None
+    if (
+        isinstance(spec, WorkerCheckout)
+        and spec.recovery is not None
+        and spec.prior_sidecar is not None
+    ):
+        recovery = dict(spec.recovery)
+        recovery.setdefault(
+            "inconclusive_probe_deferred_count",
+            _prior_inconclusive_count(spec.prior_sidecar),
+        )
     try:
         if isinstance(spec, ReviewCheckout):
             if not spec.head_sha:
@@ -167,7 +199,7 @@ def prepare_checkout(plan: CheckoutPlan, ops: CheckoutOps) -> CheckoutReady | Ch
                 venv_source=spec.venv_source,
                 materialize_dirs=spec.materialize_dirs,
                 rework=spec.rework,
-                recovery=spec.recovery,
+                recovery=recovery,
                 base_ref=spec.base_ref,
                 issue_number=plan.number,
                 config=spec.config,
@@ -175,6 +207,14 @@ def prepare_checkout(plan: CheckoutPlan, ops: CheckoutOps) -> CheckoutReady | Ch
             )
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         return checkout_failure_from(exc)
+
+    # A redispatch may have just preserved the prior attempt's branch tip
+    # (issue #261) — fold that into whatever post-mortem sidecar already
+    # exists for this issue so the ref is discoverable alongside the block
+    # diagnosis it belongs to. Best-effort: never blocks or fails dispatch.
+    if worktree.attempt_snapshot is not None and worktree.attempt_snapshot.ref_name is not None:
+        merge_attempt_snapshot(plan.sessions_dir, plan.number, worktree.attempt_snapshot)
+
     return CheckoutReady(
         plan,
         worktree,

@@ -58,7 +58,6 @@ from .config import (
 )
 from .env_sanitize import build_worker_env, resolve_pytest_cap, resolve_uv_no_sync, sanitize_env
 from .failure_classifier import log_is_stream_json, signature_match_text
-from .post_mortem import merge_attempt_snapshot
 from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, resolve_cli_binary, run_captured
 from .tee_launch import TeeLaunchError, launch_tee
@@ -318,27 +317,6 @@ def _rotate_old_log(log_path: Path) -> None:
         log_path.rename(rotated)
     except OSError:
         pass
-
-
-def _read_sidecar_inconclusive_count(
-    sessions_dir: Path, issue_number: int, adapter_kind: str = "claude-code"
-) -> int:
-    """Read the existing claude sidecar's Signal-1 deferral counter, if any."""
-    sidecar_path = _sidecar_path(sessions_dir, issue_number, adapter_kind)
-    try:
-        with sidecar_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, ValueError):
-        return 0
-    if not isinstance(payload, dict):
-        return 0
-    raw = payload.get("inconclusive_probe_deferred_count")
-    if raw is None:
-        return 0
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return 0
 
 
 def _events_path(
@@ -1098,16 +1076,6 @@ def launch_claude_worker(
     _rotate_old_log(_events_path_old)
     session_id = str(uuid.uuid4())
 
-    # Issue #426: recovery probes carry a Signal-1-style deferral counter. Seed
-    # the recovery dict from the existing sidecar (if any) so consecutive
-    # recovery attempts observe the same counter the reaper does.
-    if not review and recovery is not None:
-        recovery = dict(recovery)
-        recovery.setdefault(
-            "inconclusive_probe_deferred_count",
-            _read_sidecar_inconclusive_count(sessions_dir, issue_number, adapter_kind),
-        )
-
     if review and adapter_kind != "opencode":
         # Hard-pinned, not a default: see _sanitize_review_command_template
         # and PR #397 round-2 review. No caller-supplied command_template
@@ -1212,6 +1180,9 @@ def launch_claude_worker(
                 recovery,
                 base_ref,
                 config,
+                prior_sidecar=_sidecar_path(sessions_dir, issue_number, adapter_kind)
+                if recovery is not None
+                else None,
             ),
         ),
         checkout_ops,
@@ -1234,13 +1205,6 @@ def launch_claude_worker(
         )
         return _write_record(sessions_dir, record)
     worktree = prepared.worktree
-
-    # A redispatch may have just preserved the prior attempt's branch tip
-    # (issue #261) — fold that into whatever post-mortem sidecar already
-    # exists for this issue so the ref is discoverable alongside the block
-    # diagnosis it belongs to. Best-effort: never blocks or fails dispatch.
-    if worktree.attempt_snapshot is not None and worktree.attempt_snapshot.ref_name is not None:
-        merge_attempt_snapshot(sessions_dir, issue_number, worktree.attempt_snapshot)
 
     # The rework pre-merge hit a real conflict (worktree.py's
     # _merge_update_rework_branch): the worktree still launches, but the
