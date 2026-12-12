@@ -1,19 +1,12 @@
-"""Devin-shell failure-classification policy.
+"""Devin-shell rate-limit deferral policy.
 
 The failure classifier itself is ``worker_fate.classify_for`` (design doc §7;
 the per-adapter ``_classify_session_failure`` copies are deleted). What lives
-here is the devin-adapter-specific policy around it:
+here is ``get_rate_limit_defer_until`` — the rate-limit deferral window
+derivation. It is not part of the ``classify_failure`` merge, but shares its
+emission-anchor helper, imported lazily from ``worker_fate`` to avoid a cycle.
 
-* ``get_rate_limit_defer_until`` — the rate-limit deferral window derivation.
-  It is not part of the ``classify_failure`` merge, but shares its
-  emission-anchor helper, imported lazily from ``worker_fate`` to avoid a
-  cycle.
-* ``update_session_record_with_failure_classification`` — the devin-facing
-  delegate to ``sidecar_failure.record_sidecar_failure``. The shared writer
-  owns classification, while this adapter module keeps the import path and
-  signature existing callers use.
-
-``devin_shell`` re-exports both so existing callers keep resolving through
+``devin_shell`` re-exports it so existing callers keep resolving through
 ``charlie_work.devin_shell``.
 
 Signature matching itself is NOT here — the substring/"resets in N minutes"
@@ -120,26 +113,3 @@ def get_rate_limit_defer_until(
         emitted_at = _throttle_emission_anchor(log_path, tail, now=now, throttle_markers=markers)
         defer_until = max(now, emitted_at + cooldown)
     return defer_until.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-def update_session_record_with_failure_classification(
-    sessions_dir: Path,
-    issue_number: int,
-    *,
-    fallback_kind: str | None = None,
-    config: OrchestratorConfig | None = None,
-    session_completed: bool = False,
-    now: datetime | None = None,
-) -> tuple[str | None, str | None]:
-    """Update a devin session record through the shared Sidecar failure writer."""
-    from . import sidecar_failure
-
-    return sidecar_failure.record_sidecar_failure(
-        "devin",
-        sessions_dir,
-        issue_number,
-        fallback_kind=fallback_kind,
-        config=config,
-        session_completed=session_completed,
-        now=now,
-    )

@@ -34,6 +34,7 @@ from charlie_work.config import (
     ReviewDispatchConfig,
     build_config_from_data,
 )
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.state import load_state, save_state, state_lock
 from charlie_work.throttle_signatures import (
     is_provider_throttle_failure,
@@ -200,11 +201,8 @@ def test_devin_update_session_record_persists_quota_kind(tmp_path: Path) -> None
     sidecar = sessions_dir / "issue-42.json"
     sidecar.write_text(json.dumps(record.to_dict()), encoding="utf-8")
 
-    kind, throttled_until = devin_shell.update_session_record_with_failure_classification(
-        sessions_dir,
-        42,
-        fallback_kind="launch_failed",
-        config=OrchestratorConfig(),
+    kind, throttled_until = record_sidecar_failure(
+        "devin", sessions_dir, 42, fallback_kind="launch_failed", config=OrchestratorConfig()
     )
     assert kind == "quota_exhausted"
     assert throttled_until is not None
@@ -235,11 +233,8 @@ def test_claude_update_worker_record_persists_quota_kind(tmp_path: Path) -> None
         encoding="utf-8",
     )
 
-    kind, throttled_until = claude_code.update_worker_record_with_failure_classification(
-        sessions_dir,
-        42,
-        fallback_kind="launch_failed",
-        config=OrchestratorConfig(),
+    kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="launch_failed", config=OrchestratorConfig()
     )
     assert kind == "quota_exhausted"
     assert throttled_until is not None
@@ -276,11 +271,8 @@ def test_claude_update_worker_record_internal_kind_falls_back(tmp_path: Path) ->
         encoding="utf-8",
     )
 
-    kind, throttled_until = claude_code.update_worker_record_with_failure_classification(
-        sessions_dir,
-        42,
-        fallback_kind="launch_failed",
-        config=OrchestratorConfig(),
+    kind, throttled_until = record_sidecar_failure(
+        "claude-code", sessions_dir, 42, fallback_kind="launch_failed", config=OrchestratorConfig()
     )
     assert kind == "launch_failed"
     assert throttled_until is None

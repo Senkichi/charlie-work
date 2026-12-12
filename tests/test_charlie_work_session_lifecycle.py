@@ -321,7 +321,7 @@ def test_stalled_session_emits_event_with_required_fields(tmp_path: Path) -> Non
         # the assertion below proves.
         patch("charlie_work.write_gate.kill_orphan_pid") as orphan_kill,
         patch(
-            "charlie_work.devin_shell.update_session_record_with_failure_classification",
+            "charlie_work.sidecar_failure.record_sidecar_failure",
             return_value=(None, None),
         ),
     ):

@@ -40,6 +40,7 @@ from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import devin_shell, worker_fate
 from charlie_work.devin_shell import launch_devin_session
 from charlie_work.no_pr_orphan_fate import resolve_no_pr_orphan_fate
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.process_utils import (
     find_worker_terminal_status,
     worker_terminal_status_path,
@@ -345,9 +346,7 @@ def test_devin_terminal_record_suppresses_log_tail_throttle_on_clean_exit(
     terminal_path = sessions_dir / "issue-2058.devin.terminal.json"
     assert _wait_for(terminal_path.is_file)
 
-    kind, throttled_until = devin_shell.update_session_record_with_failure_classification(
-        sessions_dir, 2058, config=None
-    )
+    kind, throttled_until = record_sidecar_failure("devin", sessions_dir, 2058, config=None)
     # The marker text in the log tail would otherwise classify rate_limited;
     # the terminal record proves completion, so nothing is classified at all.
     assert kind is None
@@ -363,9 +362,7 @@ def test_devin_terminal_record_suppresses_log_tail_throttle_on_clean_exit(
     assert crashed_record.error is None
     assert _wait_for((sessions_dir2 / "issue-2059.devin.terminal.json").is_file)
 
-    kind2, throttled_until2 = devin_shell.update_session_record_with_failure_classification(
-        sessions_dir2, 2059, config=None
-    )
+    kind2, throttled_until2 = record_sidecar_failure("devin", sessions_dir2, 2059, config=None)
     assert kind2 == "rate_limited"
     assert throttled_until2 is not None
 
