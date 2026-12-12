@@ -45,12 +45,19 @@ def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
     return proc.stdout.decode("utf-8", "replace").strip()
 
 
-def push_file_branch(repo: Path, branch: str, filename: str, content: str) -> str:
-    """Push ``content`` as ``filename`` in a parentless commit on ``branch``; return the commit."""
+def push_file_branch(
+    repo: Path, branch: str, filename: str, content: str, *, force: bool = False
+) -> str:
+    """Push ``content`` as ``filename`` in a parentless commit on ``branch``; return the commit.
+
+    The commit is parentless, so it can only replace an existing ``branch``
+    with ``force``; without it the push is rejected as a non-fast-forward.
+    """
     blob = _git(repo, "hash-object", "-w", "--stdin", stdin=content)
     tree = _git(repo, "mktree", stdin=f"100644 blob {blob}\t{filename}\n")
     commit = _git(repo, *_IDENTITY, "commit-tree", tree, "-m", f"{filename} for {branch}")
-    _git(repo, "push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
+    refspec = f"{'+' if force else ''}{commit}:refs/heads/{branch}"
+    _git(repo, "push", "--quiet", "origin", refspec)
     return commit
 
 

@@ -505,7 +505,14 @@ def test_release_session_retries_a_stop_that_was_not_delivered(rig: Rig) -> None
 def test_a_branch_that_cannot_be_deleted_is_logged(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(watch.aux_branch, "delete_branch", lambda repo, branch: False)
+    real_delete = aux_branch.delete_branch
+    calls: list[str] = []
+
+    def delete(repo: Path, branch: str) -> bool:
+        calls.append(branch)
+        return real_delete(repo, branch) if len(calls) == 1 else False
+
+    monkeypatch.setattr(watch.aux_branch, "delete_branch", delete)
 
     assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
 
@@ -577,3 +584,73 @@ def test_main_runs_the_session_in_the_working_directory_and_returns_its_code(
     assert (cfg.issue_number, cfg.branch, cfg.worktree) == (7, BRANCH, Path.cwd())
     assert cfg.prompt_text == "Fix it.\n"
     assert getattr(seen["driver"], "name", None) == "claude-cloud"
+
+
+def test_stale_prompt_branch_does_not_block_the_run(rig: Rig) -> None:
+    aux_branch.push_file_branch(rig.worktree, "fleet-prompt/issue-7-a1", "stale.txt", "stale")
+    seen: dict[str, str] = {}
+
+    def session() -> None:
+        seen.setdefault(
+            "prompt",
+            aux_branch.read_file_branch(
+                rig.worktree, "fleet-prompt/issue-7-a1", "worker-prompt.md"
+            )
+            or "",
+        )
+        rig.session_reports(BLOCKED)
+
+    assert rig.run(FakeDriver(), session) == watch.EXIT_OK
+
+    assert seen["prompt"].endswith("Fix the thing.")
+    assert rig.local_outcome() == BLOCKED
+    assert rig.remote_branches() == {"main", BRANCH}
+
+
+def test_stale_outcome_branch_is_not_read_as_the_result(rig: Rig) -> None:
+    stale = {"outcome": "blocked", "reason_kind": "stale", "detail": "from an earlier run"}
+    aux_branch.push_file_branch(
+        rig.worktree, "fleet-outcome/issue-7-a1", "worker-outcome.json", json.dumps(stale)
+    )
+
+    assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
+
+    assert rig.local_outcome() == BLOCKED
+    assert rig.remote_branches() == {"main", BRANCH}
+
+
+def test_stale_outcome_branch_that_cannot_be_cleared_stops_before_the_start(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watch.aux_branch, "delete_branch", lambda repo, branch: False)
+    driver = FakeDriver()
+
+    assert rig.run(driver) == watch.EXIT_BRANCH
+
+    assert rig.log[0].startswith(watch.MARK_UNAVAILABLE)
+    assert "fleet-outcome/issue-7-a1" in rig.log[0]
+    assert driver.started == []
+    assert state.load(state.state_path(rig.sessions, 7)) is None
+
+
+def test_relaunch_that_cannot_stop_the_earlier_session_still_starts_and_says_so(
+    rig: Rig,
+) -> None:
+    state.save(
+        state.state_path(rig.sessions, 7),
+        state.CloudSessionState(
+            attempt=1,
+            session_id="session_old",
+            url="https://x/old",
+            prompt_branch="fleet-prompt/issue-7-a1",
+            outcome_branch="fleet-outcome/issue-7-a1",
+            started_at="2026-12-11T00:00:00+00:00",
+        ),
+    )
+    driver = FakeDriver(delivers=False)
+
+    assert rig.run(driver, lambda: rig.session_reports(BLOCKED, attempt=2)) == watch.EXIT_OK
+
+    marked = [line for line in rig.log if line.startswith(watch.MARK_STOP_UNDELIVERED)]
+    assert len(marked) == 1 and "session_old" in marked[0]
+    assert driver.started[0][2] == "fleet-issue-7-a2"

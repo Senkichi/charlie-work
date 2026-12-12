@@ -132,6 +132,17 @@ def test_a_git_that_cannot_run_is_an_aux_branch_error(
     assert caught.value.__cause__ is failure
 
 
+def test_push_file_branch_replaces_an_existing_branch_only_when_forced(clone: Path) -> None:
+    aux_branch.push_file_branch(clone, "b", "f", "one")
+    with pytest.raises(aux_branch.AuxBranchError, match="git push"):
+        aux_branch.push_file_branch(clone, "b", "f", "two")
+    assert aux_branch.read_file_branch(clone, "b", "f") == "one"
+
+    aux_branch.push_file_branch(clone, "b", "f", "two", force=True)
+
+    assert aux_branch.read_file_branch(clone, "b", "f") == "two"
+
+
 def test_push_failure_raises(tmp_path: Path) -> None:
     _git(tmp_path, "init", "--quiet", str(tmp_path / "lonely"))
     with pytest.raises(aux_branch.AuxBranchError, match="git push"):

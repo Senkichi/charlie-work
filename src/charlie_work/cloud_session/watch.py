@@ -9,7 +9,17 @@ and exits. Nothing downstream of the launch needs to know the work ran
 elsewhere.
 
 Every failure ends as an exit code from the set below and a marker line in
-the log; nothing escapes as a traceback. Run as
+the log; nothing escapes as a traceback. Exit codes:
+
+- 0: the session's outcome was delivered to the worktree
+- 3: no cloud session was created
+- 4: the session's outcome was unusable or never matched the work branch
+- 5: a branch could not be published or mirrored into the worktree
+- 6: no outcome arrived before the deadline
+- 7: this process failed on the host (an unwritable record or outcome file,
+  an unreadable prompt, an unexpected error)
+
+argparse exits 2 on a usage error. Run as
 ``python -m charlie_work.cloud_session.watch`` with the worktree as the
 working directory.
 """
@@ -32,10 +42,6 @@ from . import aux_branch, bootstrap, state
 from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
 
-# Exit codes. argparse exits 2 on a usage error. 7 is a failure of this
-# process on the host (an unwritable record or outcome file, an unreadable
-# prompt, an unexpected error), as opposed to 3 to 6, which describe the
-# cloud session or its branches.
 EXIT_OK = 0
 EXIT_START_FAILED = 3
 EXIT_OUTCOME_INVALID = 4
@@ -45,12 +51,14 @@ EXIT_WATCHER_ERROR = 7
 
 # Log markers. The failure classifier keys on MARK_UNAVAILABLE to move the
 # role chain off the cloud harness for a while, so only a failure to reach
-# the cloud (the prompt branch push, the session start) carries it.
+# or prepare the cloud side (clearing and publishing the aux branches, the
+# session start) carries it.
 MARK_UNAVAILABLE = "CLOUD_UNAVAILABLE"
 MARK_BRANCH_REJECTED = "CLOUD_BRANCH_REJECTED"
 MARK_OUTCOME_INVALID = "CLOUD_OUTCOME_INVALID"
 MARK_TIMEOUT = "CLOUD_SESSION_TIMEOUT"
 MARK_WATCHER_ERROR = "CLOUD_WATCHER_ERROR"
+MARK_STOP_UNDELIVERED = "CLOUD_STOP_UNDELIVERED"
 
 # Outcomes a session reports without pushing work: the local outcome file
 # carries them as written, with no ``pr_created`` added.
@@ -127,8 +135,10 @@ def release_session(
     if recorded is None or recorded.finished:
         return recorded
     stopped = _send_stop(driver, recorded.session_id, repo, env)
-    if recorded.session_id:
-        log(f"cloud: stop sent to session {recorded.session_id} (delivered={stopped})")
+    if not stopped:
+        log(f"{MARK_STOP_UNDELIVERED}: session {recorded.session_id} may still be running")
+    elif recorded.session_id:
+        log(f"cloud: stop sent to session {recorded.session_id} (delivered=True)")
     _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log)
     if not stopped:
         return recorded
@@ -184,6 +194,12 @@ def run(
     except aux_branch.AuxBranchError as exc:
         log(f"{MARK_BRANCH_REJECTED}: could not publish {cfg.branch}: {exc}")
         return EXIT_BRANCH
+    # An outcome branch left under this name would be read as the new
+    # session's result, and a prompt branch left under it would reject the
+    # publish below: this attempt's names are cleared before it starts.
+    if not aux_branch.delete_branch(repo, outcome_branch):
+        log(f"{MARK_UNAVAILABLE}: could not clear {outcome_branch} before starting")
+        return EXIT_BRANCH
     try:
         aux_branch.push_file_branch(
             repo,
@@ -192,6 +208,7 @@ def run(
             bootstrap.build_prompt_file(
                 cfg.prompt_text, branch=cfg.branch, outcome_branch=outcome_branch
             ),
+            force=True,
         )
     except aux_branch.AuxBranchError as exc:
         log(f"{MARK_UNAVAILABLE}: could not publish the prompt branch: {exc}")
