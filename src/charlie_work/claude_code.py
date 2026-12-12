@@ -1407,7 +1407,11 @@ def launch_claude_worker(
     except OSError as exc:
         return _spawn_failed(f"failed to launch claude: {exc}", launch_events.LAUNCH_ERR_SPAWN)
 
+    # The watcher start is gated on the profile's writes_terminal_record
+    # declaration and fails open: a lookup error still starts the watcher.
     def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> None:
+        if not _writes_terminal_record(adapter_kind):
+            return None
         start_terminal_status_watcher(
             process,
             worker_terminal_status_path(sessions_dir, issue_number, _sidecar_suffix(adapter_kind)),
@@ -1532,6 +1536,17 @@ def probe_claude(
 def _get_process_start_time(pid: int) -> float | None:
     """Process creation time as a Unix timestamp (delegates to ``process_utils``)."""
     return _process_utils.get_process_start_time(pid)
+
+
+def _writes_terminal_record(adapter_kind: str) -> bool:
+    """Whether this Adapter kind's profile declares a Terminal record; True on any lookup error."""
+    try:
+        from . import worker_fate  # lazy: the profile table reaches back into this module
+
+        profile = worker_fate.profile_for(adapter_kind)
+        return profile is None or profile.writes_terminal_record
+    except Exception:
+        return True
 
 
 def update_worker_record_with_failure_classification(
