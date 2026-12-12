@@ -81,6 +81,10 @@ _Avoid_: Harness, backend, driver
 A seam onto something the host provides (wall/monotonic clock, process liveness, live-session count, worker/reviewer launch), with a real and a fake implementation, reached via `host.current()` or `app.host`.
 _Avoid_: Adapter (reserved for the worker-launch mechanism)
 
+**Git probe**:
+A named git question about the orchestrator's own repository or one of its worktrees (is this commit an ancestor of that one, where does this ref point, how many commits ahead) that answers yes, no or inconclusive. The caller owns what an inconclusive answer means; no shared deferral cap applies, unlike the Worker liveness probe's `max_inconclusive_probe_deferrals`.
+_Avoid_: Git port, Host port (a Git probe has no fake implementation)
+
 **Sidecar**:
 The durable record of one launched worker. The orchestrator reads it back to decide the worker's fate.
 _Avoid_: Manifest, session file
