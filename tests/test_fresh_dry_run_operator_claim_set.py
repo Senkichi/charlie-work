@@ -7,7 +7,7 @@ from pathlib import Path
 
 import charlie_work.workflow as workflow
 from _fakes_github import FakeGitHub
-from charlie_work.config import DevinConfig, OrchestratorConfig, WorkerRoleConfig
+from charlie_work.config import DevinConfig, DispatchConfig, OrchestratorConfig, WorkerRoleConfig
 from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, save_state, state_lock
 from charlie_work.workflow import OrchestratorApp
@@ -17,6 +17,7 @@ def _config() -> OrchestratorConfig:
     return OrchestratorConfig(
         devin=DevinConfig(dispatch_command=(sys.executable, "-c", "pass")),
         worker=WorkerRoleConfig(harness="command"),
+        dispatch=DispatchConfig(host_load_max_pytest_processes=0, host_load_max_pytest_trees=0),
     )
 
 
