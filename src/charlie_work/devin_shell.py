@@ -36,6 +36,15 @@ from charlie_work import process_utils as _process_utils
 from charlie_work.ledger_context import ledger_env
 from charlie_work.process_utils import CpuPriority, popen_worker
 from . import launch_events
+from .adapter_launch import (
+    CheckoutFailed,
+    CheckoutOps,
+    CheckoutPlan,
+    ReviewCheckout,
+    WorkerCheckout,
+    prepare_checkout,
+    teardown_checkout,
+)
 from .atomic_write import write_json_atomic
 from .claude_code import _events_path, _rotate_old_log
 from .config import OrchestratorConfig
@@ -60,18 +69,11 @@ from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, run_captured
 from .attempt_resume import apply_resume_notice
 from .worktree import (
-    LiveWorkerRedispatchError,
-    ReworkBranchConflictError,
-    WorktreeForeignWriterError,
-    WorktreeInfo,
-    WorktreeProbeFailedError,
-    WorktreeUnsafeError,
     create_review_checkout,
     create_worktree,
     remove_review_checkout,
     remove_worktree,
     apply_rework_conflict_notice,
-    review_checkout_kwargs,
     write_worktree_marker,
 )
 
@@ -334,78 +336,38 @@ def launch_devin_session(
         )
 
     # --- worktree creation ---------------------------------------------------
-    try:
-        if review:
-            if not head_sha:
-                raise ValueError(f"review launch requires head_sha for PR #{issue_number}")
-            worktree: WorktreeInfo = create_review_checkout(
-                repo_root,
-                issue_number,
-                head_sha,
-                reviews_dir=sessions_dir,
-                **review_checkout_kwargs(sessions_dir, review_checkouts, legacy_review_checkouts),
-            )
-        else:
-            worktree = create_worktree(
-                repo_root,
+    checkout_ops = CheckoutOps(
+        create_worktree, create_review_checkout, remove_worktree, remove_review_checkout
+    )
+    prepared = prepare_checkout(
+        CheckoutPlan(
+            repo_root=repo_root,
+            number=issue_number,
+            sessions_dir=sessions_dir,
+            spec=ReviewCheckout(head_sha, review_checkouts, legacy_review_checkouts)
+            if review
+            else WorkerCheckout(
                 branch,
-                worktrees_dir=worktrees_dir,
-                venv_source=venv_source,
-                materialize_dirs=materialize_dirs,
-                rework=rework,
-                recovery=recovery,
-                base_ref=base_ref,
-                issue_number=issue_number,
-                config=config,
-                sessions_dir=sessions_dir,
-            )
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
-        if isinstance(exc, WorktreeProbeFailedError):
-            # Transient probe contention (e.g. index lock), not a confirmed-dirty
-            # worktree. Must stay off DETERMINISTIC_ESCALATION_FAILURE_KINDS so it
-            # takes the ordinary redispatch-cap path (issue #288 follow-up, PR #314).
-            failure_kind = "worktree_probe_failed"
-        elif isinstance(exc, WorktreeUnsafeError):
-            # Issue #807: the discriminator (shim dirt vs local commits) is
-            # computed at detection time and carried on the exception, so the
-            # launch shim emits a distinct failure_kind without classifying
-            # after the fact.
-            failure_kind = exc.kind
-        elif isinstance(exc, ReworkBranchConflictError):
-            failure_kind = "rework_branch_conflict"
-        elif isinstance(exc, WorktreeForeignWriterError):
-            failure_kind = "worktree_foreign_writer"
-        elif isinstance(exc, LiveWorkerRedispatchError):
-            failure_kind = "live_worker_redispatch_averted"
-        else:
-            failure_kind = None
+                worktrees_dir,
+                venv_source,
+                materialize_dirs,
+                rework,
+                recovery,
+                base_ref,
+                config,
+            ),
+        ),
+        checkout_ops,
+    )
+    if isinstance(prepared, CheckoutFailed):
         record = SessionRecord(
             issue_number=issue_number,
             branch=branch,
-            # str() is load-bearing: the exception stores a Path, and an
-            # unserializable field here destroys this whole failure record
-            # mid-json.dump, downgrading the diagnosis to a generic launch
-            # failure that burns the rework cap (issue #1184).
-            worktree_path=str(getattr(exc, "worktree_path", ""))
-            if isinstance(exc, WorktreeForeignWriterError)
-            else "",
             prompt_path=str(prompt_path),
             command=command_template,
-            pid=exc.pid
-            if isinstance(exc, LiveWorkerRedispatchError)
-            else getattr(exc, "pid", None),
             started_at=utc_now(),
             log_path=str(log_path),
-            error=str(exc)
-            if isinstance(exc, (LiveWorkerRedispatchError, WorktreeForeignWriterError))
-            else f"worktree creation failed: {exc}",
-            failure_kind=failure_kind,
-            process_start_time=exc.process_start_time
-            if isinstance(exc, LiveWorkerRedispatchError)
-            else None,
-            inconclusive_probe_deferred_count=exc.inconclusive_probe_deferred_count
-            if isinstance(exc, LiveWorkerRedispatchError)
-            else 0,
+            **asdict(prepared),
         )
         launch_events.write_launch_sidecar(
             _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
@@ -413,39 +375,19 @@ def launch_devin_session(
         _emit_launch_failed(
             launch_events.LAUNCH_ERR_WORKTREE,
             record.error or "",
-            failure_kind=failure_kind,
+            failure_kind=prepared.failure_kind,
         )
         return record
-
-    def _teardown_worktree() -> None:
-        if review:
-            remove_review_checkout(
-                repo_root,
-                issue_number,
-                reviews_dir=sessions_dir,
-                **review_checkout_kwargs(sessions_dir, review_checkouts, legacy_review_checkouts),
-            )
-        elif worktree.foreign_adopted:
-            # Issue #1476: the checkout belongs to whoever created it — a
-            # launch failure must never delete a borrowed worktree. No
-            # orchestrator artifacts exist in it to clean up — the writer
-            # marker is only written after a successful Popen, and the devin
-            # adapter's prompt lives outside the worktree.
-            return
-        else:
-            remove_worktree(
-                repo_root, worktree.path, force=True, branch=None if rework else branch
-            )
+    worktree = prepared.worktree
 
     def _fail(error: str, *, error_class: str) -> SessionRecord:
-        # Shared by the three post-worktree-creation failure paths below
-        # (rework-conflict-notice, command-rendering, env-sanitization): each
-        # already called _teardown_worktree() and just needs an identically
-        # shaped SessionRecord (pid/failure_kind at their defaults) persisted
-        # and returned. Deliberately not reused by the worktree-creation
-        # except-block above, which branches on failure_kind/pid per
-        # exception type, or the launch except-block below, which does not
-        # return immediately.
+        # Shared by the notice-write, command-rendering and env-sanitization
+        # failure paths below: each has already run the checkout teardown and
+        # just needs an identically shaped SessionRecord (pid/failure_kind at
+        # their defaults) persisted and returned. Deliberately not reused by
+        # the checkout-failure path above, which fills exception-dependent
+        # fields, or the launch except-block below, which does not return
+        # immediately.
         record = SessionRecord(
             issue_number=issue_number,
             branch=branch,
@@ -485,7 +427,7 @@ def launch_devin_session(
                 encoding="utf-8",
             )
         except OSError as exc:
-            _teardown_worktree()
+            teardown_checkout(prepared, checkout_ops)
             return _fail(
                 f"failed to append rework conflict notice to prompt file: {exc}",
                 error_class=launch_events.LAUNCH_ERR_PROMPT,
@@ -501,7 +443,7 @@ def launch_devin_session(
                 encoding="utf-8",
             )
         except OSError as exc:
-            _teardown_worktree()
+            teardown_checkout(prepared, checkout_ops)
             return _fail(
                 f"failed to append attempt-resume notice to prompt file: {exc}",
                 error_class=launch_events.LAUNCH_ERR_PROMPT,
@@ -518,7 +460,7 @@ def launch_devin_session(
             worker_model=worker_model,
         )
     except (KeyError, IndexError, ValueError) as exc:
-        _teardown_worktree()
+        teardown_checkout(prepared, checkout_ops)
         return _fail(
             f"command template rendering failed: {exc}",
             error_class=launch_events.LAUNCH_ERR_RENDER,
@@ -535,7 +477,7 @@ def launch_devin_session(
     try:
         sanitized_env = sanitize_env(worktree.path, config=config)
     except OSError as exc:
-        _teardown_worktree()
+        teardown_checkout(prepared, checkout_ops)
         return _fail(
             f"failed to prepare worker environment: {exc}",
             error_class=launch_events.LAUNCH_ERR_ENV,
@@ -572,7 +514,7 @@ def launch_devin_session(
         # Capture process creation time immediately after spawn to verify identity later
         process_start_time = _get_process_start_time(pid)
     except OSError as exc:
-        _teardown_worktree()
+        teardown_checkout(prepared, checkout_ops)
         error = f"failed to launch devin: {exc}"
         _emit_launch_failed(launch_events.LAUNCH_ERR_SPAWN, error)
 
@@ -649,7 +591,7 @@ def launch_devin_session(
         except OSError as exc:
             # Never leave a running Worker that no Sidecar records.
             abort_spawned_worker(process.pid, process_start_time, worktree.path, session_id)
-            _teardown_worktree()
+            teardown_checkout(prepared, checkout_ops)
             error = f"post-spawn Sidecar write failed: {exc}"
             _emit_launch_failed(launch_events.LAUNCH_ERR_INTERNAL, error)
             record = replace(record, pid=None, error=error, xdist_cap=None, uv_no_sync=None)

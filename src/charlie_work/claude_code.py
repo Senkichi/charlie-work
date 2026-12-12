@@ -39,6 +39,15 @@ from charlie_work.process_utils import (
     worker_terminal_status_path,
 )
 from . import launch_events
+from .adapter_launch import (
+    CheckoutFailed,
+    CheckoutOps,
+    CheckoutPlan,
+    ReviewCheckout,
+    WorkerCheckout,
+    prepare_checkout,
+    teardown_checkout,
+)
 from .atomic_write import write_json_atomic
 from .config import (
     CLAUDE_CODE_PROMPT_FILENAME,
@@ -70,18 +79,11 @@ from .attempt_resume import apply_resume_notice
 from .iso_timestamp import parse_iso_timestamp
 from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .worktree import (
-    LiveWorkerRedispatchError,
-    ReworkBranchConflictError,
-    WorktreeForeignWriterError,
-    WorktreeInfo,
-    WorktreeProbeFailedError,
-    WorktreeUnsafeError,
     create_review_checkout,
     create_worktree,
     remove_review_checkout,
     apply_rework_conflict_notice,
     remove_worktree,
-    review_checkout_kwargs,
     write_worktree_marker,
 )
 
@@ -1191,77 +1193,36 @@ def launch_claude_worker(
         )
         command_template = _apply_max_turns_pin(command_template, _review_max_turns)
 
-    try:
-        if review:
-            if not head_sha:
-                raise ValueError(f"review launch requires head_sha for PR #{issue_number}")
-            worktree: WorktreeInfo = create_review_checkout(
-                repo_root,
-                issue_number,
-                head_sha,
-                reviews_dir=sessions_dir,
-                **review_checkout_kwargs(sessions_dir, review_checkouts, legacy_review_checkouts),
-            )
-        else:
-            worktree = create_worktree(
-                repo_root,
+    checkout_ops = CheckoutOps(
+        create_worktree, create_review_checkout, remove_worktree, remove_review_checkout
+    )
+    prepared = prepare_checkout(
+        CheckoutPlan(
+            repo_root=repo_root,
+            number=issue_number,
+            sessions_dir=sessions_dir,
+            spec=ReviewCheckout(head_sha or "", review_checkouts, legacy_review_checkouts)
+            if review
+            else WorkerCheckout(
                 branch,
-                worktrees_dir=worktrees_dir,
-                venv_source=venv_source,
-                materialize_dirs=materialize_dirs,
-                rework=rework,
-                recovery=recovery,
-                base_ref=base_ref,
-                issue_number=issue_number,
-                config=config,
-                sessions_dir=sessions_dir,
-            )
-    except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
-        if isinstance(exc, WorktreeProbeFailedError):
-            # Transient probe contention (e.g. index lock), not a confirmed-dirty
-            # worktree. Must stay off DETERMINISTIC_ESCALATION_FAILURE_KINDS so it
-            # takes the ordinary redispatch-cap path (issue #288 follow-up, PR #314).
-            failure_kind = "worktree_probe_failed"
-        elif isinstance(exc, WorktreeUnsafeError):
-            # Issue #807: the discriminator (shim dirt vs local commits) is
-            # computed at detection time and carried on the exception, so the
-            # launch shim emits a distinct failure_kind without classifying
-            # after the fact.
-            failure_kind = exc.kind
-        elif isinstance(exc, ReworkBranchConflictError):
-            failure_kind = "rework_branch_conflict"
-        elif isinstance(exc, WorktreeForeignWriterError):
-            failure_kind = "worktree_foreign_writer"
-        elif isinstance(exc, LiveWorkerRedispatchError):
-            failure_kind = "live_worker_redispatch_averted"
-        else:
-            failure_kind = None
+                worktrees_dir,
+                venv_source,
+                materialize_dirs,
+                rework,
+                recovery,
+                base_ref,
+                config,
+            ),
+        ),
+        checkout_ops,
+    )
+    if isinstance(prepared, CheckoutFailed):
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
-            # str() is load-bearing: the exception stores a Path, and an
-            # unserializable field here destroys this whole failure record
-            # mid-json.dump, downgrading the diagnosis to a generic launch
-            # failure that burns the rework cap (issue #1184).
-            worktree_path=str(getattr(exc, "worktree_path", ""))
-            if isinstance(exc, WorktreeForeignWriterError)
-            else "",
             prompt_path="",
             command=command_template,
             log_path=str(log_path),
-            error=str(exc)
-            if isinstance(exc, (LiveWorkerRedispatchError, WorktreeForeignWriterError))
-            else f"worktree creation failed: {exc}",
-            failure_kind=failure_kind,
-            pid=exc.pid
-            if isinstance(exc, LiveWorkerRedispatchError)
-            else getattr(exc, "pid", None),
-            process_start_time=exc.process_start_time
-            if isinstance(exc, LiveWorkerRedispatchError)
-            else None,
-            inconclusive_probe_deferred_count=exc.inconclusive_probe_deferred_count
-            if isinstance(exc, LiveWorkerRedispatchError)
-            else 0,
             session_id=session_id,
             adapter_kind=adapter_kind,
             provider=provider,
@@ -1269,8 +1230,10 @@ def launch_claude_worker(
             role=launch_role,
             model=pinned_model,
             error_class=launch_events.LAUNCH_ERR_WORKTREE,
+            **asdict(prepared),
         )
         return _write_record(sessions_dir, record)
+    worktree = prepared.worktree
 
     # A redispatch may have just preserved the prior attempt's branch tip
     # (issue #261) — fold that into whatever post-mortem sidecar already
@@ -1292,31 +1255,11 @@ def launch_claude_worker(
     if worktree.resumed_attempt is not None:
         prompt_text = apply_resume_notice(prompt_text, worktree.resumed_attempt)
 
-    def _teardown_on_launch_failure() -> None:
-        # Review checkouts live in their own PR-keyed dir, never worktrees_dir,
-        # so they must be torn down via remove_review_checkout — passing them
-        # to remove_worktree would look for the wrong registered worktree path.
-        if review:
-            ck = review_checkout_kwargs(sessions_dir, review_checkouts, legacy_review_checkouts)
-            remove_review_checkout(repo_root, issue_number, reviews_dir=sessions_dir, **ck)
-        elif worktree.foreign_adopted:
-            # Issue #1476: the checkout belongs to whoever created it — a
-            # launch failure must never delete a borrowed worktree. The only
-            # artifact a late failure can leave behind is the injected prompt
-            # file, which is injected_paths-excluded and harmless to the
-            # next adoption attempt; the writer marker is only written after
-            # a successful Popen.
-            return
-        else:
-            remove_worktree(
-                repo_root, worktree.path, force=True, branch=None if rework else branch
-            )
-
     prompt_path = worktree.path / PROMPT_FILENAME
     try:
         prompt_path.write_text(prompt_text, encoding="utf-8")
     except OSError as exc:
-        _teardown_on_launch_failure()
+        teardown_checkout(prepared, checkout_ops)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
@@ -1339,7 +1282,7 @@ def launch_claude_worker(
             command_template, prompt_path, issue_number=issue_number, branch=branch
         )
     except (KeyError, IndexError, ValueError) as exc:
-        _teardown_on_launch_failure()
+        teardown_checkout(prepared, checkout_ops)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
@@ -1404,7 +1347,7 @@ def launch_claude_worker(
     try:
         sanitized_env = sanitize_env(worktree.path, config=config)
     except OSError as exc:
-        _teardown_on_launch_failure()
+        teardown_checkout(prepared, checkout_ops)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
@@ -1435,7 +1378,7 @@ def launch_claude_worker(
 
     def _spawn_failed(error: str, error_class: str) -> ClaudeWorkerRecord:
         # Shared spawn-stage failure path: teardown, error record, Sidecar.
-        _teardown_on_launch_failure()
+        teardown_checkout(prepared, checkout_ops)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
