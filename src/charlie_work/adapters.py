@@ -50,7 +50,8 @@ class AdapterSettings:
     (blocking per-issue dispatch_command), "devin-shell" (non-blocking headless
     devin CLI with sidecar tracking), "claude-code" (worktree-isolated Claude
     Code workers), "api" (Claude Code CLI against a provider endpoint),
-    "opencode" (worktree-isolated ``opencode run`` workers).
+    "opencode" (worktree-isolated ``opencode run`` workers), "claude-cloud"
+    (a local watcher standing in for a Claude cloud session).
     """
 
     adapter: str = "manual"
@@ -181,6 +182,21 @@ def _dispatch_opencode(
     )
 
 
+def _dispatch_claude_cloud(
+    repo_root: Path,
+    requests: list[SessionRequest],
+    sessions_dir: Path,
+    settings: AdapterSettings,
+) -> list[SessionDispatchResult]:
+    from .cloud_worker import run_claude_cloud_adapter
+
+    return _launch_staggered(
+        requests,
+        lambda request: run_claude_cloud_adapter(repo_root, request, sessions_dir, settings),
+        settings.launch_stagger_seconds,
+    )
+
+
 # Single dispatch table keyed by ``worker.harness`` name. This -- not a
 # separate if/elif chain -- is what ``dispatch_sessions`` consumes, and the
 # assertion below fails import if it ever drifts from ``harnesses.py``'s
@@ -196,6 +212,7 @@ _ADAPTER_DISPATCHERS: dict[
     "claude-code": _dispatch_claude_code,
     "api": _dispatch_api,
     "opencode": _dispatch_opencode,
+    "claude-cloud": _dispatch_claude_cloud,
 }
 
 assert set(_ADAPTER_DISPATCHERS) == WORKER_HARNESSES, (
@@ -340,6 +357,12 @@ def _instructions(adapter: str) -> list[str]:
             "opencode workers were launched headless (`opencode run`) in isolated git",
             "worktrees. Per-worker sidecar JSON (issue-<n>.opencode.json) and logs live",
             "under the sessions directory.",
+        ]
+    if adapter == "claude-cloud":
+        return [
+            "Each request launches a local watcher that starts a Claude cloud session on",
+            "the repo's cloud task and waits for its outcome. Per-worker sidecar JSON",
+            "(issue-<n>.cloud.json) and the watcher's log live under the sessions directory.",
         ]
     if adapter == "mixed":
         return [

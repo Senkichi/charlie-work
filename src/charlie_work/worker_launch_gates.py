@@ -15,6 +15,7 @@ from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 from charlie_work import role_selection
+from charlie_work.fleet_harness_caps import effective_harness_caps
 from charlie_work.fleet_pause import FLEET_PAUSED, launch_pause_fields
 from charlie_work.state import is_throttled, read_state_snapshot
 
@@ -129,7 +130,7 @@ def lock_free_launch_gates(
 def _harness_free_slots(app: OrchestratorApp, gov: Any) -> dict[str, int]:
     """Free slots under each configured per-harness ceiling (empty when none is set)."""
     free: dict[str, int] = {}
-    if not app.config.fleet.max_concurrent_sessions_by_harness:
+    if not effective_harness_caps(app.config):
         return free
     for harness in gov.harness_caps:
         slots = gov.harness_available(harness)
@@ -143,11 +144,14 @@ def _apply_harness_caps(
 ) -> tuple[role_selection.RoleSelection, Any]:
     """Bound the launch by the selected entry's harness ceiling (issue #2757).
 
-    ``fleet.max_concurrent_sessions_by_harness`` limits only the sessions that
-    draw on a given harness's quota, so it can only be enforced once the harness
-    is known -- i.e. after role-chain selection -- and, like the fleet cap, on a
-    live count taken under the fleet lock (the governor measured it). Unset map:
-    ``gov`` and ``selection`` come back untouched.
+    A per-harness ceiling (``fleet_harness_caps.effective_harness_caps``: the
+    ``fleet.max_concurrent_sessions_by_harness`` entry or, for a remote harness, the
+    ``cloud`` section's, which is 0 whenever the cloud is disabled or has no usable
+    task, whatever the map says) limits only the sessions that draw on a given
+    harness's quota, so it can only be enforced once the harness is known -- i.e.
+    after role-chain selection -- and, like the fleet cap, on a live count taken
+    under the fleet lock (the governor measured it; a ceiling of 0 needs none).
+    No ceilings at all: ``gov`` and ``selection`` come back untouched.
 
     * Selected entry's harness has no ceiling, or has room: the launch is bounded
       to the free slots (``clamped_by="harness_max"`` when that binds).
@@ -160,8 +164,8 @@ def _apply_harness_caps(
       not a provider throttle, so no repo-wide throttle window is implied.
     """
     # Gated on config, the source of truth, not on ``gov``: the governor only
-    # populates the harness fields when the same map is set.
-    if not app.config.fleet.max_concurrent_sessions_by_harness or selection.entry is None:
+    # populates the harness fields when the same caps are set.
+    if not effective_harness_caps(app.config) or selection.entry is None:
         return selection, gov
     reselected = role_selection.reselect_within_harness_caps(selection, gov.harness_available)
     if reselected.entry is None:

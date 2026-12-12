@@ -21,12 +21,14 @@ issue #2235 once their patch surfaces migrated.
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 from . import host as _host
 from . import state as _state
+from .harnesses import remote_adapter_kinds
 from .state import load_state_locked
 
 logger = logging.getLogger(__name__)
@@ -227,3 +229,15 @@ def count_live_sessions(
     return count_live_sessions_with_adapter_kinds(
         directory, state_file, kind, state_snapshot=state_snapshot
     )[0]
+
+
+def host_live_count(total: int, counts_by_kind: Mapping[str, int]) -> int:
+    """``total`` less the live sessions of remote harnesses: what runs on this host.
+
+    ``total`` and ``counts_by_kind`` are the two halves of
+    :func:`count_live_sessions_with_adapter_kinds`, fleet-summed or not. A ghost is
+    in ``total`` only (it has no sidecar, so no kind) and therefore stays counted
+    as a host session.
+    """
+    remote = remote_adapter_kinds()
+    return max(0, total - sum(n for kind, n in counts_by_kind.items() if kind in remote))

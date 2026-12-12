@@ -337,7 +337,10 @@ def _reap_launch_failed(ctx: SessionPass, w: worker.WorkerView, profile: Any) ->
                 failure_kind,  # type: ignore[arg-type]  # the plan only escalates a kind
             ),
             ReapSidecar: lambda _: w.reap_sidecar(
-                ctx.sessions_dir, api_config=config.api_worker, state_dir=state_file.parent
+                ctx.sessions_dir,
+                api_config=config.api_worker,
+                state_dir=state_file.parent,
+                write_gate=ctx.write_gate,
             ),
             # Issue #295: a launch-failed rework session must still be returned to
             # rework_requested so its owning lane can re-dispatch it.
@@ -491,7 +494,10 @@ def _reap_dead(
             ),
             # Reap the sidecar to prevent phantom sessions from PID recycling (#113).
             ReapSidecar: lambda _: w.reap_sidecar(
-                ctx.sessions_dir, api_config=config.api_worker, state_dir=state_file.parent
+                ctx.sessions_dir,
+                api_config=config.api_worker,
+                state_dir=state_file.parent,
+                write_gate=ctx.write_gate,
             ),
             # Issue #1780: fires at most once per session: the sidecar was just reaped.
             WarnLiteralTmp: lambda _: worker_literal_tmp.emit_literal_tmp_path_warning(

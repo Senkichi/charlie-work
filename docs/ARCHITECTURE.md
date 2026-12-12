@@ -391,11 +391,29 @@ incidents actually happened — not scattered as defensive checks:
   sidecar-JSON-tracked (`devin_shell.py`).
 - `claude-code` — headless `claude -p` in an isolated git worktree
   (`claude_code.py`), sidecar-JSON-tracked, junction-safe shared venv.
+- `api` — the Claude Code CLI launched with provider environment injected, so
+  an Anthropic-compatible paid endpoint powers the session (`api_worker.py`,
+  which delegates to `launch_claude_worker`).
+- `opencode` — headless `opencode run` in an isolated git worktree
+  (`opencode_worker.py`), sidecar-JSON-tracked; also launches reviewers.
+- `claude-cloud` — a worker that runs as a Claude Code cloud session
+  (`cloud_worker.py`). The local process is a **watcher**
+  (`cloud_session/watch.py`) that stands in for the session: it publishes the
+  prompt on a prompt branch, fires the repo's cloud task, waits for the work
+  branch and an outcome branch, fast-forwards the worktree and writes the
+  ordinary outcome file. The sidecar is `issue-<n>.cloud.json`. Worker-only,
+  and `remote` in `harnesses.HARNESS_REGISTRY`, so it is counted against its own
+  cap (`fleet_harness_caps.effective_harness_caps`), not the host's.
 
-All four are routed by `adapters.dispatch_sessions` from a single
-`AdapterSettings` the workflow resolves. Only adapters that actually launch a
-worker (`command`/`devin-shell`/`claude-code`) promote the issue to
-`agent:in-progress`; a launched worker is recorded in `state.json` **before**
+These are the keys of `harnesses.HARNESS_REGISTRY`; all seven are routed by
+`adapters.dispatch_sessions` from a single `AdapterSettings` the workflow
+resolves. Only adapters that actually launch a worker (every one but `manual`)
+promote the issue to `agent:in-progress`; a launched worker is recorded in
+`state.json` **before** the label write, so a failed label call can never
+orphan it into a re-dispatchable state. Probe the configured adapter's CLI and
+surface stale/failed sessions with `charlie doctor --adapter-probe`. The
+cloud design is in
+[design/2026-12-11-cloud-execution.md](design/2026-12-11-cloud-execution.md).
 
 ## Supervisor and fleet reconciliation
 

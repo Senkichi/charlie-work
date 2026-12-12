@@ -423,7 +423,7 @@ def decide(
     )
     if failure_kind is not None:
         stamp = role_quota_ledger.session_stamp(
-            _DECIDE_ROLE, entry.harness, entry.model, selection.index or 0
+            _DECIDE_ROLE, *selection.entry_key, selection.index or 0
         )
         role_quota_ledger.record_classified_death(
             {role_quota_ledger.SESSION_ROLE_KEY: stamp},

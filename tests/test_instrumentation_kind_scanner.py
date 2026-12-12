@@ -410,6 +410,11 @@ def test_scanner_still_flags_dynamic_write_gate_log_event_kind() -> None:
             {"lit_kind"},
             id="self._route_to_rework-event_kind-slot-4",
         ),
+        pytest.param(
+            "class C:\n    def emit(self):\n        self._local_gate_event('lit_kind', {})\n",
+            {"lit_kind"},
+            id="self._local_gate_event-kind-slot-0",
+        ),
     ],
 )
 def test_scanner_derives_kind_slot_from_each_callee_signature(
@@ -427,4 +432,22 @@ def test_scanner_derives_kind_slot_from_each_callee_signature(
     tree = ast.parse(source)
     used, unresolved = _scan_tree(tree, "fixture.py")
     assert used == expected
+    assert not unresolved
+
+
+def test_scanner_exempts_wrapper_call_with_explicit_level() -> None:
+    """A wrapper call declaring a valid literal ``level=`` is self-classifying.
+
+    Direct emit calls and wrapper calls share the explicit-level exemption:
+    the scanner neither requires the dynamic kind to resolve nor records an
+    unresolved site for it.
+    """
+    source = (
+        "class C:\n"
+        "    def emit(self, dynamic_kind):\n"
+        "        self._local_gate_event(dynamic_kind, {}, level='warning')\n"
+    )
+    tree = ast.parse(source)
+    used, unresolved = _scan_tree(tree, "fixture.py")
+    assert not used
     assert not unresolved

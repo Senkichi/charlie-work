@@ -69,6 +69,7 @@ _ADAPTER_SIDECAR_SUFFIX = {
     "claude-code": ".claude",
     "api": ".api",
     "opencode": ".opencode",
+    "claude-cloud": ".cloud",
 }
 
 

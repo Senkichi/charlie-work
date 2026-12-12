@@ -1,8 +1,8 @@
 """Worker-lane fleet live counting in ONE registry walk (issue #2764).
 
 The concurrency governor needs two numbers under the fleet launch lock -- the
-fleet-wide live total and the per-``adapter_kind`` breakdown behind
-``fleet.max_concurrent_sessions_by_harness`` (#2757). Walking the fleet
+fleet-wide live total and the per-``adapter_kind`` breakdown behind the
+per-harness ceilings of ``fleet_harness_caps.effective_harness_caps`` (#2757). Walking the fleet
 registry twice would double a lock other repos wait on (observed
 ``fleet_lock_held`` deferrals of 15-111s when several repos launch together),
 so this module's one walker returns both from a single

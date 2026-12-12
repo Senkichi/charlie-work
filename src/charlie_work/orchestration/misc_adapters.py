@@ -43,6 +43,10 @@ def _adapter_settings(self, *, adapter: str | None = None) -> AdapterSettings:
         opencode = self.config.opencode
         venv_source = self._resolve(opencode.venv_source) if opencode.venv_source else None
         worker_env = opencode.worker_env
+    elif resolved_adapter == "claude-cloud":
+        # The watcher runs no tests and needs no virtualenv.
+        venv_source = None
+        worker_env = self.config.cloud.worker_env
     else:
         venv_source = None
         worker_env = {}

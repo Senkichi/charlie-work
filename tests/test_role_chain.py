@@ -14,8 +14,11 @@ from pathlib import Path
 import pytest
 from charlie_work import role_chain, role_quota_ledger, role_selection
 from charlie_work.config import ConfigError, WorkerRoleConfig, build_config_from_data
+from charlie_work.failure_classifier import classify_failure
+from charlie_work.instrumentation import query_events
 from charlie_work.role_chain import RoleEntry
-from charlie_work.role_selection import select_role_entry
+from charlie_work.role_selection import emit_fallback_selected, select_role_entry
+from charlie_work.write_gate import WriteGate
 
 NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
 
@@ -648,3 +651,32 @@ def test_classified_death_records_only_stamped_throttle_kinds() -> None:
     assert role_quota_ledger.load_restrictions() == {}
     assert role_quota_ledger.record_classified_death(stamped, "quota_exhausted", until, source="t")
     assert set(role_quota_ledger.load_restrictions()) == {("devin-shell", "swe-2")}
+
+
+def test_an_unavailable_cloud_moves_the_chain_to_the_local_harness(tmp_path: Path) -> None:
+    cloud = RoleEntry("claude-cloud", "claude-sonnet-5-5")
+    local = RoleEntry("claude-code", "claude-sonnet-5-5")
+    log = tmp_path / "issue-7.cloud.log"
+    log.write_text("CLOUD_UNAVAILABLE: no cloud session was created (exit 1)\n", encoding="utf-8")
+    kind, until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+    assert kind == "cloud_unavailable"
+    stamped = {
+        role_quota_ledger.SESSION_ROLE_KEY: {"harness": cloud.harness, "model": cloud.model}
+    }
+
+    assert role_quota_ledger.record_classified_death(stamped, kind, until, source="t")
+
+    selection = role_selection.build_selection(
+        (cloud, local), role_quota_ledger.load_restrictions(), NOW
+    )
+    assert selection.entry == local
+    assert [skipped.entry for skipped in selection.skipped] == [cloud]
+    state_file = tmp_path / "state.json"
+    emit_fallback_selected(
+        WriteGate(dry_run=False, state_path=state_file, repo="charlie-work"),
+        role="worker",
+        selection=selection,
+        numbers=[7],
+    )
+    [event] = query_events(state_file, kind="role_fallback_selected")
+    assert (event["payload"]["harness"], event["payload"]["model"]) == local.key

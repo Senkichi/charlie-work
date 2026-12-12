@@ -58,7 +58,7 @@ from _src_ast import parsed, source_files, source_text
 
 _EMIT_FUNCS = {"log_event", "append_event", "_record_event", "record_event"}
 
-_WRAPPER_FUNCS = {"_route_to_rework"}
+_WRAPPER_FUNCS = {"_route_to_rework", "_local_gate_event"}
 
 # Every emit call the scanner can resolve spells one of these names literally
 # in the file's source text, so a file carrying none of them holds no call
@@ -270,16 +270,18 @@ def _has_explicit_level(
 _EMIT_CALLEES: dict[str, Callable[..., Any]] = {
     "log_event": _instrumentation_log_event,
     "append_event": _state_append_event,
-    # ``OrchestratorApp`` methods read off the class so the scanned
-    # ``self._record_event``/``self._route_to_rework`` shapes resolve against
-    # the installed delegate -- importing the delegate submodule directly
-    # would trip workflow_delegation's partial-init guard.
+    # ``OrchestratorApp`` methods are read off the class so scanned calls
+    # resolve against the installed delegate -- importing the delegate
+    # submodule directly would trip workflow_delegation's partial-init guard.
     "_record_event": OrchestratorApp._record_event,
     "_route_to_rework": OrchestratorApp._route_to_rework,
+    "_local_gate_event": OrchestratorApp._local_gate_event,
 }
 
 # The parameter that carries the event kind on each emit callable.
-_KIND_PARAMS = {name: "kind" for name in _EMIT_FUNCS} | {"_route_to_rework": "event_kind"}
+_KIND_PARAMS = {name: "kind" for name in _EMIT_FUNCS | _WRAPPER_FUNCS} | {
+    "_route_to_rework": "event_kind"
+}
 
 
 def _is_write_gate_receiver(expr: ast.expr) -> bool:
@@ -409,21 +411,9 @@ def _scan_node(
 ) -> None:
     if isinstance(node, ast.Call):
         func_name = _emit_func_name(node)
-        if func_name in _EMIT_FUNCS:
-            if not _has_explicit_level(node, local_assigns, module_constants, local_params):
-                kind_node = _emit_kind_arg(node, func_name)
-                _record_kind_site(
-                    kind_node,
-                    node,
-                    module_constants,
-                    local_assigns,
-                    local_params,
-                    scope_name,
-                    rel_path,
-                    used,
-                    unresolved,
-                )
-        elif func_name in _WRAPPER_FUNCS:
+        if func_name is not None and not _has_explicit_level(
+            node, local_assigns, module_constants, local_params
+        ):
             kind_node = _emit_kind_arg(node, func_name)
             _record_kind_site(
                 kind_node,
@@ -614,9 +604,10 @@ _ALLOWED_UNRESOLVED_KIND_SITES: tuple[_UnresolvedKindSite, ...] = (
         source="kind",
         reason=(
             "_local_gate_event forwards its own `kind` parameter to "
-            "self._record_event. Every self._local_gate_event(...) call "
-            "site passes a literal kind and is itself scanned (issue #1974; "
-            "same pass-through shape as the write_gate.py entries above)."
+            "self._record_event. Every self._local_gate_event(...) call site "
+            "is scanned because the wrapper is in _WRAPPER_FUNCS, kind at "
+            "slot 0, and a call site with a literal `level=` is "
+            "self-classifying."
         ),
     ),
     _UnresolvedKindSite(
@@ -625,9 +616,11 @@ _ALLOWED_UNRESOLVED_KIND_SITES: tuple[_UnresolvedKindSite, ...] = (
         source="kind",
         reason=(
             "_local_gate_update forwards the `kind` unpacked from its "
-            "`event` tuple parameter to self._record_event. Every call site "
-            "builds the tuple with a literal kind and is itself scanned "
-            "(issue #1974)."
+            "`event` tuple parameter to self._record_event. The kind arrives "
+            "inside the `event` tuple argument, so the wrapper cannot join "
+            "_WRAPPER_FUNCS and its call sites are not scanned; the literal "
+            "kinds used there today are registered, and nothing but review "
+            "keeps them so."
         ),
     ),
     _UnresolvedKindSite(

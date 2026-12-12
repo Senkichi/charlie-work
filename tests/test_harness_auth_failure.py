@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+
 from _harness_auth_fixtures import (
     CHAIN,
     CLAUDE_FALLBACK,
@@ -42,6 +43,7 @@ from charlie_work.dead_worker_sweep.decide_redispatch import decide_redispatch_c
 from charlie_work.devin_failure_classification import (
     update_session_record_with_failure_classification as classify_devin_death,
 )
+from charlie_work.failure_classifier import CLOUD_WATCHER_BANNER
 from charlie_work.rework_attempt_exemption import (
     PROVIDER_THROTTLE_EXEMPT_KINDS,
     is_provider_throttle_rework_death,
@@ -124,7 +126,9 @@ def test_only_the_devin_harness_declares_a_matcher() -> None:
 
 def test_classify_for_is_devin_only_and_unchanged_elsewhere(tmp_path: Path) -> None:
     log = tmp_path / "w.log"
-    log.write_text(NOT_LOGGED_IN + "\n", encoding="utf-8")
+    # The banner stands for a claude-cloud watcher that ran; a log without one is
+    # classified as a watcher that never started.
+    log.write_text(f"{CLOUD_WATCHER_BANNER}\n{NOT_LOGGED_IN}\n", encoding="utf-8")
     assert adapter_fate_profile.classify_for("devin", log) == (HARNESS_AUTH_FAILED_KIND, None)
     profiles = adapter_fate_profile._build_profiles().values()
     for profile in profiles:

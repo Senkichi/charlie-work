@@ -244,12 +244,12 @@ def _reap_restore_rework_requested(
         # itself; see the docstring above.
         has_rework_prompt = rework_prompt_path.exists()
 
-        # Issue #1684: a provider-throttle-classified death (the kinds that
-        # arm ``throttled_until`` — quota_exhausted, rate_limited,
-        # provider_auth) is a global provider condition, not a worker-quality
-        # signal, so it must not consume either cap below. The fleet-wide
-        # cooldown is already armed by the classifier; the rework is
-        # restored below and re-dispatches once the window opens.
+        # Issue #1684: a provider-throttle-classified death (a kind in
+        # ``throttle_signatures.PROVIDER_THROTTLE_FAILURE_KINDS``) is a global
+        # provider condition, not a worker-quality signal, so it must not
+        # consume either cap below. The cooldown is already armed by the
+        # classifier; the rework is restored below and re-dispatches once the
+        # window opens.
         provider_throttled = is_provider_throttle_failure(failure_kind)
 
         # Issue #3357: the launch stamp ``_dispatch_rework_impl`` wrote when

@@ -308,7 +308,7 @@ def test_build_config_from_data_invalid_worker_harness_is_rejected() -> None:
     refactor cannot silently drop it."""
     with pytest.raises(
         ConfigError,
-        match=r"^worker\.harness: expected one of 'api', 'claude-code', 'command', 'devin-shell', 'manual', 'opencode', got 'bogus-harness'$",
+        match=r"^worker\.harness: expected one of 'api', 'claude-cloud', 'claude-code', 'command', 'devin-shell', 'manual', 'opencode', got 'bogus-harness'$",
     ):
         build_config_from_data({"worker": {"harness": "bogus-harness"}})
 
@@ -350,7 +350,7 @@ def test_build_config_from_data_worker_harness_matches_registry() -> None:
 
     with pytest.raises(
         ConfigError,
-        match=r"^worker\.harness: expected one of 'api', 'claude-code', 'command', 'devin-shell', 'manual', 'opencode', got 'not-a-real-harness'$",
+        match=r"^worker\.harness: expected one of 'api', 'claude-cloud', 'claude-code', 'command', 'devin-shell', 'manual', 'opencode', got 'not-a-real-harness'$",
     ):
         build_config_from_data({"worker": {"harness": "not-a-real-harness"}})
 

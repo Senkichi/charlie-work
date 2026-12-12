@@ -20,6 +20,7 @@ import yaml
 
 from .config import ApiWorkerConfig, OrchestratorConfig
 from .doctor_allocation import _check_runner_allocation
+from .doctor_cloud import CLOUD_HARNESS, _probe_cloud
 from .doctor_config_drift import _check_aviator_required_checks, _check_triage_label_map
 from .doctor_cross_repo import _check_cross_repo_escalations
 from .doctor_external_checks import scan_dynamic_check_sources
@@ -203,6 +204,8 @@ def _probe_adapter(add: Any, repo_root: Path, config: OrchestratorConfig) -> Non
         )
     elif adapter == "opencode":
         _probe_opencode(add, repo_root, config)
+    elif adapter == CLOUD_HARNESS:
+        _probe_cloud(add, repo_root, config)
     elif adapter == "claude-code":
         from .claude_code import probe_claude
 
@@ -231,6 +234,9 @@ def _probe_adapter(add: Any, repo_root: Path, config: OrchestratorConfig) -> Non
         e.harness == "opencode" for e in (*config.worker.chain, *config.reviewer.chain)
     ):
         _probe_opencode(add, repo_root, config)
+    # Worker-only harness: a cloud fallback launches the watcher and the CLI.
+    if adapter != CLOUD_HARNESS and any(e.harness == CLOUD_HARNESS for e in config.worker.chain):
+        _probe_cloud(add, repo_root, config)
 
 
 def _probe_opencode(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:

@@ -41,10 +41,11 @@ every entry is restricted, selection returns ``None`` and the caller defers
 exactly as the per-repo window always did.
 
 Issue #2757: :func:`reselect_within_harness_caps` re-runs the selection with
-``fleet.max_concurrent_sessions_by_harness`` in mind -- an entry whose harness is
-at its ceiling is passed over (recorded as ``capped``, not ``skipped``, because
-it carries no quota window) so a worker chain can fall through to a harness with
-room. It is a no-op when the map is unset or the selected harness has room.
+the per-harness ceilings (``fleet_harness_caps.effective_harness_caps``) in mind --
+an entry whose harness is at its ceiling is passed over (recorded as ``capped``,
+not ``skipped``, because it carries no quota window) so a worker chain can fall
+through to a harness with room. It is a no-op when no ceiling applies or the
+selected harness has room.
 """
 
 from __future__ import annotations
@@ -60,7 +61,7 @@ from typing import Any
 from . import role_quota_ledger
 from .harnesses import HARNESS_REGISTRY
 from .iso_timestamp import parse_iso_timestamp
-from .role_chain import RoleEntry
+from .role_chain import RoleEntry, ledger_keys
 from .write_gate import WriteGate, require_write_gate
 
 logger = logging.getLogger(__name__)
@@ -138,9 +139,26 @@ class RoleSelection:
         default=_EMPTY_RESTRICTIONS, compare=False
     )
     # Issue #2757: entries ahead of the selected one whose harness is at its
-    # ``fleet.max_concurrent_sessions_by_harness`` ceiling. Empty unless
-    # :func:`reselect_within_harness_caps` moved the selection.
+    # per-harness ceiling (``fleet_harness_caps.effective_harness_caps``). Empty
+    # unless :func:`reselect_within_harness_caps` moved the selection.
     capped: tuple[CappedEntry, ...] = ()
+    # The quota-ledger key of each ``chain`` entry (``role_chain.ledger_key``),
+    # parallel to ``chain``. Empty means every entry's own ``key``; a selection
+    # built where the repo's config is known carries the repo's keys, so a
+    # remote entry is restricted per cloud task. Excluded from equality like
+    # ``restrictions``.
+    keys: tuple[tuple[str, str], ...] = field(default=(), compare=False)
+
+    def key_at(self, index: int) -> tuple[str, str]:
+        """The ledger key of the chain entry at ``index``."""
+        return self.keys[index] if index < len(self.keys) else self.chain[index].key
+
+    @property
+    def entry_key(self) -> tuple[str, str]:
+        """The ledger key of the selected entry; raises when the chain is exhausted."""
+        if self.index is None:
+            raise ValueError("an exhausted selection has no selected entry")
+        return self.key_at(self.index)
 
     @property
     def is_fallback(self) -> bool:
@@ -202,19 +220,20 @@ def select_role_entry(
     chain: Sequence[RoleEntry],
     ledger: Mapping[tuple[str, str], datetime],
     now: datetime,
+    keys: Sequence[tuple[str, str]] = (),
 ) -> tuple[RoleEntry | None, tuple[SkippedEntry, ...]]:
     """First chain entry not restricted at ``now``, and the restricted ones before it.
 
     Pure. A ledger ``until`` at or before ``now`` has expired and restricts
     nothing. An entry is also restricted by its harness's wide block (issue
-    #2810, :func:`role_quota_ledger.effective_restriction`). Returns
-    ``(None, skipped)`` when every entry is restricted.
+    #2810, :func:`role_quota_ledger.effective_restriction`). ``keys`` are the
+    entries' ledger keys (``RoleSelection.keys``; empty: each entry's own).
+    Returns ``(None, skipped)`` when every entry is restricted.
     """
     skipped: list[SkippedEntry] = []
     for index, entry in enumerate(chain):
-        until, harness_wide = role_quota_ledger.effective_restriction(
-            ledger, entry.harness, entry.model, now
-        )
+        harness, model = keys[index] if index < len(keys) else entry.key
+        until, harness_wide = role_quota_ledger.effective_restriction(ledger, harness, model, now)
         if until is not None:
             skipped.append(
                 SkippedEntry(index=index, entry=entry, until=until, harness_auth=harness_wide)
@@ -225,16 +244,20 @@ def select_role_entry(
 
 
 def build_selection(
-    chain: Sequence[RoleEntry], ledger: Mapping[tuple[str, str], datetime], now: datetime
+    chain: Sequence[RoleEntry],
+    ledger: Mapping[tuple[str, str], datetime],
+    now: datetime,
+    keys: Sequence[tuple[str, str]] = (),
 ) -> RoleSelection:
     chain_tuple = tuple(chain)
-    entry, skipped = select_role_entry(chain_tuple, ledger, now)
+    entry, skipped = select_role_entry(chain_tuple, ledger, now, keys)
     return RoleSelection(
         chain=chain_tuple,
         entry=entry,
         index=None if entry is None else chain_tuple.index(entry),
         skipped=skipped,
         restrictions=MappingProxyType(dict(ledger)),
+        keys=tuple(keys),
     )
 
 
@@ -259,7 +282,11 @@ def ledger_for_chain(
 
 
 def select_for_launch(
-    chain: Sequence[RoleEntry], now: datetime | None = None, *, harness_auth: bool = True
+    chain: Sequence[RoleEntry],
+    now: datetime | None = None,
+    *,
+    harness_auth: bool = True,
+    keys: Sequence[tuple[str, str]] = (),
 ) -> RoleSelection:
     """Selection for a real launch: reads the fleet ledger (see :func:`ledger_for_chain`).
 
@@ -268,16 +295,27 @@ def select_for_launch(
     chain_tuple = tuple(chain)
     ledger = ledger_for_chain(chain_tuple, harness_auth=harness_auth)
     if not ledger and len(chain_tuple) <= 1:
-        return RoleSelection(chain=chain_tuple, entry=chain_tuple[0], index=0, skipped=())
+        return RoleSelection(
+            chain=chain_tuple, entry=chain_tuple[0], index=0, skipped=(), keys=tuple(keys)
+        )
     resolved_now = now if now is not None else datetime.now(UTC)
-    return build_selection(chain_tuple, ledger, resolved_now)
+    return build_selection(chain_tuple, ledger, resolved_now, keys)
 
 
 def select_for_config(
     chain: Sequence[RoleEntry], config: Any, now: datetime | None = None
 ) -> RoleSelection:
-    """:func:`select_for_launch` honoring ``config``'s harness-auth kill switch."""
-    return select_for_launch(chain, now, harness_auth=harness_auth_enabled(config))
+    """:func:`select_for_launch` for the repo ``config`` belongs to.
+
+    Honors its harness-auth kill switch, and keys each remote entry by the
+    repo's cloud task (:func:`role_chain.ledger_key`).
+    """
+    return select_for_launch(
+        chain,
+        now,
+        harness_auth=harness_auth_enabled(config),
+        keys=ledger_keys(chain, config),
+    )
 
 
 def reselect_within_harness_caps(
@@ -288,10 +326,10 @@ def reselect_within_harness_caps(
     """Move ``selection`` past chain entries whose harness has no free slot (issue #2757).
 
     ``free_slots(harness)`` is the number of slots left under that harness's
-    ``fleet.max_concurrent_sessions_by_harness`` ceiling, or ``None`` when the
-    harness has no ceiling. When the selected entry's harness has room -- or
-    ``None`` -- the SAME selection object is returned, so an unconfigured or
-    unsaturated map changes nothing. Otherwise the chain is walked again from the
+    ceiling (``fleet_harness_caps.effective_harness_caps``), or ``None`` when
+    the harness has no ceiling. When the selected entry's harness has room -- or
+    ``None`` -- the SAME selection object is returned, so a harness with no
+    ceiling, or one with room, changes nothing. Otherwise the chain is walked again from the
     top against the selection's own ledger snapshot: a ledger-restricted entry is
     ``skipped`` (it never became selectable), an entry on a full harness is
     ``capped``, and the first remaining entry is selected. Returns a selection
@@ -306,8 +344,9 @@ def reselect_within_harness_caps(
     skipped: list[SkippedEntry] = []
     capped: list[CappedEntry] = []
     for index, entry in enumerate(selection.chain):
+        harness, model = selection.key_at(index)
         until, harness_wide = role_quota_ledger.effective_restriction(
-            selection.restrictions, entry.harness, entry.model, resolved_now
+            selection.restrictions, harness, model, resolved_now
         )
         if until is not None:
             skipped.append(
@@ -375,7 +414,7 @@ def window_covered(
         if (
             capabilities is not None
             and capabilities.adapter_kind == adapter_kind
-            and (harness, model) != selection.entry.key
+            and (harness, model) != selection.entry_key
         ):
             stamped_until = selection.restrictions.get((harness, model))
             if stamped_until is not None and until <= stamped_until:
@@ -472,7 +511,7 @@ def stamp_launch(
         return False
     entry = selection.entry
     sidecar = role_quota_ledger.sidecar_path_for(Path(sessions_dir), entry.harness, number)
-    stamp = role_quota_ledger.session_stamp(role, entry.harness, entry.model, selection.index)
+    stamp = role_quota_ledger.session_stamp(role, *selection.entry_key, selection.index)
     return role_quota_ledger.stamp_session(sidecar, stamp)
 
 
@@ -522,8 +561,9 @@ def record_launch_quota_hit(
     entry = selection.entry
     if entry is None:
         return False
+    harness, model = selection.entry_key
     return role_quota_ledger.record_restriction(
-        entry.harness, entry.model, until, reason="quota_exhausted", source=source, role="reviewer"
+        harness, model, until, reason="quota_exhausted", source=source, role="reviewer"
     )
 
 

@@ -76,7 +76,7 @@ class ConcurrencyGovernorResult:
     # instead of requiring a reader to redo the min() by hand
     # (zero-dispatch-is-a-capacity-question-first).
     clamped_by: str | None = None
-    # Issue #2757: per-harness ceilings (``fleet.max_concurrent_sessions_by_harness``)
+    # Issue #2757: per-harness ceilings (``fleet_harness_caps.effective_harness_caps``)
     # and the fleet-wide live count behind each, both keyed by HARNESS name (the
     # live count is derived from sidecar ``adapter_kind`` through the harness
     # registry). Empty -- the default and the unconfigured case -- means the term is

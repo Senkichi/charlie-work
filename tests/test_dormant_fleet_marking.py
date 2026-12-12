@@ -82,8 +82,15 @@ TESTS = REPO_ROOT / "tests"
 # how this list got checked rather than assumed. merge_preflight_hook is a
 # third entry point: `.claude/settings.json` registers it as a PreToolUse
 # hook via `python -m charlie_work.merge_preflight_hook` (#894), so nothing
-# in src/ imports it by design.
-ENTRY_MODULES: tuple[str, ...] = ("cli", "__main__", "merge_preflight_hook")
+# in src/ imports it by design. cloud_session/watch is a fourth: cloud_worker
+# starts it as `python -m charlie_work.cloud_session.watch`, so the watcher
+# and the cloud_session modules it imports are reached only by that command.
+ENTRY_MODULES: tuple[str, ...] = (
+    "cli",
+    "__main__",
+    "merge_preflight_hook",
+    "cloud_session/watch",
+)
 
 MARKER = "rollback_path"
 
