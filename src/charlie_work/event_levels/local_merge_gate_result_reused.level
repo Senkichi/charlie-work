@@ -1,0 +1,5 @@
+info
+# Issue #3548: the local merge gate settled a gate from a prior passing
+# suite result for the same head, base and suite argv instead of launching
+# the suite again. A reused result is a routine avoided suite run, like
+# ``local_suite_launched`` and ``local_suite_ok``.
