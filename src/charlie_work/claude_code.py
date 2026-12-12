@@ -35,7 +35,6 @@ from charlie_work.process_utils import (
     CpuPriority,
     popen_worker,
     start_terminal_status_watcher,
-    terminal_record_proves_completion,
     worker_terminal_status_path,
 )
 from . import launch_events
@@ -1561,115 +1560,22 @@ def update_worker_record_with_failure_classification(
 ) -> tuple[str | None, str | None]:
     """Update a worker record with failure classification after the session exits.
 
-    This reads the existing sidecar, classifies the failure from the log tail,
-    and writes back an updated record with failure_kind set.
-
-    Log-tail classification (``worker_fate.classify_for``) always runs first.
-    If it detects a provider throttle signature (``rate_limited`` /
-    ``quota_exhausted``) or a provider-auth failure (``provider_auth``, api
-    only — issue #484), that classification wins — including its computed
-    ``throttled_until`` cooldown — regardless of ``fallback_kind``. Only when
-    the log shows no throttle/auth signature does ``fallback_kind`` apply
-    (e.g. the stall watchdog's "stalled" default, or the launch-stall
-    watchdog's "launch_stalled" default). This ordering matters: a worker
-    that dies because it hit a provider rate limit or a dead API key must be
-    classified as such even when the caller only knows "this looked stalled"
-    — otherwise ``throttled_until`` never gets set and dispatch keeps
-    relaunching workers into the same limit.
-
-    ``session_completed`` (issue #656): when the caller has already confirmed
-    via worktree inspection that this session produced complete, committable
-    work, log-tail classification is skipped entirely and ``fallback_kind`` is
-    used directly. A session that finished real work cannot also have been
-    killed by a provider quota/rate-limit/auth failure — that's ground truth,
-    not a heuristic — so there is no need to search its log tail at all.
-    Without this, the marker search treats the worker's own final-turn
-    completion summary (ordinary Claude Code CLI behavior — nearly every
-    session ends with a natural-language write-up) as fair game, and generic
-    markers like "usage limit" / "rate limit" false-positive on legitimate
-    prose about this codebase's own rate-limit/quota domain. Observed live
-    2026-07-27: a rework session for issue #651 (the bug about this exact
-    false-positive class in the *reviewer* path, fixed by #652) quoted its own
-    fix's marker examples in its completion summary and was reclassified
-    quota_exhausted, setting a fleet-wide 24h dispatch throttle despite having
-    finished cleanly — the same failure mode #652 fixed for reviewers, just in
-    the sibling worker-classification path #652 didn't touch.
-
-    ``config`` is optional for backward compatibility; when provided, its
-    ``runtime.throttle_error_markers``, ``runtime.quota_error_markers``, and
-    ``runtime.throttle_resume_margin_s`` are used instead of the defaults.
-
-    ``adapter_kind`` selects the sidecar filename suffix (``issue-<n>.api.json``
-    for ``"api"``) and enables provider-auth classification (issue #484).
-    Defaults to ``"claude-code"`` for backward compatibility.
-
-    ``now`` is forwarded to ``worker_fate.classify_for`` (issue #822's
-    injectable clock); defaults to ``datetime.now(UTC)`` there when omitted.
-
-    Returns a tuple of (failure_kind, throttled_until_iso) for the caller to
-    update runtime state if needed. ``throttled_until_iso`` is only non-None
-    when log-tail classification actually matched a throttle/auth signature.
+    Thin delegate to ``sidecar_failure.record_sidecar_failure``. The suffix
+    lookup runs first so an unknown ``adapter_kind`` still raises ``ValueError``
+    before any file is read.
     """
-    sidecar_path = _sidecar_path(sessions_dir, issue_number, adapter_kind)
-    if not sidecar_path.exists():
-        return None, None
+    _sidecar_suffix(adapter_kind)
+    from . import sidecar_failure
 
-    try:
-        with sidecar_path.open("r", encoding="utf-8") as handle:
-            payload = json.load(handle)
-    except (OSError, json.JSONDecodeError):
-        return None, None
-
-    if not isinstance(payload, dict):
-        return None, None
-
-    # Skip if already classified
-    if payload.get("failure_kind") is not None:
-        return payload.get("failure_kind"), None
-
-    # Derive completion here too, not only from callers (#656 left it opt-in and
-    # the stall-reap lane never opted in): a terminal record proving this pid
-    # exited 0 with a worker outcome makes the log tail completion prose.
-    completed = session_completed or terminal_record_proves_completion(
-        sessions_dir, issue_number, _sidecar_suffix(adapter_kind), payload.get("pid")
+    return sidecar_failure.record_sidecar_failure(
+        adapter_kind,
+        sessions_dir,
+        issue_number,
+        fallback_kind=fallback_kind,
+        config=config,
+        session_completed=session_completed,
+        now=now,
     )
-    classified_kind: str | None = None
-    throttled_until: str | None = None
-    log_path_str = payload.get("log_path") if not completed else None
-    if log_path_str:
-        if config is not None:
-            throttle_markers = config.runtime.throttle_error_markers
-            quota_markers = config.runtime.quota_error_markers
-            resume_margin_seconds = config.runtime.throttle_resume_margin_s
-        else:
-            throttle_markers = None
-            quota_markers = None
-            resume_margin_seconds = 0
-        # Lazy: worker_fate reaches back into this module (profile table).
-        from . import worker_fate
-
-        classified_kind, throttled_until = worker_fate.classify_for(
-            adapter_kind,
-            Path(log_path_str),
-            throttle_markers,
-            quota_error_markers=quota_markers,
-            resume_margin_seconds=resume_margin_seconds,
-            now=now,
-        )
-
-    resolved_kind = classified_kind or fallback_kind
-    if resolved_kind is None:
-        return None, None
-
-    payload["failure_kind"] = resolved_kind
-    _write_json_atomic(sidecar_path, payload)
-    # Issue #2086: restrict the session's own (harness, model) fleet-wide.
-    from . import role_quota_ledger
-
-    role_quota_ledger.record_classified_death(
-        payload, resolved_kind, throttled_until, source="worker_failure_classification"
-    )
-    return resolved_kind, throttled_until
 
 
 __all__ = [
