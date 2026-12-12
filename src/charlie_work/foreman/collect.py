@@ -34,6 +34,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+import yaml
+
 from .. import layout
 from ..config import LabelConfig, OrchestratorConfig
 from ..config_validation import ConfigError
@@ -124,7 +126,7 @@ def load_foreman(fleet_dir: Path, name: str) -> Result[Foreman]:
     )
     try:
         config = load_layered_config(repo_root, explicit, fleet_dir_override=str(fleet_dir))
-    except (ConfigError, OSError) as exc:
+    except (ConfigError, OSError, yaml.YAMLError) as exc:
         return Result(error=f"{repo_key}: config failed to load: {exc}")
     return Result(
         value=Foreman(
