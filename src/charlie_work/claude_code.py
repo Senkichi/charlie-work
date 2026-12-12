@@ -43,7 +43,11 @@ from .adapter_launch import (
     CheckoutFailed,
     CheckoutPlan,
     ReviewCheckout,
+    SidecarWriteFailed,
+    SpawnedWorker,
+    SpawnOps,
     WorkerCheckout,
+    complete_launch,
     prepare_checkout,
     teardown_checkout,
 )
@@ -75,7 +79,6 @@ from .throttle_signatures import (
 )
 from .attempt_resume import apply_resume_notice
 from .iso_timestamp import parse_iso_timestamp
-from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .worktree import (
     apply_rework_conflict_notice,
     write_worktree_marker,
@@ -1404,77 +1407,70 @@ def launch_claude_worker(
     except OSError as exc:
         return _spawn_failed(f"failed to launch claude: {exc}", launch_events.LAUNCH_ERR_SPAWN)
 
-    # Capture process creation time immediately after spawn to verify identity later
-    process_start_time = _get_process_start_time(process.pid)
+    def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> None:
+        start_terminal_status_watcher(
+            process,
+            worker_terminal_status_path(sessions_dir, issue_number, _sidecar_suffix(adapter_kind)),
+            worktree_path=outcome_worktree,
+        )
 
-    # Terminal record of this worker's exit code and duration, written at
-    # exit without blocking (#773); tells a clean exit 0 from a crash and is
-    # the only exit evidence for a Reviewer whose stream was cut, read back
-    # by ``_reap_review_verdicts`` (#1354). Review checkouts hold no outcome
-    # file, hence ``worktree_path=None``. Best-effort: the Sidecar still records the pid.
-    start_watcher_best_effort(
-        start_terminal_status_watcher,
+    def write_sidecar(payload: dict[str, Any]) -> None:
+        _write_json_atomic(_sidecar_path(sessions_dir, issue_number, adapter_kind), payload)
+
+    def announce(spawned: SpawnedWorker) -> None:
+        # Issue 646: launch-time INFO log (which Adapter ran where, at what cap,
+        # when). Paired with the exit-side census, _log_worker_census in
+        # dead_worker_sweep/effects_sessions.py; join on session_id/pid/worktree.
+        logger.info(
+            "worker launch: adapter=%s issue=%s worktree=%s pid=%s session_id=%s "
+            "xdist_cap=%s(%s) uv_no_sync=%s(%s) at=%s",
+            adapter_kind,
+            issue_number,
+            worktree.path,
+            spawned.pid,
+            session_id,
+            xdist_cap,
+            xdist_cap_source,
+            uv_no_sync,
+            uv_no_sync_source,
+            datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        )
+
+    def record_for(spawned: SpawnedWorker) -> ClaudeWorkerRecord:
+        snapshot = worktree.attempt_snapshot
+        return ClaudeWorkerRecord(
+            issue_number=issue_number,
+            branch=branch,
+            worktree_path=str(worktree.path),
+            prompt_path=str(prompt_path),
+            command=command,
+            pid=spawned.pid,
+            started_at=utc_now(),
+            log_path=str(log_path),
+            error=None,
+            process_start_time=spawned.process_start_time,
+            reclaimed=worktree.reclaimed,
+            attempt_ref=snapshot.ref_name if snapshot else None,
+            attempt_ahead_of_main=snapshot.ahead_of_main_count if snapshot else None,
+            session_id=session_id,
+            adapter_kind=adapter_kind,
+            provider=provider,
+            xdist_cap=xdist_cap,
+            uv_no_sync=uv_no_sync,
+        )
+
+    result = complete_launch(
         process,
-        worker_terminal_status_path(sessions_dir, issue_number, _sidecar_suffix(adapter_kind)),
-        worktree_path=worktree.path if not review else None,
-    )
-
-    try:
-        write_worktree_marker(
-            worktree.path, process.pid, session_id, process_start_time=process_start_time
-        )
-    except OSError:
-        # Best-effort marker write must not derail a successful launch.
-        pass
-
-    # Issue 646: launch-time INFO log (which Adapter ran where, at what cap,
-    # when). Paired with the exit-side census, _log_worker_census in
-    # dead_worker_sweep/effects_sessions.py; join on session_id/pid/worktree.
-    logger.info(
-        "worker launch: adapter=%s issue=%s worktree=%s pid=%s session_id=%s "
-        "xdist_cap=%s(%s) uv_no_sync=%s(%s) at=%s",
-        adapter_kind,
-        issue_number,
-        worktree.path,
-        process.pid,
-        session_id,
-        xdist_cap,
-        xdist_cap_source,
-        uv_no_sync,
-        uv_no_sync_source,
-        datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-    )
-
-    record = ClaudeWorkerRecord(
-        issue_number=issue_number,
-        branch=branch,
-        worktree_path=str(worktree.path),
-        prompt_path=str(prompt_path),
-        command=command,
-        pid=process.pid,
-        started_at=utc_now(),
-        log_path=str(log_path),
-        error=None,
-        process_start_time=process_start_time,
-        reclaimed=worktree.reclaimed,
-        attempt_ref=worktree.attempt_snapshot.ref_name if worktree.attempt_snapshot else None,
-        attempt_ahead_of_main=(
-            worktree.attempt_snapshot.ahead_of_main_count if worktree.attempt_snapshot else None
-        ),
+        checkout_path=worktree.path,
         session_id=session_id,
-        adapter_kind=adapter_kind,
-        provider=provider,
-        xdist_cap=xdist_cap,
-        uv_no_sync=uv_no_sync,
+        outcome_worktree=None if review else worktree.path,
+        record_for=record_for,
+        ops=SpawnOps(_get_process_start_time, start_watcher, write_worktree_marker, write_sidecar),
+        announce=announce,
     )
-    try:
-        return _write_record(sessions_dir, record)
-    except OSError as exc:
-        # Never leave a running Worker that no Sidecar records.
-        abort_spawned_worker(process.pid, process_start_time, worktree.path, session_id)
-        return _spawn_failed(
-            f"post-spawn Sidecar write failed: {exc}", launch_events.LAUNCH_ERR_INTERNAL
-        )
+    if isinstance(result, SidecarWriteFailed):
+        return _spawn_failed(result.error, launch_events.LAUNCH_ERR_INTERNAL)
+    return result
 
 
 def read_worker_records(
