@@ -34,21 +34,25 @@ from charlie_work.worktree import create_worktree
 ISSUE_NUMBER = 42
 BRANCH = "agent/issue-42-x"
 RATE_LIMIT_LOG = (
-    "2026-05-10T12:00:00Z Devin CLI output\n"
-    "Rate limit exceeded. Your rate limit resets in 30 minutes.\n"
+    "Some work done...\n"
+    "Error: Reached overall message rate limit. Please try again later. "
+    "Your limit will reset in 10 minutes.\n"
 )
 PLAIN_EXIT_LOG = "worker output\nplain exit\n"
 
-_ESCALATION_REMOVED_LABELS = [
-    (ISSUE_NUMBER, "agent:done"),
-    (ISSUE_NUMBER, "agent:human-needed"),
-    (ISSUE_NUMBER, "agent:in-progress"),
-    (ISSUE_NUMBER, "agent:needs-rework"),
-    (ISSUE_NUMBER, "agent:pr-open"),
-    (ISSUE_NUMBER, "agent:queued"),
-    (ISSUE_NUMBER, "agent:review-ready"),
-    (ISSUE_NUMBER, "agent:reviewing"),
-]
+
+def _escalation_removed_labels(config: OrchestratorConfig) -> list[tuple[int, str]]:
+    labels = config.labels
+    return [
+        (ISSUE_NUMBER, labels.done),
+        (ISSUE_NUMBER, labels.human_needed),
+        (ISSUE_NUMBER, labels.in_progress),
+        (ISSUE_NUMBER, labels.needs_rework),
+        (ISSUE_NUMBER, labels.pr_open),
+        (ISSUE_NUMBER, labels.queued),
+        (ISSUE_NUMBER, labels.review_ready),
+        (ISSUE_NUMBER, labels.reviewing),
+    ]
 
 
 def _issue(labels: list[str], *, title: str = "Fix search") -> dict[str, Any]:
@@ -104,7 +108,7 @@ def _run_dead_worker(
     log_text: str,
     worktree_path: Path | None = None,
     issue_entry: dict[str, Any] | None = None,
-    fleet_dir_override: Path | None = None,
+    fleet_dir_override: str | None = None,
 ) -> tuple[list[dict[str, Any]], Path, Path]:
     """Arrange the issue's state and dead devin sidecar, then run the sweep."""
     paths = runtime_paths(repo_root, config.runtime.state_dir)
@@ -154,8 +158,8 @@ def _issue_entry(state_file: Path) -> dict[str, Any]:
     return load_state(state_file)["issues"].get(str(ISSUE_NUMBER), {})
 
 
-def test_no_open_pr_throttled_death_returns_to_ready(tmp_path: Path) -> None:
-    """Reconcile emits throttle bookkeeping; the sweep arms the shared throttle window before relabeling."""
+def test_parity_no_open_pr_throttle_death_returns_to_ready(tmp_path: Path) -> None:
+    """Reconcile records dead_worker_failure_kind, provider_throttle_detected (source reconcile_apply_fixes), and session_failed_relabeled as reconcile events."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -181,8 +185,10 @@ def test_no_open_pr_throttled_death_returns_to_ready(tmp_path: Path) -> None:
     assert relabel_event["payload"]["failure_kind"] == "rate_limited"
 
 
-def test_no_open_pr_plain_exit_consumes_one_redispatch(tmp_path: Path) -> None:
-    """Reconcile records failure bookkeeping; the sweep removes the active label, re-adds Ready, and counts one redispatch."""
+def test_parity_no_open_pr_plain_exit_returns_to_ready_and_counts_a_restart(
+    tmp_path: Path,
+) -> None:
+    """Reconcile records session_failed_relabeled as a reconcile event and records no Restart."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -208,8 +214,10 @@ def test_no_open_pr_plain_exit_consumes_one_redispatch(tmp_path: Path) -> None:
     assert payload["removed_labels"] == [config.labels.in_progress]
 
 
-def test_no_open_pr_redispatch_cap_escalates_to_operator_queue(tmp_path: Path) -> None:
-    """Reconcile has no Restart intensity cap; the sweep escalates once the capped window would exceed the configured intensity."""
+def test_parity_restart_intensity_cap_escalates_where_reconcile_returns_to_ready(
+    tmp_path: Path,
+) -> None:
+    """Reconcile returns the issue to Ready with session_failed_relabeled because it has no Restart intensity cap."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -230,7 +238,7 @@ def test_no_open_pr_redispatch_cap_escalates_to_operator_queue(tmp_path: Path) -
     _assert_dead_row(rows, None)
     assert not sidecar_path.exists()
     assert gh.labels_added == [(ISSUE_NUMBER, config.labels.operator_queue)]
-    assert gh.labels_removed == _ESCALATION_REMOVED_LABELS
+    assert gh.labels_removed == _escalation_removed_labels(config)
     entry = _issue_entry(state_file)
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "redispatch_cap_exceeded"
@@ -243,8 +251,8 @@ def test_no_open_pr_redispatch_cap_escalates_to_operator_queue(tmp_path: Path) -
     assert payload.get("failure_kind") is None
 
 
-def test_no_open_pr_worker_blocked_escalates_mechanically(tmp_path: Path) -> None:
-    """Reconcile also escalates blocked workers mechanically, but the sweep gets the verdict through its post-mortem seam first."""
+def test_parity_deterministic_failure_escalates(tmp_path: Path) -> None:
+    """Reconcile records session_failed_escalated as a reconcile event for the same worker_blocked arrangement."""
     repo_root = _repo(tmp_path)
     worktree_path = repo_root / "worktree"
     now = datetime.now(UTC).isoformat()
@@ -278,7 +286,7 @@ def test_no_open_pr_worker_blocked_escalates_mechanically(tmp_path: Path) -> Non
     _assert_dead_row(rows, "worker_blocked")
     assert not sidecar_path.exists()
     assert gh.labels_added == [(ISSUE_NUMBER, config.labels.operator_queue)]
-    assert gh.labels_removed == _ESCALATION_REMOVED_LABELS
+    assert gh.labels_removed == _escalation_removed_labels(config)
     entry = _issue_entry(state_file)
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "worker_blocked"
@@ -290,8 +298,8 @@ def test_no_open_pr_worker_blocked_escalates_mechanically(tmp_path: Path) -> Non
     assert payload["redispatch_count"] == 1
 
 
-def test_open_pr_throttled_death_only_arms_throttle(tmp_path: Path) -> None:
-    """Reconcile has no PR-aware routing distinction here; the sweep leaves label and rework state untouched for an open PR."""
+def test_parity_open_pr_leaves_labels_alone(tmp_path: Path) -> None:
+    """Reconcile records dead_worker_failure_kind and provider_throttle_detected but does not relabel."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -326,10 +334,8 @@ def test_open_pr_throttled_death_only_arms_throttle(tmp_path: Path) -> None:
     assert _events(state_file)[0]["payload"]["source"] == "dead_sessions_reap"
 
 
-def test_completed_worktree_with_commits_is_salvaged_to_pr(
-    tmp_path: Path, wt_scratch: Path
-) -> None:
-    """Reconcile shares the salvage intent, but the sweep performs it in its dead-session lane before redispatch relabeling."""
+def test_parity_unpushed_commits_are_salvaged(tmp_path: Path, wt_scratch: Path) -> None:
+    """Reconcile records session_unpublished_work_salvaged as a reconcile event."""
     _remote, repo_root = _init_bare_remote_and_clone(wt_scratch / "repo")
     worktree_path, original_branch = _setup_completed_worktree(repo_root, ISSUE_NUMBER)
     if original_branch != BRANCH:
@@ -362,8 +368,10 @@ def test_completed_worktree_with_commits_is_salvaged_to_pr(
     assert payload["pr_number"] == 101
 
 
-def test_cross_repo_scope_hop_escalates_without_requeue(tmp_path: Path, wt_scratch: Path) -> None:
-    """Reconcile has no cross-repo scope check; the sweep overrides the dead-session kind and escalates the hop instead of requeuing."""
+def test_parity_cross_repo_title_escalates_where_reconcile_returns_to_ready(
+    tmp_path: Path, wt_scratch: Path
+) -> None:
+    """Reconcile returns the issue to Ready because it has no cross-repo scope check."""
     config = OrchestratorConfig()
     _remote, repo_root = _init_bare_remote_and_clone(wt_scratch / "repo")
     _git(
@@ -378,14 +386,14 @@ def test_cross_repo_scope_hop_escalates_without_requeue(tmp_path: Path, wt_scrat
     _write_fleet_registry(
         fleet_dir,
         {
-            "owner/test-repo": {"repo_root": str(repo_root)},
-            "owner/sibling-repo": {"repo_root": str(sibling_root)},
+            "test-owner/test-repo": {"repo_root": str(repo_root)},
+            "test-owner/sibling-repo": {"repo_root": str(sibling_root)},
         },
     )
     gh = _gh(
         config,
         repo_root,
-        title="sibling-repo: Migrate Y:\\fleet\\sibling-repo\\src\\sibling_repo\\worker.py to xdist_group",
+        title="sibling-repo: fix docs",
     )
 
     rows, sidecar_path, state_file = _run_dead_worker(
@@ -394,13 +402,13 @@ def test_cross_repo_scope_hop_escalates_without_requeue(tmp_path: Path, wt_scrat
         gh,
         log_text=PLAIN_EXIT_LOG,
         worktree_path=worktree_info.path,
-        fleet_dir_override=fleet_dir,
+        fleet_dir_override=str(fleet_dir),
     )
 
     _assert_dead_row(rows, "stalled")
     assert not sidecar_path.exists()
     assert gh.labels_added == [(ISSUE_NUMBER, config.labels.operator_queue)]
-    assert gh.labels_removed == _ESCALATION_REMOVED_LABELS
+    assert gh.labels_removed == _escalation_removed_labels(config)
     entry = _issue_entry(state_file)
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "cross_repo_hop"
@@ -412,10 +420,8 @@ def test_cross_repo_scope_hop_escalates_without_requeue(tmp_path: Path, wt_scrat
     assert payload["redispatch_count"] == 1
 
 
-def test_labelless_dead_session_reaches_only_the_local_park_hook(
-    tmp_path: Path, monkeypatch
-) -> None:
-    """Reconcile reports issue_missing_active_label drift; the sweep additionally tries the local-work Park path before leaving the issue unchanged."""
+def test_parity_labelless_issue_takes_the_park_path(tmp_path: Path, monkeypatch) -> None:
+    """Reconcile emits nothing and never consults the Park path."""
     import charlie_work.dead_worker_sweep.dead_sessions_reclaim as reclaim
 
     config = OrchestratorConfig()
