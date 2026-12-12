@@ -15,6 +15,9 @@ from ..subprocess_runner import no_console_window_kwargs
 
 _IDENTITY = ("-c", "user.name=charlie-work", "-c", "user.email=charlie-work@localhost")
 
+# A stalled push or fetch must surface as an error rather than block its caller.
+GIT_TIMEOUT_SECONDS = 300
+
 
 class AuxBranchError(RuntimeError):
     """A git step of an aux-branch operation failed."""
@@ -23,18 +26,23 @@ class AuxBranchError(RuntimeError):
 def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
     # Bytes, not text mode: text mode rewrites every newline written to git's
     # stdin as CRLF on Windows, which corrupts blob content and mktree paths.
-    proc = subprocess.run(
-        ["git", *args],
-        cwd=repo,
-        input=None if stdin is None else stdin.encode("utf-8"),
-        capture_output=True,
-        check=False,
-        **no_console_window_kwargs(),
-    )
+    try:
+        proc = subprocess.run(
+            ["git", *args],
+            cwd=repo,
+            input=None if stdin is None else stdin.encode("utf-8"),
+            capture_output=True,
+            check=False,
+            timeout=GIT_TIMEOUT_SECONDS,
+            **no_console_window_kwargs(),
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise AuxBranchError(f"git {' '.join(args[:2])} could not run: {exc}") from exc
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip()
         raise AuxBranchError(f"git {' '.join(args[:2])} failed: {detail}")
-    return proc.stdout.decode("utf-8").strip()
+    # A file the cloud session wrote may not be UTF-8; let the caller reject it.
+    return proc.stdout.decode("utf-8", "replace").strip()
 
 
 def push_file_branch(repo: Path, branch: str, filename: str, content: str) -> str:

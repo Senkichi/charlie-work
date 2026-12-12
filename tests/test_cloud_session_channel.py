@@ -87,6 +87,50 @@ def test_delete_branch(clone: Path) -> None:
     assert aux_branch.delete_branch(clone, "fleet-prompt/issue-7-a1") is True
 
 
+def _push_raw_file_branch(repo: Path, branch: str, filename: str, data: bytes) -> None:
+    def git(*args: str, stdin: bytes | None = None) -> str:
+        proc = subprocess.run(
+            ["git", *args], cwd=repo, input=stdin, capture_output=True, check=True
+        )
+        return proc.stdout.decode("utf-8").strip()
+
+    blob = git("hash-object", "-w", "--stdin", stdin=data)
+    tree = git("mktree", stdin=f"100644 blob {blob}\t{filename}\n".encode())
+    commit = git("-c", "user.name=t", "-c", "user.email=t@t", "commit-tree", tree, "-m", "raw")
+    git("push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
+
+
+def test_non_utf8_file_reads_back_as_text_that_outcome_rejects(clone: Path) -> None:
+    _push_raw_file_branch(clone, "fleet-outcome/issue-7-a1", "worker-outcome.json", b"\xff\xfe{")
+    text = aux_branch.read_file_branch(clone, "fleet-outcome/issue-7-a1", "worker-outcome.json")
+    assert isinstance(text, str)
+    assert "�" in text
+    assert outcome.parse_outcome(text) is None
+
+
+def test_git_is_given_a_timeout(clone: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    recorder = _Recorder(stdout=b"")
+    monkeypatch.setattr(aux_branch.subprocess, "run", recorder)
+    aux_branch.push_head(clone, "b")
+    assert recorder.calls[0][1]["timeout"] == aux_branch.GIT_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [subprocess.TimeoutExpired(["git"], 1), FileNotFoundError("git"), PermissionError("git")],
+)
+def test_a_git_that_cannot_run_is_an_aux_branch_error(
+    clone: Path, monkeypatch: pytest.MonkeyPatch, failure: Exception
+) -> None:
+    def fail(argv: list[str], **kwargs: object) -> None:
+        raise failure
+
+    monkeypatch.setattr(aux_branch.subprocess, "run", fail)
+    with pytest.raises(aux_branch.AuxBranchError, match="git push .*could not run") as caught:
+        aux_branch.push_head(clone, "b")
+    assert caught.value.__cause__ is failure
+
+
 def test_push_failure_raises(tmp_path: Path) -> None:
     _git(tmp_path, "init", "--quiet", str(tmp_path / "lonely"))
     with pytest.raises(aux_branch.AuxBranchError, match="git push"):
