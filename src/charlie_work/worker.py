@@ -982,6 +982,11 @@ def iter_workers(sessions_dir: Path, *, repo_key: str = "") -> list[WorkerView]:
     for record in read_worker_records(sessions_dir, adapter_kind="opencode"):
         workers.append(_from_claude_record(record, repo_key))
 
+    # Read claude-cloud sidecars (issue-<n>.cloud.json): the same
+    # ClaudeWorkerRecord shape, written for the watcher process.
+    for record in read_worker_records(sessions_dir, adapter_kind="claude-cloud"):
+        workers.append(_from_claude_record(record, repo_key))
+
     return workers
 
 

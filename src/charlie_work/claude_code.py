@@ -255,6 +255,7 @@ _ADAPTER_SIDECAR_SUFFIXES: dict[str, str] = {
     "claude-code": "claude",
     "api": "api",
     "opencode": "opencode",
+    "claude-cloud": "cloud",
 }
 
 # Adapter kinds whose sessions are ``ClaudeWorkerRecord`` sidecars written by

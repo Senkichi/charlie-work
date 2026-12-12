@@ -1,0 +1,67 @@
+"""``cloud:`` config section -- settings for the claude-cloud worker harness.
+
+Lives outside ``config.py`` for the same reason ``opencode_config.py`` does,
+and is re-exported there as the type of ``OrchestratorConfig.cloud``.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Annotated
+
+from .cloud_session.driver import BILLING_ENV
+from .config_validation import Coerced, CommandTemplate, NonNeg, Typed
+
+
+@dataclass(frozen=True)
+class CloudConfig:
+    """Settings for ``worker.harness: claude-cloud`` (or a ``claude-cloud``
+    fallback entry).
+
+    ``enabled``: kill switch. ``False`` behaves as a session cap of 0: the role
+    chain moves to its next entry.
+
+    ``max_concurrent_sessions``: how many cloud sessions may be live across the
+    fleet. Cloud sessions are counted here and not against host session caps.
+
+    ``command``: the ``claude`` CLI invocation the watcher uses; empty means
+    ``("claude",)``. No placeholder is expanded.
+
+    ``poll_seconds``: how often the watcher looks for the session's outcome.
+
+    ``max_session_minutes``: how long the watcher waits before it tells the
+    session to stop and exits as a failed launch.
+
+    ``worker_env``: merged into the watcher's environment after sanitisation.
+
+    ``trigger_id``: the repo's cloud scheduled task, fired to start each
+    session. Empty behaves as a session cap of 0. Set it in the repo's own
+    config layer, never in this repo.
+
+    ``fire_token_env``: the name of the environment variable that holds that
+    task's token. The token itself never appears in config. A name in
+    ``driver.BILLING_ENV`` is rejected at construction: those variables are
+    stripped from the environment of every cloud command.
+
+    ``launch_prefix``: argv put before the watcher command, so a secret store
+    can inject the token variable into the watcher alone (for example
+    ``["secretenv", "run", "<NAME>", "--"]``). Empty means the variable must
+    already be in the daemon's environment. No placeholder is expanded.
+    """
+
+    enabled: Annotated[bool, Typed] = True
+    max_concurrent_sessions: Annotated[int, Typed, NonNeg] = 5
+    command: Annotated[tuple[str, ...], CommandTemplate(())] = ()
+    poll_seconds: Annotated[int, Typed, NonNeg] = 60
+    max_session_minutes: Annotated[int, Typed, NonNeg] = 120
+    worker_env: Annotated[dict[str, str], Coerced] = field(default_factory=dict)
+    trigger_id: Annotated[str, Typed] = ""
+    fire_token_env: Annotated[str, Typed] = ""
+    launch_prefix: Annotated[tuple[str, ...], CommandTemplate(())] = ()
+
+    def __post_init__(self) -> None:
+        if self.fire_token_env in BILLING_ENV:
+            raise ValueError(
+                f"cloud.fire_token_env must not be {self.fire_token_env}: "
+                "that variable is removed so cloud sessions bill the subscription"
+            )

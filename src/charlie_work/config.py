@@ -115,6 +115,7 @@ from .fleet_supervisor_config import (  # noqa: F401  (deliberate re-export)
 from .foreman_config import ForemanConfig  # noqa: F401  (deliberate re-export)
 
 from . import layout
+from .cloud_config import CloudConfig
 from .fleet_harness_caps import freeze_harness_caps
 from .harnesses import REVIEWER_HARNESSES, WORKER_HARNESSES
 from .main_sync_config import MainSyncConfig
@@ -2726,6 +2727,7 @@ class OrchestratorConfig:
     claude_code: ClaudeCodeConfig = field(default_factory=ClaudeCodeConfig)
     api_worker: ApiWorkerConfig = field(default_factory=ApiWorkerConfig)
     opencode: OpenCodeConfig = field(default_factory=OpenCodeConfig)
+    cloud: CloudConfig = field(default_factory=CloudConfig)
     main_sync: MainSyncConfig = field(default_factory=MainSyncConfig)
     rescue: RescueConfig = field(default_factory=RescueConfig)
     worker: Annotated[

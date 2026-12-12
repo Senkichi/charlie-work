@@ -50,7 +50,8 @@ class AdapterSettings:
     (blocking per-issue dispatch_command), "devin-shell" (non-blocking headless
     devin CLI with sidecar tracking), "claude-code" (worktree-isolated Claude
     Code workers), "api" (Claude Code CLI against a provider endpoint),
-    "opencode" (worktree-isolated ``opencode run`` workers).
+    "opencode" (worktree-isolated ``opencode run`` workers), "claude-cloud"
+    (a local watcher standing in for a Claude cloud session).
     """
 
     adapter: str = "manual"
@@ -181,6 +182,38 @@ def _dispatch_opencode(
     )
 
 
+def _run_claude_cloud_adapter(
+    repo_root: Path,
+    request: SessionRequest,
+    sessions_dir: Path,
+    settings: AdapterSettings,
+) -> SessionDispatchResult:
+    """Fail the request as a value: no claude-cloud launcher exists."""
+    error = "claude-cloud has no launcher"
+    _emit_launch_failed(
+        repo_root,
+        settings,
+        request,
+        harness="claude-cloud",
+        error_class=launch_events.LAUNCH_ERR_CONFIG,
+        error=error,
+    )
+    return _result(request, adapter="claude-cloud", ok=False, error=error)
+
+
+def _dispatch_claude_cloud(
+    repo_root: Path,
+    requests: list[SessionRequest],
+    sessions_dir: Path,
+    settings: AdapterSettings,
+) -> list[SessionDispatchResult]:
+    return _launch_staggered(
+        requests,
+        lambda request: _run_claude_cloud_adapter(repo_root, request, sessions_dir, settings),
+        settings.launch_stagger_seconds,
+    )
+
+
 # Single dispatch table keyed by ``worker.harness`` name. This -- not a
 # separate if/elif chain -- is what ``dispatch_sessions`` consumes, and the
 # assertion below fails import if it ever drifts from ``harnesses.py``'s
@@ -196,6 +229,7 @@ _ADAPTER_DISPATCHERS: dict[
     "claude-code": _dispatch_claude_code,
     "api": _dispatch_api,
     "opencode": _dispatch_opencode,
+    "claude-cloud": _dispatch_claude_cloud,
 }
 
 assert set(_ADAPTER_DISPATCHERS) == WORKER_HARNESSES, (

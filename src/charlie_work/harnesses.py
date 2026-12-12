@@ -60,6 +60,10 @@ class HarnessCapabilities:
     ``requires_model``: a launch needs an explicit model -- the harness has no
     pinned default and would otherwise run whatever model its CLI last used.
     Config load rejects an empty model for such a harness in a role chain.
+
+    ``remote``: sessions of this harness run off the fleet host. The local
+    process is a watcher that waits for the remote session, so such a session
+    is counted against the harness's own cap and not against host session caps.
     """
 
     worker: bool
@@ -67,6 +71,7 @@ class HarnessCapabilities:
     adapter_kind: str
     skill_dirs: tuple[str, ...] = ()
     requires_model: bool = False
+    remote: bool = False
 
 
 HARNESS_REGISTRY: dict[str, HarnessCapabilities] = {
@@ -92,6 +97,15 @@ HARNESS_REGISTRY: dict[str, HarnessCapabilities] = {
         adapter_kind="opencode",
         skill_dirs=(".opencode/skills", ".claude/skills"),
         requires_model=True,
+    ),
+    # Claude cloud session, worker-only: cloud_worker.py launches a local
+    # watcher (cloud_session.watch) that stands in for the session.
+    "claude-cloud": HarnessCapabilities(
+        worker=True,
+        review=False,
+        adapter_kind="claude-cloud",
+        skill_dirs=(".claude/skills",),
+        remote=True,
     ),
     "command": HarnessCapabilities(worker=True, review=False, adapter_kind="command"),
     "manual": HarnessCapabilities(worker=True, review=False, adapter_kind="manual"),

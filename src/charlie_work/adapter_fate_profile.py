@@ -131,6 +131,15 @@ def _opencode_record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str
     )
 
 
+def _cloud_record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
+    """Late-bound ``claude_code.update_worker_record_with_failure_classification`` (claude-cloud)."""
+    from . import claude_code
+
+    return claude_code.update_worker_record_with_failure_classification(
+        *args, adapter_kind="claude-cloud", **kwargs
+    )
+
+
 def _devin_sidecar_path(sessions_dir: Path, number: int) -> Path:
     """Late-bound ``devin_shell._sidecar_path``."""
     from . import devin_shell
@@ -148,8 +157,9 @@ def _devin_write_sidecar(path: Path, payload: dict[str, Any]) -> None:
 def _claude_record_sidecar_path(view_kind: str) -> Callable[[Path, int], Path]:
     """Late-bound ``claude_code._sidecar_path`` for one ``ClaudeWorkerRecord`` kind.
 
-    claude-code, api and opencode share the path derivation; ``view_kind``
-    selects the ``.claude.json`` / ``.api.json`` / ``.opencode.json`` suffix.
+    claude-code, api, opencode and claude-cloud share the path derivation;
+    ``view_kind`` selects the ``.claude.json`` / ``.api.json`` /
+    ``.opencode.json`` / ``.cloud.json`` suffix.
     """
 
     def sidecar_path(sessions_dir: Path, number: int) -> Path:
@@ -161,7 +171,7 @@ def _claude_record_sidecar_path(view_kind: str) -> Callable[[Path, int], Path]:
 
 
 def _claude_record_write_sidecar(path: Path, payload: dict[str, Any]) -> None:
-    """Late-bound ``claude_code._write_json_atomic`` (claude-code, api, opencode)."""
+    """Late-bound ``claude_code._write_json_atomic`` (every ``ClaudeWorkerRecord`` kind)."""
     from . import claude_code
 
     claude_code._write_json_atomic(path, payload)
@@ -258,6 +268,22 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             quota_reset=_opencode_quota_reset,
             releases_blocked_tool=True,
             sidecar=_claude_record_sidecar("opencode"),
+        ),
+        # A claude-cloud session's local process is the watcher; its record is
+        # a ClaudeWorkerRecord sidecar like opencode's, and its log is the
+        # watcher's own output plus the CLI text it echoes on a failed start.
+        "claude-cloud": AdapterFateProfile(
+            harness="claude-cloud",
+            view_kinds=frozenset({"claude-cloud"}),
+            account_error_detection=False,
+            headless_permission_detection=False,
+            record_failure=_cloud_record_failure,
+            over_budget=None,
+            writes_terminal_record=True,
+            log_digest=None,
+            quota_reset=None,
+            releases_blocked_tool=False,
+            sidecar=_claude_record_sidecar("claude-cloud"),
         ),
         # "command" and "manual" have no failure-classification or budget
         # consumer today: dead_worker_reap.py's 14 sites never branch on
