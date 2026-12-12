@@ -147,6 +147,14 @@ A worker launched in the review role, not the coding role.
 **Reviewer cap**:
 The fleet-wide limit on live reviewers (`fleet.global_max_concurrent_reviews`), counted across every registered repo and enforced under the fleet launch lock. It is separate from the worker budget (`fleet.global_max_concurrent_sessions`) and stacks on the per-repo `review_dispatch.max_concurrent_reviews`. `0` disables it.
 
+**Review claim**:
+The hold one PR head has on a Reviewer: its stage (pending, dispatched, failed, completed, or none), its attempt count and its streaks, kept on the PR record in `state.json`.
+_Avoid_: Review lock, dispatch slot, Reviewer claim
+
+**Claimable**:
+A PR head whose Review claim allows a new Reviewer to be claimed now. Distinct from Dispatchable, which is about issues. The code predicate keeps its older name, `_is_review_dispatchable`, because tests pin it.
+_Avoid_: Dispatchable (for PRs), eligible
+
 **Verdict**:
 The result of reviewing one PR head: approved, request changes, or blocked. The recorded verdict is what authorizes a merge.
 _Avoid_: Decision, outcome
