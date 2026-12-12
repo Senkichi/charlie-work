@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from charlie_work.local_gate.model import RelaunchReason, decode_gate
 from charlie_work.local_gate_infra import LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES, SuiteOutcome
 
 
@@ -36,11 +37,11 @@ def _local_gate_infra_relaunch(
     """
     pr_number = int(pr_key)
     issue_number = int(record.get("issue_number") or pr_number)
-    relaunches = int(record.get("local_suite_infra_relaunch_count") or 0) + 1
-    if relaunches > LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES:
+    nxt = decode_gate(record).counters.bumped(RelaunchReason.INFRA)
+    if nxt.infra > LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES:
         detail = (
             f"merge-gate suite hit an infra failure ({outcome.value}) "
-            f"{relaunches - 1} times for pr-{pr_number} and relaunching did "
+            f"{nxt.infra - 1} times for pr-{pr_number} and relaunching did "
             "not help; this is not a code defect (host contention or a "
             "killed runner) -- check the host, then `charlie unescalate`"
         )
@@ -57,7 +58,7 @@ def _local_gate_infra_relaunch(
             "issue_number": issue_number,
             "outcome": outcome.value,
             "returncode": returncode,
-            "relaunch_count": relaunches,
+            "relaunch_count": nxt.infra,
             "duration_seconds": duration_seconds,
         },
         level="warning",
@@ -70,11 +71,7 @@ def _local_gate_infra_relaunch(
         base_ref=base_ref,
         decision=decision,
         reason="infra_relaunch",
-        # Carry the sibling bounds: resetting them here would let an
-        # infra/orphan/resync alternation evade every one of the three.
-        resync_count=int(record.get("local_suite_resync_count") or 0),
-        orphan_count=int(record.get("local_suite_orphan_count") or 0),
-        infra_relaunch_count=relaunches,
+        counters=nxt,
     )
 
 

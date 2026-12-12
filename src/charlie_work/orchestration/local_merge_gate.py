@@ -60,12 +60,24 @@ import charlie_work.workflow as _wf
 from charlie_work import local_suite_runner
 from charlie_work.env_sanitize import build_local_gate_env
 from charlie_work.local_approval_carry import approval_survives_head_move
+from charlie_work.local_gate.model import (
+    ABORT_STREAK_LIMIT,
+    CLAIM_KEYS,
+    CLEARED_CLAIM,
+    MAX_ORPHANS,
+    MAX_RESYNCS,
+    GateClaim,
+    GateCounters,
+    RelaunchReason,
+    claim_updates,
+    counter_updates,
+    decode_gate,
+)
 from charlie_work.local_gate_infra import (
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,  # noqa: F401  (re-export; defined with the classifier)
     SuiteOutcome,
     classify_suite_outcome,
     effective_suite_timeout,
-    gate_episode_counters,
 )
 from charlie_work.local_lane import (
     _iso_dt,
@@ -83,40 +95,11 @@ from charlie_work.worktree import (
     _merge_update_rework_branch,
 )
 
-# In-flight claim fields on the lane record. Clearing writes None to each --
-# a cleared field is indistinguishable from an unlaunched one, which is what
-# lets the launch path treat every resolved/crashed gate uniformly.
-LOCAL_SUITE_CLAIM_FIELDS = (
-    "local_suite_pid",
-    "local_suite_process_start_time",
-    "local_suite_started_at",
-    "local_suite_log",
-    "local_suite_gate_dir",
-    "local_suite_head",
-    "local_suite_base_sha",
-    "local_suite_argv",
-)
-
-# Bounds on the two self-healing relaunch paths. ``resync`` covers a base (or
-# head) that keeps moving under the suite; ``orphan`` covers a runner that
-# died without writing a result. Both are per-gate-episode counters: the
-# launch write sets them explicitly, and only a terminal resolution (merge /
-# rework / escalation) ends the episode. Unbounded relaunches would silently
-# burn suite-hours on a repo that can never converge -- at the bound the gate
-# escalates the infrastructure anomaly like any other local_merge_error.
-LOCAL_SUITE_GATE_MAX_RESYNCS = 3
-LOCAL_SUITE_GATE_MAX_ORPHANS = 3
-
-# Issue #2739: bound on consecutive "record left approved with a suite in
-# flight" aborts under an unchanged ``reviewed_patch_id``. The zero-net-diff
-# livelock's signature was exactly that abort firing once per review cycle
-# (rebuild -> re-approve -> sync-merge head move -> abort) against the same
-# approved content. The landed short-circuit makes the loop unreachable, but
-# if the shape ever re-forms some other way the streak escalates it
-# mechanically instead of burning a reviewer cycle per pass forever. A
-# patch-id change -- genuinely new content re-entered review -- re-baselines
-# the count.
-LOCAL_GATE_ABORT_STREAK_LIMIT = 3
+# Compatibility aliases for the cross-version record-key and bound names.
+LOCAL_SUITE_CLAIM_FIELDS = CLAIM_KEYS
+LOCAL_SUITE_GATE_MAX_RESYNCS = MAX_RESYNCS
+LOCAL_SUITE_GATE_MAX_ORPHANS = MAX_ORPHANS
+LOCAL_GATE_ABORT_STREAK_LIMIT = ABORT_STREAK_LIMIT
 
 
 def _local_merge_approved(self) -> list[dict[str, Any]]:
@@ -328,6 +311,7 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
             base_ref=base_ref,
             decision=decision,
             reason="new",
+            counters=GateCounters(),
         )
         results.append(entry)
     return results
@@ -403,7 +387,7 @@ def _local_gate_update(
 
 def _local_gate_clear_claim(self, pr_key: str) -> None:
     """Erase the in-flight claim; counters survive for the bound checks."""
-    self._local_gate_update(pr_key, {field: None for field in LOCAL_SUITE_CLAIM_FIELDS})
+    self._local_gate_update(pr_key, dict(CLEARED_CLAIM))
 
 
 def _local_gate_abort(
@@ -472,23 +456,22 @@ def _local_gate_adopt(
     if meta is None:
         return False
     pid = meta["pid"]
+    suite_argv = meta.get("suite_argv")
     self._local_gate_update(
         pr_key,
-        {
-            "local_suite_pid": pid,
-            "local_suite_process_start_time": meta.get("process_start_time"),
-            "local_suite_started_at": meta.get("started_at"),
-            "local_suite_log": str(paths.log),
-            "local_suite_gate_dir": str(paths.gate_dir),
-            "local_suite_head": meta.get("head_sha"),
-            "local_suite_base_sha": meta.get("base_sha"),
-            "local_suite_argv": meta.get("suite_argv"),
-            "local_suite_resync_count": int(record.get("local_suite_resync_count") or 0),
-            "local_suite_orphan_count": int(record.get("local_suite_orphan_count") or 0),
-            "local_suite_infra_relaunch_count": int(
-                record.get("local_suite_infra_relaunch_count") or 0
+        claim_updates(
+            GateClaim(
+                pid=pid,
+                process_start_time=meta.get("process_start_time"),
+                started_at=meta.get("started_at"),
+                log=str(paths.log),
+                gate_dir=str(paths.gate_dir),
+                head=meta.get("head_sha"),
+                base_sha=meta.get("base_sha"),
+                argv=tuple(suite_argv) if isinstance(suite_argv, (list, tuple)) else None,
             ),
-        },
+            decode_gate(record).counters,
+        ),
     )
     entry["outcome"] = "suite_running"
     entry["pid"] = pid
@@ -619,12 +602,12 @@ def _local_gate_poll(
 
     # Dead pid + no usable result: the wrapper exited without reporting --
     # never green. Relaunch bounded, then escalate the anomaly.
-    orphans = int(record.get("local_suite_orphan_count") or 0) + 1
+    nxt = decode_gate(record).counters.bumped(RelaunchReason.ORPHAN)
     self._local_gate_clear_claim(pr_key)
-    if orphans > LOCAL_SUITE_GATE_MAX_ORPHANS:
+    if nxt.orphan > LOCAL_SUITE_GATE_MAX_ORPHANS:
         detail = (
             f"merge-gate suite runner died without writing a result "
-            f"{orphans - 1} times for pr-{pr_number}"
+            f"{nxt.orphan - 1} times for pr-{pr_number}"
         )
         entry["outcome"] = "error"
         entry["detail"] = detail
@@ -638,9 +621,7 @@ def _local_gate_poll(
         base_ref=base_ref,
         decision=decision,
         reason="orphaned_gate",
-        orphan_count=orphans,
-        resync_count=int(record.get("local_suite_resync_count") or 0),
-        infra_relaunch_count=int(record.get("local_suite_infra_relaunch_count") or 0),
+        counters=nxt,
     )
 
 
@@ -669,11 +650,11 @@ def _local_gate_resolve_result(
     if drifted:
         # The tested pairing is stale -- never merge a head the suite did
         # not see against the current base (issue #1974 AC).
-        resyncs = int(record.get("local_suite_resync_count") or 0) + 1
+        nxt = decode_gate(record).counters.bumped(RelaunchReason.RESYNC)
         self._local_gate_clear_claim(pr_key)
-        if resyncs > LOCAL_SUITE_GATE_MAX_RESYNCS:
+        if nxt.resync > LOCAL_SUITE_GATE_MAX_RESYNCS:
             detail = (
-                f"base moved under the in-flight merge gate {resyncs - 1} "
+                f"base moved under the in-flight merge gate {nxt.resync - 1} "
                 f"times for pr-{pr_number}; cannot converge on a tested pairing"
             )
             entry["outcome"] = "error"
@@ -688,9 +669,7 @@ def _local_gate_resolve_result(
             base_ref=base_ref,
             decision=decision,
             reason="resync",
-            resync_count=resyncs,
-            orphan_count=int(record.get("local_suite_orphan_count") or 0),
-            infra_relaunch_count=int(record.get("local_suite_infra_relaunch_count") or 0),
+            counters=nxt,
         )
 
     ok = bool(result.get("ok"))
@@ -699,7 +678,7 @@ def _local_gate_resolve_result(
     self._local_gate_update(
         pr_key,
         {
-            **{field: None for field in LOCAL_SUITE_CLAIM_FIELDS},
+            **CLEARED_CLAIM,
             "local_suite_passed_head": gate_head if ok else None,
             "local_suite_passed_base": gate_base if ok else None,
         },
@@ -781,9 +760,7 @@ def _local_gate_launch(
     base_ref: str,
     decision: dict[str, Any],
     reason: str,
-    resync_count: int = 0,
-    orphan_count: int = 0,
-    infra_relaunch_count: int = 0,
+    counters: GateCounters,
 ) -> bool:
     """Sync-merge the base, then spawn the detached suite runner.
 
@@ -881,8 +858,8 @@ def _local_gate_launch(
         )
     argv = list(selection.argv)
 
-    counters = gate_episode_counters(resync_count, orphan_count, infra_relaunch_count)
-    record = record | counters  # a reused result settles against this launch's counters
+    # A reused result settles against this launch's counters.
+    record = record | counter_updates(counters)
     reused = self._local_gate_try_reuse(
         pr_key, record, entry, branch, base_ref, decision, argv, reason, gate_head, gate_base
     )
@@ -910,17 +887,19 @@ def _local_gate_launch(
 
     self._local_gate_update(
         pr_key,
-        {
-            "local_suite_pid": launch.pid,
-            "local_suite_process_start_time": launch.process_start_time,
-            "local_suite_started_at": _wf.utc_now(),
-            "local_suite_log": str(paths.log),
-            "local_suite_gate_dir": str(paths.gate_dir),
-            "local_suite_head": gate_head,
-            "local_suite_base_sha": gate_base,
-            "local_suite_argv": list(argv),
-            **counters,
-        },
+        claim_updates(
+            GateClaim(
+                pid=launch.pid,
+                process_start_time=launch.process_start_time,
+                started_at=_wf.utc_now(),
+                log=str(paths.log),
+                gate_dir=str(paths.gate_dir),
+                head=gate_head,
+                base_sha=gate_base,
+                argv=tuple(argv),
+            ),
+            counters,
+        ),
         event=(
             "local_suite_launched",
             {
@@ -933,9 +912,9 @@ def _local_gate_launch(
                 "selection": selection.mode,
                 "log": str(paths.log),
                 "reason": reason,
-                "resync_count": resync_count,
-                "orphan_count": orphan_count,
-                "infra_relaunch_count": infra_relaunch_count,
+                "resync_count": counters.resync,
+                "orphan_count": counters.orphan,
+                "infra_relaunch_count": counters.infra,
             },
         ),
     )
