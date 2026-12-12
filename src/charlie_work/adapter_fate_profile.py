@@ -16,7 +16,7 @@ from typing import Any
 
 from .config import OrchestratorConfig
 from .failure_classifier import classify_failure
-from .throttle_signatures import devin_harness_auth_evidence
+from .throttle_signatures import claude_harness_auth_evidence, devin_harness_auth_evidence
 from .worker import WorkerView
 
 
@@ -243,6 +243,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             record_failure=_claude_code_record_failure,
             over_budget=None,
             writes_terminal_record=True,
+            harness_auth_evidence=claude_harness_auth_evidence,
             sidecar=_claude_record_sidecar("claude-code"),
         ),
         "api": AdapterFateProfile(

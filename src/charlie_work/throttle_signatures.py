@@ -42,8 +42,9 @@ provider wording.
 
 from __future__ import annotations
 
+import json
 import re
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -189,6 +190,62 @@ _DEVIN_INVALID_API_KEY = re.compile(r"Authentication required:\s*invalid api key
 _DEVIN_UNKNOWN_MODEL = re.compile(r"Unknown model:\s*'[^'\n]*'\s*$", re.IGNORECASE)
 _DEVIN_AVAILABLE_HEADER = re.compile(r"Available:\s*$", re.IGNORECASE)
 _HARNESS_AUTH_EVIDENCE_MAX_CHARS = 300
+
+
+def is_claude_synthetic_auth_assistant(event: Mapping[str, object]) -> bool:
+    """True for Claude Code's CLI-generated authentication-failure assistant event.
+
+    Claude Code reports a dead login as a synthetic stream-json assistant
+    message (``model == "<synthetic>"``) whose structured error is
+    ``authentication_failed``. This is the harness CLI failing to authenticate,
+    not a model turn and never reviewer analysis.
+    """
+    if event.get("type") != "assistant":
+        return False
+    message = event.get("message")
+    if not isinstance(message, Mapping):
+        return False
+    if message.get("model") != "<synthetic>":
+        return False
+    error = message.get("error", event.get("error"))
+    if error == "authentication_failed":
+        return True
+    return isinstance(error, Mapping) and error.get("type") == "authentication_failed"
+
+
+def claude_harness_auth_evidence(text: str) -> str | None:
+    """The evidence line when ``text`` is Claude Code's dead-credential stream.
+
+    The match is structural, never prose: exactly one assistant event, which is
+    the CLI's synthetic ``authentication_failed`` message, plus an erroring
+    terminal ``result`` event whose authoritative ``num_turns`` is 1. The
+    ``num_turns`` pin is what keeps an authentication failure after real work
+    from being rewritten into a launch failure when the matcher is applied to
+    the stream-json-filtered tail (where ordinary assistant turns are hidden).
+    """
+    assistant_lines: list[str] = []
+    result_is_single_error_turn = False
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped.startswith("{"):
+            continue
+        try:
+            event = json.loads(stripped)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        if event.get("type") == "assistant":
+            if is_claude_synthetic_auth_assistant(event):
+                assistant_lines.append(stripped)
+            else:
+                assistant_lines.append("")
+        elif event.get("type") == "result" and event.get("is_error") is True:
+            result_is_single_error_turn = event.get("num_turns") == 1
+
+    if len(assistant_lines) == 1 and assistant_lines[0] and result_is_single_error_turn:
+        return assistant_lines[0][:_HARNESS_AUTH_EVIDENCE_MAX_CHARS]
+    return None
 
 
 def devin_harness_auth_evidence(text: str) -> str | None:
@@ -337,7 +394,9 @@ def parse_reset_clock_time(tail: str, now: datetime) -> datetime | None:
 __all__ = [
     "HARNESS_AUTH_FAILED_KIND",
     "PROVIDER_THROTTLE_FAILURE_KINDS",
+    "claude_harness_auth_evidence",
     "devin_harness_auth_evidence",
+    "is_claude_synthetic_auth_assistant",
     "is_provider_auth_failure",
     "is_provider_throttle_failure",
     "match_quota_tail",

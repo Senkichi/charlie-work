@@ -18,7 +18,7 @@ import re
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Callable, Sequence
 
 from . import markdown_fence, markdown_guard, verdict_log_extraction
 from .claude_code import extract_event_text, iter_stream_json_events, parse_claude_events
@@ -465,6 +465,7 @@ class ReviewSessionOutcome:
     turn_count: int
     tool_call_count: int
     terminating_cause: dict[str, Any] = field(default_factory=lambda: dict(CAUSE_UNKNOWN))
+    harness_auth_evidence: str | None = None
 
     @property
     def did_substantial_work(self) -> bool:
@@ -658,7 +659,8 @@ def _extract_terminating_cause(
             subtype = result_event.get("subtype")
             is_error = result_event.get("is_error")
             if is_error:
-                cause["cause"] = f"result_error:{subtype or terminal_reason or 'unknown'}"
+                detail = terminal_reason if subtype == "success" else subtype or terminal_reason
+                cause["cause"] = f"result_error:{detail or 'unknown'}"
             else:
                 cause["cause"] = f"result_ok:{terminal_reason or subtype or 'completed'}"
         elif exit_code is not None:
@@ -678,6 +680,7 @@ def _extract_review_session_summary(
     throttle_error_markers: Sequence[str] | None = None,
     quota_error_markers: Sequence[str] | None = None,
     exit_code: int | None = None,
+    harness_auth_evidence: Callable[[str], str | None] | None = None,
 ) -> ReviewSessionOutcome | None:
     """Summarize and classify a reviewer session that produced no verdict.
 
@@ -786,6 +789,20 @@ def _extract_review_session_summary(
     tokens = progress.tokens if progress else None
     cost_usd = progress.cost_usd if progress else None
 
+    harness_evidence = None
+    if harness_auth_evidence is not None:
+        try:
+            structured_log = log_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            structured_log = ""
+        if not structured_log and events_path.exists():
+            try:
+                structured_log = events_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                structured_log = ""
+        if structured_log:
+            harness_evidence = harness_auth_evidence(structured_log)
+
     markers = (
         session_limit_markers
         if session_limit_markers is not None
@@ -807,6 +824,8 @@ def _extract_review_session_summary(
     )
 
     if turn_count == 0 and tool_call_count == 0:
+        reason = REVIEW_MISS_LAUNCH_FAILED
+    elif harness_evidence is not None:
         reason = REVIEW_MISS_LAUNCH_FAILED
     elif (
         tool_call_count == 0
@@ -915,6 +934,7 @@ def _extract_review_session_summary(
         turn_count=turn_count,
         tool_call_count=tool_call_count,
         terminating_cause=_extract_terminating_cause(events_path, log_path, exit_code=exit_code),
+        harness_auth_evidence=harness_evidence,
     )
 
 

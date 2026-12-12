@@ -68,6 +68,7 @@ from .throttle_signatures import (
     parse_reset_clock_time,
 )
 from .adapter_fate_profile import profile_for
+from .review_harness_auth import apply_harness_auth_failure, session_harness_auth_evidence
 from .review_provider_outage import apply_provider_api_error, session_api_error_status
 from .role_quota_ledger import (
     record_view as _ledger_record,  # issue #2086
@@ -347,6 +348,7 @@ class _ThrottleClassification(Enum):
     NOT_THROTTLED = "not_throttled"
     UNDETERMINED = "undetermined"
     PROVIDER_API_ERROR = "provider_api_error"  # issue #1808
+    HARNESS_AUTH = "harness_auth"  # issue #3440
 
 
 def _detect_and_handle_stalled_reviews(
@@ -493,7 +495,9 @@ def _detect_and_handle_stalled_reviews(
         log_mtime_dt: datetime | None = None
         api_error_status: int | None = None
         reset_at: datetime | None = None
+        harness_evidence: str | None = None
         log_read_ok = False
+        profile = profile_for(w.adapter_kind)
         try:
             log_file = Path(w.log_path)
             log_text = log_file.read_text(encoding="utf-8", errors="replace")
@@ -527,7 +531,9 @@ def _detect_and_handle_stalled_reviews(
             # carries no assistant text and no tool output (nothing that
             # could quote a marker), so an unrecognized error shape still
             # classifies instead of disabling throttle detection.
-            profile = profile_for(w.adapter_kind)
+            harness_evidence = session_harness_auth_evidence(
+                profile, log_text, enabled=config.fleet.harness_auth_block_enabled
+            )
             surface = log_text
             if profile is not None and profile.log_digest is not None:
                 digest = profile.log_digest(log_text)
@@ -548,6 +554,8 @@ def _detect_and_handle_stalled_reviews(
                 if matched
                 else _ThrottleClassification.NOT_THROTTLED
             )
+            if harness_evidence is not None:
+                classification = _ThrottleClassification.HARNESS_AUTH
             if classification is _ThrottleClassification.NOT_THROTTLED:  # issue #1808
                 api_error_status = session_api_error_status(log_file)
                 if api_error_status is not None:
@@ -572,6 +580,25 @@ def _detect_and_handle_stalled_reviews(
                     reset_at = resolved_now + reset_delta if reset_delta is not None else None
                 if reset_at is None:
                     reset_at = parse_reset_clock_time(tail, resolved_now)
+
+        if classification is _ThrottleClassification.HARNESS_AUTH:
+            harness = (
+                profile.harness if profile is not None else role_key_for_view(reviews_dir, w)[0]
+            )
+            state, event_payload, stalled_entry = apply_harness_auth_failure(
+                state,
+                pr_key,
+                worker=w,
+                harness=harness,
+                evidence=harness_evidence or "",
+                repo=repo_root.name,
+                write_gate=write_gate,
+            )
+            changed = True
+            stalled.append(stalled_entry)
+            remove_review_checkout(repo_root, w.issue_number, reviews_dir=reviews_dir, **kw)
+            w.reap_sidecar(reviews_dir)
+            continue
 
         if classification is _ThrottleClassification.THROTTLED:
             # A green flat-interval probe may have already cleared
@@ -1466,7 +1493,9 @@ def _classify_review_dispatch_stalled_level(payload: dict[str, Any]) -> str | No
     default. This centralizes the "classify by reason" decision in one place.
     """
     reason = payload.get("reason")
-    if isinstance(reason, str) and reason.startswith(("provider_throttled", "provider_api")):
+    if isinstance(reason, str) and reason.startswith(
+        ("provider_throttled", "provider_api", "harness_auth_failed")
+    ):
         return "warning"
     return None
 

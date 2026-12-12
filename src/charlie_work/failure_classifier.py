@@ -20,6 +20,7 @@ from .config import OrchestratorConfig
 from .throttle_signatures import (
     HARNESS_AUTH_FAILED_KIND,
     PERMISSION_DENIED_FAILURE_KIND,
+    is_claude_synthetic_auth_assistant,
     is_headless_permission_denial,
     is_provider_auth_failure,
     match_quota_tail,
@@ -178,6 +179,8 @@ def _event_is_cli_error_output(event: dict) -> bool:
     """True when ``event`` is the stream-json CLI's own error output (a fatal
     signature on this event is the CLI dying, not a tool observing one)."""
     if event.get("type") == "result" and bool(event.get("is_error")):
+        return True
+    if is_claude_synthetic_auth_assistant(event):
         return True
     return event.get("type") in _CLI_ERROR_EVENT_TYPES
 

@@ -116,15 +116,15 @@ def test_near_misses_do_not_match_but_their_positive_controls_do(
     assert devin_harness_auth_evidence(near_miss) is None
 
 
-def test_only_the_devin_harness_declares_a_matcher() -> None:
+def test_harness_auth_matcher_declaration_is_per_harness() -> None:
     profiles = adapter_fate_profile._build_profiles()
     declaring = sorted(h for h, p in profiles.items() if p.harness_auth_evidence is not None)
-    assert declaring == [HARNESS]
+    assert declaring == ["claude-code", HARNESS]
     silent = [p for p in profiles.values() if p.harness_auth_evidence is None]
-    assert {"claude-code", "api"} <= {k for p in silent for k in p.view_kinds}
+    assert {"api"} <= {k for p in silent for k in p.view_kinds}
 
 
-def test_classify_for_is_devin_only_and_unchanged_elsewhere(tmp_path: Path) -> None:
+def test_classify_for_uses_only_declared_matchers(tmp_path: Path) -> None:
     log = tmp_path / "w.log"
     # The banner stands for a claude-cloud watcher that ran; a log without one is
     # classified as a watcher that never started.

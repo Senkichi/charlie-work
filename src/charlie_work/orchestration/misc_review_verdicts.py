@@ -21,6 +21,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from charlie_work.adapter_fate_profile import profile_for
 from charlie_work.claude_code import _events_path
 from charlie_work.budget_gates import budget_deferral
 from charlie_work.devin_review_resume import resume_exec_rejected_review
@@ -253,6 +254,12 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
                 # not the reviewer's.
                 terminal = find_worker_terminal_status(reviews_dir, pr_number)
                 exit_code = terminal.get("exit_code") if terminal else None
+                profile = profile_for(w.adapter_kind)
+                harness_matcher = (
+                    profile.harness_auth_evidence
+                    if self.config.fleet.harness_auth_block_enabled and profile is not None
+                    else None
+                )
                 outcome = _extract_review_session_summary(
                     events_path,
                     Path(w.log_path),
@@ -261,6 +268,7 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
                     throttle_error_markers=self.config.runtime.throttle_error_markers,
                     quota_error_markers=self.config.runtime.quota_error_markers,
                     exit_code=exit_code,
+                    harness_auth_evidence=harness_matcher,
                 )
                 if outcome is not None:
                     try:
@@ -322,6 +330,7 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
                                 # distinguish "no cause captured" from
                                 # "cause field absent".
                                 "cause": outcome.terminating_cause,
+                                "harness_auth_evidence": outcome.harness_auth_evidence,
                                 # Issue #1439: mirror the post-increment
                                 # streak into the event so a downstream
                                 # query can reconstruct the cap escalation
