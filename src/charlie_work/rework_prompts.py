@@ -29,6 +29,7 @@ from .paths import prompt_override_dirs
 from .prompt_skills import active_prompt_variants
 from .prompt_test_command import prompt_test_command_values
 from .prompts import assert_rework_prompt_contracts, render_prompt
+from .rework_closing_reference import append_required_closing_reference
 from .selection_wrapper import worker_selection
 from .review_decision import _round_history_entries  # noqa: F401  (re-exported)
 from .review_decision import resolve_decision_payload
@@ -819,29 +820,9 @@ def _render_rework_prompt(
             f"{caveat}\n\n{required_changes_section}" if required_changes_section else caveat
         )
     search_dirs = _rework_prompt_search_dirs(config, repo_root=repo_root)
-    # Issue #3442: reviewer prose is defanged before it reaches this brief, so
-    # it cannot carry the exact closing reference the worker must write. The
-    # orchestrator already knows the linked issue number; state the canonical
-    # reference itself as a separate generated section, never as part of the
-    # reviewer prose. Local-lane records have no pull request body to carry one.
-    closing_reference_section = ""
-    if issue_number is not None and not pr.get("local"):
-        closing_reference_section = (
-            "## Required closing reference\n"
-            "\n"
-            "The pull request description must contain this exact "
-            "GitHub-recognized closing reference line:\n"
-            "\n"
-            "```text\n"
-            f"Closes #{issue_number}\n"
-            "```\n"
-        )
-    if closing_reference_section:
-        required_changes_section = (
-            f"{required_changes_section.rstrip()}\n\n{closing_reference_section}"
-            if required_changes_section
-            else closing_reference_section
-        )
+    required_changes_section = append_required_closing_reference(
+        required_changes_section, issue_number, pr
+    )
     return render_prompt(
         config.dispatch.rework_template,
         {
