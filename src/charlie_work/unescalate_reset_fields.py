@@ -496,7 +496,8 @@ ISSUE_BUDGET_RESET_BY_ESCALATION_REASON: dict[str, tuple[str, ...]] = {
     # The remaining dispatch-side windowed caps gate identically (a full
     # issue-entry timestamp window re-trips on the next dispatch attempt), so
     # an inert clear would burn ``auto_deescalation_count`` the same way.
-    "worker_death_loop": ("worker_death_at",),
+    # Issue #3587: death loops fill both windows; the unchanged-head no-op tally reads redispatch_at, so a deaths-only clear re-escalates as redispatch_cap_exceeded.
+    "worker_death_loop": ("worker_death_at", "redispatch_at"),
     "dispatch_blocked_environment": ("blocked_environment_at",),
     "dispatch_failed_cap_exceeded": ("dispatch_failed_at",),
 }
