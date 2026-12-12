@@ -23,6 +23,7 @@ from .claude_code import ClaudeWorkerRecord, launch_claude_worker
 from .cloud_session import state as cloud_state
 from .cloud_session.billing import subscription_env
 from .cloud_session.secret_env import take_variable
+from .cloud_session.visibility import VISIBILITIES, repo_visibility
 from .config import WORKER_OUTCOME_FILENAME, OrchestratorConfig
 from .dispatch_results import (
     SessionDispatchResult,
@@ -50,14 +51,19 @@ def _literal(value: str) -> str:
 
 
 def watcher_command(
-    sessions_dir: Path, repo_root: Path, config: OrchestratorConfig
+    sessions_dir: Path,
+    repo_root: Path,
+    config: OrchestratorConfig,
+    *,
+    visibility: str | None = None,
 ) -> tuple[str, ...]:
     """The watcher command template; the launcher expands the three placeholders.
 
     ``cloud.launch_prefix`` comes first so a secret store can put the fire
     token into this one process's environment. Every other part is escaped, so
     braces in a configured value, a path or the interpreter reach the process
-    as written.
+    as written. ``visibility`` is the repo's visibility as the launcher read it
+    (:func:`_launcher_visibility`); the watcher looks it up itself without one.
     """
     cloud = config.cloud
     return (
@@ -89,10 +95,24 @@ def watcher_command(
         "--fire-token-env",
         _literal(cloud.fire_token_env),
         *(("--allow-public-repo",) if cloud.allow_public_repo else ()),
+        *(("--repo-visibility", visibility) if visibility in VISIBILITIES else ()),
         # Last: it takes the rest of the argv.
         "--claude-command",
         *(_literal(part) for part in (cloud.command or ("claude",))),
     )
+
+
+def _launcher_visibility(repo_root: Path, config: OrchestratorConfig) -> str | None:
+    """The repo's visibility, read in this process's environment. Never raises.
+
+    The watcher runs in a sanitised worker environment (``env_sanitize``), which
+    has no ``gh`` login, so its own lookup cannot succeed there. ``None`` when the
+    config allows a public repo (the watcher does not check then) or the lookup
+    fails; the watcher then refuses to start, as for any unread visibility.
+    """
+    if config.cloud.allow_public_repo:
+        return None
+    return repo_visibility(repo_root)
 
 
 def release_log_path(sessions_dir: Path, issue_number: int) -> Path:
@@ -302,7 +322,12 @@ def launch_cloud_worker(
         repo_root=repo_root,
         sessions_dir=sessions_dir,
         worktrees_dir=worktrees_dir,
-        command_template=watcher_command(sessions_dir, repo_root, resolved),
+        command_template=watcher_command(
+            sessions_dir,
+            repo_root,
+            resolved,
+            visibility=_launcher_visibility(repo_root, resolved),
+        ),
         env=worker_env,
         rework=rework,
         recovery=recovery,

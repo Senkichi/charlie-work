@@ -140,6 +140,41 @@ def test_a_public_repo_proceeds_when_config_allows_it_and_is_not_even_looked_up(
     assert seen == []
 
 
+@pytest.mark.parametrize("given", ["PRIVATE", "INTERNAL"])
+def test_a_visibility_given_by_the_launcher_is_used_without_a_lookup(rig: Rig, given: str) -> None:
+    driver = FakeDriver()
+    seen: list[Mapping[str, str]] = []
+
+    code = rig.run(
+        driver,
+        lambda: rig.session_reports(BLOCKED),
+        visibility=_lookup(None, seen),
+        repo_visibility=given,
+    )
+
+    assert code == watch.EXIT_OK
+    assert driver.started
+    assert seen == []
+
+
+def test_a_public_visibility_given_by_the_launcher_is_refused(rig: Rig) -> None:
+    driver = FakeDriver()
+
+    code = rig.run(driver, visibility=_lookup("PRIVATE", []), repo_visibility="PUBLIC")
+
+    assert code == watch.EXIT_START_FAILED
+    _refused(rig, driver)
+    assert "public" in rig.log[-1]
+
+
+@pytest.mark.parametrize("given", ["", "secret", "private"])
+def test_a_visibility_argument_that_is_not_one_is_rejected(tmp_path: Path, given: str) -> None:
+    with pytest.raises(SystemExit):
+        watch.build_parser().parse_args(
+            ["--issue", "7", "--sessions-dir", str(tmp_path), "--repo-visibility", given]
+        )
+
+
 def test_the_flag_reaches_the_watch_config(tmp_path: Path) -> None:
     args = watch.build_parser().parse_args(
         [

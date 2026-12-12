@@ -179,6 +179,50 @@ def test_launch_runs_exactly_the_watcher_command(
     assert (sessions_dir / "issue-7.cloud.json").exists()
 
 
+@pytest.mark.parametrize("found", ["PRIVATE", "PUBLIC", None])
+def test_the_watcher_is_told_the_visibility_read_by_the_launcher(
+    tmp_path: Path,
+    spawned: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    found: str | None,
+) -> None:
+    """The watcher's environment has no ``gh`` login, so it cannot read it itself."""
+    asked: list[tuple[Path, dict[str, Any]]] = []
+
+    def lookup(repo: Path, **kwargs: Any) -> str | None:
+        asked.append((repo, kwargs))
+        return found
+
+    monkeypatch.setattr(cloud_worker, "repo_visibility", lookup)
+
+    record, repo_root, _ = _launch(tmp_path, _cloud_config())
+
+    assert record.error is None
+    assert asked == [(repo_root, {})]  # in the launcher's own environment
+    [call] = spawned
+    args = list(call["args"])
+    if found is None:
+        assert "--repo-visibility" not in args
+    else:
+        assert args[args.index("--repo-visibility") + 1] == found
+        assert args.index("--repo-visibility") < args.index("--claude-command")
+
+
+def test_an_allowed_public_repo_is_not_looked_up_by_the_launcher(
+    tmp_path: Path, spawned: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def lookup(repo: Path, **kwargs: Any) -> str | None:
+        raise AssertionError("looked up")
+
+    monkeypatch.setattr(cloud_worker, "repo_visibility", lookup)
+
+    record, _, _ = _launch(tmp_path, _cloud_config(allow_public_repo=True))
+
+    assert record.error is None
+    [call] = spawned
+    assert "--repo-visibility" not in call["args"]
+
+
 def test_launch_materializes_no_venv(
     tmp_path: Path, spawned: list[dict[str, Any]], worktree_calls: list[dict[str, Any]]
 ) -> None:

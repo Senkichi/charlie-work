@@ -1643,9 +1643,13 @@ not start while the stop is still undelivered and the session is younger than
 Once per repo, by the operator. Cloud workers are for private repos: the prompt
 branch puts the worker prompt on `origin`, where anyone can read it in a public
 repo, so a public repo needs the operator's approval before it gets a task. The
-approval is `cloud.allow_public_repo: true`: without it the watcher reads the
+approval is `cloud.allow_public_repo: true`: without it the watcher checks the
 repo's visibility before it publishes anything and refuses a public repo, or one
-whose visibility it cannot read, with `CLOUD_UNAVAILABLE`.
+whose visibility is not known, with `CLOUD_UNAVAILABLE`. The launcher reads the
+visibility with the fleet's own `gh` login and passes it to the watcher
+(`--repo-visibility`), because the watcher runs in a worker environment, which
+has no `gh` login. A watcher started by hand without the argument looks it up
+itself.
 
 1. On claude.ai, create a cloud scheduled task for the repo. Give it no
    schedule (it only ever fires through the API; disabled or not, it still

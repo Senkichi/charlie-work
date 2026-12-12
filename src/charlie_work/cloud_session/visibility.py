@@ -15,6 +15,8 @@ from ..subprocess_runner import run_captured
 
 VISIBILITY_TIMEOUT_SECONDS = 30
 PUBLIC = "PUBLIC"
+# The values GitHub reports; the watcher accepts no other as ``--repo-visibility``.
+VISIBILITIES = (PUBLIC, "PRIVATE", "INTERNAL")
 
 
 def repo_visibility(repo: Path, *, env: Mapping[str, str] | None = None) -> str | None:
