@@ -16,7 +16,7 @@ from typing import Any
 
 from .config import OrchestratorConfig
 from .failure_classifier import classify_failure
-from .throttle_signatures import devin_harness_auth_evidence
+from .throttle_signatures import claude_harness_auth_evidence, devin_harness_auth_evidence
 from .worker import WorkerView
 
 
@@ -74,7 +74,7 @@ class AdapterFateProfile:
     # could not authenticate (``harness_auth_failed``), else None. A fleet-wide
     # harness fault, distinct from the api harness's ``provider_auth``. None =
     # no detection: a harness declares one only once a real log line has been
-    # captured (devin-shell today), never a guessed string.
+    # captured (devin-shell and claude-code today), never a guessed string.
     harness_auth_evidence: Callable[[str], str | None] | None = None
     # Issue #2794: whether a STALLED worker on this harness may have a tool call
     # blocked on an orphaned process holding the call's output pipe, which the
@@ -209,6 +209,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             record_failure=_bound_record_failure("claude-code"),
             over_budget=None,
             writes_terminal_record=True,
+            harness_auth_evidence=claude_harness_auth_evidence,
             sidecar=_claude_record_sidecar("claude-code"),
         ),
         "api": AdapterFateProfile(
