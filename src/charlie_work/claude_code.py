@@ -34,8 +34,6 @@ from charlie_work.ledger_context import ledger_env
 from charlie_work.process_utils import (
     CpuPriority,
     popen_worker,
-    start_terminal_status_watcher,
-    worker_terminal_status_path,
 )
 from . import launch_events
 from .adapter_launch import (
@@ -44,10 +42,10 @@ from .adapter_launch import (
     ReviewCheckout,
     SidecarWriteFailed,
     SpawnedWorker,
-    SpawnOps,
     WorkerCheckout,
     complete_launch,
     prepare_checkout,
+    spawn_ops_for,
     teardown_checkout,
 )
 from .atomic_write import write_json_atomic
@@ -77,10 +75,7 @@ from .throttle_signatures import (
     match_throttle_tail,
 )
 from .attempt_resume import apply_resume_notice
-from .worktree import (
-    apply_rework_conflict_notice,
-    write_worktree_marker,
-)
+from .worktree import apply_rework_conflict_notice
 
 PROMPT_FILENAME = CLAUDE_CODE_PROMPT_FILENAME
 
@@ -1118,6 +1113,7 @@ def launch_claude_worker(
         )
         command_template = _apply_max_turns_pin(command_template, _review_max_turns)
 
+    ops = spawn_ops_for(adapter_kind, sessions_dir, issue_number)
     prepared = prepare_checkout(
         CheckoutPlan(
             repo_root=repo_root,
@@ -1368,20 +1364,6 @@ def launch_claude_worker(
     except OSError as exc:
         return _spawn_failed(f"failed to launch claude: {exc}", launch_events.LAUNCH_ERR_SPAWN)
 
-    # The watcher start is gated on the profile's writes_terminal_record
-    # declaration and fails open: a lookup error still starts the watcher.
-    def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> None:
-        if not _writes_terminal_record(adapter_kind):
-            return None
-        start_terminal_status_watcher(
-            process,
-            worker_terminal_status_path(sessions_dir, issue_number, _sidecar_suffix(adapter_kind)),
-            worktree_path=outcome_worktree,
-        )
-
-    def write_sidecar(payload: dict[str, Any]) -> None:
-        _write_json_atomic(_sidecar_path(sessions_dir, issue_number, adapter_kind), payload)
-
     def announce(spawned: SpawnedWorker) -> None:
         # Issue 646: launch-time INFO log (which Adapter ran where, at what cap,
         # when). Paired with the exit-side census, _log_worker_census in
@@ -1430,7 +1412,7 @@ def launch_claude_worker(
         session_id=session_id,
         outcome_worktree=None if review else worktree.path,
         record_for=record_for,
-        ops=SpawnOps(_get_process_start_time, start_watcher, write_worktree_marker, write_sidecar),
+        ops=ops,
         announce=announce,
     )
     if isinstance(result, SidecarWriteFailed):
@@ -1497,17 +1479,6 @@ def probe_claude(
 def _get_process_start_time(pid: int) -> float | None:
     """Process creation time as a Unix timestamp (delegates to ``process_utils``)."""
     return _process_utils.get_process_start_time(pid)
-
-
-def _writes_terminal_record(adapter_kind: str) -> bool:
-    """Whether this Adapter kind's profile declares a Terminal record; True on any lookup error."""
-    try:
-        from . import worker_fate  # lazy: the profile table reaches back into this module
-
-        profile = worker_fate.profile_for(adapter_kind)
-        return profile is None or profile.writes_terminal_record
-    except Exception:
-        return True
 
 
 __all__ = [

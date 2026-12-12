@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import ast
+import json
 from pathlib import Path
 
 import pytest
 from _src_ast import parsed
 
-from charlie_work import claude_code, devin_shell
+from charlie_work import adapter_fate_profile, claude_code, devin_shell
+from charlie_work.adapter_launch import spawn_ops_for
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src" / "charlie_work"
@@ -142,3 +144,160 @@ def test_post_spawn_tail_goes_through_complete_launch(
     assert calls.count("complete_launch") == 1
     for direct in ("write_worktree_marker", "start_watcher_best_effort", "abort_spawned_worker"):
         assert direct not in calls
+
+
+@pytest.mark.parametrize("kind", ["devin", "claude-code", "api", "opencode"])
+def test_spawn_ops_resolve_for_every_sidecar_kind(tmp_path: Path, kind: str) -> None:
+    ops = spawn_ops_for(kind, tmp_path, 7)
+
+    assert callable(ops.process_start_time)
+    assert callable(ops.start_watcher)
+    assert callable(ops.write_marker)
+    assert callable(ops.write_sidecar)
+    profile = adapter_fate_profile.profile_for(kind)
+    assert profile is not None and profile.sidecar is not None
+    payload = {"issue_number": 7, "kind": kind}
+    ops.write_sidecar(payload)
+    path = profile.sidecar.path(tmp_path, 7)
+    assert json.loads(path.read_text(encoding="utf-8")) == payload
+
+
+@pytest.mark.parametrize("kind", ["command", "manual", "bogus"])
+def test_spawn_ops_refuse_a_kind_without_sidecar(tmp_path: Path, kind: str) -> None:
+    with pytest.raises(ValueError, match=f"no Sidecar access for view kind {kind!r}"):
+        spawn_ops_for(kind, tmp_path, 7)
+
+
+_TAIL_PATCH_MODULES = frozenset({"claude_code", "devin_shell", "devin_review_resume"})
+_TAIL_PATCH_NAMES = frozenset(
+    {
+        "start_terminal_status_watcher",
+        "maybe_start_terminal_status_watcher",
+        "_get_process_start_time",
+        "write_worktree_marker",
+    }
+)
+
+
+def _expr_dotted(node: ast.AST) -> str | None:
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        base = _expr_dotted(node.value)
+        return f"{base}.{node.attr}" if base else None
+    return None
+
+
+def _direct_adapter_refs(node: ast.AST) -> set[str]:
+    dotted = _expr_dotted(node)
+    if not dotted:
+        return set()
+    parts = dotted.split(".")
+    if parts[-1] in _TAIL_PATCH_MODULES:
+        return {parts[-1]}
+    return set()
+
+
+def _adapter_refs_in_expr(node: ast.AST) -> set[str]:
+    refs: set[str] = set()
+    for child in ast.walk(node):
+        if isinstance(child, (ast.Name, ast.Attribute)):
+            refs.update(_direct_adapter_refs(child))
+        elif isinstance(child, ast.Constant) and isinstance(child.value, str):
+            parts = child.value.split(".")
+            if len(parts) >= 2 and parts[-2] in _TAIL_PATCH_MODULES:
+                refs.add(parts[-2])
+    return refs
+
+
+def _module_variables(tree: ast.AST) -> dict[str, set[str]]:
+    variables: dict[str, set[str]] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Assign):
+            continue
+        refs = _adapter_refs_in_expr(node.value)
+        if not refs:
+            continue
+        for target in node.targets:
+            if isinstance(target, ast.Name):
+                variables.setdefault(target.id, set()).update(refs)
+    for name in _TAIL_PATCH_MODULES:
+        variables[name] = {name}
+    return variables
+
+
+def _object_adapter_refs(node: ast.AST, variables: dict[str, set[str]]) -> set[str]:
+    refs = _direct_adapter_refs(node)
+    if isinstance(node, ast.Name):
+        refs.update(variables.get(node.id, set()))
+    return refs
+
+
+def _forbidden_tail_target(module_name: str, attr: str) -> bool:
+    return attr in _TAIL_PATCH_NAMES or (
+        module_name == "devin_review_resume" and attr == "_write_json"
+    )
+
+
+def _dotted_tail_target(target: str) -> tuple[str, str] | None:
+    parts = target.split(".")
+    if len(parts) < 2:
+        return None
+    module_name, attr = parts[-2], parts[-1]
+    if module_name in _TAIL_PATCH_MODULES and _forbidden_tail_target(module_name, attr):
+        return module_name, attr
+    return None
+
+
+def _tail_patch_findings(tree: ast.AST) -> list[int]:
+    variables = _module_variables(tree)
+    findings: list[int] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        call_name = _expr_dotted(node.func) or ""
+        is_patch_object = call_name.endswith("patch.object")
+        is_patch = not is_patch_object and call_name.split(".")[-1] == "patch"
+        is_setattr = call_name == "setattr" or call_name.endswith(".setattr")
+        if is_patch and node.args and isinstance(node.args[0], ast.Constant):
+            if isinstance(node.args[0].value, str) and _dotted_tail_target(node.args[0].value):
+                findings.append(node.lineno)
+        elif (is_setattr or is_patch_object) and len(node.args) >= 2:
+            first, second = node.args[0], node.args[1]
+            if (
+                is_setattr
+                and isinstance(first, ast.Constant)
+                and isinstance(first.value, str)
+                and _dotted_tail_target(first.value)
+            ):
+                findings.append(node.lineno)
+                continue
+            if not isinstance(second, ast.Constant) or not isinstance(second.value, str):
+                continue
+            attr = second.value
+            if any(
+                _forbidden_tail_target(module_name, attr)
+                for module_name in _object_adapter_refs(first, variables)
+            ):
+                findings.append(node.lineno)
+    return findings
+
+
+def test_no_test_patches_tail_names_on_adapter_modules() -> None:
+    tests_dir = REPO_ROOT / "tests"
+    findings: list[str] = []
+    for path in sorted(tests_dir.glob("*.py")):
+        if path.name == Path(__file__).name:
+            continue
+        findings.extend(f"{path.name}:{line}" for line in _tail_patch_findings(parsed(path)))
+
+    assert findings == []
+    positive_control = ast.parse(
+        "def check(monkeypatch, patch):\n"
+        "    module = claude_code\n"
+        "    monkeypatch.setattr(claude_code, 'start_terminal_status_watcher', fake)\n"
+        "    monkeypatch.setattr(module, '_get_process_start_time', fake)\n"
+        "    monkeypatch.setattr('charlie_work.devin_review_resume.write_worktree_marker', fake)\n"
+        "    patch.object(devin_review_resume, '_write_json', fake)\n"
+    )
+    assert len(_tail_patch_findings(positive_control)) == 4

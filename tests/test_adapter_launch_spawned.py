@@ -3,20 +3,23 @@
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from charlie_work import launch_post_spawn
+from charlie_work import launch_post_spawn, worker_fate
 from charlie_work.adapter_launch import (
     SidecarWriteFailed,
     SpawnOps,
     SpawnedWorker,
     complete_launch,
+    spawn_ops_for,
 )
+from charlie_work.adapter_launch import spawned as spawned_phase
+from charlie_work.process_utils import worker_terminal_status_path
 
 PID = 4242
 START_TIME = 1_700_000_000.0
@@ -221,3 +224,77 @@ def test_complete_launch_never_waits_on_the_process(
         assert isinstance(outcome.result, SidecarWriteFailed)
     else:
         assert outcome.result is outcome.record
+
+
+def _record_watcher_starts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[list[tuple[Any, ...]], object]:
+    calls: list[tuple[Any, ...]] = []
+    token = object()
+
+    def fake_start_watcher(
+        process: Any, path: Path, *, worktree_path: Path | None = None
+    ) -> object:
+        calls.append((process, path, worktree_path))
+        return token
+
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", fake_start_watcher)
+    return calls, token
+
+
+def test_spawn_ops_watcher_skipped_when_profile_undeclares_terminal_record(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls, _token = _record_watcher_starts(monkeypatch)
+    original = worker_fate.profile_for
+    profile = original("devin")
+    assert profile is not None
+    flipped = replace(profile, writes_terminal_record=False)
+    monkeypatch.setattr(
+        worker_fate,
+        "profile_for",
+        lambda kind: flipped if kind == "devin" else original(kind),
+    )
+
+    ops = spawn_ops_for("devin", tmp_path, 7)
+
+    assert ops.start_watcher(_FakeProcess(), tmp_path / "outcome") is None  # type: ignore[arg-type]
+    assert calls == []
+
+
+def test_spawn_ops_watcher_started_when_profile_lookup_raises(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls, token = _record_watcher_starts(monkeypatch)
+
+    def raise_lookup(kind: str) -> Any:
+        raise RuntimeError("profile registry unavailable")
+
+    monkeypatch.setattr(worker_fate, "profile_for", raise_lookup)
+    ops = spawn_ops_for("devin", tmp_path, 7)
+    process = _FakeProcess()
+
+    assert ops.start_watcher(process, tmp_path / "outcome") is token  # type: ignore[arg-type]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("kind", ["devin", "claude-code", "api", "opencode"])
+def test_spawn_ops_watcher_path_uses_terminal_suffix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    calls, token = _record_watcher_starts(monkeypatch)
+    profile = worker_fate.profile_for(kind)
+    assert profile is not None and profile.sidecar is not None
+    ops = spawn_ops_for(kind, tmp_path, 7)
+    process = _FakeProcess()
+    outcome_worktree = tmp_path / "outcome"
+
+    assert ops.start_watcher(process, outcome_worktree) is token  # type: ignore[arg-type]
+
+    assert calls == [
+        (
+            process,
+            worker_terminal_status_path(tmp_path, 7, profile.sidecar.terminal_suffix),
+            outcome_worktree,
+        )
+    ]

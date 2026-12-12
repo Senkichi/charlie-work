@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from . import launch_events
-from .adapter_launch import SidecarWriteFailed, SpawnOps, complete_launch
+from .adapter_launch import SidecarWriteFailed, complete_launch, spawn_ops_for
 from .atomic_write import write_text_atomic
 from .claude_code import _events_path, _rotate_old_log
 from .devin_review_mode import (
@@ -44,19 +44,12 @@ from .devin_review_mode import (
     _sanitize_review_command_template,
     _write_review_permissions,
 )
-from .devin_shell import (
-    _get_process_start_time,
-    _sidecar_path,
-    _write_json,
-    read_session_records,
-)
-from .devin_terminal_record import maybe_start_terminal_status_watcher
+from .devin_shell import read_session_records
 from .env_sanitize import sanitize_env
 from .process_utils import CpuPriority, popen_worker, worker_terminal_status_path
 from .state import utc_now
 from .subprocess_runner import run_captured
 from .verdict_parsing import CAUSE_REVIEWER_EXEC_REJECTED, _extract_terminating_cause
-from .worktree import write_worktree_marker
 
 logger = logging.getLogger(__name__)
 
@@ -260,6 +253,7 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
         return _fail(f"prepare_failed: {exc}", error_class=launch_events.LAUNCH_ERR_ENV)
 
     command = build_resume_command(record.command, session_id, nudge_path)
+    ops = spawn_ops_for("devin", reviews_dir, pr_number)
     _write_review_permissions(checkout)
     _rotate_old_log(log_path)
     worker_terminal_status_path(reviews_dir, pr_number, "devin").unlink(missing_ok=True)
@@ -292,12 +286,6 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
 
     marker_session_id = record.session_id or str(uuid.uuid4())
 
-    def start_watcher(p: subprocess.Popen[Any], wt: Path | None) -> object:
-        return maybe_start_terminal_status_watcher(p, reviews_dir, pr_number, worktree_path=wt)
-
-    def write_sidecar(payload: dict[str, Any]) -> None:
-        _write_json(_sidecar_path(reviews_dir, pr_number), payload)
-
     def record_for(spawned: Any) -> Any:
         return replace(
             record,
@@ -314,7 +302,7 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
         session_id=marker_session_id,
         outcome_worktree=None,
         record_for=record_for,
-        ops=SpawnOps(_get_process_start_time, start_watcher, write_worktree_marker, write_sidecar),
+        ops=ops,
     )
     if isinstance(resumed, SidecarWriteFailed):
         _restore_original_log()
