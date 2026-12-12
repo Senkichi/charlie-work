@@ -140,6 +140,26 @@ def _delete_branches(
             log(f"cloud: could not delete branch {branch} on origin")
 
 
+def _delete_session_branches(
+    repo: Path,
+    prompt_branch: str,
+    outcome_branch: str,
+    *,
+    stopped: bool,
+    log: Callable[[str], None],
+    env: Mapping[str, str],
+) -> None:
+    """Remove a session's branches; while its stop is undelivered, only the prompt branch.
+
+    A session that may still be running can push its outcome after the branch
+    was removed, and nothing would remove it again. The record stays unfinished
+    then, so the release that delivers the stop removes the outcome branch too.
+    The prompt branch always goes: a session that finds it missing stops.
+    """
+    branches = (prompt_branch, outcome_branch) if stopped else (prompt_branch,)
+    _delete_branches(repo, branches, log, env)
+
+
 def _save_state(path: Path, record: state.CloudSessionState, log: Callable[[str], None]) -> bool:
     try:
         state.save(path, record)
@@ -176,6 +196,14 @@ def _held_elsewhere(
     )
 
 
+@dataclass(frozen=True)
+class _Release:
+    """What a release found: the record, and whether its session is known to be stopped."""
+
+    record: state.CloudSessionState | None
+    stopped: bool = True
+
+
 def release_session(
     sessions_dir: Path,
     issue_number: int,
@@ -194,7 +222,9 @@ def release_session(
     watcher. Returns the recorded state, or None when the issue has none. The
     state comes back finished only once the stop was delivered (or none was
     needed) and the record was saved; otherwise it stays unfinished on disk
-    and the next call tries again. Safe to call any number of times.
+    and the next call tries again. Until the stop is delivered only the prompt
+    branch is removed (see ``_delete_session_branches``). Safe to call any
+    number of times.
 
     With ``expected_session_id`` and ``expected_attempt`` the call acts only on
     that session: a record that holds another one (a newer attempt began after
@@ -204,36 +234,106 @@ def release_session(
     a newer attempt's record is never overwritten; the call then returns what
     the file holds, which is None when it holds nothing any more.
     """
+    return _release(
+        sessions_dir,
+        issue_number,
+        repo,
+        driver,
+        env=env,
+        log=log,
+        expected_session_id=expected_session_id,
+        expected_attempt=expected_attempt,
+    ).record
+
+
+def _release(
+    sessions_dir: Path,
+    issue_number: int,
+    repo: Path,
+    driver: CloudDriver,
+    *,
+    env: Mapping[str, str],
+    log: Callable[[str], None],
+    expected_session_id: str | None,
+    expected_attempt: int | None,
+) -> _Release:
     path = state.state_path(sessions_dir, issue_number)
     recorded = state.load(path)
     if recorded is None or recorded.finished:
-        return recorded
+        return _Release(recorded)
     if _held_elsewhere(recorded, expected_session_id, expected_attempt):
         log(
             f"cloud: {path.name} holds session {recorded.session_id} "
             f"(attempt {recorded.attempt}), not session {expected_session_id} "
             f"(attempt {expected_attempt}); nothing to release"
         )
-        return recorded
+        return _Release(recorded)
     stopped = _send_stop(driver, recorded.session_id, repo, env)
     if not stopped:
         log(f"{MARK_STOP_UNDELIVERED}: session {recorded.session_id} may still be running")
     elif recorded.session_id:
         log(f"cloud: stop sent to session {recorded.session_id} (delivered=True)")
-    _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log, env)
+    _delete_session_branches(
+        repo, recorded.prompt_branch, recorded.outcome_branch, stopped=stopped, log=log, env=env
+    )
     if not stopped:
-        return recorded
-    return _finish_state(path, recorded, log)
+        return _Release(recorded, stopped=False)
+    return _Release(_finish_state(path, recorded, log))
+
+
+def _age_seconds(started_at: str) -> float:
+    """Seconds since the ISO timestamp ``started_at``; 0 when it cannot be read."""
+    try:
+        started = datetime.fromisoformat(started_at)
+    except ValueError:
+        return 0.0
+    if started.tzinfo is None:
+        started = started.replace(tzinfo=UTC)
+    return max(0.0, (datetime.now(UTC) - started).total_seconds())
 
 
 def _stop_earlier_session(
     cfg: WatchConfig, driver: CloudDriver, env: Mapping[str, str], log: Callable[[str], None]
-) -> int:
-    """Release any earlier session for this issue; return this launch's attempt number."""
-    earlier = release_session(
-        cfg.sessions_dir, cfg.issue_number, cfg.worktree, driver, env=env, log=log
+) -> int | None:
+    """Release any earlier session for this issue; return this launch's attempt number.
+
+    None when the earlier session's stop was not delivered and the session can
+    still be running: it started less than ``max_session_minutes`` plus one poll
+    interval ago, the longest a watcher waits on it. The record is left as it is,
+    so the reap's release and the next attempt retry the stop, and the caller
+    logs the unavailable marker. A session older than that is taken as gone: its
+    branches are removed and the new attempt replaces its record. An unreadable
+    start time counts as recent.
+    """
+    released = _release(
+        cfg.sessions_dir,
+        cfg.issue_number,
+        cfg.worktree,
+        driver,
+        env=env,
+        log=log,
+        expected_session_id=None,
+        expected_attempt=None,
     )
-    return 1 if earlier is None else earlier.attempt + 1
+    earlier = released.record
+    if earlier is None:
+        return 1
+    if not released.stopped:
+        bound = cfg.max_session_minutes * 60 + cfg.poll_seconds
+        if _age_seconds(earlier.started_at) < bound:
+            _log_unavailable(
+                log,
+                f"session {earlier.session_id} (attempt {earlier.attempt}) may still be "
+                "running: its stop was not delivered",
+            )
+            return None
+        log(
+            f"cloud: session {earlier.session_id} (attempt {earlier.attempt}, started "
+            f"{earlier.started_at}) is abandoned: its stop was not delivered within "
+            f"{bound / 60:g} minutes"
+        )
+        _delete_branches(cfg.worktree, (earlier.prompt_branch, earlier.outcome_branch), log, env)
+    return earlier.attempt + 1
 
 
 def _write_local_outcome(
@@ -266,10 +366,11 @@ def run(
     """
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)
+    if attempt is None:
+        return EXIT_START_FAILED
     suffix = f"issue-{cfg.issue_number}-a{attempt}"
     prompt_branch = f"{bootstrap.PROMPT_BRANCH_PREFIX}{suffix}"
     outcome_branch = f"fleet-outcome/{suffix}"
-    aux_branches = (prompt_branch, outcome_branch)
     path = state.state_path(cfg.sessions_dir, cfg.issue_number)
 
     try:
@@ -332,12 +433,16 @@ def run(
             f"{MARK_WATCHER_ERROR}: session {start.session_id or '(no id)'} is running "
             f"unrecorded (stop delivered={stopped})"
         )
-        _delete_branches(repo, aux_branches, log, env)
+        _delete_session_branches(
+            repo, prompt_branch, outcome_branch, stopped=stopped, log=log, env=env
+        )
         return EXIT_WATCHER_ERROR
     log(f"cloud: session {start.session_id or '(no id)'} started {start.url}")
 
     def finish(code: int, *, stopped: bool = True) -> int:
-        _delete_branches(repo, aux_branches, log, env)
+        _delete_session_branches(
+            repo, prompt_branch, outcome_branch, stopped=stopped, log=log, env=env
+        )
         if stopped:
             _finish_state(path, current, log)
         return code

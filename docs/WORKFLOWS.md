@@ -310,7 +310,10 @@ works as it does for a local worker.
    starts `python -m charlie_work.cloud_session.watch` in it, behind
    `cloud.launch_prefix` so a secret store can put the fire token into that one
    process. The sidecar records the command that releases the session if the
-   watcher dies (`release_argv`).
+   watcher dies (`release_argv`). Before it publishes anything the watcher stops
+   the issue's earlier session; when that stop is not delivered and the session
+   is younger than `cloud.max_session_minutes` plus one poll interval, it starts
+   nothing, logs `CLOUD_UNAVAILABLE` and the launch falls back.
 2. **Publish.** The watcher pushes the worker's branch, clears any stale outcome
    branch, and pushes the prompt branch `fleet-prompt/issue-<n>-a<k>`: one file,
    `worker-prompt.md` (the cloud protocol followed by the worker prompt), in a

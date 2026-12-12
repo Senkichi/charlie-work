@@ -197,7 +197,9 @@ def release_on_reap(
     session, begun before the release process looks, is left alone. A record
     with no session id gets no release: an empty pin would match a newer
     record. Nothing here raises for a session that cannot be released: the
-    next attempt's watcher releases it again before it starts. ``sidecar`` is
+    next attempt's watcher retries the stop before it starts, and refuses to
+    start while the stop is undelivered and the session is younger than
+    ``cloud.max_session_minutes`` plus one poll interval. ``sidecar`` is
     the worker's sidecar, which holds the command to run, and must still
     exist. The release process's standard error is its log file, so a failure
     before it can log leaves a trace there.

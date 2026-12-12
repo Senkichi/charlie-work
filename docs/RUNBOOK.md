@@ -1564,12 +1564,12 @@ failure marker; release mode does not log it.
 
 | Marker | Exit | Meaning |
 |---|---|---|
-| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the worker's branch or the prompt branch could not be published because origin was unreachable or the push could not run, or a stale outcome branch was not cleared (5). It is always the last line of the log. |
+| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the earlier attempt's session could not be stopped and may still be running (3; nothing is published or started), or the worker's branch or the prompt branch could not be published because origin was unreachable or the push could not run, or a stale outcome branch was not cleared (5). It is always the last line of the log. |
 | `CLOUD_BRANCH_REJECTED: could not publish <branch>` | 5 | origin refused the push of the worker's branch (a non-fast-forward, or branch protection). Not an outage: no fallback is selected for it. An unreachable origin at that step is `CLOUD_UNAVAILABLE` instead. |
 | `CLOUD_OUTCOME_INVALID: <problem>` | 4 or 5 | The outcome branch held no usable `worker-outcome.json`, or its `head_sha` never matched the work branch, or the worktree's fast-forward never landed on that head, within the settle window (4); or the worktree could not be fast-forwarded to the work branch (5). |
-| `CLOUD_SESSION_TIMEOUT: no outcome after <n> minutes` | 6 | `cloud.max_session_minutes` passed with no outcome. The watcher sent the stop message; `stop delivered=` says whether it arrived. |
+| `CLOUD_SESSION_TIMEOUT: no outcome after <n> minutes` | 6 | `cloud.max_session_minutes` passed with no outcome. The watcher sent the stop message; `stop delivered=` says whether it arrived. When it did not, the record stays unfinished and only the prompt branch is removed: a later release removes the outcome branch after it delivers the stop. |
 | `CLOUD_WATCHER_ERROR: <detail>` | 7, or 0, 4, 5 or 6 | Exit 7 is the watcher's own unexpected error on the host: an unreadable prompt, an unwritable outcome file, or any other exception (a traceback follows it). When a session was already running unrecorded, the line says whether its stop was delivered. The marker also appears beside the outcome's own exit code (0, 4, 5 or 6) when only the finished-record write failed. |
-| `CLOUD_STOP_UNDELIVERED: session <id> may still be running` | 8 | Release mode only: the stop message did not arrive, so the record stays unfinished and the next attempt's watcher tries again before it starts. A watcher that could not stop its predecessor logs the same marker and carries on. |
+| `CLOUD_STOP_UNDELIVERED: session <id> may still be running` | 8 | Release mode only: the stop message did not arrive, so the record stays unfinished and the next attempt's watcher tries again before it starts. A watcher that cannot stop its predecessor logs the same marker and, while that session is younger than `cloud.max_session_minutes` plus one poll interval, refuses to start (`CLOUD_UNAVAILABLE`, exit 3, the record untouched); past that it logs the session as abandoned, removes its branches and starts. |
 
 ### When the cloud is unavailable
 
@@ -1612,12 +1612,14 @@ session running. When the fleet reaps it and the session record is unfinished,
 it starts a detached `watch --release-only` process from the sidecar's
 `release_argv`, pinned with `--expect-session` and `--expect-attempt`, logs to
 `issue-<n>.cloud-release.log` and emits `cloud_session_release_started`. The
-process sends the stop message, removes both branches and marks the record
-finished. The command names the fire token's variable (`--fire-token-env`, never
+process sends the stop message, removes both branches (only the prompt branch
+while the stop is undelivered) and marks the record finished. The command names the fire token's variable (`--fire-token-env`, never
 its value), and neither the environment the reap gives the process nor the
 process's own children hold that variable. If a newer attempt already replaced the session it leaves it alone and
 exits `0`; if it could not deliver the stop it exits `8` and the record stays
-open. The next attempt's watcher repeats the release before it starts.
+open. The next attempt's watcher repeats the release before it starts, and does
+not start while the stop is still undelivered and the session is younger than
+`cloud.max_session_minutes` plus one poll interval.
 
 ### Kill switch and caps
 
