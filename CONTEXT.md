@@ -85,6 +85,14 @@ _Avoid_: Adapter (reserved for the worker-launch mechanism)
 The durable record of one launched worker. The orchestrator reads it back to decide the worker's fate.
 _Avoid_: Manifest, session file
 
+**Terminal record**:
+The durable record of how one launched worker's process exited: its exit code, its duration and, for a worker, a copy of its outcome file. A watcher that polls the process, and never waits on it, writes it beside the sidecar when the process exits. It is unrelated to Terminal state, which is a group of lifecycle states.
+_Avoid_: Terminal status file, terminal-status record
+
+**Writer marker**:
+The file in a worktree's root that names the process currently writing in that checkout (pid, process start time and session id). A launch writes it after the worker starts, so a second dispatch into the same worktree can detect a live occupant.
+_Avoid_: Worktree marker
+
 **Role chain**:
 The ordered list of (harness, model) entries a role may launch on: the configured primary, then its `fallbacks`. Each launch picks the first entry the quota ledger does not restrict, and records that entry on the worker's sidecar.
 _Avoid_: Waterfall (only in prose about the feature), fallback list, model rotation
@@ -128,6 +136,10 @@ _Avoid_: Pre-check, lint gate
 
 **Review packet**:
 A snapshot of the diff, checks, and metadata that a reviewer judges a PR against.
+
+**Review checkout**:
+The detached checkout of a PR's head commit that a reviewer runs in, keyed by PR number. It never shares a worker's branch or worktree, and it is removed when the review ends or its launch fails.
+_Avoid_: Review worktree
 
 **Reviewer**:
 A worker launched in the review role, not the coding role.
