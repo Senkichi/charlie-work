@@ -123,3 +123,30 @@ def test_profile_sidecar_write_is_late_bound(
     survivor = adapter_fate_profile.profile_for(view_kind)
     assert survivor is not None and survivor.sidecar is not None
     assert not isinstance(survivor.sidecar.write, MagicMock)
+
+
+@pytest.mark.parametrize(
+    ("view_kind", "terminal_suffix", "failure_source"),
+    [
+        pytest.param("devin", "devin", "devin_failure_classification", id="devin"),
+        pytest.param("claude-code", "claude", "worker_failure_classification", id="claude-code"),
+        pytest.param("api", "api", "worker_failure_classification", id="api"),
+        pytest.param("opencode", "opencode", "worker_failure_classification", id="opencode"),
+    ],
+)
+def test_profile_sidecar_names_terminal_suffix_and_failure_source(
+    view_kind: str, terminal_suffix: str, failure_source: str
+) -> None:
+    profile = adapter_fate_profile.profile_for(view_kind)
+
+    assert profile is not None and profile.sidecar is not None
+    assert profile.sidecar.terminal_suffix == terminal_suffix
+    assert profile.sidecar.failure_source == failure_source
+
+
+def test_sidecar_access_requires_terminal_suffix_and_failure_source() -> None:
+    with pytest.raises(TypeError):
+        adapter_fate_profile.SidecarAccess(
+            path=lambda _sessions_dir, number: Path(str(number)),
+            write=lambda _path, _payload: None,
+        )
