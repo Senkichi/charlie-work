@@ -22,6 +22,17 @@ from .fleet_paths import warn_fleet_dir_virtualization_on_write
 # through ``charlie_work.fleet_registry`` for every consumer and test that
 # late-binds to this module.
 from .fleet_live_counts import count_fleet_live_sessions_with_adapter_kinds
+
+# Deliberate re-export: fleet_registry remains the typed reader's compatibility facade.
+from .registered_repos import (  # noqa: F401
+    FleetRegistry,
+    RegisteredRepo,
+    RegistryLoad,
+    Unresolved,
+    UnresolvedReason,
+    parse_registry,
+    read_fleet_registry,
+)
 from .github import GitHub, GitHubError, GitHubLike
 from .paths import RepoNotFoundError, RuntimePaths, find_repo_root, runtime_paths
 from . import repo_retirement as _retirement
@@ -562,15 +573,8 @@ def registered_state_dirs(fleet_dir_override: str | None) -> tuple[Path, ...]:
     empty tuple. The result is additive scope data, not load-bearing state --
     a stale or vanished repo path simply matches nothing.
     """
-    data = _load_registry(layout.fleet_registry_path(override=fleet_dir_override))
-    out: list[Path] = []
-    for entry in data.get("repos", {}).values():
-        if not isinstance(entry, dict):
-            continue
-        raw = entry.get("state_dir")
-        if raw:
-            out.append(Path(str(raw)))
-    return tuple(out)
+    registry = read_fleet_registry(fleet_dir_override)
+    return tuple(repo.state_dir for repo in registry.repos if repo.state_dir is not None)
 
 
 FleetLock = ByteRangeFileLock
@@ -735,10 +739,10 @@ def managed_repo_names(fleet_dir_override: str | None) -> frozenset[str]:
     returns an empty set; callers must treat that as "no other managed
     repos to check" and pass the gate, not as "block everything."
     """
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    data = _load_registry(fleet_json_path)
-    repos = _retirement.active_registry_repos(data.get("repos", {}))
-    return frozenset(_repo_name_segment(name) for name in repos)
+    registry = read_fleet_registry(fleet_dir_override)
+    keys = [repo.key for repo in registry.repos if not repo.read_retired()]
+    keys.extend(registry.malformed_keys)
+    return frozenset(_repo_name_segment(key) for key in keys)
 
 
 def managed_repo_roots(fleet_dir_override: str | None) -> Mapping[str, Path]:
@@ -771,29 +775,26 @@ def managed_repo_roots(fleet_dir_override: str | None) -> Mapping[str, Path]:
     ``frozenset``, callers must not expect to mutate the fleet's view of
     its own managed repos.
     """
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    data = _load_registry(fleet_json_path)
-    repos = _well_formed_entries(_retirement.active_registry_repos(data.get("repos", {})))
+    registry = read_fleet_registry(fleet_dir_override)
     roots: dict[str, Path] = {}
     owners_by_name: dict[str, str] = {}
-    for name_with_owner, entry in repos.items():
-        repo_root_str = entry.get("repo_root")
-        if not repo_root_str:
+    for repo in registry.repos:
+        if repo.read_retired() or repo.repo_root is None:
             continue
-        name = _repo_name_segment(name_with_owner)
+        name = _repo_name_segment(repo.key)
         existing_owner = owners_by_name.get(name)
-        if existing_owner is not None and existing_owner != name_with_owner:
+        if existing_owner is not None and existing_owner != repo.key:
             logger.warning(
                 "managed_repo_roots: repo-name collision on %r -- %r and %r "
                 "both map to this name; keeping %r, dropping %r's root from "
                 "the cross-repo gate's sibling search entirely.",
                 name,
                 existing_owner,
-                name_with_owner,
+                repo.key,
                 existing_owner,
-                name_with_owner,
+                repo.key,
             )
             continue
-        owners_by_name[name] = name_with_owner
-        roots[name] = Path(repo_root_str)
+        owners_by_name[name] = repo.key
+        roots[name] = repo.repo_root
     return MappingProxyType(roots)

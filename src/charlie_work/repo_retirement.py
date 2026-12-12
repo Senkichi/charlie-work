@@ -324,12 +324,3 @@ def retired_repo_is_quiescent(repo_root: Path, config: Any, state_dir: Path) -> 
     except Exception as exc:  # noqa: BLE001 - fail toward keeping the drain alive
         logger.warning("repo retirement: could not read live work for %s (%s)", repo_root, exc)
         return False
-
-
-def active_registry_repos(repos: Mapping[str, Any]) -> dict[str, Any]:
-    """Registry entries minus retired repos (issue #2754 enumerations)."""
-    return {
-        key: entry
-        for key, entry in repos.items()
-        if not (isinstance(entry, dict) and entry_is_retired(entry))
-    }

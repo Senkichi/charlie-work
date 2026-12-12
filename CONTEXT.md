@@ -196,6 +196,26 @@ One round across every registered repo in the fleet, made up of one repo pass pe
 One repo's share of a fleet pass, run alongside the other repos' lanes.
 _Avoid_: Using "lane" for the local path or the merge path
 
+**Fleet registry**:
+The fleet's record of every registered repo, kept in `fleet.json` in the fleet directory: each repo's root, state directory, config path, last-seen time and recorded retirement. Code reads it through one typed reader.
+_Avoid_: fleet.json (that is the file), registry dict
+
+**Registered repo**:
+One entry in the fleet registry, keyed by owner/name. Its root may be unrecorded, and is then never taken to be the current directory.
+_Avoid_: fleet repo, entry
+
+**Stale entry**:
+A registered repo whose root is unrecorded or no longer exists. A fleet pass skips and reports it, and removes a dated one after the grace period.
+_Avoid_: dead repo, phantom entry
+
+**Retired repo**:
+A registered repo whose own config sets `fleet.retired`. While it still has live work it runs in wind-down (reaping and verdict ingestion only: no new Worker, Reviewer, merge-gate suite or tracker commit); once quiescent its Lane is skipped. It stays in the fleet registry.
+_Avoid_: removed repo, disabled repo
+
+**Reap sweep**:
+The fleet's out-of-band reap of dead review claims and stalled Reviewers in each registered repo, run on its own schedule apart from the fleet pass and without the repo's lock. It is not a Lane.
+_Avoid_: reap lane
+
 **Loop**:
 A long-running process that repeats passes on a fixed cadence and can relaunch itself after a self-deploy.
 _Avoid_: Using "loop" for a single pass
