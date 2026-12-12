@@ -64,6 +64,56 @@ MISSING_HEAD_SHA_ERROR = {
         f"for PR #{NUMBER}"
     ),
 }
+EXPECTED_COMMAND_TEMPLATES = {
+    ("claude-code", "worker"): (
+        "claude",
+        "-p",
+        "--permission-mode",
+        "bypassPermissions",
+        "--model",
+        MODEL,
+        "--tools",
+        "Bash,Read,Edit,Write,Grep,Glob,Monitor,TaskStop",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+    ),
+    ("claude-code", "reviewer"): (
+        "claude",
+        "-p",
+        "--permission-mode",
+        "plan",
+        "--model",
+        MODEL,
+        "--tools",
+        "Bash,Read,Grep,Glob,Write",
+        "--strict-mcp-config",
+        "--mcp-config",
+        '{"mcpServers":{}}',
+        "--max-turns",
+        "40",
+    ),
+    ("devin-shell", "worker"): (
+        "devin",
+        "{model_args}",
+        "--prompt-file",
+        "{prompt_path}",
+        "--print",
+        "--permission-mode",
+        "dangerous",
+        "--respect-workspace-trust",
+        "false",
+    ),
+    ("devin-shell", "reviewer"): (
+        "devin",
+        "{model_args}",
+        "--prompt-file",
+        "{prompt_path}",
+        "--print",
+        "--respect-workspace-trust",
+        "false",
+    ),
+}
 
 FAILURE_CASES = [
     pytest.param(adapter, mode, row_id, id=f"{adapter}-{mode}-{row_id}")
@@ -179,7 +229,6 @@ def _expected_sidecar(
     adapter: str,
     mode: str,
     tmp_path: Path,
-    record: Any,
     row: dict[str, Any],
 ) -> dict[str, Any]:
     expected: dict[str, Any] = {
@@ -187,7 +236,7 @@ def _expected_sidecar(
         "branch": BRANCH,
         "worktree_path": row["worktree_path"],
         "prompt_path": "" if adapter == "claude-code" else str(tmp_path / "prompt.md"),
-        "command": list(record.command),
+        "command": list(EXPECTED_COMMAND_TEMPLATES[(adapter, mode)]),
         "pid": row["pid"],
         "started_at": "2026-01-02T03:04:05Z",
         "log_path": _log_path(adapter, mode, tmp_path),
@@ -236,7 +285,7 @@ def _assert_one_sidecar_and_event(
     sidecar_name = SIDECAR_NAMES[adapter]
     assert [path.name for path in sessions_dir.iterdir()] == [sidecar_name]
     payload = json.loads((sessions_dir / sidecar_name).read_text(encoding="utf-8"))
-    expected = _expected_sidecar(adapter, mode, tmp_path, record, row)
+    expected = _expected_sidecar(adapter, mode, tmp_path, row)
     assert payload == expected
     assert record.to_dict() == expected
 
