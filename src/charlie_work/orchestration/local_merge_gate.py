@@ -46,10 +46,9 @@ Every top-level ``def`` is installed on ``OrchestratorApp`` by
 ``workflow_delegation._install_delegates``; workflow helpers are reached
 through ``_wf.<name>`` (the module-object form the monkeypatch seams need).
 
-Issue #2739's already-landed terminal edge, the packet phase's
-landed/closed pre-build check, and the abort-streak counter live in
-``orchestration/local_landed_finalize.py`` -- the net-new-member-in-its-own
--submodule pattern that keeps this file under its file-size-ratchet mark.
+Issue #2739's already-landed terminal edge and the packet phase's
+landed/closed pre-build check live in ``orchestration/local_landed_finalize.py``;
+the abort-streak counter lives in ``charlie_work.local_gate.decide``.
 """
 
 from __future__ import annotations
@@ -60,6 +59,7 @@ import charlie_work.workflow as _wf
 from charlie_work import local_suite_runner
 from charlie_work.env_sanitize import build_local_gate_env
 from charlie_work.local_approval_carry import approval_survives_head_move
+from charlie_work.local_gate.decide import decide_left_approved
 from charlie_work.local_gate.model import (
     ABORT_STREAK_LIMIT,
     CLAIM_KEYS,
@@ -69,6 +69,7 @@ from charlie_work.local_gate.model import (
     GateClaim,
     GateCounters,
     RelaunchReason,
+    abort_streak_updates,
     claim_updates,
     counter_updates,
     decode_gate,
@@ -164,23 +165,19 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                 # approved patch-id is the livelock's signature; at the
                 # bound the record escalates mechanically instead of
                 # spending another reviewer + suite cycle.
-                abort_streak = self._local_gate_abort_streak_tick(pr_key, record)
-                entry["abort_streak"] = abort_streak
-                if abort_streak >= LOCAL_GATE_ABORT_STREAK_LIMIT:
-                    detail = (
-                        f"local merge gate aborted {abort_streak} consecutive "
-                        "in-flight suites while the record's approved "
-                        "patch-id never changed (record keeps leaving "
-                        "'approved' after the gate claims it -- the "
-                        "zero-net-diff livelock shape, issue #2739)"
-                    )
+                step = decide_left_approved(
+                    decode_gate(record).abort_streak, record.get("reviewed_patch_id")
+                )
+                self._local_gate_update(pr_key, abort_streak_updates(step.streak))
+                entry["abort_streak"] = step.streak.count
+                if step.escalate:
                     entry["outcome"] = "error"
-                    entry["detail"] = detail
+                    entry["detail"] = step.detail
                     self._local_merge_error_escalate(
                         pr_number,
                         issue_number,
                         branch,
-                        detail,
+                        step.detail,
                         reason="local_gate_abort_streak_exceeded",
                     )
                 results.append(entry)
