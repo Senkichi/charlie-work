@@ -526,3 +526,39 @@ def test_launch_lock_wait_seconds_accepts_non_negative_numbers(good: Any, expect
 def test_launch_lock_wait_seconds_defaults_to_bounded_wait() -> None:
     config = build_config_from_data({})
     assert config.fleet.launch_lock_wait_seconds == 10.0
+
+
+@pytest.mark.parametrize("probe_name", ("pr_diff", "pr_view"))
+def test_fleet_lock_is_released_before_rework_dry_run_head_reads(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host, probe_name: str
+) -> None:
+    """The dry-run's moved-head GitHub reads run after the fleet lock release."""
+    app = _app(tmp_path, REWORK, fleet_cap=4, dry_run=True)
+    calls = _spy_dispatch_sessions(fake_host)
+    with state_lock(app.paths.state_file):
+        state = load_state(app.paths.state_file)
+        state["prs"]["456"].update(
+            {
+                "reviewed_head_sha": "sha-old-head",
+                "reviewed_patch_id": "patch-old",
+            }
+        )
+        save_state(app.paths.state_file, state)
+    app.gh.diffs[456] = (
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
+    )
+    probes: list[bool] = []
+    orig_probe = getattr(app.gh, probe_name)
+
+    def _probe(*a: Any, **kw: Any) -> Any:
+        probes.append(_lock_is_free(app))
+        return orig_probe(*a, **kw)
+
+    monkeypatch.setattr(app.gh, probe_name, _probe)
+
+    result = app.dispatch_rework()
+
+    assert result.ok, result.message
+    assert calls == [], "a dry run launched workers"
+    assert probes, f"no {probe_name} probe observed"
+    assert all(probes), probes
