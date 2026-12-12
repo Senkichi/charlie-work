@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from charlie_work.cloud_session import aux_branch, bootstrap, driver, outcome
+from charlie_work.subprocess_runner import no_console_window_kwargs
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -233,6 +234,7 @@ def test_send_queues_a_message_without_billing_keys(tmp_path: Path) -> None:
     assert argv == ["claude", "-p", "stop", "--cloud", "cse_01AbC", "--output-format", "json"]
     assert kwargs["env"] == {"PATH": "p"}
     assert kwargs["stdin"] is subprocess.DEVNULL
+    assert {k: kwargs[k] for k in no_console_window_kwargs()} == no_console_window_kwargs()
 
 
 def test_send_failure_or_timeout_is_false(tmp_path: Path) -> None:

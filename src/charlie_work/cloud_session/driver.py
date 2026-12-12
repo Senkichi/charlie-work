@@ -11,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Protocol
 
+from ..subprocess_runner import no_console_window_kwargs
+
 # Either variable makes the CLI bill a pay-per-use key instead of the
 # subscription login, so no cloud command ever runs with them set.
 BILLING_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
@@ -147,6 +149,7 @@ class ClaudeCloudRoutine:
                 encoding="utf-8",
                 timeout=self._timeout,
                 check=False,
+                **no_console_window_kwargs(),
             )
         except (OSError, subprocess.TimeoutExpired):
             return False
