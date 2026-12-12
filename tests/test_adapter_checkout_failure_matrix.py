@@ -55,14 +55,8 @@ EVENT_WRITE_ORDER = {
     "devin-shell": ["write", "emit"],
 }
 MISSING_HEAD_SHA_ERROR = {
-    "claude-code": (
-        f"worktree creation failed: launch_claude_worker(review=True) requires head_sha "
-        f"for PR #{NUMBER}"
-    ),
-    "devin-shell": (
-        f"worktree creation failed: launch_devin_session(review=True) requires head_sha "
-        f"for PR #{NUMBER}"
-    ),
+    "claude-code": f"worktree creation failed: review launch requires head_sha for PR #{NUMBER}",
+    "devin-shell": f"worktree creation failed: review launch requires head_sha for PR #{NUMBER}",
 }
 EXPECTED_COMMAND_TEMPLATES = {
     ("claude-code", "worker"): (
