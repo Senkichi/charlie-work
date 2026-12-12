@@ -167,12 +167,26 @@ def test_a_public_visibility_given_by_the_launcher_is_refused(rig: Rig) -> None:
     assert "public" in rig.log[-1]
 
 
-@pytest.mark.parametrize("given", ["", "secret", "private"])
-def test_a_visibility_argument_that_is_not_one_is_rejected(tmp_path: Path, given: str) -> None:
-    with pytest.raises(SystemExit):
-        watch.build_parser().parse_args(
-            ["--issue", "7", "--sessions-dir", str(tmp_path), "--repo-visibility", given]
-        )
+def _parsed_visibility(tmp_path: Path, given: str) -> str | None:
+    argv = ["--issue", "7", "--sessions-dir", str(tmp_path), "--repo-visibility", given]
+    return watch.build_parser().parse_args(argv).repo_visibility
+
+
+def test_a_visibility_argument_is_one_of_the_three_github_reports(tmp_path: Path) -> None:
+    assert _parsed_visibility(tmp_path, "PRIVATE") == "PRIVATE"
+    for given in ("", "secret", "private"):
+        with pytest.raises(SystemExit):
+            _parsed_visibility(tmp_path, given)
+
+
+@pytest.mark.parametrize("found", ["private", "SECRET"])
+def test_a_visibility_that_is_not_one_is_refused(rig: Rig, found: str) -> None:
+    driver = FakeDriver()
+
+    assert rig.run(driver, visibility=_lookup(found, [])) == watch.EXIT_START_FAILED
+    _refused(rig, driver)
+    assert rig.run(driver, repo_visibility=found) == watch.EXIT_START_FAILED
+    _refused(rig, driver)
 
 
 def test_the_flag_reaches_the_watch_config(tmp_path: Path) -> None:

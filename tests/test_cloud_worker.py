@@ -52,6 +52,12 @@ def spawned(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
     return calls
 
 
+@pytest.fixture(autouse=True)
+def unread_visibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No launch in this file asks git or ``gh`` about the test directory."""
+    monkeypatch.setattr(cloud_worker, "repo_visibility", lambda repo: None)
+
+
 def _cloud_config(**cloud: Any) -> OrchestratorConfig:
     cloud.setdefault("trigger_id", "trig_01Xyz")
     cloud.setdefault("fire_token_env", "FIRE_TOKEN")
@@ -206,6 +212,42 @@ def test_the_watcher_is_told_the_visibility_read_by_the_launcher(
     else:
         assert args[args.index("--repo-visibility") + 1] == found
         assert args.index("--repo-visibility") < args.index("--claude-command")
+
+
+def test_the_visibility_the_launcher_read_reaches_the_watch_run(
+    tmp_path: Path, spawned: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The launched command, parsed by the watcher's own entry point."""
+    monkeypatch.setattr(cloud_worker, "repo_visibility", lambda repo: "PRIVATE")
+    record, _, _ = _launch(tmp_path, _cloud_config())
+    assert record.error is None
+    [call] = spawned
+    module_at = call["args"].index("charlie_work.cloud_session.watch")
+    seen: list[watch.WatchConfig] = []
+
+    def run(cfg: watch.WatchConfig, driver: object, **kwargs: Any) -> int:
+        seen.append(cfg)
+        return watch.EXIT_OK
+
+    monkeypatch.setattr(watch, "run", run)
+    monkeypatch.setenv("FIRE_TOKEN", "placeholder")
+    monkeypatch.chdir(tmp_path)
+
+    assert watch.main(list(call["args"][module_at + 1 :])) == watch.EXIT_OK
+
+    [cfg] = seen
+    assert cfg.repo_visibility == "PRIVATE"
+    assert cfg.issue_number == 7
+
+
+def test_a_launcher_that_cannot_read_the_visibility_says_so(
+    tmp_path: Path, spawned: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
+) -> None:
+    with caplog.at_level("WARNING", logger=cloud_worker.__name__):
+        record, _, _ = _launch(tmp_path, _cloud_config())
+
+    assert record.error is None
+    assert any("visibility" in message for message in caplog.messages)
 
 
 def test_an_allowed_public_repo_is_not_looked_up_by_the_launcher(

@@ -380,12 +380,12 @@ def _refuses_public_repo(
     The prompt branch is readable by anyone when the repo is public, so a public
     repo needs ``cloud.allow_public_repo``; with it the repo is not looked up.
     The visibility is the launcher's when it gave one, else looked up here. One
-    that cannot be read refuses too.
+    that cannot be read, or is none of ``VISIBILITIES``, refuses too.
     """
     if cfg.allow_public_repo:
         return False
     found = cfg.repo_visibility or visibility(cfg.worktree, env)
-    if found is None:
+    if found not in VISIBILITIES:
         _log_unavailable(
             log,
             "could not read the repo's visibility; a public repo needs cloud.allow_public_repo",
@@ -428,8 +428,8 @@ def run(
     """Drive one cloud session to an outcome. Returns the process exit code.
 
     ``env`` is the environment of every child process the run starts (git, the
-    claude CLI, ``gh``); it must hold no secret. ``visibility`` reads the
-    repo's visibility for the public-repo check.
+    claude CLI, ``gh``); it must hold no secret. ``visibility`` looks the
+    repo's visibility up for the public-repo check when ``cfg`` carries none.
     """
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)

@@ -106,13 +106,21 @@ def _launcher_visibility(repo_root: Path, config: OrchestratorConfig) -> str | N
     """The repo's visibility, read in this process's environment. Never raises.
 
     The watcher runs in a sanitised worker environment (``env_sanitize``), which
-    has no ``gh`` login, so its own lookup cannot succeed there. ``None`` when the
-    config allows a public repo (the watcher does not check then) or the lookup
-    fails; the watcher then refuses to start, as for any unread visibility.
+    has no ``gh`` login unless ``cloud.worker_env`` supplies a token, so its own
+    lookup fails there. ``None`` when the config allows a public repo (the watcher
+    does not check then) or the lookup fails; the watcher then looks it up itself
+    and refuses to start when it cannot read it either.
     """
     if config.cloud.allow_public_repo:
         return None
-    return repo_visibility(repo_root)
+    found = repo_visibility(repo_root)
+    if found is None:
+        logger.warning(
+            "claude-cloud: could not read the visibility of %s with this process's gh; "
+            "the watcher will refuse to start unless it can read it itself",
+            repo_root,
+        )
+    return found
 
 
 def release_log_path(sessions_dir: Path, issue_number: int) -> Path:

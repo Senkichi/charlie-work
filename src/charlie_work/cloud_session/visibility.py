@@ -1,7 +1,8 @@
 """Whether the repo a cloud session works on is public, as ``gh`` reports it.
 
 Shared by the watcher, which refuses to publish a worker prompt on a public repo,
-and by the doctor, which reports the same condition ahead of time.
+by the launcher, which reads the visibility for a watcher whose environment has no
+``gh`` login, and by the doctor, which reports the same condition ahead of time.
 """
 
 from __future__ import annotations
