@@ -112,7 +112,10 @@ def run_runners_provision(args: argparse.Namespace) -> CommandResult:
 
     # Observe current pool state
     state = observe_runner_pool(
-        ctx.gh, ctx.config.runner_scaling, state_dir=ctx.paths.root, dry_run=dry_run
+        ctx.gh.ci_fleet_client(),
+        ctx.config.runner_scaling,
+        state_dir=ctx.paths.root,
+        dry_run=dry_run,
     )
 
     # Load fleet-wide totals if requested — same guardrail source as autoscale
@@ -288,7 +291,7 @@ def run_runners_allocate(args: argparse.Namespace) -> CommandResult:
     # is the single point of enforcement, so this command inherits the dirty-worktree
     # guard by construction instead of needing its own copy of the check.
     result, dirty_check = run_allocation_pass_with_ci_fleet_guard(
-        gh,
+        gh.ci_fleet_client(),
         config.runner_allocation,
         managed_root_fallback=config.runner_scaling.managed_root,
         fleet_dir_override=args.fleet_dir,

@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from _cli_fixtures import _FakeGitHub
+from _fake_transport import make_github
 from charlie_work import (
     cli,
     fleet_dispatch,
@@ -23,6 +23,7 @@ from charlie_work.config import (
     RunnerAllocationConfig,
     RunnerScalingConfig,
 )
+from charlie_work.ci_fleet_client import CiFleetClient
 from charlie_work.fleet_dispatch import _CiFleetDirtyCheck
 from ci_fleet.charlie_work_adapter import ScaleAction
 from ci_fleet.runner_allocation import AllocationPlan
@@ -101,7 +102,8 @@ def test_run_runners_allocate_forces_dry_run_when_ci_fleet_is_dirty(
         runner_allocation=RunnerAllocationConfig(enabled=True),
     )
     monkeypatch.setattr(cli, "load_layered_config", lambda *a, **k: config)
-    monkeypatch.setattr(cli, "GitHub", lambda *a, **k: _FakeGitHub())
+    gh, _, _ = make_github(tmp_path)
+    monkeypatch.setattr(cli, "GitHub", lambda *a, **k: gh)
 
     dirty_check = _CiFleetDirtyCheck(
         is_dirty=True,
@@ -156,7 +158,8 @@ def test_run_runners_autoscale_up_forwards_affinity_knobs(
     import provision_runner`` -- this passes against whichever ci_fleet is
     currently installed, independent of whether #92 has merged yet.
     """
-    monkeypatch.setattr(cli, "GitHub", _FakeGitHub)
+    gh, _, _ = make_github(tmp_path)
+    monkeypatch.setattr(cli, "GitHub", lambda *a, **k: gh)
     monkeypatch.setattr(cli, "find_repo_root", lambda repo, explicit=False, **kw: tmp_path)
 
     config = OrchestratorConfig(
@@ -334,7 +337,7 @@ def test_run_runners_ensure_started_passes_github_client_to_launch_guard(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    """ensure-started hands ci_fleet the context's GitHub client.
+    """ensure-started hands ci_fleet the context's read-only Edge client.
 
     ci-fleet's R-16 guard reads each repo's visibility before a launch and
     refuses when it cannot. With ``gh`` omitted it has nothing to read with,
@@ -359,8 +362,8 @@ def test_run_runners_ensure_started_passes_github_client_to_launch_guard(
 
     ensure_mock.assert_called_once()
     passed = ensure_mock.call_args.kwargs.get("gh")
-    assert isinstance(passed, cli.GitHub), (
-        f"ensure_runners_started must get the command's GitHub client, got {passed!r}"
+    assert isinstance(passed, CiFleetClient), (
+        f"ensure_runners_started must get the command's Edge client, got {passed!r}"
     )
 
 

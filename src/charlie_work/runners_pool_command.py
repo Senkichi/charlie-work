@@ -108,7 +108,10 @@ def run_runners_status(args: argparse.Namespace) -> CommandResult:
 
     try:
         pool_state = observe_runner_pool(
-            ctx.gh, ctx.config.runner_scaling, state_dir=ctx.paths.root, dry_run=args.dry_run
+            ctx.gh.ci_fleet_client(),
+            ctx.config.runner_scaling,
+            state_dir=ctx.paths.root,
+            dry_run=args.dry_run,
         )
         formatted = format_runner_pool_state(pool_state)
         return CommandResult(
@@ -212,7 +215,7 @@ def run_runners_ensure_started(args: argparse.Namespace) -> CommandResult:
         ctx.config.runner_scaling.runner_dir_prefix,
         ctx.config.runner_scaling,
         dry_run=dry_run,
-        gh=ctx.gh,
+        gh=ctx.gh.ci_fleet_client(),
     )
 
     return CommandResult(
@@ -315,7 +318,10 @@ def run_runners_autoscale(args: argparse.Namespace) -> CommandResult:
 
     # Observe current pool state
     state = observe_runner_pool(
-        ctx.gh, ctx.config.runner_scaling, state_dir=ctx.paths.root, dry_run=dry_run
+        ctx.gh.ci_fleet_client(),
+        ctx.config.runner_scaling,
+        state_dir=ctx.paths.root,
+        dry_run=dry_run,
     )
 
     # Load fleet-wide totals if requested
