@@ -52,17 +52,20 @@ SCAN_TARGETS = ("workflow.py", "orchestration", "merge_path", "dead_worker_sweep
 # through ``host.current().probe`` / ``app.host.probe``.
 DIRECT_LIVENESS_ALLOWLIST = ("host/liveness.py", "process_utils.py")
 
-# Source modules deleted by issue #2479 (the History-redesign chart cleanup).
-# Their parametrize ids are kept as skipped leaves so the collect-only gate
-# sees no removed leaf. A deleted module's path goes into all three retired
-# lists: ``_RETIRED_HOST_READ_MODULES`` and ``_RETIRED_LIVENESS_MODULES`` here,
-# and ``_RETIRED_MODULES`` in test_sink_statuses_no_literal_pair.py.
+# Source modules deleted by issue #2479 (the History-redesign chart cleanup),
+# plus ``devin_terminal_record.py`` (deleted by issue #3463 when its watcher
+# gate moved into ``adapter_launch.spawned``). Their parametrize ids are kept
+# as skipped leaves so the collect-only gate sees no removed leaf. A deleted
+# module's path goes into all three retired lists:
+# ``_RETIRED_HOST_READ_MODULES`` and ``_RETIRED_LIVENESS_MODULES`` here, and
+# ``_RETIRED_MODULES`` in test_sink_statuses_no_literal_pair.py.
 _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/bullet.py",
     "dashboard/charts/line.py",
     "dashboard/charts/model.py",
     "dashboard/charts/multiples.py",
     "dashboard/charts/strip.py",
+    "devin_terminal_record.py",
 )
 
 # POSIX paths relative to ``src/charlie_work``, one per deleted module, kept

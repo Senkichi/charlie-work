@@ -42,10 +42,10 @@ from .adapter_launch import (
     ReviewCheckout,
     SidecarWriteFailed,
     SpawnedWorker,
-    SpawnOps,
     WorkerCheckout,
     complete_launch,
     prepare_checkout,
+    spawn_ops_for,
     teardown_checkout,
 )
 from .atomic_write import write_json_atomic
@@ -63,15 +63,11 @@ from .devin_review_mode import (  # noqa: F401 (deliberate re-export; #2069-rewo
     _write_devin_review_prompt,
     _write_review_permissions,
 )
-from .devin_terminal_record import maybe_start_terminal_status_watcher
 from .env_sanitize import resolve_pytest_cap, resolve_uv_no_sync, sanitize_env
 from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, run_captured
 from .attempt_resume import apply_resume_notice
-from .worktree import (
-    apply_rework_conflict_notice,
-    write_worktree_marker,
-)
+from .worktree import apply_rework_conflict_notice
 
 
 logger = logging.getLogger(__name__)
@@ -303,6 +299,7 @@ def launch_devin_session(
         )
 
     # --- worktree creation ---------------------------------------------------
+    ops = spawn_ops_for("devin", sessions_dir, issue_number)
     prepared = prepare_checkout(
         CheckoutPlan(
             repo_root=repo_root,
@@ -499,17 +496,6 @@ def launch_devin_session(
         )
         return record
 
-    def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> None:
-        maybe_start_terminal_status_watcher(
-            process,
-            sessions_dir,
-            issue_number,
-            worktree_path=outcome_worktree,
-        )
-
-    def write_sidecar(payload: dict[str, Any]) -> None:
-        _write_json(_sidecar_path(sessions_dir, issue_number), payload)
-
     def announce(spawned: SpawnedWorker) -> None:
         # Issue #646: launch-time INFO log so a reader can answer "how many
         # suites were running at <time>, from which worktrees, at what cap"
@@ -556,7 +542,7 @@ def launch_devin_session(
         session_id=session_id,
         outcome_worktree=None if review else worktree.path,
         record_for=record_for,
-        ops=SpawnOps(_get_process_start_time, start_watcher, write_worktree_marker, write_sidecar),
+        ops=ops,
         announce=announce,
     )
     if isinstance(result, SidecarWriteFailed):
