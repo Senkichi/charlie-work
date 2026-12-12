@@ -12,16 +12,16 @@ import pytest
 
 from charlie_work.config import RuntimeConfig
 from charlie_work.github import GitHubError, GitHubNotFoundError
-from charlie_work.github_transport import FailureKind, GraphQLRequest, Response, RestRequest
+from charlie_work.github_transport import FailureKind, Response, RestRequest
 from charlie_work.github_transport.json_read import JsonRead, RunListRead
 from charlie_work.github_transport.legacy_argv import request_for_argv
 
 from _fake_transport import FakeAdapter, failure, gh_kill_switch_runtime, make_github, ok
 
-# Translated shapes: the REST GET row, the GraphQL query row, the ``--json``
-# issue/pr dialect row and the ``run list --json`` row (the run mutations are
-# a REST POST, the same request type as the GET row).
-ROW_COUNT = 5
+# Translated shapes: the REST GET row, the ``--json`` issue/pr dialect row
+# and the ``run list --json`` row (the run mutations are a REST POST, the
+# same request type as the GET row).
+ROW_COUNT = 4
 
 
 def test_rest_get_row_translates_to_a_typed_request() -> None:
@@ -29,22 +29,6 @@ def test_rest_get_row_translates_to_a_typed_request() -> None:
     assert isinstance(translated.request, RestRequest)
     assert translated.request.method == "GET"
     assert translated.paginate is True
-
-
-def test_graphql_query_row_translates_to_a_typed_request() -> None:
-    translated = request_for_argv(
-        [
-            "api",
-            "graphql",
-            "-f",
-            "query=query { viewer { login } }",
-            "-f",
-            "owner=a",
-            "-f",
-            "name=b",
-        ]
-    )
-    assert isinstance(translated.request, GraphQLRequest)
 
 
 def test_job_log_route_translates_with_redirect_following() -> None:
@@ -62,6 +46,7 @@ def test_job_log_route_translates_with_redirect_following() -> None:
         ["pr", "view", "1", "--web"],
         ["api", "-X", "POST", "repos/o/r/issues/1/comments", "-f", "body=x"],
         ["api", "graphql", "-f", "query=mutation { x }"],
+        ["api", "graphql", "-f", "query=query { a }"],
         ["issue", "list", "--json", "number", "--assignee", "me"],
         ["api", "repos/o/r/pulls", "-H", "X-Other: 1"],
         [],
@@ -104,7 +89,6 @@ def test_row_count_ratchet() -> None:
         type(request_for_argv(argv).request)
         for argv in (
             ["api", "repos/o/r/pulls"],
-            ["api", "graphql", "-f", "query=query { a }"],
             ["pr", "view", "1", "--json", "state"],
             ["run", "list", "--json", "databaseId"],
             ["auth", "status"],

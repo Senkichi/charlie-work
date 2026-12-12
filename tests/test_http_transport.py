@@ -43,6 +43,7 @@ from _fake_transport import (
 from charlie_work import github as github_module
 from charlie_work.config import ConfigError, RuntimeConfig, build_config_from_data
 from charlie_work.github_capabilities import http_cache
+from charlie_work.github_capabilities._outcome import to_run_result
 from charlie_work.github_capabilities.circuit_breaker import (
     GhFailureClass,
     classify_gh_failure,
@@ -96,6 +97,27 @@ def _run_http(
     return result, http, gh_adapter
 
 
+def _send_graphql(
+    tmp_path: Path,
+    *,
+    document: str,
+    variables: dict[str, str] | None = None,
+    script: list,
+    gh: FakeAdapter | None = None,
+    json_output: bool = False,
+):
+    """A typed GraphQL request over scripted HTTP, rendered as ``gh api graphql``."""
+    github, http, gh_adapter = make_github(
+        tmp_path,
+        http=FakeAdapter("http", script),
+        gh=gh,
+        runtime=_runtime(tmp_path),
+    )
+    outcome = github._transport_v2.send(GraphQLRequest.of(document, variables))
+    result = to_run_result(outcome, json_output=json_output, command="gh api graphql")
+    return result, http, gh_adapter
+
+
 def _page(items: list, next_url: str | None = None):
     headers = {"Link": f'<{next_url}>; rel="next"'} if next_url else None
     return ok(items, headers=headers)
@@ -113,12 +135,6 @@ def test_rest_get_is_candidate():
     translated = request_for_argv(["api", "rate_limit"])
     assert translated is not None
     assert isinstance(translated.request, RestRequest)
-
-
-def test_graphql_query_is_candidate():
-    translated = request_for_argv(["api", "graphql", "-f", "query=query { viewer { login } }"])
-    assert translated is not None
-    assert isinstance(translated.request, GraphQLRequest)
 
 
 def test_graphql_mutation_is_not_candidate():
@@ -161,9 +177,8 @@ _MODELLED_ELSEWHERE = {
         # A second positional (not a recognized flag's value) is also not a
         # single unambiguous endpoint.
         ["api", "repos/{owner}/{repo}/issues", "repos/{owner}/{repo}/pulls"],
-        # graphql-query shape, issue #1834 review defect 1 (fail-closed
-        # applies here too): only the query/owner/name -f fields the
-        # graphql row reads are recognized.
+        # No GraphQL argv shape has a row: queries use typed GraphQLRequest values.
+        ["api", "graphql", "-f", "query=query { viewer { login } }"],
         ["api", "graphql", "-f", "query=query { x }", "-H", "Accept: application/json"],
         ["api", "graphql", "-f", "query=query { x }", "-f", "unknownfield=bar"],
         ["api", "graphql", "-f", "query=query { x }", "--jq", ".data"],
@@ -220,9 +235,11 @@ def test_build_request_plan_detects_paginate_flag_before_path():
 
 
 def test_build_request_plan_graphql_body(tmp_path: Path):
-    github, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok({"data": {}})]))
-    github.run(
-        ["api", "graphql", "-f", "query=query { x }", "-f", "owner=acme", "-f", "name=widgets"],
+    _, http, _ = _send_graphql(
+        tmp_path,
+        document="query { x }",
+        variables={"owner": "acme", "name": "widgets"},
+        script=[ok({"data": {}})],
         json_output=True,
     )
     (request,) = http.api_requests
@@ -283,9 +300,9 @@ def test_rest_get_success(tmp_path: Path):
 
 def test_graphql_success(tmp_path: Path):
     reply = ok({"data": {"viewer": {"login": "x"}}})
-    result, http, _ = _run_http(
+    result, http, _ = _send_graphql(
         tmp_path,
-        args=["api", "graphql", "-f", "query=query { viewer { login } }"],
+        document="query { viewer { login } }",
         script=[reply],
     )
     assert result.returncode == 0
@@ -390,9 +407,7 @@ def test_graphql_not_found_error_matches_real_gh_format(tmp_path: Path):
             ),
         ),
     )
-    result, _, _ = _run_http(
-        tmp_path, args=["api", "graphql", "-f", "query=query { x }"], script=[reply]
-    )
+    result, _, _ = _send_graphql(tmp_path, document="query { x }", script=[reply])
     assert result.returncode == 1
     assert result.stderr == (
         "GraphQL: Could not resolve to a PullRequest with the number of 999999. "
@@ -567,9 +582,9 @@ def test_token_resolution_failure_falls_back_to_gh_and_emits_event(tmp_path: Pat
 def test_unexpected_graphql_shape_falls_back_and_emits_event(tmp_path: Path):
     """An unusable reply (adapter defect) is replayed through gh, once."""
     gh_adapter = FakeAdapter("gh", [ok({})], token="tok-1")
-    result, _, _ = _run_http(
+    result, _, _ = _send_graphql(
         tmp_path,
-        args=["api", "graphql", "-f", "query=query { x }"],
+        document="query { x }",
         script=[failure(FailureKind.ADAPTER_DEFECT, "response was not JSON")],
         gh=gh_adapter,
     )

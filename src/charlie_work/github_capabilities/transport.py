@@ -1,16 +1,16 @@
 """Transport capability: shared low-level GitHub CLI/HTTP plumbing (#1585).
 
 Not a ``GitHubLike`` sub-protocol cluster. Transport is the destination for
-the non-protocol internals (design doc Section 3.2: ``_run_bool``,
-``_list_json``, ``_graphql_query``, the retry-knob helpers, etc.) that are
+the non-protocol internals (design doc Section 3.2: ``_list_json``,
+``_graphql_query``, the retry-knob helpers, etc.) that are
 call targets from every other cluster but are not themselves part of the
 public ``GitHubLike`` surface. ``run`` and ``__post_init__`` stay on the
 owner (``GitHub``) as the interception seam and dataclass hook respectively
 -- they never move here.
 
 Track 2, issue #1593; design doc Section 5, L09 (the final leaf): moves the
-twelve members below verbatim -- ``_run_bool``, ``_list_json``,
-``_repo_owner_name``, ``_graphql_query``, ``_graphql_issue_states``,
+members below verbatim -- ``_list_json``, ``_repo_owner_name``,
+``_graphql_query``, ``_graphql_issue_states``,
 ``_graphql_issue_dependencies``, ``_normalize_rest_pr``,
 ``_max_retries``, ``_retry_base_seconds``,
 ``_timeout_seconds``, ``validate_field_lists``. ``_max_retries``/
@@ -44,7 +44,7 @@ from typing import Any
 from ci_fleet.github import GitHubError
 
 from . import _field_list_stamp as stamp
-from ._base import CapabilityCollaborator, GitHubRunResult
+from ._base import CapabilityCollaborator
 from ._field_probes import field_list_probes, probe_verdict
 from .circuit_breaker_transport import (
     circuit_breaker_open_message,
@@ -156,19 +156,18 @@ def _scoped_execute(collab: Any, probe: Any, owner: str, name: str) -> Any:
 class Transport(CapabilityCollaborator):
     """Shared low-level transport capability collaborator.
 
-    Twelve members moved verbatim from ``GitHub`` (Track 2, issue #1593;
+    Members moved verbatim from ``GitHub`` (Track 2, issue #1593;
     design doc Section 5, L09): ``_max_retries``, ``_retry_base_seconds``,
-    ``_timeout_seconds``, ``_normalize_rest_pr``, ``_run_bool``,
-    ``_list_json``, ``validate_field_lists``,
+    ``_timeout_seconds``, ``_normalize_rest_pr``, ``_list_json``,
+    ``validate_field_lists``,
     ``_repo_owner_name``, ``_graphql_query``, ``_graphql_issue_states``,
     ``_graphql_issue_dependencies``. ``run`` and ``__post_init__`` stay on the
     owner permanently (module docstring above).
 
-    Several of these call each other via ``self.<name>`` and, because all
-    twelve move together in this one leaf, those calls now resolve directly
+    Several of these call each other via ``self.<name>`` and, because they
+    moved together in this one leaf, those calls now resolve directly
     on this class rather than crossing back through
-    ``CapabilityCollaborator.__getattr__``: ``_run_bool``/``_list_json`` call
-    ``self.run`` (stays on the owner -- unaffected); ``_graphql_query`` calls
+    ``CapabilityCollaborator.__getattr__``: ``_graphql_query`` calls
     ``self._repo_owner_name``; ``_graphql_issue_states``/
     ``_graphql_issue_dependencies`` call both ``self._repo_owner_name`` and
     ``self._graphql_query``; ``validate_field_lists`` calls
@@ -316,19 +315,6 @@ class Transport(CapabilityCollaborator):
             # merged PR reads as timestamp-unknown downstream.
             "mergedAt": pr.get("merged_at"),
         }
-
-    def _run_bool(self, args: list[str]) -> bool:
-        """Run a gh command and return True iff returncode == 0.
-
-        This is a private helper for label operations that need boolean success
-        semantics without inferring from stdout/stderr string shape. Never raises
-        — failures are returned as False (allow_failure semantics). Dry-run mode
-        returns True (the operation would succeed if not for dry-run).
-        """
-        result = self.run(args, allow_failure=True)
-        if not isinstance(result, GitHubRunResult):
-            return True  # dry-run: ``run`` answered a mutating argv with a bare string
-        return result.ok
 
     def _list_json(self, read: JsonRead, *, kind: str) -> list[dict[str, Any]]:
         # The guarded transport applies the fleet-wide bounded retry policy,
