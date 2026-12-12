@@ -819,6 +819,29 @@ def _render_rework_prompt(
             f"{caveat}\n\n{required_changes_section}" if required_changes_section else caveat
         )
     search_dirs = _rework_prompt_search_dirs(config, repo_root=repo_root)
+    # Issue #3442: reviewer prose is defanged before it reaches this brief, so
+    # it cannot carry the exact closing reference the worker must write. The
+    # orchestrator already knows the linked issue number; state the canonical
+    # reference itself as a separate generated section, never as part of the
+    # reviewer prose. Local-lane records have no pull request body to carry one.
+    closing_reference_section = ""
+    if issue_number is not None and not pr.get("local"):
+        closing_reference_section = (
+            "## Required closing reference\n"
+            "\n"
+            "The pull request description must contain this exact "
+            "GitHub-recognized closing reference line:\n"
+            "\n"
+            "```text\n"
+            f"Closes #{issue_number}\n"
+            "```\n"
+        )
+    if closing_reference_section:
+        required_changes_section = (
+            f"{required_changes_section.rstrip()}\n\n{closing_reference_section}"
+            if required_changes_section
+            else closing_reference_section
+        )
     return render_prompt(
         config.dispatch.rework_template,
         {

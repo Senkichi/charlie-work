@@ -49,6 +49,60 @@ def test_rework_brief_contains_required_changes_from_verdict(tmp_path: Path) -> 
     assert "## Required changes" in brief
 
 
+def test_rework_brief_states_orchestrator_closing_reference_once(tmp_path: Path) -> None:
+    """Issue #3442: reviewer instructions pass through the closing-keyword
+    defang, so the orchestrator must state the linked issue's exact
+    GitHub-recognized closing reference itself, outside the reviewer prose."""
+    config = OrchestratorConfig()
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    app.record_review(
+        456,
+        "request_changes",
+        summary="Add the missing issue link.",
+        required_changes=["Update the pull request description to include Closes #123."],
+        verdict_provenance="fresh_llm_review",
+    )
+
+    brief = (paths.prs / "pr-456" / "rework-prompt.md").read_text(encoding="utf-8")
+    assert "## Required closing reference" in brief
+    assert "\nCloses #123\n" in brief
+    assert brief.count("Closes #123") == 1
+    assert "include Closes issue 123" in brief
+
+
+def test_rework_brief_and_verdict_comment_defang_other_issue_closing_keyword(
+    tmp_path: Path,
+) -> None:
+    """Issue #3442: the new orchestrator-owned closing reference must not
+    weaken the #781 protection. Reviewer prose quoting a closing keyword for
+    another issue stays defanged both in the worker brief and in the verdict
+    comment posted back to GitHub."""
+    config = OrchestratorConfig()
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    app.record_review(
+        456,
+        "request_changes",
+        summary="The text Fixes #999 is only a quoted example, not a linkage instruction.",
+        required_changes=["Keep the quoted example Fixes #999 out of the pull request body."],
+        verdict_provenance="fresh_llm_review",
+    )
+
+    brief = (paths.prs / "pr-456" / "rework-prompt.md").read_text(encoding="utf-8")
+    assert "Fixes issue 999" in brief
+    assert "Fixes #999" not in brief
+
+    assert fake_gh.pr_comments_posted
+    posted = "\n".join(body for _number, body in fake_gh.pr_comments_posted)
+    assert "Fixes issue 999" in posted
+    assert "Fixes #999" not in posted
+
+
 def test_rework_brief_keeps_both_dispatch_note_and_findings(tmp_path: Path) -> None:
     """Issue #632 defect 2: the no-op-churn / merge-conflict routing path
     passes an operational note into the brief. That note must accompany the
