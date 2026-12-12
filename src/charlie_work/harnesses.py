@@ -127,3 +127,12 @@ REVIEWER_HARNESSES: frozenset[str] = frozenset(
 REVIEWER_ADAPTER_KINDS: frozenset[str] = frozenset(
     cap.adapter_kind for cap in HARNESS_REGISTRY.values() if cap.review
 )
+
+
+def remote_adapter_kinds() -> frozenset[str]:
+    """``WorkerView.adapter_kind`` values of harnesses whose sessions run off the fleet host.
+
+    Read from the registry on every call, so a harness added with ``remote=True``
+    is excluded from host session counts with no other edit.
+    """
+    return frozenset(cap.adapter_kind for cap in HARNESS_REGISTRY.values() if cap.remote)

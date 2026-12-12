@@ -1,7 +1,7 @@
 """``fleet.max_concurrent_sessions_by_harness``: per-harness live-session ceilings (issue #2757).
 
-``fleet.global_max_concurrent_sessions`` counts every live worker session, whatever
-its harness. But the quota it was sized for -- a shared Devin account's rate limit --
+``fleet.global_max_concurrent_sessions`` counts every live worker session on this host,
+whatever its harness. But the quota it was sized for -- a shared Devin account's rate limit --
 binds only the sessions that draw on that account, so a free-model worker (say an
 ``opencode`` entry) occupied a Devin-ceiling slot it did not spend. This map scopes a
 ceiling to the harness it protects::
@@ -14,6 +14,11 @@ ceiling to the harness it protects::
 Keys are harness names (``harnesses.HARNESS_REGISTRY``), values non-negative ints
 (``0`` blocks the harness outright); a harness not named has no ceiling of its own and
 is bounded only by the total. Absent or empty -- the default -- changes nothing.
+
+A harness whose registry entry is ``remote`` (sessions run off the fleet host, e.g.
+``claude-cloud``) also has a cap of its own when it appears in the worker chain,
+read from the ``cloud`` section; see :func:`effective_harness_caps`, the one function
+through which a harness's cap is read.
 
 Where each half lives:
 
@@ -33,9 +38,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from types import MappingProxyType
+from typing import TYPE_CHECKING
 
 from .config_validation import FieldError
 from .harnesses import HARNESS_REGISTRY
+
+if TYPE_CHECKING:
+    from .config import OrchestratorConfig
 
 KEY = "max_concurrent_sessions_by_harness"
 
@@ -62,4 +71,32 @@ def freeze_harness_caps(raw: object) -> Mapping[str, int]:
         if cap < 0:
             raise FieldError(f"{KEY}.{harness}", ">= 0", cap)
         caps[harness] = cap
+    return MappingProxyType(caps)
+
+
+def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
+    """The live-session ceiling per harness for the repo ``config`` belongs to.
+
+    The one place a harness's cap is read: the concurrency governor, the fleet launch
+    lock gate and both per-harness gates call it, so they cannot disagree about which
+    harnesses are capped. ``config`` is the dispatching repo's layered config, which
+    is how the repo's own ``cloud.trigger_id`` reaches the fleet-level caps.
+
+    A harness's cap is its entry in ``fleet.max_concurrent_sessions_by_harness`` when
+    it has one. Otherwise a harness in the worker chain whose registry entry is
+    ``remote`` takes the ``cloud`` section's cap: ``0`` when ``cloud.enabled`` is
+    false or ``cloud.trigger_id`` is blank (the repo has no cloud task to fire),
+    else ``cloud.max_concurrent_sessions``. Every other harness has no ceiling. A
+    chain with no remote harness and an unset map therefore yields an empty mapping,
+    which is what keeps the fleet walk and the fleet lock off for such repos.
+    """
+    caps = dict(config.fleet.max_concurrent_sessions_by_harness)
+    cloud = config.cloud
+    section_cap = (
+        cloud.max_concurrent_sessions if cloud.enabled and cloud.trigger_id.strip() else 0
+    )
+    for entry in config.worker.chain:
+        capabilities = HARNESS_REGISTRY.get(entry.harness)
+        if capabilities is not None and capabilities.remote:
+            caps.setdefault(entry.harness, section_cap)
     return MappingProxyType(caps)

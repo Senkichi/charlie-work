@@ -28,7 +28,7 @@ P. fleet pause (issue #2766) -- a lock-free read of ``fleet-pause.json``, ahead
    report fields -- only the step-4 deferral carries those;
 1. fleet lock (``try_acquire_fleet_lock``) realized when
    ``fleet.global_max_concurrent_sessions > 0`` or
-   ``fleet.max_concurrent_sessions_by_harness`` is non-empty, retried with jitter for up
+   :func:`fleet_harness_caps.effective_harness_caps` is non-empty, retried with jitter for up
    to ``fleet.launch_lock_wait_seconds`` -- held only across
    governor -> claim -> launch so independently-running repos cannot both
    read a stale fleet live count and over-dispatch the shared cap, and a
@@ -52,9 +52,13 @@ sidecar with it, and emits ``role_fallback_selected`` past the primary. A
 length-1 chain never reads the ledger and behaves exactly as before.
 
 Per-harness ceilings (issue #2757): ``fleet.global_max_concurrent_sessions``
-counts every live session whatever its harness, but a provider quota (e.g. a
+counts every live session on this host whatever its harness, but a provider quota (e.g. a
 shared Devin account) binds only the sessions that draw on it.
-``fleet.max_concurrent_sessions_by_harness`` adds a ceiling per harness. The
+``fleet.max_concurrent_sessions_by_harness`` adds a ceiling per harness, and a
+``remote`` harness in the worker chain (``claude-cloud``) takes its ceiling from the
+``cloud`` section when the map does not name it -- both read through
+:func:`fleet_harness_caps.effective_harness_caps`. Sessions of a remote harness are
+left out of the fleet total, so they spend only their own ceiling. The
 governor measures the fleet-wide live count per harness under the fleet lock
 (step 3); right after it :func:`_apply_harness_caps` bounds the launch by the
 role-chain entry selected above. An entry whose harness is full is passed over
@@ -112,6 +116,7 @@ from charlie_work.adapters import (
     write_session_results,
 )
 from charlie_work.atomic_write import write_json_atomic
+from charlie_work.fleet_harness_caps import effective_harness_caps
 from charlie_work.fleet_lock_holder import fleet_lock_held_extra
 from charlie_work.fleet_registry import try_acquire_fleet_lock
 from charlie_work.worker_launch_gates import (
@@ -448,7 +453,7 @@ def acquire_fleet_launch_lock(
     """
     if cap is None:
         cap = app.config.fleet.global_max_concurrent_sessions
-        if cap <= 0 and app.config.fleet.max_concurrent_sessions_by_harness:
+        if cap <= 0 and effective_harness_caps(app.config):
             # Issue #2757: a per-harness ceiling is cross-repo accounting too -- two
             # repos reading the same stale per-harness live count would both launch
             # past it -- so it needs the lock even with no total cap configured.

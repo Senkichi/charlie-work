@@ -100,6 +100,29 @@ a secret. Started from an argv list through `Popen`:
 - The doctor checks that the variable reaches the watcher by running a no-op through the prefix.
   It never fires the task.
 
+## Where a harness's cap is read
+
+One function, `fleet_harness_caps.effective_harness_caps(config)`, returns the live-session
+ceiling per harness for the dispatching repo. The concurrency governor, the fleet launch lock
+gate and both per-harness gates in `worker_launch_gates` read it, and nothing else reads
+`fleet.max_concurrent_sessions_by_harness` directly. `config` is the repo's own layered config,
+so a repo's `cloud.trigger_id` reaches the fleet-level caps through it.
+
+- A harness named in `fleet.max_concurrent_sessions_by_harness` has that cap.
+- Otherwise a harness in the worker chain whose registry entry is `remote` has `0` when
+  `cloud.enabled` is false or `cloud.trigger_id` is blank, else `cloud.max_concurrent_sessions`.
+- Any other harness has no ceiling. A repo whose chain has no remote harness and no map reads an
+  empty mapping, so it takes no fleet walk and no fleet lock because of this.
+
+The cap-0 rule makes a role chain that leads with `claude-cloud` move to its next entry in a repo
+with no cloud task, through the same path an exhausted per-harness cap takes.
+
+Sessions are counted per side. The governor subtracts the live sessions of every `remote`
+harness (`live_session_count.host_live_count`) from the fleet total before it reaches
+`fleet.global_max_concurrent_sessions`, and counts them by adapter kind against their own cap.
+The census total behind `count_fleet_live_sessions` is unchanged: self-deploy and boot repair
+defer on it because a watcher runs from the same venv.
+
 ## Open questions
 
 1. What the fire endpoint answers when the plan's usage limit is reached: a non-200 at fire time

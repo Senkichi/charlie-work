@@ -2345,9 +2345,10 @@ class CoverageProbeConfig:
 class FleetConfig:
     """Fleet-wide configuration for multi-repo coordination.
 
-    ``global_max_concurrent_sessions`` caps total live worker sessions across
-    all registered repos. Default 0 (unlimited) preserves current per-repo-only
-    behavior. This addresses worker-count oversubscription only; CPU/RAM
+    ``global_max_concurrent_sessions`` caps total live worker sessions on this
+    host across all registered repos; sessions of a ``remote`` harness (run off
+    the host, ``claude-cloud``) are not counted. Default 0 (unlimited) preserves
+    current per-repo-only behavior. This addresses worker-count oversubscription only; CPU/RAM
     oversubscription via xdist requires operator discipline (see RUNBOOK.md).
 
     ``launch_lock_wait_seconds`` (issue #2055) bounds how long a dispatch lane

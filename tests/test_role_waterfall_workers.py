@@ -20,6 +20,7 @@ import pytest
 from _fakes_github import FakeGitHub
 from charlie_work import role_quota_ledger
 from charlie_work.adapters import AdapterSettings, SessionDispatchResult, SessionRequest
+from charlie_work.cloud_config import CloudConfig
 from charlie_work.config import (
     DispatchConfig,
     OrchestratorConfig,
@@ -50,9 +51,16 @@ CHAINED = WorkerRoleConfig(harness=PRIMARY.harness, model=PRIMARY.model, fallbac
 QUOTA_LOG = "Some work done...\nError: daily usage quota has been exhausted. Try tomorrow.\n"
 
 
-def _app(root: Path, lane: str, worker: WorkerRoleConfig = CHAINED) -> OrchestratorApp:
+def _app(
+    root: Path,
+    lane: str,
+    worker: WorkerRoleConfig = CHAINED,
+    cloud: CloudConfig = CloudConfig(),
+) -> OrchestratorApp:
     root.mkdir(parents=True, exist_ok=True)
-    config = OrchestratorConfig(worker=worker, dispatch=DispatchConfig(default_limit=5))
+    config = OrchestratorConfig(
+        worker=worker, dispatch=DispatchConfig(default_limit=5), cloud=cloud
+    )
     paths = runtime_paths(root, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
     fake_gh = FakeGitHub()
@@ -511,8 +519,9 @@ def test_an_unavailable_cloud_launch_is_stamped_and_the_next_launch_falls_back(
     local = RoleEntry("claude-code", "claude-sonnet-5-5")
     chain = WorkerRoleConfig(harness=cloud.harness, model=cloud.model, fallbacks=(local,))
     calls = _spy(fake_host, "CLOUD_UNAVAILABLE: no cloud session was created (exit 1)\n")
-    repo_a = _app(tmp_path / "a", FRESH, chain)
-    repo_b = _app(tmp_path / "b", FRESH, chain)
+    has_task = CloudConfig(trigger_id="task-1")
+    repo_a = _app(tmp_path / "a", FRESH, chain, has_task)
+    repo_b = _app(tmp_path / "b", FRESH, chain, has_task)
 
     _run(repo_a, FRESH)
     assert [settings.adapter for settings, _ in calls] == [cloud.harness]
