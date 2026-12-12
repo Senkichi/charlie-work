@@ -93,6 +93,7 @@ from .scheme_command import (
     register_scheme_subparsers,
     run_scheme_command,
 )
+from .fleet_queue_render import render_fleet_queue
 from .fleet_registry import _load_registry, _select_repos, touch_repo
 from .fleet_status import (  # noqa: F401  (deliberate re-export)
     FLEET_STATUS_REPO_TIMEOUT_SECONDS,
@@ -1830,7 +1831,11 @@ def main(argv: list[str] | None = None) -> int:
 
     # Custom human-readable rendering for fleet commands
     if args.command == "fleet" and not json_output:
-        print(result.message)
+        if args.fleet_command in ("review-queue", "operator-queue"):
+            for line in render_fleet_queue(result.data, fleet_command=args.fleet_command):
+                print(line)
+        else:
+            print(result.message)
         if args.fleet_command == "status":
             repos = result.data.get("repos", {})
             for repo_key, repo_data in sorted(repos.items()):
