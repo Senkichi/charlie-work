@@ -85,6 +85,14 @@ _Avoid_: Adapter (reserved for the worker-launch mechanism)
 The durable record of one launched worker. The orchestrator reads it back to decide the worker's fate.
 _Avoid_: Manifest, session file
 
+**Terminal record**:
+The durable record of how one launched worker's process exited: its exit code, its duration and, for a worker, a copy of its outcome file. A watcher that polls the process, and never waits on it, writes it beside the sidecar when the process exits. It is unrelated to Terminal state, which is a group of lifecycle states.
+_Avoid_: Terminal status file, terminal-status record
+
+**Writer marker**:
+The file in a worktree's root that names the process currently writing in that checkout (pid, process start time and session id). A launch writes it after the worker starts, so a second dispatch into the same worktree can detect a live occupant.
+_Avoid_: Worktree marker
+
 **Role chain**:
 The ordered list of (harness, model) entries a role may launch on: the configured primary, then its `fallbacks`. Each launch picks the first entry the quota ledger does not restrict, and records that entry on the worker's sidecar.
 _Avoid_: Waterfall (only in prose about the feature), fallback list, model rotation
@@ -129,11 +137,23 @@ _Avoid_: Pre-check, lint gate
 **Review packet**:
 A snapshot of the diff, checks, and metadata that a reviewer judges a PR against.
 
+**Review checkout**:
+The detached checkout of a PR's head commit that a reviewer runs in, keyed by PR number. It never shares a worker's branch or worktree, and it is removed when the review ends or its launch fails.
+_Avoid_: Review worktree
+
 **Reviewer**:
 A worker launched in the review role, not the coding role.
 
 **Reviewer cap**:
 The fleet-wide limit on live reviewers (`fleet.global_max_concurrent_reviews`), counted across every registered repo and enforced under the fleet launch lock. It is separate from the worker budget (`fleet.global_max_concurrent_sessions`) and stacks on the per-repo `review_dispatch.max_concurrent_reviews`. `0` disables it.
+
+**Review claim**:
+The hold one PR head has on a Reviewer: its stage (pending, dispatched, failed, completed, or none), its attempt count and its streaks, kept on the PR record in `state.json`.
+_Avoid_: Review lock, dispatch slot, Reviewer claim
+
+**Claimable**:
+A PR head whose Review claim allows a new Reviewer to be claimed now. Distinct from Dispatchable, which is about issues. The code predicate keeps its older name, `_is_review_dispatchable`, because tests pin it.
+_Avoid_: Dispatchable (for PRs), eligible
 
 **Verdict**:
 The result of reviewing one PR head: approved, request changes, or blocked. The recorded verdict is what authorizes a merge.
@@ -181,8 +201,12 @@ A long-running process that repeats passes on a fixed cadence and can relaunch i
 _Avoid_: Using "loop" for a single pass
 
 **Supervisor**:
-The sweep inside each repo pass that checks worker health and applies tripwires.
+The sweep inside each repo pass that checks worker health and applies tripwires. The code calls it the stalled sweep.
 _Avoid_: Fleet, daemon
+
+**Dead-worker sweep**:
+The sweep inside each repo pass that owns what happens to a worker that is no longer alive: failure classification, restart intensity, park or salvage, and sidecar reap. `charlie mop-up --fix` runs it too.
+_Avoid_: Dead-session sweep, dead-session lane
 
 **Worker health**:
 How the supervisor classifies a live worker: healthy, slow, stalled, runaway, dead, or orphaned.
@@ -194,6 +218,9 @@ _Avoid_: Outcome (the worker's own report is only one input), status
 **Tripwire**:
 A configured limit on a worker (stall, wall-clock time, no-progress loop, cost) that triggers an intervention when crossed.
 _Avoid_: Watchdog, alarm
+
+**Launch stall**:
+A tripwire for a worker that is alive but whose log has stayed frozen at the launch shim marker past the launch grace; the supervisor kills it and the dead-worker sweep reclaims its issue.
 
 **Restart intensity**:
 How many times a stuck worker has been redispatched automatically. When it hits its cap, the issue is escalated instead of redispatched again.
