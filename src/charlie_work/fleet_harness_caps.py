@@ -118,6 +118,22 @@ def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
     return MappingProxyType(caps)
 
 
+def leading_remote_harnesses(config: OrchestratorConfig) -> tuple[str, ...]:
+    """The ``remote`` harnesses ahead of the worker chain's first entry on this host.
+
+    Role-chain selection moves past an entry only when the entry is unusable or its
+    harness cap is full; a full host is not such a reason. So these are the only
+    harnesses a launch can land on while the host has no room.
+    """
+    leading: dict[str, None] = {}
+    for entry in config.worker.chain:
+        capabilities = HARNESS_REGISTRY.get(entry.harness)
+        if capabilities is None or not capabilities.remote:
+            break
+        leading[entry.harness] = None
+    return tuple(leading)
+
+
 def has_live_cap(caps: Mapping[str, int]) -> bool:
     """Whether any harness in ``caps`` has room that only a live count can bound.
 

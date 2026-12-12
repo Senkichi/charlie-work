@@ -118,7 +118,9 @@ class TestLocalReworkLaunchGates:
 
         def _governor(limit: int, **_kw: object) -> SimpleNamespace:
             requested.append(limit)
-            return SimpleNamespace(dispatch_limit=0, report_fields=lambda: {"fleet_max": 6})
+            return SimpleNamespace(
+                dispatch_limit=0, host_dispatch_limit=None, report_fields=lambda: {"fleet_max": 6}
+            )
 
         monkeypatch.setattr(app, "_apply_concurrency_governor", _governor)
 

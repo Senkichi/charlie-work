@@ -13,6 +13,8 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
 from _fakes_github import FakeGitHub
 from charlie_work.cloud_config import CloudConfig
 from charlie_work.concurrency_governor_result import ConcurrencyGovernorResult
@@ -24,8 +26,10 @@ from charlie_work.config import (
 )
 from charlie_work.adapters import SessionDispatchResult
 from charlie_work.host.fakes import FakeSessionCounter, FakeWorkerLauncher
+from charlie_work.host_load import HostLoad
 from charlie_work.instrumentation import query_events
 from charlie_work.model_tier import HOST_CAP as HOST_CAP_REASON
+from charlie_work.orchestration import reap_dispatch
 from charlie_work.paths import runtime_paths
 from charlie_work.role_chain import RoleEntry
 from charlie_work.worker_launch_gate import (
@@ -311,6 +315,43 @@ def test_the_governor_reports_the_request_and_the_free_remote_slots(
     assert (local_only.remote_free, local_only.fresh_wave_limit) == (0, 0)
 
 
+def test_a_remote_harness_behind_a_host_entry_offers_no_remote_slots(
+    tmp_path: Path, fake_host
+) -> None:
+    """Selection does not move past a host entry because the host is full."""
+    _live(fake_host, local=HOST_CAP)
+    behind = _app(tmp_path, _config(LOCAL, CLOUD))._apply_concurrency_governor(5)
+    assert (behind.remote_free, behind.fresh_wave_limit) == (0, 0)
+    mapped = replace(
+        _config(LOCAL),
+        fleet=FleetConfig(
+            global_max_concurrent_sessions=HOST_CAP,
+            max_concurrent_sessions_by_harness={"claude-cloud": 4},
+        ),
+    )
+    only_mapped = _app(tmp_path / "mapped", mapped)._apply_concurrency_governor(5)
+    assert (only_mapped.remote_free, only_mapped.fresh_wave_limit) == (0, 0)
+
+
+def test_a_busy_host_does_not_shrink_a_remote_fresh_launch(
+    tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    busy = HostLoad(pytest_tree_count=9, pytest_process_count=99)
+    monkeypatch.setattr(reap_dispatch, "measure_host_load", lambda *_a, **_kw: busy)
+    config = _config(
+        CLOUD,
+        LOCAL,
+        dispatch=DispatchConfig(default_limit=5, host_load_max_pytest_processes=4),
+    )
+    app = _app(tmp_path, config)
+    _live(fake_host, local=1)
+    with _permit(app, requested=3) as held:
+        assert (held.max_launches, held.governor.clamped_by) == (0, "host_load")
+    with _permit(app, requested=3, remote_budget=True) as permit:
+        assert (permit.max_launches, permit.governor.clamped) == (3, False)
+        assert permit.governor.host_dispatch_limit == 0
+
+
 # --- the loop's wave budget ------------------------------------------------------------
 
 
@@ -325,9 +366,12 @@ def test_the_loop_offers_the_fresh_lane_the_remote_budget_on_a_full_host(
     assert result.data["dispatch_rework"]["selected_count"] == 0
 
 
-def test_the_loop_offers_a_local_chain_nothing_on_a_full_host(tmp_path: Path, fake_host) -> None:
+@pytest.mark.parametrize("chain", [(LOCAL,), (LOCAL, CLOUD)], ids=["local", "local-then-cloud"])
+def test_the_loop_offers_a_host_first_chain_nothing_on_a_full_host(
+    tmp_path: Path, fake_host, chain: tuple[RoleEntry, ...]
+) -> None:
     _live(fake_host, local=HOST_CAP)
-    app = _app(tmp_path, _config(LOCAL), dry_run=True)
+    app = _app(tmp_path, _config(*chain), dry_run=True)
     result = app.loop()
     assert result.ok, result.message
     assert result.data["dispatch"]["selected_count"] == 0

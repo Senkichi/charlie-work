@@ -180,7 +180,10 @@ wherever it runs (`dispatch.max_concurrent_sessions`, open-PR backpressure, CI h
 launch gets is decided after role-chain selection, in `worker_launch_gates._apply_harness_caps`:
 a fresh launch whose entry is a `remote` harness starts from the remote limit and is then bound
 by that harness's own cap; an entry on this host keeps `dispatch_limit`. The loop offers the fresh
-lane `fresh_wave_limit`, so a full host with free cloud slots still has a fresh wave. A permit on
+lane `fresh_wave_limit`, so a full host with free cloud slots still has a fresh wave. Only the
+`remote` entries ahead of the chain's first entry on this host count toward it
+(`fleet_harness_caps.leading_remote_harnesses`): selection does not move past a host entry
+because the host is full. A permit on
 the remote limit records what the host terms left (`host_dispatch_limit`, also in the dispatch
 event), and a `model:<tier>` group routed to an entry on this host must fit in it, else it
 launches on the permit's own entry (`worker_model_tier_fallback`, reason `host_cap`).

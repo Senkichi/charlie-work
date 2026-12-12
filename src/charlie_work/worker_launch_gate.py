@@ -664,33 +664,28 @@ def _tier_groups(
             continue
         harness = tier_selection.entry.harness
         own_harness = selection.entry is not None and selection.entry.harness == harness
-        if harness_free is not None and harness in harness_free and not own_harness:
-            free = harness_free[harness]
-            if len(members) > free:
-                model_tier.emit_tier_fallback(
-                    app.write_gate,
-                    tier=tier,
-                    reason=model_tier.HARNESS_CAP,
-                    numbers=[request.issue_number for request in members],
-                )
-                default.extend(members)
-                continue
-            harness_free[harness] = free - len(members)
-        if (
-            ledger is not None
-            and ledger.host_free is not None
-            and not HARNESS_REGISTRY[harness].remote
-        ):
-            if len(members) > ledger.host_free:
-                model_tier.emit_tier_fallback(
-                    app.write_gate,
-                    tier=tier,
-                    reason=model_tier.HOST_CAP,
-                    numbers=[request.issue_number for request in members],
-                )
-                default.extend(members)
-                continue
-            ledger.host_free -= len(members)
+        capped = harness_free is not None and harness in harness_free and not own_harness
+        host_free = (
+            None if HARNESS_REGISTRY[harness].remote or ledger is None else ledger.host_free
+        )
+        refused = None
+        if capped and len(members) > harness_free[harness]:
+            refused = model_tier.HARNESS_CAP
+        elif host_free is not None and len(members) > host_free:
+            refused = model_tier.HOST_CAP
+        if refused is not None:
+            model_tier.emit_tier_fallback(
+                app.write_gate,
+                tier=tier,
+                reason=refused,
+                numbers=[request.issue_number for request in members],
+            )
+            default.extend(members)
+            continue
+        if capped:
+            harness_free[harness] -= len(members)
+        if host_free is not None:
+            ledger.host_free = host_free - len(members)
         served.append((tier_selection, tier, members))
     if default or not served:
         return [(selection, None, default), *served]
