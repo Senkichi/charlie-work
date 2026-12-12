@@ -289,6 +289,96 @@ stall boundary itself is unchanged; what changes is that the session survives it
 the primary *or* any fallback entry, so a missing binary surfaces before a
 failover needs it.
 
+## (e) claude-cloud worker harness
+
+`worker.harness: claude-cloud` -- or, more usefully, a `claude-cloud` entry in
+`worker.fallbacks` or at the head of the chain -- runs a worker as a Claude Code
+cloud session on the operator's subscription
+(`cloud_worker.launch_cloud_worker`; sidecar `issue-<n>.cloud.json`). It is
+worker-only: `reviewer.harness` and `reviewer.fallbacks` refuse it. The chain
+entry's `model` is not used; the model is the one set on the repo's cloud task
+(Sonnet).
+
+The local process a launch starts is a watcher, so the fleet still tracks a
+pid, a log, a worktree and an outcome file, and everything downstream of the
+launch (fate resolution, stall sweeps, PR creation, rework, the role chain)
+works as it does for a local worker.
+
+### The flow
+
+1. **Launch.** The dispatcher creates the worktree as for `claude-code`, then
+   starts `python -m charlie_work.cloud_session.watch` in it, behind
+   `cloud.launch_prefix` so a secret store can put the fire token into that one
+   process. The sidecar records the command that releases the session if the
+   watcher dies (`release_argv`).
+2. **Publish.** The watcher pushes the worker's branch, clears any stale outcome
+   branch, and pushes the prompt branch `fleet-prompt/issue-<n>-a<k>`: one file,
+   `worker-prompt.md` (the cloud protocol followed by the worker prompt), in a
+   parentless commit. `<k>` is the attempt number.
+3. **Fire.** It fires the repo's cloud task over HTTPS with the prompt branch's
+   name as the whole fire text. The task's stored prompt tells the session to
+   fetch that branch and follow the file. The response carries the session's id
+   and URL, which are saved in `issue-<n>.cloud-state.json` and logged.
+4. **Work.** The session checks out the worker's branch, does the issue, pushes
+   its commits there and, last, pushes the outcome branch
+   `fleet-outcome/issue-<n>-a<k>` holding `worker-outcome.json` (including
+   `pr_title`, `pr_body` and a `tests` object). It does not open the PR.
+5. **Collect.** Every `cloud.poll_seconds` the watcher lists the two branches.
+   Once the outcome branch holds a usable outcome whose `head_sha` is the
+   worker's branch's head on origin, it fast-forwards the worktree, writes
+   `.worker-outcome.json` (the file a local worker writes), deletes both aux
+   branches, records the session finished and exits `0`. An outcome that never
+   agrees with the branch, or none by `cloud.max_session_minutes`, ends in an
+   exit code and a marker line instead (see
+   [RUNBOOK.md](RUNBOOK.md#log-markers-and-exit-codes)).
+6. **PR.** The daemon's existing no-PR path opens the pull request from the
+   outcome's title and body. A PR the session opened anyway is adopted by the
+   reconcile path.
+
+A launch that cannot start a session ends with `CLOUD_UNAVAILABLE` last in the
+log. The failure classifier turns that into `cloud_unavailable`, which restricts
+the `claude-cloud` entry for 30 minutes without consuming a redispatch or rework
+cap, so the next entry of the role chain launches and `role_fallback_selected`
+records it. See [Role chain](#role-chain-model-waterfall).
+
+### The `cloud:` config section
+
+| Field | Default | Meaning |
+|---|---|---|
+| `enabled` | `true` | Kill switch. `false` behaves as a harness cap of 0: new launches move to the next role-chain entry. |
+| `max_concurrent_sessions` | `5` | How many cloud sessions may be live across the fleet. Used when `fleet.max_concurrent_sessions_by_harness` has no `claude-cloud` entry, which otherwise wins. Cloud sessions do not count against the host-wide session cap; a repo's `dispatch.max_concurrent_sessions` still counts them. |
+| `command` | `[]` | The `claude` CLI invocation the watcher uses to message a running session. Empty means `["claude"]`. No placeholder is expanded. |
+| `poll_seconds` | `60` | How often the watcher looks for the session's outcome. |
+| `max_session_minutes` | `120` | How long the watcher waits before it tells the session to stop and exits as a failed launch (`CLOUD_SESSION_TIMEOUT`). |
+| `worker_env` | `{}` | Merged into the watcher's environment after sanitisation. A key naming a billing variable (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, in any case) is rejected at config load. |
+| `trigger_id` | `""` | The repo's cloud scheduled task, fired to start each session. Empty behaves as a harness cap of 0. Per-repo: set it in the repo's own config layer, never in this repo. |
+| `fire_token_env` | `""` | The name of the environment variable that holds that task's token. The token itself never appears in config. A billing variable's name is rejected at config load. Per-repo. |
+| `launch_prefix` | `[]` | argv put before the watcher command, so a secret store can inject the token variable into the watcher alone. Empty means the variable must already be in the daemon's environment. No placeholder is expanded. Per-repo. |
+
+Every `claude` command this feature runs (the watcher, the stop message and the
+release process) is started with `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN` removed from its environment, so it uses the
+subscription login; the fire token is a per-task token on that subscription.
+
+```yaml
+worker:
+  harness: claude-cloud
+  fallbacks:
+    - {harness: claude-code, model: claude-sonnet-5-5}
+cloud:
+  trigger_id: trig_XXXX
+  fire_token_env: CLOUD_FIRE_TOKEN_<REPO>
+  launch_prefix: ["<secret store>", "run", "CLOUD_FIRE_TOKEN_<REPO>", "--"]
+```
+
+### Preflight and operation
+
+`charlie doctor --adapter-probe` runs `claude cloud CLI probe`,
+`claude cloud billing` and `claude cloud task` whenever `claude-cloud` is the
+primary *or* any fallback entry. Setting up a repo's task and token, stopping a
+session by hand, what each log marker means and the signals to act on are in
+[RUNBOOK.md](RUNBOOK.md#cloud-workers-claude-cloud).
+
 ## Cross-family review flow (removed)
 
 The automatic non-Claude "second opinion" pass this section used to document

@@ -89,6 +89,18 @@ _Avoid_: Manifest, session file
 The durable record of how one launched worker's process exited: its exit code, its duration and, for a worker, a copy of its outcome file. A watcher that polls the process, and never waits on it, writes it beside the sidecar when the process exits. It is unrelated to Terminal state, which is a group of lifecycle states.
 _Avoid_: Terminal status file, terminal-status record
 
+**Watcher**:
+The local process that stands in for one cloud session. It publishes the prompt, starts the session, waits for the outcome the session pushes, brings the session's commits into the worktree, writes the ordinary outcome file and exits, so the fleet tracks a pid, a log and a worktree as it does for any worker. The work itself happens in the cloud session, not in the watcher. It is not the process that writes a Terminal record.
+_Avoid_: Cloud worker (the session does the work), proxy, stand-in
+
+**Prompt branch**:
+The single-file branch `fleet-prompt/issue-<n>-a<k>` a watcher pushes to the repo's origin before it starts a session: one commit with no parent, holding the cloud protocol and the worker prompt as `worker-prompt.md`. Its name is the whole text that starts the session. `<k>` is the attempt number, and the watcher deletes the branch when it finishes.
+_Avoid_: Prompt ref, task branch
+
+**Outcome branch**:
+The single-file branch `fleet-outcome/issue-<n>-a<k>` a cloud session pushes when it is done: one commit with no parent, holding `worker-outcome.json`. The watcher trusts it only once the worker's own branch on origin is at the commit the outcome names. `<k>` is the attempt number, so a superseded session's outcome is never read as the current one's.
+_Avoid_: Result branch, report branch
+
 **Writer marker**:
 The file in a worktree's root that names the process currently writing in that checkout (pid, process start time and session id). A launch writes it after the worker starts, so a second dispatch into the same worktree can detect a live occupant.
 _Avoid_: Worktree marker
