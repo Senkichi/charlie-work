@@ -373,19 +373,19 @@ def test_cross_repo_scope_hop_escalates_without_requeue(tmp_path: Path, wt_scrat
         "refs/remotes/origin/main",
     )
     worktree_info = create_worktree(repo_root, BRANCH, base_ref="origin/main")
-    sibling_root = tmp_path / "job-cannon-root"
+    sibling_root = tmp_path / "sibling-repo-root"
     fleet_dir = tmp_path / "fleet"
     _write_fleet_registry(
         fleet_dir,
         {
             "owner/test-repo": {"repo_root": str(repo_root)},
-            "owner/job-cannon": {"repo_root": str(sibling_root)},
+            "owner/sibling-repo": {"repo_root": str(sibling_root)},
         },
     )
     gh = _gh(
         config,
         repo_root,
-        title="job-cannon: Migrate Y:\\fleet\\job-cannon\\src\\job_cannon\\worker.py to xdist_group",
+        title="sibling-repo: Migrate Y:\\fleet\\sibling-repo\\src\\sibling_repo\\worker.py to xdist_group",
     )
 
     rows, sidecar_path, state_file = _run_dead_worker(
