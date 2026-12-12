@@ -10,8 +10,9 @@ from typing import Any
 
 import pytest
 
-from charlie_work import adapter_fate_profile, claude_code, role_quota_ledger
+from charlie_work import adapter_fate_profile, role_quota_ledger
 from charlie_work.config import OrchestratorConfig
+from charlie_work.sidecar_failure import record_sidecar_failure
 
 NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 CONFIG = OrchestratorConfig()
@@ -329,8 +330,6 @@ def test_failure_writer_matrix_harness_auth_text_ignored(
 
 def test_claude_record_writer_rejects_unknown_kind(tmp_path: Path) -> None:
     with pytest.raises(ValueError) as excinfo:
-        claude_code.update_worker_record_with_failure_classification(
-            tmp_path, 9, adapter_kind="not-a-harness"
-        )
+        record_sidecar_failure("not-a-harness", tmp_path, 9)
 
     assert str(excinfo.value) == "unknown adapter_kind 'not-a-harness'"

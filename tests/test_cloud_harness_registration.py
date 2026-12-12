@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -44,6 +45,15 @@ def test_fate_profile_covers_the_harness() -> None:
     assert profile.releases_blocked_tool is False
     assert profile.log_digest is None
     assert profile.quota_reset is None
+    assert profile.record_failure is not None
+
+    with patch(
+        "charlie_work.sidecar_failure.record_sidecar_failure", return_value=("patched", None)
+    ) as mock_writer:
+        result = profile.record_failure("sessions", 7, fallback_kind="stalled")
+
+    assert result == ("patched", None)
+    mock_writer.assert_called_once_with("claude-cloud", "sessions", 7, fallback_kind="stalled")
 
 
 def test_fate_profile_reads_the_cloud_sidecar() -> None:
