@@ -40,7 +40,6 @@ EXPECTED_RUN_CALL_SITES: dict[str, int] = {
     "github.py": 2,
     "github_capabilities/issues.py": 2,
     "github_capabilities/transport.py": 1,
-    "local_issues.py": 1,
     "main_ci_reclaim.py": 3,
     "merge_path/gather.py": 1,
     "orchestration/misc_checks.py": 1,

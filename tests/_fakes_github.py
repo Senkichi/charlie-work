@@ -30,9 +30,10 @@ from typing import Any
 from charlie_work import github as github_module
 from charlie_work.github import _job_id_from_link, _run_id_from_link
 from charlie_work.issue_linking import linked_issue_number
+from _fakes_github_ops import NamedOpsFake
 
 
-class FakeGitHub:
+class FakeGitHub(NamedOpsFake):
     def __init__(self, repo_root: Any = None, dry_run: bool = False) -> None:
         self.repo_root = repo_root
         self.dry_run = dry_run
