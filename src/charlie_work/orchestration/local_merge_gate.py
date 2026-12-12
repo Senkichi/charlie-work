@@ -958,20 +958,12 @@ def _local_merge_error_escalate(
     """Escalate a merge-gate infrastructure failure (never a silent merge)."""
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
-        # Local-bound "escalated" (issue #750 guard): the issue half runs
-        # through ``_escalate_issue`` just below; this is the PR-record half.
-        status = "escalated"
-        state["prs"][str(pr_number)] = {
-            **(state["prs"].get(str(pr_number)) or {}),
-            "status": status,
-            "escalation_reason": reason,
-        }
         state = _wf._escalate_issue(
             state,
             issue_number,
             reason=reason,
             reason_class="mechanical",
-            issue_extra={"merge_alert": detail},
+            pr_number=pr_number,
         )
         state = self._record_event(
             state,
