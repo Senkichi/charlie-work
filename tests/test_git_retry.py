@@ -1,20 +1,25 @@
-"""Behavioral tests for ``git_retry.run_git_with_retry``.
+"""Behavioral tests for ``git_retry.run_git_with_retry`` and ``run_remote_read``.
 
-Every test injects ``sleep``/``random_uniform`` no-ops so the suite never
-actually sleeps for backoff -- the delay *values* passed to those injected
-callables are asserted directly instead, which is a stronger check than
-timing the real call would be and keeps the suite fast.
+The ``run_git_with_retry`` tests inject ``sleep``/``random_uniform`` no-ops so
+the suite never actually sleeps for backoff -- the delay *values* passed to
+those injected callables are asserted directly instead, which is a stronger
+check than timing the real call would be and keeps the suite fast. The
+``run_remote_read`` tests no-op ``git_retry.time.sleep`` through monkeypatch
+because that helper does not expose ``sleep`` as a parameter.
 """
 
 from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 import charlie_work.subprocess_runner as subprocess_runner_module
 from charlie_work.git_retry import (
     DEFAULT_MAX_RETRIES,
     RetryOutcome,
     run_git_with_retry,
+    run_remote_read,
 )
 from charlie_work.subprocess_runner import RunResult
 
@@ -324,3 +329,168 @@ def test_sleep_none_resolves_time_module_attribute_dynamically(
 
     assert result.ok is True
     assert sleep_calls == [1.0]
+
+
+# The ``ls-remote``/fetch auth-refusal shape the relocated ``run_remote_read``
+# tests use; distinct from the ff-only pull terminal fixture above.
+_REMOTE_AUTH_TERMINAL_STDERR = "fatal: Authentication failed for 'https://github.com/x/y.git/'"
+
+
+class _RemoteReadQueueRunner:
+    """Injectable remote-read runner that pops canned results in call order."""
+
+    def __init__(self, results: list[RunResult], *, expected_timeout_seconds: int) -> None:
+        self._results = list(results)
+        self._expected_timeout_seconds = expected_timeout_seconds
+        self.calls: list[list[str]] = []
+
+    def __call__(self, command: list[str], *, cwd: Path | str, timeout_seconds: int) -> RunResult:
+        assert timeout_seconds == self._expected_timeout_seconds
+        self.calls.append(command)
+        return self._results.pop(0)
+
+
+@pytest.fixture
+def no_sleep(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """No-op ``git_retry.time.sleep`` and return the list of requested delays."""
+    import charlie_work.git_retry as git_retry_module
+
+    sleeps: list[float] = []
+    monkeypatch.setattr(git_retry_module.time, "sleep", sleeps.append)
+    return sleeps
+
+
+def test_transient_then_success_retries(tmp_path: Path, no_sleep: list[float]) -> None:
+    """A transient network blip is retried in place; the second attempt's
+    result is returned."""
+    runner = _RemoteReadQueueRunner(
+        [
+            RunResult(
+                returncode=128,
+                stdout="",
+                stderr=_TRANSIENT_STDERR,
+                error="command exited 128",
+            ),
+            _ok_result(),
+        ],
+        expected_timeout_seconds=20,
+    )
+
+    result = run_remote_read(
+        ["git", "ls-remote", "origin", "refs/heads/agent/x"],
+        cwd=tmp_path,
+        timeout_seconds=20,
+        run_command=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 2
+    # One backoff sleep happened between the two attempts.
+    assert len(no_sleep) == 1
+
+
+def test_terminal_error_is_not_retried(tmp_path: Path, no_sleep: list[float]) -> None:
+    """A non-transient failure returns after exactly one attempt -- an auth
+    refusal or "branch not found" shape must never burn retries."""
+    runner = _RemoteReadQueueRunner(
+        [
+            RunResult(
+                returncode=128,
+                stdout="",
+                stderr=_REMOTE_AUTH_TERMINAL_STDERR,
+                error="command exited 128",
+            )
+        ],
+        expected_timeout_seconds=20,
+    )
+
+    result = run_remote_read(
+        ["git", "ls-remote", "origin", "refs/heads/agent/x"],
+        cwd=tmp_path,
+        timeout_seconds=20,
+        run_command=runner,
+    )
+
+    assert result.ok is False
+    assert len(runner.calls) == 1
+    assert no_sleep == []
+
+
+def test_timeout_still_retried_once(tmp_path: Path, no_sleep: list[float]) -> None:
+    """A bare timeout has no classifiable stderr, so ``run_git_with_retry``
+    does not retry it -- ``run_remote_read``'s own second attempt does."""
+    timed_out = RunResult(
+        returncode=None,
+        stdout="",
+        stderr="",
+        timed_out=True,
+        error="command timed out after 20s",
+    )
+    runner = _RemoteReadQueueRunner([timed_out, _ok_result()], expected_timeout_seconds=20)
+
+    result = run_remote_read(
+        ["git", "fetch", "origin", "main"],
+        cwd=tmp_path,
+        timeout_seconds=20,
+        run_command=runner,
+    )
+
+    assert result.ok is True
+    assert len(runner.calls) == 2
+    # The timeout second-chance is immediate -- no backoff sleep.
+    assert no_sleep == []
+
+
+def test_extra_env_forwarded_on_every_attempt(tmp_path: Path, no_sleep: list[float]) -> None:
+    """``extra_env`` reaches the runner on the first attempt and every retry --
+    a caller-supplied env override must not silently drop on the retried call."""
+    seen_envs: list[dict[str, str] | None] = []
+    results = [
+        RunResult(returncode=128, stdout="", stderr=_TRANSIENT_STDERR),
+        _ok_result(),
+    ]
+
+    def stub(
+        command: list[str],
+        *,
+        cwd: Path,
+        timeout_seconds: int,
+        extra_env: dict[str, str] | None = None,
+    ) -> RunResult:
+        assert timeout_seconds == 20
+        seen_envs.append(extra_env)
+        return results.pop(0)
+
+    result = run_remote_read(
+        ["git", "fetch", "origin", "main"],
+        cwd=tmp_path,
+        timeout_seconds=20,
+        run_command=stub,
+        extra_env={"GIT_TERMINAL_PROMPT": "0"},
+    )
+
+    assert result.ok is True
+    assert seen_envs == [{"GIT_TERMINAL_PROMPT": "0"}, {"GIT_TERMINAL_PROMPT": "0"}]
+
+
+def test_run_remote_read_run_command_none_resolves_subprocess_runner_dynamically(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Omitting ``run_command`` resolves ``subprocess_runner.run_captured`` at
+    call time, so monkeypatching that module attribute intercepts the read."""
+    calls: list[tuple[list[str], int]] = []
+
+    def fake_run_captured(command: list[str], *, cwd: Path, timeout_seconds: int) -> RunResult:
+        calls.append((command, timeout_seconds))
+        return _ok_result()
+
+    monkeypatch.setattr(subprocess_runner_module, "run_captured", fake_run_captured)
+
+    result = run_remote_read(
+        ["git", "ls-remote", "origin", "refs/heads/agent/x"],
+        cwd=tmp_path,
+        timeout_seconds=20,
+    )
+
+    assert result.ok is True
+    assert calls == [(["git", "ls-remote", "origin", "refs/heads/agent/x"], 20)]
