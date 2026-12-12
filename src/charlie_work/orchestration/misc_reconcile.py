@@ -29,10 +29,7 @@ from charlie_work.github import GraphQLBudgetError
 from charlie_work.reconcile import (
     DriftItem,
     apply_fixes as apply_drift_fixes,
-    detect_aviator_stale_blocked,
-    detect_drift,
-    detect_mergequeue_not_approved,
-    detect_mergequeue_wedged,
+    detect_all_drift,
 )
 from charlie_work.state import StateLockBusy
 from charlie_work.worker import iter_workers
@@ -168,26 +165,15 @@ def _reconcile_locked(
             new_state = state
             try:
                 now = _host.current().clock.now()
-                drift = (
-                    detect_drift(
-                        self.gh,
-                        state,
-                        self.config,
-                        repo_root=self.repo_root,
-                        skip_dead_session_sweep=skip_dead_session_sweep,
-                        host_effects=fix and not dry_run,
-                        state_path=self.paths.state_file,
-                        now=now,
-                    )
-                    + detect_aviator_stale_blocked(
-                        self.gh, self.config, repo_root=self.repo_root, state=state
-                    )
-                    + detect_mergequeue_not_approved(
-                        self.gh, self.config, repo_root=self.repo_root
-                    )
-                    + detect_mergequeue_wedged(
-                        self.gh, self.config, state, repo_root=self.repo_root, now=now
-                    )
+                drift = detect_all_drift(
+                    self.gh,
+                    state,
+                    self.config,
+                    repo_root=self.repo_root,
+                    state_path=self.paths.state_file,
+                    now=now,
+                    host_effects=fix and not dry_run,
+                    skip_dead_session_sweep=skip_dead_session_sweep,
                 )
                 fixed = False
                 post_fix_drift: list[DriftItem] = []
@@ -206,29 +192,15 @@ def _reconcile_locked(
                     # reconcile event. Re-detect against the new state to verify the repairs
                     # actually landed before reporting success.
                     now = _host.current().clock.now()
-                    post_fix_drift = (
-                        detect_drift(
-                            self.gh,
-                            new_state,
-                            self.config,
-                            repo_root=self.repo_root,
-                            # The dead-Worker sweep persists the probe counter; do not re-run it.
-                            skip_dead_session_sweep=True,
-                            state_path=self.paths.state_file,
-                            now=now,
-                        )
-                        + detect_aviator_stale_blocked(
-                            self.gh,
-                            self.config,
-                            repo_root=self.repo_root,
-                            state=new_state,
-                        )
-                        + detect_mergequeue_not_approved(
-                            self.gh, self.config, repo_root=self.repo_root
-                        )
-                        + detect_mergequeue_wedged(
-                            self.gh, self.config, new_state, repo_root=self.repo_root, now=now
-                        )
+                    post_fix_drift = detect_all_drift(
+                        self.gh,
+                        new_state,
+                        self.config,
+                        repo_root=self.repo_root,
+                        state_path=self.paths.state_file,
+                        now=now,
+                        # The dead-Worker sweep persists the probe counter; do not re-run it.
+                        skip_dead_session_sweep=True,
                     )
                     fixed = len(post_fix_drift) == 0
                 elif fix and dry_run and drift:

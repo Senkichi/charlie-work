@@ -26,7 +26,7 @@ from _reconcile_fixtures import (
     _issue,
     _pr,
 )
-import charlie_work.orchestration.misc_reconcile as misc_reconcile
+import charlie_work.reconcile as reconcile_module
 from charlie_work.config import OrchestratorConfig
 from charlie_work.host.fakes import FakeClock
 from charlie_work.paths import runtime_paths
@@ -636,8 +636,8 @@ def test_reconcile_round_passes_one_clock_sample_to_both_detectors(
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, gh)
     recorded: dict[str, datetime | None] = {}
-    original_detect_drift = misc_reconcile.detect_drift
-    original_detect_mergequeue_wedged = misc_reconcile.detect_mergequeue_wedged
+    original_detect_drift = reconcile_module.detect_drift
+    original_detect_mergequeue_wedged = reconcile_module.detect_mergequeue_wedged
 
     def recording_detect_drift(*args: Any, **kwargs: Any) -> Any:
         recorded["detect_drift"] = kwargs["now"]
@@ -647,9 +647,9 @@ def test_reconcile_round_passes_one_clock_sample_to_both_detectors(
         recorded["detect_mergequeue_wedged"] = kwargs["now"]
         return original_detect_mergequeue_wedged(*args, **kwargs)
 
-    monkeypatch.setattr(misc_reconcile, "detect_drift", recording_detect_drift)
+    monkeypatch.setattr(reconcile_module, "detect_drift", recording_detect_drift)
     monkeypatch.setattr(
-        misc_reconcile, "detect_mergequeue_wedged", recording_detect_mergequeue_wedged
+        reconcile_module, "detect_mergequeue_wedged", recording_detect_mergequeue_wedged
     )
 
     result = app.reconcile(fix=False)
