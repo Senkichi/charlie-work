@@ -377,7 +377,17 @@ def probe_remote_branch(ctx: SweepContext, req: ProbeRemoteBranch) -> RemoteProb
         ctx.repo_root, req.branch, ctx.config.dispatch.base_ref
     )
     head = ctx.ports.remote_branch_head_sha(ctx.repo_root, req.branch)
-    return RemoteProbe(ahead_count=ahead_count, ahead_error=ahead_error, head_sha=head)
+    head_probe_failed = False
+    if head is None:
+        from .. import worktree as _worktree_mod
+
+        head_probe_failed = _worktree_mod._remote_branch_exists(ctx.repo_root, req.branch) is None
+    return RemoteProbe(
+        ahead_count=ahead_count,
+        ahead_error=ahead_error,
+        head_sha=head,
+        head_probe_failed=head_probe_failed,
+    )
 
 
 def probe_worktree_head(ctx: SweepContext, req: ProbeWorktreeHead) -> str | None:

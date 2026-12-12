@@ -168,6 +168,7 @@ def probe_no_pr(facts: SweepFacts, no_pr: tuple[int, ...], triage: NoPrTriage) -
             "active_labels": sorted(labels & active_set),
             "branch": branch,
             "remote_head_sha": probe.head_sha,
+            "remote_head_probe_failed": probe.head_probe_failed,
             "local_head_sha": local_head_sha,
         }
         pushed = yield ResolveFate(

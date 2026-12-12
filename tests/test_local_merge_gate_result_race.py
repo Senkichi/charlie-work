@@ -15,12 +15,10 @@ from typing import Any
 import pytest
 
 from charlie_work.host.fakes import FakeProcessProbe
-from charlie_work.local_suite_runner import SuiteGateLaunch
 from charlie_work.state import load_state_locked
 
 from _local_gate_async_fixtures import (  # noqa: E402
     FAIL_SUITE,
-    UNALLOCATABLE_PID,
     _adopt_and_approve,
     _event_kinds,
     _gate_paths,
@@ -31,6 +29,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     _no_windows_child_enumeration,  # noqa: F401 -- registers the kill-stub autouse fixture
     _seed_dead_claim,
 )
+from _local_gate_journal import install_fake_launch
 
 
 @pytest.fixture
@@ -66,15 +65,7 @@ class _RunnerExitsDuringProbe(FakeProcessProbe):
 def test_result_written_as_runner_exits_is_not_orphaned(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
 ) -> None:
-    launches: list[str] = []
-
-    def _fake_launch(worktree_path, suite_argv, *, paths, head_sha, base_sha, env=None):
-        launches.append(head_sha)
-        for stale in (paths.result, paths.pid_file, paths.runner_stderr):
-            stale.unlink(missing_ok=True)
-        return SuiteGateLaunch(pid=UNALLOCATABLE_PID, process_start_time=None, paths=paths)
-
-    monkeypatch.setattr("charlie_work.local_suite_runner.launch_suite_gate", _fake_launch)
+    fake = install_fake_launch(monkeypatch, write_pid_file=False)
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -89,7 +80,7 @@ def test_result_written_as_runner_exits_is_not_orphaned(
     results = app._local_merge_approved()
 
     record = load_state_locked(app.paths.state_file)["prs"]["7"]
-    assert not launches, "the finished suite was scrubbed and relaunched as an orphan"
+    assert not fake.calls, "the finished suite was scrubbed and relaunched as an orphan"
     assert int(record.get("local_suite_orphan_count") or 0) == 0
     assert "local_suite_result" in _event_kinds(app)
     assert results[0]["outcome"] == "suite_failed"

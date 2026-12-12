@@ -8,7 +8,8 @@ redirect in ``src/charlie_work/attachment_contracts/redirect.py``.
 
 from __future__ import annotations
 
-from typing import NoReturn
+from dataclasses import dataclass
+from typing import Any, NoReturn
 
 from ci_fleet.github import GitHubError
 
@@ -23,3 +24,22 @@ def no_remote_result() -> GitHubRunResult:
 
 def refuse_no_remote(op: str) -> NoReturn:
     raise GitHubError(f"{NO_REMOTE} ({op})")
+
+
+@dataclass(frozen=True)
+class NoRemoteCiFleetClient:
+    def run(
+        self,
+        args: list[str],
+        *,
+        json_output: bool = False,
+        allow_failure: bool = False,
+    ) -> Any:
+        if allow_failure:
+            return no_remote_result()
+        refuse_no_remote("gh " + " ".join(args[:2]))
+
+
+class NoRemoteCiFleet:
+    def ci_fleet_client(self) -> NoRemoteCiFleetClient:
+        return NoRemoteCiFleetClient()
