@@ -22,6 +22,7 @@ from _reconcile_fixtures import (
     FakeGitHub,
     _AVIATOR_FAILURE_OUTPUT,
     _aviator_check_run,
+    _issue,
     _passing_check_run,
     _pr,
     _write_review_decision,
@@ -78,7 +79,7 @@ def test_detect_mergequeue_wedged_aviator_failure_escalates() -> None:
         "headRefOid": "sha-1751",
         "labels": [{"name": "mergequeue"}, {"name": "blocked"}],
     }
-    gh = FakeGitHub(prs=[pr], issues=[])
+    gh = FakeGitHub(prs=[pr], issues=[_issue(1751, [])])
     gh.check_runs_by_sha["sha-1751"] = [
         _aviator_check_run("failure", _AVIATOR_FAILURE_OUTPUT, run_id=1),
         _failing_check_run("Tests passed", run_id=2),
