@@ -96,6 +96,19 @@ def test_cloud_section_rejects_a_negative_cap() -> None:
         build_config_from_data({"cloud": {"max_concurrent_sessions": -1}})
 
 
+@pytest.mark.parametrize("field", ["poll_seconds", "max_session_minutes"])
+@pytest.mark.parametrize("value", [0, -5])
+def test_cloud_section_rejects_a_duration_that_is_not_positive(field: str, value: int) -> None:
+    with pytest.raises(ConfigError, match=f"^cloud[.]{field}"):
+        build_config_from_data({"cloud": {field: value}})
+
+
+def test_cloud_section_accepts_the_smallest_durations() -> None:
+    config = build_config_from_data({"cloud": {"poll_seconds": 1, "max_session_minutes": 1}})
+
+    assert (config.cloud.poll_seconds, config.cloud.max_session_minutes) == (1, 1)
+
+
 def test_cloud_worker_harness_loads_in_a_role_chain() -> None:
     config = build_config_from_data(
         {

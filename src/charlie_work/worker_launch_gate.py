@@ -28,8 +28,8 @@ P. fleet pause (issue #2766) -- a lock-free read of ``fleet-pause.json``, ahead
    report fields -- only the step-4 deferral carries those;
 1. fleet lock (``try_acquire_fleet_lock``) realized when
    ``fleet.global_max_concurrent_sessions > 0`` or
-   :func:`fleet_harness_caps.effective_harness_caps` is non-empty, retried with jitter for up
-   to ``fleet.launch_lock_wait_seconds`` -- held only across
+   :func:`fleet_harness_caps.effective_harness_caps` has a cap above zero, retried with
+   jitter for up to ``fleet.launch_lock_wait_seconds`` -- held only across
    governor -> claim -> launch so independently-running repos cannot both
    read a stale fleet live count and over-dispatch the shared cap, and a
    briefly-held lock no longer costs a whole pass;
@@ -116,7 +116,7 @@ from charlie_work.adapters import (
     write_session_results,
 )
 from charlie_work.atomic_write import write_json_atomic
-from charlie_work.fleet_harness_caps import effective_harness_caps
+from charlie_work.fleet_harness_caps import effective_harness_caps, has_live_cap
 from charlie_work.fleet_lock_holder import fleet_lock_held_extra
 from charlie_work.fleet_registry import try_acquire_fleet_lock
 from charlie_work.worker_launch_gates import (
@@ -453,10 +453,11 @@ def acquire_fleet_launch_lock(
     """
     if cap is None:
         cap = app.config.fleet.global_max_concurrent_sessions
-        if cap <= 0 and effective_harness_caps(app.config):
+        if cap <= 0 and has_live_cap(effective_harness_caps(app.config)):
             # Issue #2757: a per-harness ceiling is cross-repo accounting too -- two
             # repos reading the same stale per-harness live count would both launch
-            # past it -- so it needs the lock even with no total cap configured.
+            # past it -- so it needs the lock even with no total cap configured. A cap
+            # of 0 reads no count, so only caps above zero take it.
             cap = 1
     if cap <= 0:
         return FleetLaunchLock(None, _MINT)

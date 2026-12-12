@@ -275,6 +275,9 @@ def run(
         aux_branch.push_head(repo, cfg.branch, env=env)
         start_head = aux_branch.remote_heads(repo, [cfg.branch], env=env).get(cfg.branch)
     except aux_branch.AuxBranchError as exc:
+        if not exc.rejected:
+            _log_unavailable(log, f"could not publish {cfg.branch}", str(exc))
+            return EXIT_BRANCH
         log(f"{MARK_BRANCH_REJECTED}: could not publish {cfg.branch}: {exc}")
         return EXIT_BRANCH
     # The outcome branch is cleared because a stale one would be read as this
@@ -375,11 +378,17 @@ def run(
                 head = mirror_branch()
                 if head is None:
                     return finish(EXIT_BRANCH)
-                return complete(outcome, f"cloud: session completed at {head[:12]}")
-            problem = (
-                f"outcome names head {outcome['head_sha'][:12]} "
-                f"but {cfg.branch} is at {heads.get(cfg.branch, 'absent')[:12]}"
-            )
+                if head == outcome["head_sha"]:
+                    return complete(outcome, f"cloud: session completed at {head[:12]}")
+                problem = (
+                    f"outcome names head {outcome['head_sha'][:12]} "
+                    f"but the worktree is at {head[:12]} after mirroring {cfg.branch}"
+                )
+            else:
+                problem = (
+                    f"outcome names head {outcome['head_sha'][:12]} "
+                    f"but {cfg.branch} is at {heads.get(cfg.branch, 'absent')[:12]}"
+                )
         unsettled += 1
         if unsettled > HEAD_SETTLE_POLLS:
             log(f"{MARK_OUTCOME_INVALID}: {problem}")

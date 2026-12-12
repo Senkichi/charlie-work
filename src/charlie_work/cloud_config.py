@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from typing import Annotated
 
 from .cloud_session.billing import is_billing_variable
-from .config_validation import Coerced, CommandTemplate, NonNeg, Typed
+from .config_validation import Coerced, CommandTemplate, NonNeg, Positive, Typed
 
 
 @dataclass(frozen=True)
@@ -27,18 +27,21 @@ class CloudConfig:
     ``command``: the ``claude`` CLI invocation the watcher uses; empty means
     ``("claude",)``. No placeholder is expanded.
 
-    ``poll_seconds``: how often the watcher looks for the session's outcome.
+    ``poll_seconds``: how often the watcher looks for the session's outcome;
+    at least 1, since 0 would poll without pause.
 
     ``max_session_minutes``: how long the watcher waits before it tells the
-    session to stop and exits as a failed launch.
+    session to stop and exits as a failed launch; at least 1, since 0 would
+    time out before the session could start.
 
     ``worker_env``: merged into the watcher's environment after sanitisation.
     A key naming a billing variable (see ``fire_token_env``) is rejected at
     construction, so config offers no route that restores one.
 
     ``trigger_id``: the repo's cloud scheduled task, fired to start each
-    session. Empty behaves as a session cap of 0. Set it in the repo's own
-    config layer, never in this repo.
+    session. Empty behaves as a session cap of 0, as does an empty
+    ``fire_token_env``. Set it in the repo's own config layer, never in this
+    repo.
 
     ``fire_token_env``: the name of the environment variable that holds that
     task's token. The token itself never appears in config. A name that
@@ -58,8 +61,8 @@ class CloudConfig:
     enabled: Annotated[bool, Typed] = True
     max_concurrent_sessions: Annotated[int, Typed, NonNeg] = 5
     command: Annotated[tuple[str, ...], CommandTemplate(())] = ()
-    poll_seconds: Annotated[int, Typed, NonNeg] = 60
-    max_session_minutes: Annotated[int, Typed, NonNeg] = 120
+    poll_seconds: Annotated[int, Typed, Positive] = 60
+    max_session_minutes: Annotated[int, Typed, Positive] = 120
     worker_env: Annotated[dict[str, str], Coerced] = field(default_factory=dict)
     trigger_id: Annotated[str, Typed] = ""
     fire_token_env: Annotated[str, Typed] = ""

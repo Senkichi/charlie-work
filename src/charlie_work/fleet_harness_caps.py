@@ -19,9 +19,9 @@ nothing for a worker chain with no remote harness.
 A harness whose registry entry is ``remote`` (sessions run off the fleet host, e.g.
 ``claude-cloud``) always has a cap of its own when it appears in the worker chain,
 read from the ``cloud`` section unless the map names it (and 0 whenever the cloud is
-disabled or has no trigger, whatever the map says), and its sessions are left out of
-the total; see :func:`effective_harness_caps`, the one function through which
-a harness's cap is read.
+disabled or lacks a trigger or a token variable, whatever the map says), and its
+sessions are left out of the total; see :func:`effective_harness_caps`, the one
+function through which a harness's cap is read.
 
 Where each half lives:
 
@@ -87,16 +87,20 @@ def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
 
     A harness whose registry entry is ``remote`` -- one named in the map or in the
     worker chain -- has cap ``0`` when ``cloud.enabled`` is false or ``cloud.trigger_id``
-    is blank (the kill switch, and a repo with no cloud task to fire), whatever the
-    map says. When the cloud is enabled and has a trigger, its cap is the map's entry,
-    else ``cloud.max_concurrent_sessions``. Every other harness has the map's entry or
-    no ceiling. A chain with no remote harness and an unset map therefore yields an
-    empty mapping, which is what keeps the fleet walk and the fleet lock off for such
-    repos.
+    or ``cloud.fire_token_env`` is blank (the kill switch, a repo with no cloud task to
+    fire, and a task with no token to fire it), whatever the map says. When the cloud is
+    enabled and has both, its cap is the map's entry, else
+    ``cloud.max_concurrent_sessions``. Every other harness has the map's entry or no
+    ceiling. A chain with no remote harness and an unset map therefore yields an empty
+    mapping; a mapping whose caps are all ``0`` needs no live count to be enforced, so
+    in both cases the fleet walk and the fleet lock stay off (see
+    :func:`has_live_cap`).
     """
     caps = dict(config.fleet.max_concurrent_sessions_by_harness)
     cloud = config.cloud
-    cloud_usable = cloud.enabled and bool(cloud.trigger_id.strip())
+    cloud_usable = (
+        cloud.enabled and bool(cloud.trigger_id.strip()) and bool(cloud.fire_token_env.strip())
+    )
     for harness in [*caps, *(entry.harness for entry in config.worker.chain)]:
         capabilities = HARNESS_REGISTRY.get(harness)
         if capabilities is None or not capabilities.remote:
@@ -106,3 +110,13 @@ def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
         else:
             caps[harness] = 0
     return MappingProxyType(caps)
+
+
+def has_live_cap(caps: Mapping[str, int]) -> bool:
+    """Whether any harness in ``caps`` has room that only a live count can bound.
+
+    A cap of ``0`` blocks its harness whatever the live count is, so a mapping of
+    zeros is enforced without the fleet-wide walk or the fleet launch lock that
+    keep a positive ceiling honest across repos.
+    """
+    return any(cap > 0 for cap in caps.values())

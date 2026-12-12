@@ -461,7 +461,8 @@ def test_start_that_raises_is_a_failed_start(rig: Rig) -> None:
     assert state.load(state.state_path(rig.sessions, 7)) is None
 
 
-def test_rejected_branch_push_is_a_branch_failure_not_unavailable(rig: Rig) -> None:
+def _diverge_origin_branch(rig: Rig) -> None:
+    """Another clone pushes work to the dispatched branch, so the worktree's push is not a fast-forward."""
     root = rig.worktree.parent
     other = root / "other"
     _git(root, "clone", "--quiet", str(root / "origin.git"), "other")
@@ -469,12 +470,50 @@ def test_rejected_branch_push_is_a_branch_failure_not_unavailable(rig: Rig) -> N
     _git(other, "add", "partial.txt")
     _git(other, "commit", "--quiet", "-m", "partial work")
     _git(other, "push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}")
+
+
+def _lose_origin(rig: Rig) -> None:
+    _git(rig.worktree, "remote", "set-url", "origin", str(rig.worktree.parent / "no-such.git"))
+
+
+def test_rejected_branch_push_is_a_branch_failure_not_unavailable(rig: Rig) -> None:
+    _diverge_origin_branch(rig)
     driver = FakeDriver()
 
     assert rig.run(driver) == watch.EXIT_BRANCH
 
     assert rig.log[0].startswith(watch.MARK_BRANCH_REJECTED)
     assert not any(watch.MARK_UNAVAILABLE in line for line in rig.log)
+    assert driver.started == []
+    assert state.load(state.state_path(rig.sessions, 7)) is None
+
+
+def test_a_push_the_remote_refuses_is_marked_rejected(rig: Rig) -> None:
+    _diverge_origin_branch(rig)
+
+    with pytest.raises(aux_branch.AuxBranchError) as raised:
+        aux_branch.push_head(rig.worktree, BRANCH)
+
+    assert raised.value.rejected is True
+
+
+def test_a_push_that_cannot_reach_the_remote_is_not_marked_rejected(rig: Rig) -> None:
+    _lose_origin(rig)
+
+    with pytest.raises(aux_branch.AuxBranchError) as raised:
+        aux_branch.push_head(rig.worktree, BRANCH)
+
+    assert raised.value.rejected is False
+
+
+def test_an_unreachable_origin_at_publish_is_unavailable_not_a_branch_rejection(rig: Rig) -> None:
+    _lose_origin(rig)
+    driver = FakeDriver()
+
+    assert rig.run(driver) == watch.EXIT_BRANCH
+
+    assert rig.log[-1].startswith(f"{watch.MARK_UNAVAILABLE}:")
+    assert not any(line.startswith(watch.MARK_BRANCH_REJECTED) for line in rig.log)
     assert driver.started == []
     assert state.load(state.state_path(rig.sessions, 7)) is None
 
@@ -706,3 +745,38 @@ def test_relaunch_that_cannot_stop_the_earlier_session_still_starts_and_says_so(
     marked = [line for line in rig.log if line.startswith(watch.MARK_STOP_UNDELIVERED)]
     assert len(marked) == 1 and "session_old" in marked[0]
     assert driver.started[0][2] == "fleet-issue-7-a2"
+
+
+def test_a_mirror_that_lands_elsewhere_is_unsettled_then_invalid(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    landed: list[str] = []
+
+    def lands_elsewhere(repo: Path, branch: str, **_kw: object) -> str:
+        landed.append(branch)
+        return "0" * 40
+
+    monkeypatch.setattr(watch.aux_branch, "fast_forward", lands_elsewhere)
+    seen: dict[str, str] = {}
+
+    def session() -> None:
+        if seen:
+            return
+        seen["head"] = rig.session_commits()
+        rig.session_reports(
+            {
+                "push_succeeded": True,
+                "head_sha": seen["head"],
+                "pr_title": "fix: the thing",
+                "pr_body": "Fixes #7",
+                "tests": {"command": "pytest", "passed": 3, "failed": 0},
+            }
+        )
+
+    assert rig.run(FakeDriver(), session) == watch.EXIT_OUTCOME_INVALID
+
+    assert len(landed) == watch.HEAD_SETTLE_POLLS + 1
+    assert any(
+        line.startswith(watch.MARK_OUTCOME_INVALID) and "worktree" in line for line in rig.log
+    )
+    assert rig.local_outcome() is None

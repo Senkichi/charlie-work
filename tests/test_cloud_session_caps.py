@@ -4,8 +4,9 @@
 they must not eat ``fleet.global_max_concurrent_sessions`` slots, and local workers
 must not eat the cloud cap. The cloud cap is
 ``fleet.max_concurrent_sessions_by_harness`` when it names the harness, else the
-``cloud`` section's: 0 when ``cloud.enabled`` is false or ``cloud.trigger_id`` is empty
-(the repo has no cloud task), else ``cloud.max_concurrent_sessions``.
+``cloud`` section's: 0 when ``cloud.enabled`` is false or ``cloud.trigger_id`` or
+``cloud.fire_token_env`` is empty (the repo has no cloud task to fire, or no token to
+fire it with), else ``cloud.max_concurrent_sessions``.
 """
 
 from __future__ import annotations
@@ -32,12 +33,14 @@ from charlie_work.worker_launch_gate import (
     CLAMPED_BY_HARNESS_MAX,
     WorkerLaunchPermit,
     issue_worker_launch_permit,
+    try_acquire_fleet_lock,
 )
 from charlie_work.workflow import OrchestratorApp
 
 CLOUD = RoleEntry("claude-cloud", "claude-sonnet-5-5")
 LOCAL = RoleEntry("claude-code", "claude-sonnet-5-5")
-WITH_TASK = CloudConfig(trigger_id="task-1")
+TOKEN_ENV = "TOKEN_ENV_PLACEHOLDER"
+WITH_TASK = CloudConfig(trigger_id="task-1", fire_token_env=TOKEN_ENV)
 
 
 def _config(
@@ -121,7 +124,11 @@ def test_local_sessions_still_count_against_the_host_cap(tmp_path: Path, fake_ho
 def test_local_sessions_do_not_count_against_the_cloud_cap(tmp_path: Path, fake_host) -> None:
     _live(fake_host, local=3)
     app = _app(
-        tmp_path, _config(CLOUD, cloud=CloudConfig(trigger_id="t", max_concurrent_sessions=2))
+        tmp_path,
+        _config(
+            CLOUD,
+            cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=2),
+        ),
     )
     with _permit(app) as permit:
         assert permit.role_selection.entry == CLOUD
@@ -156,14 +163,21 @@ def _assert_cloud_is_passed_over(
 
 def test_cloud_cap_is_enforced(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
-        tmp_path, fake_host, CloudConfig(trigger_id="t", max_concurrent_sessions=2), live=2
+        tmp_path,
+        fake_host,
+        CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=2),
+        live=2,
     )
 
 
 def test_cloud_cap_leaves_the_free_slots(tmp_path: Path, fake_host) -> None:
     _live(fake_host, cloud=1)
     app = _app(
-        tmp_path, _config(CLOUD, cloud=CloudConfig(trigger_id="t", max_concurrent_sessions=2))
+        tmp_path,
+        _config(
+            CLOUD,
+            cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=2),
+        ),
     )
     with _permit(app) as permit:
         assert permit.role_selection.entry == CLOUD
@@ -173,25 +187,44 @@ def test_cloud_cap_leaves_the_free_slots(tmp_path: Path, fake_host) -> None:
 
 def test_cloud_disabled_behaves_as_cap_zero(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
-        tmp_path, fake_host, CloudConfig(enabled=False, trigger_id="t"), live=0
+        tmp_path,
+        fake_host,
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
+        live=0,
     )
 
 
 def test_cloud_without_a_trigger_behaves_as_cap_zero(tmp_path: Path, fake_host) -> None:
-    default = CloudConfig()
+    default = CloudConfig(fire_token_env=TOKEN_ENV)
     assert default.trigger_id == ""
     _assert_cloud_is_passed_over(tmp_path, fake_host, default, live=0)
 
 
 def test_a_whitespace_trigger_is_no_trigger(tmp_path: Path, fake_host) -> None:
-    _assert_cloud_is_passed_over(tmp_path, fake_host, CloudConfig(trigger_id="  "), live=0)
+    _assert_cloud_is_passed_over(
+        tmp_path, fake_host, CloudConfig(trigger_id="  ", fire_token_env=TOKEN_ENV), live=0
+    )
+
+
+@pytest.mark.parametrize("token_env", ["", "   "])
+def test_a_trigger_without_a_token_variable_behaves_as_cap_zero(
+    tmp_path: Path, fake_host, token_env: str
+) -> None:
+    cloud = CloudConfig(trigger_id="t", fire_token_env=token_env)
+    _assert_cloud_is_passed_over(tmp_path, fake_host, cloud, live=0)
+
+
+def test_a_missing_token_variable_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -> None:
+    _assert_cloud_is_passed_over(
+        tmp_path, fake_host, CloudConfig(trigger_id="t"), live=0, caps={"claude-cloud": 3}
+    )
 
 
 def test_disabled_cloud_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
         tmp_path,
         fake_host,
-        CloudConfig(enabled=False, trigger_id="t"),
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
         live=0,
         caps={"claude-cloud": 3},
     )
@@ -199,7 +232,11 @@ def test_disabled_cloud_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -
 
 def test_an_empty_trigger_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
-        tmp_path, fake_host, CloudConfig(trigger_id=""), live=0, caps={"claude-cloud": 3}
+        tmp_path,
+        fake_host,
+        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV),
+        live=0,
+        caps={"claude-cloud": 3},
     )
 
 
@@ -209,7 +246,7 @@ def test_explicit_per_harness_cap_overrides_the_section_default(tmp_path: Path, 
         CLOUD,
         LOCAL,
         caps={"claude-cloud": 1},
-        cloud=CloudConfig(trigger_id="t", max_concurrent_sessions=5),
+        cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=5),
     )
     with _permit(_app(tmp_path, config)) as permit:
         assert permit.role_selection.entry == LOCAL  # one live, explicit cap 1: full
@@ -229,13 +266,21 @@ def test_a_chain_without_a_remote_harness_reads_no_cloud_cap() -> None:
 
 
 def test_a_remote_entry_anywhere_in_the_chain_reads_the_section_cap() -> None:
-    config = _config(LOCAL, CLOUD, cloud=CloudConfig(trigger_id="t", max_concurrent_sessions=4))
+    config = _config(
+        LOCAL,
+        CLOUD,
+        cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=4),
+    )
     assert effective_harness_caps(config) == {"claude-cloud": 4}
 
 
 @pytest.mark.parametrize(
     "cloud",
-    [CloudConfig(enabled=False, trigger_id="t"), CloudConfig(trigger_id="")],
+    [
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
+        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV),
+        CloudConfig(trigger_id="t"),
+    ],
 )
 def test_a_remote_entry_with_no_usable_task_reads_cap_zero(cloud: CloudConfig) -> None:
     assert effective_harness_caps(_config(CLOUD, cloud=cloud)) == {"claude-cloud": 0}
@@ -243,7 +288,10 @@ def test_a_remote_entry_with_no_usable_task_reads_cap_zero(cloud: CloudConfig) -
 
 @pytest.mark.parametrize(
     "cloud",
-    [CloudConfig(enabled=False, trigger_id="t"), CloudConfig(trigger_id="")],
+    [
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
+        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV),
+    ],
 )
 def test_an_unusable_cloud_reads_cap_zero_whatever_the_map_says(cloud: CloudConfig) -> None:
     named_and_in_chain = _config(
@@ -259,6 +307,56 @@ def test_the_explicit_map_entry_wins_and_other_entries_pass_through() -> None:
     assert effective_harness_caps(config) == {"claude-cloud": 1, "devin-shell": 2}
 
 
+# --- a harness whose every cap is zero needs no fleet accounting ---------------------
+
+
+def _refuse_the_lock(_fleet_dir_override: str | None) -> None:
+    raise AssertionError("the fleet launch lock was taken")
+
+
+@pytest.mark.parametrize(
+    "cloud",
+    [
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
+        CloudConfig(fire_token_env=TOKEN_ENV),
+        CloudConfig(trigger_id="t"),
+    ],
+    ids=["disabled", "no-trigger", "no-token-variable"],
+)
+def test_caps_that_are_all_zero_take_no_fleet_lock_and_walk_nothing(
+    tmp_path: Path, fake_host, cloud: CloudConfig
+) -> None:
+    counter = _live(fake_host)
+    app = _app(tmp_path, _config(CLOUD, LOCAL, cloud=cloud))
+    assert effective_harness_caps(app.config) == {"claude-cloud": 0}
+
+    permit = issue_worker_launch_permit(app, 5, acquire=_refuse_the_lock)
+
+    assert isinstance(permit, WorkerLaunchPermit), permit
+    with permit:
+        assert permit.role_selection.entry == LOCAL
+        assert permit.max_launches == 5
+    assert "fleet_live_workers_with_adapter_kinds" not in [name for name, _ in counter.calls]
+
+
+def test_a_cap_above_zero_still_takes_the_fleet_lock_and_walks(tmp_path: Path, fake_host) -> None:
+    counter = _live(fake_host)
+    app = _app(tmp_path, _config(CLOUD, LOCAL))
+    locks: list[str | None] = []
+
+    def recording(fleet_dir_override: str | None):
+        locks.append(fleet_dir_override)
+        return try_acquire_fleet_lock(fleet_dir_override)
+
+    permit = issue_worker_launch_permit(app, 5, acquire=recording)
+
+    assert isinstance(permit, WorkerLaunchPermit), permit
+    with permit:
+        assert permit.role_selection.entry == CLOUD
+    assert locks
+    assert "fleet_live_workers_with_adapter_kinds" in [name for name, _ in counter.calls]
+
+
 def test_remoteness_is_read_from_the_registry_not_from_a_name(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -267,7 +365,9 @@ def test_remoteness_is_read_from_the_registry_not_from_a_name(
         "elsewhere",
         HarnessCapabilities(worker=True, review=False, adapter_kind="elsewhere", remote=True),
     )
-    config = _config(RoleEntry("elsewhere", "m"), cloud=CloudConfig(trigger_id="t"))
+    config = _config(
+        RoleEntry("elsewhere", "m"), cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV)
+    )
     assert effective_harness_caps(config) == {"elsewhere": 5}
     assert host_live_count(7, {"elsewhere": 3, "claude-code": 2}) == 4
 

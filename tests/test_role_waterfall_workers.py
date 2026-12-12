@@ -519,7 +519,7 @@ def test_an_unavailable_cloud_launch_is_stamped_and_the_next_launch_falls_back(
     local = RoleEntry("claude-code", "claude-sonnet-5-5")
     chain = WorkerRoleConfig(harness=cloud.harness, model=cloud.model, fallbacks=(local,))
     calls = _spy(fake_host, "CLOUD_UNAVAILABLE: no cloud session was created (exit 1)\n")
-    has_task = CloudConfig(trigger_id="task-1")
+    has_task = CloudConfig(trigger_id="task-1", fire_token_env="TOKEN_ENV_PLACEHOLDER")
     repo_a = _app(tmp_path / "a", FRESH, chain, has_task)
     repo_b = _app(tmp_path / "b", FRESH, chain, has_task)
 

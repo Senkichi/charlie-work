@@ -10,6 +10,7 @@ process's own; the watcher passes one that holds no secret (see ``watch``).
 
 from __future__ import annotations
 
+import re
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -22,8 +23,21 @@ _IDENTITY = ("-c", "user.name=charlie-work", "-c", "user.email=charlie-work@loca
 GIT_TIMEOUT_SECONDS = 300
 
 
+# What git prints for a ref the remote refused (a non-fast-forward, a protected
+# branch, a declining hook). An unreachable remote prints neither.
+_PUSH_REJECTED = re.compile(r"\[(?:remote )?rejected\]")
+
+
 class AuxBranchError(RuntimeError):
-    """A git step of an aux-branch operation failed."""
+    """A git step of an aux-branch operation failed.
+
+    ``rejected`` is true when the remote refused a push, as opposed to a step
+    that could not run, timed out, or could not reach the remote.
+    """
+
+    def __init__(self, message: str, *, rejected: bool = False) -> None:
+        super().__init__(message)
+        self.rejected = rejected
 
 
 def _git(
@@ -46,7 +60,10 @@ def _git(
         raise AuxBranchError(f"git {' '.join(args[:2])} could not run: {exc}") from exc
     if proc.returncode != 0:
         detail = proc.stderr.decode("utf-8", "replace").strip()
-        raise AuxBranchError(f"git {' '.join(args[:2])} failed: {detail}")
+        raise AuxBranchError(
+            f"git {' '.join(args[:2])} failed: {detail}",
+            rejected=_PUSH_REJECTED.search(detail) is not None,
+        )
     # A file the cloud session wrote may not be UTF-8; let the caller reject it.
     return proc.stdout.decode("utf-8", "replace").strip()
 

@@ -34,7 +34,7 @@ def _config(trigger_id: str, *chain: RoleEntry) -> OrchestratorConfig:
         worker=WorkerRoleConfig(
             harness=primary.harness, model=primary.model, fallbacks=tuple(fallbacks)
         ),
-        cloud=CloudConfig(trigger_id=trigger_id),
+        cloud=CloudConfig(trigger_id=trigger_id, fire_token_env="TOKEN_ENV_PLACEHOLDER"),
     )
 
 
