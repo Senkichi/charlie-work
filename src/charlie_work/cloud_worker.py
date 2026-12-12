@@ -1,21 +1,35 @@
-"""Launch a claude-cloud worker.
+"""Launch a claude-cloud worker, and let its session go when the watcher is reaped.
 
-The process this starts is the watcher (``cloud_session.watch``), which stands
-in for a cloud session: the fleet tracks its pid, log, worktree and outcome
-file exactly as it does a local worker's.
+The process the launch starts is the watcher (``cloud_session.watch``), which
+stands in for a cloud session: the fleet tracks its pid, log, worktree and
+outcome file exactly as it does a local worker's. The launch also records, in
+the worker's sidecar, the command that stops the session if the watcher dies
+before the session finishes; the reap starts it (``release_on_reap``).
 """
 
 from __future__ import annotations
 
+import json
+import logging
+import os
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from .claude_code import ClaudeWorkerRecord, launch_claude_worker
+from .atomic_write import write_json_atomic
+from .claude_code import ClaudeWorkerRecord, _sidecar_path, launch_claude_worker
+from .cloud_session import state as cloud_state
 from .cloud_session.billing import subscription_env
 from .config import WORKER_OUTCOME_FILENAME, OrchestratorConfig
+from .instrumentation import log_event
+from .layout import state_file_path
+from .worker_launch import CpuPriority, popen_worker
+
+logger = logging.getLogger(__name__)
 
 ADAPTER_KIND = "claude-cloud"
+RELEASE_ARGV_KEY = "release_argv"
 
 
 def _literal(value: str) -> str:
@@ -68,6 +82,138 @@ def watcher_command(
     )
 
 
+def release_log_path(sessions_dir: Path, issue_number: int) -> Path:
+    return sessions_dir / f"issue-{issue_number}.cloud-release.log"
+
+
+def release_command(
+    issue_number: int,
+    sessions_dir: Path,
+    repo_root: Path,
+    worktree: Path,
+    config: OrchestratorConfig,
+) -> list[str]:
+    """The argv that stops the issue's recorded session and removes its branches.
+
+    It carries no secret: the stop message and the branch removals need only
+    the CLI and git. It is a list, never a template, so every part reaches the
+    process as written.
+    """
+    return [
+        sys.executable,
+        "-P",
+        "-m",
+        "charlie_work.cloud_session.watch",
+        "--release-only",
+        "--issue",
+        str(issue_number),
+        "--sessions-dir",
+        str(sessions_dir),
+        "--repo-root",
+        str(repo_root),
+        "--worktree",
+        str(worktree),
+        "--log-file",
+        str(release_log_path(sessions_dir, issue_number)),
+        # Last: it takes the rest of the argv.
+        "--claude-command",
+        *(config.cloud.command or ("claude",)),
+    ]
+
+
+def _record_release_command(
+    sessions_dir: Path, record: ClaudeWorkerRecord, repo_root: Path, config: OrchestratorConfig
+) -> None:
+    """Add the release command to the launched worker's sidecar. Never raises.
+
+    The worktree's path is known only once the launch has made it, so the
+    command is added after the sidecar is first written.
+    """
+    path = _sidecar_path(sessions_dir, record.issue_number, ADAPTER_KIND)
+    argv = release_command(
+        record.issue_number, sessions_dir, repo_root, Path(record.worktree_path), config
+    )
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("the sidecar is not a JSON object")
+        write_json_atomic(path, {**payload, RELEASE_ARGV_KEY: argv})
+    except (OSError, ValueError) as exc:
+        logger.warning(
+            "claude-cloud issue %s: could not record the release command in %s: %s",
+            record.issue_number,
+            path.name,
+            exc,
+        )
+
+
+def _stored_release_argv(sidecar: Path) -> list[str] | None:
+    """The release command the launch recorded in ``sidecar``, or None when there is no usable one."""
+    try:
+        payload = json.loads(sidecar.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    argv = payload.get(RELEASE_ARGV_KEY) if isinstance(payload, dict) else None
+    if isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv):
+        return argv
+    return None
+
+
+def release_on_reap(
+    sidecar: Path, sessions_dir: Path, issue_number: int, *, state_dir: Path | str | None
+) -> None:
+    """Hand the issue's session to a detached release process, unless it already finished.
+
+    The release (a stop message and two branch removals over the network) runs
+    in its own process, so the dead-worker sweep that calls this never waits
+    on it. Nothing here raises for a session that cannot be released: the
+    next attempt's watcher releases it again before it starts. ``sidecar`` is
+    the worker's sidecar, which holds the command to run, and must still exist.
+    """
+    recorded = cloud_state.load(cloud_state.state_path(sessions_dir, issue_number))
+    if recorded is None or recorded.finished:
+        return
+    argv = _stored_release_argv(sidecar)
+    if argv is None:
+        logger.warning(
+            "claude-cloud issue %s: session %s may still be running; %s holds no release command",
+            issue_number,
+            recorded.session_id,
+            sidecar.name,
+        )
+        return
+    try:
+        popen_worker(
+            argv,
+            priority=CpuPriority.BELOW_NORMAL,
+            cwd=str(sessions_dir),
+            env=subscription_env(os.environ),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except OSError as exc:
+        logger.warning(
+            "claude-cloud issue %s: session %s may still be running; the release did not start: %s",
+            issue_number,
+            recorded.session_id,
+            exc,
+        )
+        return
+    if state_dir is None:
+        logger.info(
+            "claude-cloud issue %s: release of session %s started",
+            issue_number,
+            recorded.session_id,
+        )
+        return
+    log_event(  # event-consumer: audit-only -- the release process records its own outcome in the session record and its log; this marks only that the reap handed the session over.
+        state_file_path(Path(state_dir)),
+        "cloud_session_release_started",
+        {"issue_number": issue_number, "session_id": recorded.session_id},
+    )
+
+
 def launch_cloud_worker(
     issue_number: int,
     branch: str,
@@ -85,10 +231,11 @@ def launch_cloud_worker(
     """Create the worktree and start the watcher in it. Never raises.
 
     The watcher's environment never carries a billing variable, whether it came
-    from the orchestrator's own environment or from ``worker_env``.
+    from the orchestrator's own environment or from ``worker_env``. A launched
+    worker's sidecar also records the command that releases its session.
     """
     resolved = config or OrchestratorConfig()
-    return launch_claude_worker(
+    record = launch_claude_worker(
         issue_number,
         branch,
         prompt_text,
@@ -105,3 +252,6 @@ def launch_cloud_worker(
         cli_pins=lambda command: command,
         env_filter=subscription_env,
     )
+    if record.error is None:
+        _record_release_command(sessions_dir, record, repo_root, resolved)
+    return record

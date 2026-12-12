@@ -18,10 +18,15 @@ the log; nothing escapes as a traceback. Exit codes:
 - 6: no outcome arrived before the deadline
 - 7: this process failed on the host (an unwritable record or outcome file,
   an unreadable prompt, an unexpected error)
+- 8: release-only mode could not tell the recorded session to stop, or could
+  not record it as finished; the record stays open for the next attempt
 
 argparse exits 2 on a usage error. Run as
 ``python -m charlie_work.cloud_session.watch`` with the worktree as the
-working directory.
+working directory. With ``--release-only`` it instead stops the issue's
+recorded session and removes its branches, from any directory: the fleet
+starts that process when it reaps a watcher that died before its session
+finished.
 """
 
 from __future__ import annotations
@@ -39,6 +44,7 @@ from pathlib import Path
 from ..atomic_write import write_json_atomic
 from ..verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 from . import aux_branch, bootstrap, state
+from .billing import subscription_env
 from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
 
@@ -48,6 +54,7 @@ EXIT_OUTCOME_INVALID = 4
 EXIT_BRANCH = 5
 EXIT_TIMEOUT = 6
 EXIT_WATCHER_ERROR = 7
+EXIT_STOP_UNDELIVERED = 8
 
 # Log markers. The failure classifier keys on MARK_UNAVAILABLE to move the
 # role chain off the cloud harness for a while, so only a failure to reach
@@ -344,40 +351,116 @@ def run(
         sleep(cfg.poll_seconds)
 
 
-def main(argv: list[str] | None = None) -> int:
+# Arguments that only a process starting a session uses, and only one releasing
+# a session uses. Each mode requires its own and refuses the other's.
+_START_ARGUMENTS = ("branch", "prompt_path", "trigger_id", "fire_token_env")
+_RELEASE_ARGUMENTS = ("repo_root", "worktree", "log_file")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    """The command line of both modes; each mode's own arguments are checked by ``main``."""
     parser = argparse.ArgumentParser(prog="charlie_work.cloud_session.watch")
     parser.add_argument("--issue", type=int, required=True)
-    parser.add_argument("--branch", required=True)
-    parser.add_argument("--prompt-path", type=Path, required=True)
     parser.add_argument("--sessions-dir", type=Path, required=True)
-    parser.add_argument("--local-outcome-filename", default=".worker-outcome.json")
-    parser.add_argument("--poll-seconds", type=float, default=60.0)
-    parser.add_argument("--max-session-minutes", type=float, default=120.0)
-    parser.add_argument("--session-label", default="fleet")
-    parser.add_argument("--trigger-id", required=True)
-    parser.add_argument("--fire-token-env", required=True)
+    parser.add_argument(
+        "--release-only",
+        action="store_true",
+        help="stop the issue's recorded session and remove its branches, then exit",
+    )
+    start = parser.add_argument_group("starting a session (required unless --release-only)")
+    start.add_argument("--branch")
+    start.add_argument("--prompt-path", type=Path)
+    start.add_argument("--local-outcome-filename", default=".worker-outcome.json")
+    start.add_argument("--poll-seconds", type=float, default=60.0)
+    start.add_argument("--max-session-minutes", type=float, default=120.0)
+    start.add_argument("--session-label", default="fleet")
+    start.add_argument("--trigger-id")
+    start.add_argument("--fire-token-env")
+    release = parser.add_argument_group("releasing a session (--release-only)")
+    release.add_argument("--repo-root", type=Path, help="checkout used once --worktree is gone")
+    release.add_argument("--worktree", type=Path, help="checkout git and the CLI run from")
+    release.add_argument("--log-file", type=Path, help="appended to; default is standard output")
     parser.add_argument("--claude-command", nargs="+", default=["claude"])
-    args = parser.parse_args(argv)
+    return parser
+
+
+def _flag(name: str) -> str:
+    return "--" + name.replace("_", "-")
+
+
+def _check_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Exit with a usage error unless ``args`` fits the mode ``--release-only`` selects."""
+    required, refused = (
+        (("repo_root",), ()) if args.release_only else (_START_ARGUMENTS, _RELEASE_ARGUMENTS)
+    )
+    missing = [_flag(name) for name in required if getattr(args, name) is None]
+    if missing:
+        parser.error(f"the following arguments are required: {', '.join(missing)}")
+    stray = [_flag(name) for name in refused if getattr(args, name) is not None]
+    if stray:
+        parser.error(f"only valid with --release-only: {', '.join(stray)}")
+
+
+def _file_log(path: Path) -> Callable[[str], None]:
+    """A log appending timestamped lines to ``path``; a line that cannot be written is dropped."""
 
     def log(line: str) -> None:
+        try:
+            with path.open("a", encoding="utf-8") as handle:
+                handle.write(f"{_now_iso()} {line}\n")
+        except OSError:
+            pass
+
+    return log
+
+
+def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
+    """Release the issue's session from its worktree, or from the repo root once that is gone."""
+    worktree: Path | None = args.worktree
+    repo = worktree if worktree is not None and worktree.is_dir() else args.repo_root
+    # A release starts no session, so the trigger id and token variable go unused.
+    driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))
+    released = release_session(
+        args.sessions_dir,
+        args.issue,
+        repo,
+        driver,
+        env=subscription_env(os.environ),
+        log=log,
+    )
+    if released is None:
+        log(f"cloud: issue {args.issue} has no recorded session")
+        return EXIT_OK
+    return EXIT_OK if released.finished else EXIT_STOP_UNDELIVERED
+
+
+def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
+    cfg = WatchConfig(
+        issue_number=args.issue,
+        branch=args.branch,
+        worktree=Path.cwd(),
+        sessions_dir=args.sessions_dir,
+        prompt_text=args.prompt_path.read_text(encoding="utf-8"),
+        local_outcome_filename=args.local_outcome_filename,
+        poll_seconds=args.poll_seconds,
+        max_session_minutes=args.max_session_minutes,
+        session_label=args.session_label,
+    )
+    driver = ClaudeCloudRoutine(args.trigger_id, args.fire_token_env, tuple(args.claude_command))
+    return run(cfg, driver, env=os.environ, log=log)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    _check_arguments(parser, args)
+
+    def stdout_log(line: str) -> None:
         print(line, flush=True)
 
+    log = _file_log(args.log_file) if args.log_file is not None else stdout_log
     try:
-        cfg = WatchConfig(
-            issue_number=args.issue,
-            branch=args.branch,
-            worktree=Path.cwd(),
-            sessions_dir=args.sessions_dir,
-            prompt_text=args.prompt_path.read_text(encoding="utf-8"),
-            local_outcome_filename=args.local_outcome_filename,
-            poll_seconds=args.poll_seconds,
-            max_session_minutes=args.max_session_minutes,
-            session_label=args.session_label,
-        )
-        driver = ClaudeCloudRoutine(
-            args.trigger_id, args.fire_token_env, tuple(args.claude_command)
-        )
-        return run(cfg, driver, env=os.environ, log=log)
+        return _release_only(args, log) if args.release_only else _watch(args, log)
     except Exception as exc:
         log(f"{MARK_WATCHER_ERROR}: {type(exc).__name__}: {exc}")
         log(traceback.format_exc().rstrip())

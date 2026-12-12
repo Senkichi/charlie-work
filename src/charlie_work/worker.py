@@ -359,6 +359,8 @@ class WorkerView:
         # Best-effort spend settlement before the sidecar is unlinked (issue #480).
         if self.adapter_kind == "api" and api_config is not None and state_dir is not None:
             self._settle_api_budget(sidecar_path, api_config, state_dir)
+        # The sidecar holds the release command, so it is read before the unlink below.
+        self._release_cloud_session(sidecar_path, sessions_dir, state_dir)
 
         try:
             sidecar_path.unlink(missing_ok=True)
@@ -372,6 +374,31 @@ class WorkerView:
             shutil.rmtree(opencode_data_dir(sessions_dir, self.issue_number), ignore_errors=True)
 
         self._remove_writer_marker()
+
+    def _release_cloud_session(
+        self, sidecar_path: Path, sessions_dir: Path, state_dir: Path | str | None
+    ) -> None:
+        """Start the release of a claude-cloud worker's session, then return at once.
+
+        A watcher reaped before its session finished leaves that session
+        running; the release process stops it. Starting it is best-effort: a
+        failure is logged and swallowed so it can never break the reap.
+        """
+        # Lazy: keeps the cloud launcher out of this module's import-time dependencies.
+        from . import cloud_worker
+
+        if self.adapter_kind != cloud_worker.ADAPTER_KIND:
+            return
+        try:
+            cloud_worker.release_on_reap(
+                sidecar_path, sessions_dir, self.issue_number, state_dir=state_dir
+            )
+        except Exception:
+            logger.warning(
+                "claude-cloud issue %s: starting the session release failed; reap continues",
+                self.issue_number,
+                exc_info=True,
+            )
 
     def _settle_api_budget(
         self,

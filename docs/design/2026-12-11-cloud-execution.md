@@ -125,6 +125,22 @@ harness (`live_session_count.host_live_count`) from the fleet total before it re
 The census total behind `count_fleet_live_sessions` is unchanged: self-deploy and boot repair
 defer on it because a watcher runs from the same venv.
 
+## When a watcher dies
+
+A watcher that is killed (a stall reap, a daemon stop, a host reboot) leaves its session running.
+`watch.release_session` is the one place that ends a session: it sends the stop message, removes
+the prompt and outcome branches, and records the session finished only once the stop was
+delivered. The next attempt's watcher calls it before it starts; the reap calls it too, so an
+issue that is never redispatched does not leave a session running.
+
+The reap never calls it inline: a release is a CLI send and two branch pushes over the network,
+and the dead-worker sweep must not wait on a worker's network. The launch stores the release
+command in the worker's sidecar (`release_argv`, an argv list with no secret). On a reap whose
+session record is unfinished, `WorkerView.reap_sidecar` starts that command as a detached process
+(`python -m charlie_work.cloud_session.watch --release-only ...`), emits
+`cloud_session_release_started` and returns. The process logs to `issue-<n>.cloud-release.log`
+and exits 8 when the stop was not delivered, leaving the record unfinished for the next attempt.
+
 ## Open questions
 
 1. What the fire endpoint answers when the plan's usage limit is reached: a non-200 at fire time
