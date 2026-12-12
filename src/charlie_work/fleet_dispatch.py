@@ -2311,7 +2311,7 @@ def fleet_loop(
                         fleet_state_path=fleet_state_path,
                         retired=retired_by_key.get(repo_key, False),
                     )
-                except Exception:
+                except BaseException:
                     lock.release()
                     raise
                 outstanding[future] = (repo_key, entry, repo_root, repo_lane_start)
