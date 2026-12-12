@@ -87,8 +87,9 @@ class ConcurrencyGovernorResult:
     harness_caps: Mapping[str, int] = field(default_factory=_empty_mapping)
     harness_live_counts: Mapping[str, int] = field(default_factory=_empty_mapping)
     # The limit the caller asked for, before any term; ``None`` on a result not built
-    # by the governor. With ``remote_free`` (free slots summed over the capped harnesses
-    # whose sessions run off this host) it is what :meth:`remote_limit` and
+    # by the governor. With ``remote_free`` (free slots summed over
+    # ``fleet_harness_caps.leading_remote_harnesses``, the remote harnesses ahead of
+    # the worker chain's first entry on this host) it is what :meth:`remote_limit` and
     # :attr:`fresh_wave_limit` are derived from.
     requested_limit: int | None = None
     remote_free: int = 0
