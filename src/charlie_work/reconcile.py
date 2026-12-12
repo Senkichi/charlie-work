@@ -7,9 +7,9 @@ then permanently disagree with reality — e.g. ``agent:in-progress`` /
 ``agent:reviewing`` never clears because the label edge that would clear it
 (``labels.transition(..., "merged")``) never ran.
 
-``detect_drift`` is read-only: it fetches every PR and every issue via
-paginated REST snapshots through ``gh.run``, and never calls a mutating GitHub
-method.
+``detect_drift`` is read-only: it compares the round's PR and issue
+snapshots, fetching them through ``gh.run`` when no snapshot is passed, and
+never calls a mutating GitHub method.
 ``apply_fixes`` is the only function in this module that mutates GitHub, and
 it is never invoked implicitly — callers gate it behind an explicit
 ``--fix`` flag. It reuses ``labels.transition`` for the one drift
@@ -25,9 +25,11 @@ delegates to — for label combinations that map to no named edge
 from __future__ import annotations
 
 import logging
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from . import host as _host, host_routing, reconcile_salvage, reconcile_worker_sweep, worker_fate
@@ -474,6 +476,98 @@ def _fetch_issues(gh: GitHubLike) -> list[dict[str, Any]]:
     return all_issues
 
 
+@dataclass(frozen=True)
+class DriftSnapshot:
+    prs: tuple[dict[str, Any], ...]
+    issues: tuple[dict[str, Any], ...]
+    now: datetime
+    check_runs_by_head: Mapping[str, list[dict[str, Any]] | None] = field(default_factory=dict)
+
+
+def gather_drift_snapshot(
+    gh: GitHubLike,
+    config: OrchestratorConfig,
+    *,
+    repo_root: Path | None = None,  # noqa: ARG001 -- the later Worker read uses it
+    now: datetime | None = None,
+) -> DriftSnapshot:
+    """Gather the GitHub facts one Reconcile detection round shares."""
+    round_now = now if now is not None else _host.current().clock.now()
+    if publishes_pull_requests(gh):
+        prs = _fetch_prs(gh)
+        issues = _fetch_issues(gh)
+    else:
+        prs = []
+        issues = gh.issue_list(state="all")
+
+    check_runs_by_head: dict[str, list[dict[str, Any]] | None] = {}
+    for pr in prs:
+        if is_queue_bot_pr(pr, config):
+            continue
+        if str(pr.get("state") or "").upper() != "OPEN":
+            continue
+        if "blocked" not in label_names(pr):
+            continue
+        if pr.get("number") is None:
+            continue
+        head_sha = pr.get("headRefOid")
+        if not head_sha:
+            continue
+        head_sha = str(head_sha)
+        if head_sha not in check_runs_by_head:
+            check_runs_by_head[head_sha] = gh.commit_check_runs(head_sha)
+
+    return DriftSnapshot(
+        prs=tuple(prs),
+        issues=tuple(issues),
+        now=round_now,
+        check_runs_by_head=MappingProxyType(check_runs_by_head),
+    )
+
+
+def _check_runs_for_head(
+    gh: GitHubLike, snapshot: DriftSnapshot | None, head_sha: str
+) -> list[dict[str, Any]] | None:
+    if snapshot is not None and head_sha in snapshot.check_runs_by_head:
+        return snapshot.check_runs_by_head[head_sha]
+    return gh.commit_check_runs(head_sha)
+
+
+def detect_all_drift(
+    gh: GitHubLike,
+    state: dict[str, Any],
+    config: OrchestratorConfig,
+    *,
+    repo_root: Path | None = None,
+    state_path: Path | None = None,
+    now: datetime | None = None,
+    host_effects: bool = True,
+    skip_dead_session_sweep: bool = False,
+) -> list[DriftItem]:
+    """Run one snapshot-backed detection round in the detectors' round order."""
+    snapshot = gather_drift_snapshot(gh, config, repo_root=repo_root, now=now)
+    return (
+        detect_drift(
+            gh,
+            state,
+            config,
+            repo_root=repo_root,
+            skip_dead_session_sweep=skip_dead_session_sweep,
+            host_effects=host_effects,
+            state_path=state_path,
+            now=snapshot.now,
+            snapshot=snapshot,
+        )
+        + detect_aviator_stale_blocked(
+            gh, config, repo_root=repo_root, state=state, snapshot=snapshot
+        )
+        + detect_mergequeue_not_approved(gh, config, repo_root=repo_root, snapshot=snapshot)
+        + detect_mergequeue_wedged(
+            gh, config, state, repo_root=repo_root, now=snapshot.now, snapshot=snapshot
+        )
+    )
+
+
 # Aviator (this fleet's merge-queue bot, shared across registered repos) owns these strings; they
 # are not orchestrator LabelConfig values. Verified live against real Aviator
 # check-run output (a sibling repo's PR #1400, 2026-07-27): conclusion == "failure",
@@ -557,6 +651,7 @@ def detect_aviator_stale_blocked(
     *,
     repo_root: Path | None = None,
     state: dict[str, Any] | None = None,
+    snapshot: DriftSnapshot | None = None,
 ) -> list[DriftItem]:
     """Detect PRs stuck behind a stale Aviator ``blocked`` label.
 
@@ -566,15 +661,10 @@ def detect_aviator_stale_blocked(
     rerun, ...) -- confirmed live on a sibling repo's #1387/#1400/#1398/#1392
     (2026-07-27), each stuck for hours with every real CI check green.
 
-    Deliberately NOT folded into ``detect_drift``: that function's contract
-    (enforced by ``test_detect_drift_makes_zero_mutating_calls``) is exactly
-    two ``gh.run`` list calls and nothing else, specifically to avoid
-    repeating issue #361 (an unconditional per-PR GraphQL check-run walk via
-    ``statusCheckRollup`` caused 502s). This function instead issues one
-    ``commit_check_runs`` REST call per PR ALREADY LABELED ``blocked`` --
-    gated on the cheap, already-fetched ``labels`` field first, so the cost
-    scales with how many PRs are actually stuck, not with the full open-PR
-    count. ``blocked`` is not a common label in steady state.
+    The detectors stay separate because each detects a distinct drift class.
+    Within a Reconcile round ``detect_all_drift`` hands each the same snapshot:
+    one PR walk, one issue walk, and one check-run read per ``blocked`` head.
+    Called without a snapshot, this detector fetches its own PR list as before.
 
     Aviator's message lives in a Check Run's ``output.summary`` -- ``gh pr
     checks --json``'s ``description`` field is always empty for App-created
@@ -594,7 +684,8 @@ def detect_aviator_stale_blocked(
     because the fallback cap-counter read takes the lock.
     """
     drift: list[DriftItem] = []
-    for pr in _fetch_prs(gh):
+    pr_rows = snapshot.prs if snapshot is not None else _fetch_prs(gh)
+    for pr in pr_rows:
         if is_queue_bot_pr(pr, config):
             continue
         if str(pr.get("state") or "").upper() != "OPEN":
@@ -607,7 +698,7 @@ def detect_aviator_stale_blocked(
             continue
         pr_number = int(pr_number)
 
-        check_runs = gh.commit_check_runs(str(head_sha))
+        check_runs = _check_runs_for_head(gh, snapshot, str(head_sha))
         if not check_runs:
             continue
 
@@ -737,7 +828,11 @@ def _mergequeue_revocation_detail(
 
 
 def detect_mergequeue_not_approved(
-    gh: GitHubLike, config: OrchestratorConfig, *, repo_root: Path | None = None
+    gh: GitHubLike,
+    config: OrchestratorConfig,
+    *,
+    repo_root: Path | None = None,
+    snapshot: DriftSnapshot | None = None,
 ) -> list[DriftItem]:
     """Revoke the Aviator ``mergequeue`` label from any open PR not approved at its head.
 
@@ -756,32 +851,11 @@ def detect_mergequeue_not_approved(
     Once applied, ``mergequeue`` was otherwise irrevocable, so Aviator
     merged #695 over a standing ``request_changes`` verdict.
 
-    Deliberately NOT folded into ``detect_drift``, for the same reason
-    ``detect_aviator_stale_blocked`` is separate: that function's contract
-    (``test_detect_drift_makes_zero_mutating_calls``) pins ``detect_drift``
-    itself to exactly two ``gh.run`` list calls, to avoid repeating issue
-    #361 (an unconditional per-PR GraphQL walk caused 502s). ``_fetch_prs``
-    calls ``gh.run`` directly (via ``_fetch_snapshot``), bypassing
-    ``GitHub``'s ``_list_cache`` entirely -- that cache only covers
-    ``gh.pr_list()``/``gh.issue_list()``, not the raw ``_fetch_snapshot``
-    path, and ``_fetch_snapshot`` has no memoization of its own. So this is
-    honestly a *third* full ``gh pr list --state all`` round trip per
-    reconcile pass: ``detect_drift`` fetches once, ``detect_aviator_stale_blocked``
-    already duplicates that fetch (a pre-existing, accepted wart -- same
-    file, same list command, same cost class), and this function is a third
-    instance of the identical pattern, not a new one. What it does NOT add
-    is any *per-PR* call: ``RECONCILE_PR_FIELDS`` already includes ``labels``
-    and ``headRefOid`` for every PR that one list call returns, so
-    label-membership and head-sha checks are free once the list is in hand.
-    The one filesystem read (``_pr_review_approved_at_head`` /
-    ``_read_review_decision``) is gated behind PR state == OPEN *and* the PR
-    already carrying ``mergequeue`` -- matching ``detect_aviator_stale_blocked``'s
-    "gate on the cheap already-fetched labels field first" discipline -- so
-    that cost scales with how many PRs are actually in the merge queue, not
-    with the total open-PR count. (Collapsing all three ``_fetch_prs`` calls
-    into one shared fetch per pass is a legitimate follow-up; out of scope
-    for issue #819, which is about closing the revocation gap, not this
-    pre-existing duplication.)
+    The detectors stay separate because each detects a distinct drift class.
+    Within a Reconcile round ``detect_all_drift`` hands each the same snapshot:
+    one PR walk, one issue walk, and one check-run read per ``blocked`` head.
+    Called without a snapshot, this detector fetches its own PR list as before.
+    Its filesystem review-decision read stays gated on an OPEN merge-queue PR.
 
     Gate resolution (issue #819's item 4 -- carry-forward interaction):
     reuses ``_pr_review_approved_at_head`` verbatim as a single,
@@ -835,7 +909,8 @@ def detect_mergequeue_not_approved(
     if repo_root is None:
         return []
     drift: list[DriftItem] = []
-    for pr in _fetch_prs(gh):
+    pr_rows = snapshot.prs if snapshot is not None else _fetch_prs(gh)
+    for pr in pr_rows:
         if is_queue_bot_pr(pr, config):
             continue
         if str(pr.get("state") or "").upper() != "OPEN":
@@ -927,10 +1002,13 @@ def detect_mergequeue_wedged(
     *,
     repo_root: Path | None = None,  # noqa: ARG001 -- signature parity with siblings
     now: datetime | None = None,
+    snapshot: DriftSnapshot | None = None,
 ) -> list[DriftItem]:
     """Detect PRs wedged in Aviator's merge queue and route them to escalation.
 
-    ``now`` is the detection round's wall-clock sample; when omitted, the host clock is read.
+    ``now`` is the detection round's wall-clock sample; when omitted, a
+    snapshot's sample is used, or the host clock is read when no snapshot
+    was passed.
 
     Issue #1401: a PR handed to Aviator (carrying the ``mergequeue`` label) can
     sit in the queue indefinitely with no progress, yet stay invisible after
@@ -974,12 +1052,10 @@ def detect_mergequeue_wedged(
     the dwell-tracking fields so the post-fix re-detect does not re-fire
     trigger 2 for the same window.
 
-    Like ``detect_aviator_stale_blocked``/``detect_mergequeue_not_approved``,
-    deliberately NOT folded into ``detect_drift``: that function's contract
-    pins it to exactly two ``gh.run`` list calls, and the Aviator-failure
-    trigger needs a per-PR ``commit_check_runs`` walk gated on the (rare)
-    ``blocked`` label. The cost scales with how many PRs are actually stuck,
-    not the full open-PR count.
+    The detectors stay separate because each detects a distinct drift class.
+    Within a Reconcile round ``detect_all_drift`` hands each the same snapshot:
+    one PR walk, one issue walk, and one check-run read per ``blocked`` head.
+    Called without a snapshot, this detector fetches its own PR list as before.
     """
     mergequeue_label = config.auto_merge.mergequeue_label
     if not mergequeue_label:
@@ -987,7 +1063,8 @@ def detect_mergequeue_wedged(
     wedge_hours = config.auto_merge.mergequeue_wedge_hours
     drift: list[DriftItem] = []
     prs_state = state.get("prs", {})
-    now = now if now is not None else _host.current().clock.now()
+    if now is None:
+        now = snapshot.now if snapshot is not None else _host.current().clock.now()
     # Issue #1229: unlike ``detect_aviator_stale_blocked`` and
     # ``detect_mergequeue_not_approved`` (whose ``issue_number`` is PR-level-
     # only and safe unvalidated -- see the scoping comments there), this
@@ -1003,7 +1080,8 @@ def detect_mergequeue_wedged(
     # in which case ``linked_issue_number`` preserves the pre-#1229 trust
     # behavior (fail open) rather than blocking the wedge sweep.
     branch_validator = build_branch_issue_validator(gh)
-    for pr in _fetch_prs(gh):
+    pr_rows = snapshot.prs if snapshot is not None else _fetch_prs(gh)
+    for pr in pr_rows:
         if is_queue_bot_pr(pr, config):
             continue
         if str(pr.get("state") or "").upper() != "OPEN":
@@ -1023,7 +1101,7 @@ def detect_mergequeue_wedged(
         # PR also carries Aviator's ``blocked`` label (rare in steady state),
         # matching detect_aviator_stale_blocked's cost discipline.
         if "blocked" in names:
-            check_runs = gh.commit_check_runs(head_sha)
+            check_runs = _check_runs_for_head(gh, snapshot, head_sha)
             if check_runs:
                 latest_by_name = _latest_check_runs_by_name(check_runs)
                 aviator_run = latest_by_name.get(AVIATOR_CHECK_NAME)
@@ -1196,12 +1274,14 @@ def detect_drift(
     host_effects: bool = True,
     state_path: Path | None = None,
     now: datetime | None = None,
+    snapshot: DriftSnapshot | None = None,
 ) -> list[DriftItem]:
     """Read-only comparison of GitHub reality against ``state``.
 
-    Issues exactly two ``gh.run`` list queries (all PRs, all issues) and
-    performs every drift check against those two in-memory snapshots — no
-    per-item ``gh`` calls. ``state_path``, if given, additionally allows the
+    Given a snapshot it issues no list query; without one it issues exactly
+    two ``gh.run`` list queries (all PRs, all issues). It performs every
+    drift check against those two in-memory snapshots — no per-item ``gh``
+    calls. ``state_path``, if given, additionally allows the
     stale-``human_needed`` check (issue #947, below) to fall back to
     ``events.db`` for issues escalated before that check shipped; passing
     ``None`` (the default, and what every pre-#947 caller/test still passes)
@@ -1247,7 +1327,8 @@ def detect_drift(
     sufficient, remaining, reset_at = gh.check_graphql_rate_limit(threshold)
     if not sufficient:
         raise GraphQLBudgetError(remaining, reset_at, threshold)
-    now = now if now is not None else _host.current().clock.now()
+    if now is None:
+        now = snapshot.now if snapshot is not None else _host.current().clock.now()
 
     labels_cfg = config.labels
     # Issue #1266: a mechanical escalation parks on operator_queue instead of
@@ -1270,11 +1351,15 @@ def detect_drift(
         _escalation_label(labels_cfg, _escalation_edge("escalated", reason_class))
         for reason_class in ESCALATION_REASON_CLASSES
     }
-    # Issue #1844: on a no-remote backend there is no PR/issues API to page
-    # -- ``_fetch_prs``/``_fetch_issues`` would raise ``GitHubError``. The PR
-    # snapshot stays empty (local lane records are projected in below); the
-    # issue snapshot comes from the local backend's own ``issue_list``.
-    if publishes_pull_requests(gh):
+    # Issue #1844: when no snapshot is supplied on a no-remote backend there
+    # is no PR/issues API to page -- ``_fetch_prs``/``_fetch_issues`` would
+    # raise ``GitHubError``. The PR snapshot stays empty (local lane records
+    # are projected in below); the issue snapshot comes from the local
+    # backend's own ``issue_list``.
+    if snapshot is not None:
+        prs = list(snapshot.prs)
+        issues = list(snapshot.issues)
+    elif publishes_pull_requests(gh):
         prs = _fetch_prs(gh)
         issues = _fetch_issues(gh)
     else:
@@ -1324,9 +1409,9 @@ def detect_drift(
     # mirrors the validator already threaded through the structurally identical
     # ``pr_by_issue`` constructions in workflow.py and dead_worker_reap.py.
     #
-    # ``detect_drift``'s contract is exactly two ``gh.run`` list queries (all
-    # PRs, all issues -- enforced by ``test_detect_drift_makes_zero_mutating_calls``),
-    # so the validator is built from the *already-fetched* ``issues`` snapshot
+    # ``detect_drift``'s no-snapshot contract is exactly two ``gh.run`` list
+    # queries (all PRs, all issues), so the validator is built from the
+    # *already-fetched* ``issues`` snapshot
     # (state=all, filtered to OPEN) via
     # ``build_branch_issue_validator_from_issues`` rather than re-fetching via
     # ``build_branch_issue_validator(gh)`` (which would issue a third
