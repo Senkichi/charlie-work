@@ -49,6 +49,16 @@ _CLASSIFY_DEFAULT_QUOTA_ERROR_MARKERS = OrchestratorConfig().runtime.quota_error
 _DEFAULT_RATE_LIMIT_COOLDOWN_MINUTES = 15
 _DEFAULT_QUOTA_COOLDOWN_HOURS = 24
 
+# How long a failed cloud start keeps its role-chain entry restricted.
+CLOUD_UNAVAILABLE_COOLDOWN = timedelta(minutes=30)
+# ``cloud_session.watch.MARK_UNAVAILABLE``, restated here because importing the
+# watcher would pull the cloud session driver into every reap path;
+# ``tests/test_cloud_failure_classification.py`` pins the two equal.
+CLOUD_UNAVAILABLE_MARKER = "CLOUD_UNAVAILABLE"
+# Line-anchored: the watcher starts its own marker lines with it, whereas a
+# marker quoted inside echoed tool output never begins a line.
+_CLOUD_UNAVAILABLE_LINE = re.compile(rf"^{CLOUD_UNAVAILABLE_MARKER}:", re.MULTILINE)
+
 # Provider authentication failures (issue #484). Matched against the log tail
 # of account-error-detecting (api) sessions only.
 #
@@ -397,6 +407,7 @@ def classify_failure(
     resume_margin_seconds: int = 0,
     account_error_detection: bool = False,
     headless_permission_detection: bool = False,
+    cloud_marker_detection: bool = False,
     now: datetime | None = None,
     log_digest: Callable[[str], str] | None = None,
     quota_reset: Callable[[str], timedelta | None] | None = None,
@@ -407,7 +418,8 @@ def classify_failure(
 
     Returns (failure_kind, throttled_until_iso):
     - failure_kind: "provider_suspended" | "provider_auth" | "rate_limited" |
-      "quota_exhausted" | "harness_auth_failed" | "permission_denied" | None
+      "quota_exhausted" | "harness_auth_failed" | "permission_denied" |
+      "cloud_unavailable" | None
     - throttled_until_iso: ISO timestamp the cooldown ends, or None (always
       None for "provider_suspended" -- terminal, no cooldown -- and for
       "harness_auth_failed", whose fleet-wide block lives in the quota ledger)
@@ -426,6 +438,15 @@ def classify_failure(
     ``permission_denied`` check. It is checked LAST so throttle/auth
     signatures still win.
 
+    ``cloud_marker_detection`` (claude-cloud) enables the ``cloud_unavailable``
+    check: a line of the log that begins with the cloud watcher's
+    ``CLOUD_UNAVAILABLE:`` marker means the cloud side could not be reached
+    or prepared, so the role chain moves on for
+    ``CLOUD_UNAVAILABLE_COOLDOWN``. It runs after the provider-limit
+    matching, so the CLI's own limit text, echoed into the same log, wins.
+    The other watcher markers (timeout, invalid outcome, ...) are not
+    unavailability and never classify.
+
     All signature matching (throttle, quota, auth, suspension) runs over
     ``signature_match_text(tail)`` (issue #2814 rework): in a stream-json
     tail only non-event lines (merged stderr) and the CLI's own error output
@@ -438,7 +459,7 @@ def classify_failure(
 
     The emission time is read out of the log according to the log's own
     shape (N9 -- see ``_throttle_emission_anchor``), not the harness.
-    Callers normally reach this through ``classify_for``, which reads the two
+    Callers normally reach this through ``classify_for``, which reads the
     detection flags off the adapter profile.
 
     The ``rate_limited`` anchor is always the message's emission time
@@ -557,6 +578,15 @@ def classify_failure(
         return "rate_limited", throttled_until.replace(microsecond=0).isoformat().replace(
             "+00:00", "Z"
         )
+
+    # A byte slice that cut the log mid-line starts with a fragment, which can
+    # begin with the marker text of a longer line, so it is not scanned.
+    if cloud_marker_detection and _CLOUD_UNAVAILABLE_LINE.search(
+        match_tail.partition("\n")[2] if len(log_text) > len(tail) else match_tail
+    ):
+        return "cloud_unavailable", (resolved_now + CLOUD_UNAVAILABLE_COOLDOWN).replace(
+            microsecond=0
+        ).isoformat().replace("+00:00", "Z")
 
     # Issue #2010: last, so throttle/auth signatures still win. Round 4:
     # matching runs in permission mode (see ``permission_match_tail``) so the

@@ -85,6 +85,8 @@ class AdapterFateProfile:
     # that writes no Sidecar (command, manual) -- the caller has nothing to
     # read, rewrite or reap.
     sidecar: SidecarAccess | None = None
+    # The watcher's CLOUD_UNAVAILABLE marker means "use another harness for a while".
+    cloud_marker_detection: bool = False
 
 
 _PROFILES: dict[str, AdapterFateProfile] | None = None
@@ -284,6 +286,7 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             quota_reset=None,
             releases_blocked_tool=False,
             sidecar=_claude_record_sidecar("claude-cloud"),
+            cloud_marker_detection=True,
         ),
         # "command" and "manual" have no failure-classification or budget
         # consumer today: dead_worker_reap.py's 14 sites never branch on
@@ -378,9 +381,9 @@ def classify_for(
     """Classify a session failure for ``adapter_kind`` (a ``WorkerView``
     spelling: ``"devin"``, ``"claude-code"``, ``"api"``, ...).
 
-    The single classifier entry point: the profile supplies the three
-    per-harness flags (``account_error_detection``,
-    ``headless_permission_detection``) so the adapters no
+    The single classifier entry point: the profile supplies the per-harness
+    flags (``account_error_detection``, ``headless_permission_detection``,
+    ``cloud_marker_detection``) so the adapters no
     longer carry their own ``_classify_session_failure`` wrappers that
     hard-code them. An unknown ``adapter_kind`` returns ``(None, None)`` --
     the same graceful "nothing classified" ``profile_for`` gives its callers.
@@ -400,6 +403,7 @@ def classify_for(
         resume_margin_seconds=resume_margin_seconds,
         account_error_detection=profile.account_error_detection,
         headless_permission_detection=profile.headless_permission_detection,
+        cloud_marker_detection=profile.cloud_marker_detection,
         now=now,
         log_digest=profile.log_digest,
         quota_reset=profile.quota_reset,

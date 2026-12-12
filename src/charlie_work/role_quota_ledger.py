@@ -74,7 +74,9 @@ SESSION_ROLE_KEY = "role_entry"
 # Worker failure kinds that restrict a model. ``provider_auth`` is excluded:
 # a dead credential is not a quota window, and it keeps its own per-repo
 # handling (``clear_quota_throttles`` treats it specially).
-RESTRICTING_FAILURE_KINDS = frozenset({"rate_limited", "quota_exhausted"})
+# ``cloud_unavailable`` is not a quota window either, but it restricts for the
+# same reason: the entry cannot launch for a while.
+RESTRICTING_FAILURE_KINDS = frozenset({"rate_limited", "quota_exhausted", "cloud_unavailable"})
 
 # Consecutive-hit backoff (issue #2767): a (harness, model) that fails again
 # after its window expired gets an escalating restriction, doubling the base

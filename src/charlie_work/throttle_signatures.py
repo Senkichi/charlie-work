@@ -120,8 +120,17 @@ HARNESS_AUTH_FAILED_KIND = "harness_auth_failed"
 # ``provider_suspended`` is deliberately absent — it is terminal (no
 # cooldown) and escalates deterministically on first occurrence via
 # ``DETERMINISTIC_ESCALATION_FAILURE_KINDS``.
+# ``cloud_unavailable`` (the cloud watcher could not reach or prepare the cloud
+# side) joins them: it arms a cooldown and the death is not the worker's.
+# ``role_quota_ledger.RESTRICTING_FAILURE_KINDS`` must stay within this set.
 PROVIDER_THROTTLE_FAILURE_KINDS: frozenset[str] = frozenset(
-    {"quota_exhausted", "rate_limited", "provider_auth", HARNESS_AUTH_FAILED_KIND}
+    {
+        "quota_exhausted",
+        "rate_limited",
+        "provider_auth",
+        HARNESS_AUTH_FAILED_KIND,
+        "cloud_unavailable",
+    }
 )
 
 
