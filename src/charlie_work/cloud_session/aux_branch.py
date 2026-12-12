@@ -1,0 +1,86 @@
+"""Single-file branches: the channel between the daemon and a cloud session.
+
+A cloud session cannot read the orchestrator host's files and the host cannot
+read the session's. Both can push and fetch branches of the repo, so a prompt
+or an outcome travels as a branch holding one file in one parentless commit.
+"""
+
+from __future__ import annotations
+
+import subprocess
+from collections.abc import Sequence
+from pathlib import Path
+
+from ..subprocess_runner import no_console_window_kwargs
+
+_IDENTITY = ("-c", "user.name=charlie-work", "-c", "user.email=charlie-work@localhost")
+
+
+class AuxBranchError(RuntimeError):
+    """A git step of an aux-branch operation failed."""
+
+
+def _git(repo: Path, *args: str, stdin: str | None = None) -> str:
+    # Bytes, not text mode: text mode rewrites every newline written to git's
+    # stdin as CRLF on Windows, which corrupts blob content and mktree paths.
+    proc = subprocess.run(
+        ["git", *args],
+        cwd=repo,
+        input=None if stdin is None else stdin.encode("utf-8"),
+        capture_output=True,
+        check=False,
+        **no_console_window_kwargs(),
+    )
+    if proc.returncode != 0:
+        detail = proc.stderr.decode("utf-8", "replace").strip()
+        raise AuxBranchError(f"git {' '.join(args[:2])} failed: {detail}")
+    return proc.stdout.decode("utf-8").strip()
+
+
+def push_file_branch(repo: Path, branch: str, filename: str, content: str) -> str:
+    """Push ``content`` as ``filename`` in a parentless commit on ``branch``; return the commit."""
+    blob = _git(repo, "hash-object", "-w", "--stdin", stdin=content)
+    tree = _git(repo, "mktree", stdin=f"100644 blob {blob}\t{filename}\n")
+    commit = _git(repo, *_IDENTITY, "commit-tree", tree, "-m", f"{filename} for {branch}")
+    _git(repo, "push", "--quiet", "origin", f"{commit}:refs/heads/{branch}")
+    return commit
+
+
+def push_head(repo: Path, branch: str) -> None:
+    """Push the checkout's HEAD to origin's ``branch``. A non-fast-forward raises."""
+    _git(repo, "push", "--quiet", "origin", f"HEAD:refs/heads/{branch}")
+
+
+def fast_forward(repo: Path, branch: str) -> str:
+    """Fast-forward the checkout to origin's ``branch``; return the new HEAD commit."""
+    _git(repo, "fetch", "--quiet", "origin", f"refs/heads/{branch}")
+    _git(repo, "merge", "--quiet", "--ff-only", "FETCH_HEAD")
+    return _git(repo, "rev-parse", "HEAD")
+
+
+def remote_heads(repo: Path, branches: Sequence[str]) -> dict[str, str]:
+    """Map each of ``branches`` that exists on origin to its head commit (one network call)."""
+    refs = [f"refs/heads/{branch}" for branch in branches]
+    heads: dict[str, str] = {}
+    for line in _git(repo, "ls-remote", "origin", *refs).splitlines():
+        sha, _, ref = line.partition("\t")
+        heads[ref.removeprefix("refs/heads/")] = sha
+    return heads
+
+
+def read_file_branch(repo: Path, branch: str, filename: str) -> str | None:
+    """Return ``filename`` from origin's ``branch``, or None when either is absent."""
+    try:
+        _git(repo, "fetch", "--quiet", "origin", f"refs/heads/{branch}")
+        return _git(repo, "show", f"FETCH_HEAD:{filename}")
+    except AuxBranchError:
+        return None
+
+
+def delete_branch(repo: Path, branch: str) -> bool:
+    """Delete ``branch`` on origin. False only when the push failed; already gone is True."""
+    try:
+        _git(repo, "push", "--quiet", "origin", f":refs/heads/{branch}")
+    except AuxBranchError:
+        return False
+    return True
