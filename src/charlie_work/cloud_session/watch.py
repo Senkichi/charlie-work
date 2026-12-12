@@ -194,9 +194,9 @@ def run(
     except aux_branch.AuxBranchError as exc:
         log(f"{MARK_BRANCH_REJECTED}: could not publish {cfg.branch}: {exc}")
         return EXIT_BRANCH
-    # An outcome branch left under this name would be read as the new
-    # session's result, and a prompt branch left under it would reject the
-    # publish below: this attempt's names are cleared before it starts.
+    # The outcome branch is cleared because a stale one would be read as this
+    # session's result. The prompt branch is published with force=True, so a
+    # stale one cannot reject the push.
     if not aux_branch.delete_branch(repo, outcome_branch):
         log(f"{MARK_UNAVAILABLE}: could not clear {outcome_branch} before starting")
         return EXIT_BRANCH
