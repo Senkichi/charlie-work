@@ -465,6 +465,8 @@ def test_dispatch_reviews_prevents_double_dispatch(monkeypatch, tmp_path: Path, 
     assert second.data["launched_count"] == 0
     assert len(launched) == 1
     assert second.data["deferred_count"] == 1
+
+
 def test_dispatch_reviews_empty_selection_still_saves_state_and_emits_review_dispatch(
     monkeypatch, tmp_path: Path
 ) -> None:

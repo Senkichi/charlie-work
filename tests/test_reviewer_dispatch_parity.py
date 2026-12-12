@@ -92,7 +92,7 @@ def test_both_dispatchers_agree_except_where_declared(
 
 
 def test_every_declared_difference_is_exercised(
-    parity_outcomes: dict[str, tuple[dict[str, Any], dict[str, Any]]]
+    parity_outcomes: dict[str, tuple[dict[str, Any], dict[str, Any]]],
 ) -> None:
     """Every path a row names differs in at least one scenario, so a declared
     difference that stops differing cannot linger in the list."""
@@ -113,8 +113,7 @@ def test_every_declared_difference_is_exercised(
             if named not in exercised.get(row.name, set()):
                 missing.append(f"{row.name}: {named}")
     assert missing == [], (
-        "declared paths no scenario exercises -- drop the path or the row:\n"
-        + "\n".join(missing)
+        "declared paths no scenario exercises -- drop the path or the row:\n" + "\n".join(missing)
     )
 
 

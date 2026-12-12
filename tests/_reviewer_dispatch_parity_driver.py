@@ -93,6 +93,7 @@ INSTANT_BACKSTOP = "2026-02-03T11:44:00Z"
 SEED_INSTANTS = frozenset({INSTANT_FRESH, INSTANT_STALE, INSTANT_BACKSTOP})
 SEED_HEAD = "seed-head"
 
+
 class _Missing:
     def __repr__(self) -> str:
         return "<missing>"
@@ -213,6 +214,7 @@ def _stub_sweeps(_self: Any, _resolved_now: Any) -> dict[str, Any]:
 # Shared seeding
 # ---------------------------------------------------------------------------
 
+
 # The claim-field base every seeded slot starts from on BOTH paths. The Local
 # packet build pre-writes several of these (attempt count 0, streaks, the
 # packet head); writing them explicitly here keeps the two records comparable
@@ -290,9 +292,7 @@ def _remote_pr(slot: str) -> dict[str, Any]:
     }
 
 
-def _remote_app(
-    root: Path, scenario: Scenario
-) -> OrchestratorApp:
+def _remote_app(root: Path, scenario: Scenario) -> OrchestratorApp:
     slots = scenario.slot_map()
     prs = [_remote_pr(slot) for slot in slots]
     app = _dispatch_reviews_app(root, prs=prs)

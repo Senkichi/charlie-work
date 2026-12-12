@@ -374,10 +374,13 @@ DECLARED_DIFFERENCES: tuple[DeclaredDifference, ...] = (
             "slots.a.claim.reviewer_process_start_time",
             "events.review_dispatch_escalated#0.",
         ),
-        when=lambda diff: diff.scenario in (
-            "cap_escalation",
-            "cap_preconditions",
-            "turn_limit_miss_block",
+        when=lambda diff: (
+            diff.scenario
+            in (
+                "cap_escalation",
+                "cap_preconditions",
+                "turn_limit_miss_block",
+            )
         ),
     ),
     DeclaredDifference(
