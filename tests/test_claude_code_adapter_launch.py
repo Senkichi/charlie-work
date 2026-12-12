@@ -21,6 +21,7 @@ from _claude_adapter_fixtures import (
 )
 from _worker_marker_wait import read_worker_marker
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code
 from charlie_work.claude_code import (
     launch_claude_worker,
@@ -255,7 +256,7 @@ def test_launch_claude_worker_with_venv_source_junction(
         )
         return _fake_worktree(tmp_path, branch)
 
-    monkeypatch.setattr(claude_code, "create_worktree", tracking_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", tracking_create_worktree)
 
     record = launch_claude_worker(
         42,
@@ -315,7 +316,7 @@ def test_launch_claude_worker_with_custom_worktrees_dir(
         )
         return _fake_worktree(tmp_path, branch)
 
-    monkeypatch.setattr(claude_code, "create_worktree", tracking_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", tracking_create_worktree)
 
     record = launch_claude_worker(
         42,
@@ -373,7 +374,7 @@ def test_launch_claude_worker_rework_mode_reuses_existing_worktree(
         )
         return _fake_worktree(tmp_path, branch)
 
-    monkeypatch.setattr(claude_code, "create_worktree", tracking_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", tracking_create_worktree)
 
     record = launch_claude_worker(
         42,
@@ -437,7 +438,7 @@ def test_launch_claude_worker_recovery_mode_passes_recovery_dict(
         )
         return _fake_worktree(tmp_path, branch)
 
-    monkeypatch.setattr(claude_code, "create_worktree", tracking_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", tracking_create_worktree)
 
     record = launch_claude_worker(
         42,

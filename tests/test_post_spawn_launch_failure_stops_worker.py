@@ -16,6 +16,7 @@ from typing import Any
 import pytest
 from _devin_shell_fixtures import _fake_worktree
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 import charlie_work.process_utils as process_utils
 from charlie_work import claude_code, devin_review_resume, devin_shell, launch_events
 from charlie_work.atomic_write import write_json_atomic
@@ -72,9 +73,9 @@ def _launch(
     sessions_dir = tmp_path / "sessions"
     module = claude_code if adapter == "claude-code" else devin_shell
     worktree = _fake_worktree(tmp_path, "agent/issue-41")
-    monkeypatch.setattr(module, "create_worktree", lambda *a, **k: worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: worktree)
     monkeypatch.setattr(
-        module, "remove_worktree", lambda _r, path, **k: spy.removed.append(path) or True
+        launch_checkout, "remove_worktree", lambda _r, path, **k: spy.removed.append(path) or True
     )
     monkeypatch.setattr(module, "popen_worker", lambda *a, **k: _LiveProcess())
     monkeypatch.setattr(module, "_get_process_start_time", lambda pid: 1.0)

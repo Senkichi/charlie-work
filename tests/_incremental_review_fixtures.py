@@ -18,6 +18,7 @@ from typing import Any
 import pytest
 
 from _claude_adapter_fixtures import _fake_worktree
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code
 from charlie_work.tee_launch import TeeLaunchError
 
@@ -138,7 +139,7 @@ def capture_real_review_launches(
 
     monkeypatch.setattr("charlie_work.workflow.launch_claude_worker", launch)
     monkeypatch.setattr(
-        claude_code,
+        launch_checkout,
         "create_review_checkout",
         lambda *_a, **_k: _fake_worktree(tmp_path, "review-checkout"),
     )

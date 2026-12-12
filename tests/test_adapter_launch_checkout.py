@@ -456,7 +456,7 @@ def test_patched_create_worktree_is_what_the_phase_calls(
         phase_calls.append((args, kwargs))
         return real_prepare_checkout(*args, **kwargs)
 
-    monkeypatch.setattr(module, "create_worktree", sentinel)
+    monkeypatch.setattr(checkout, "create_worktree", sentinel)
     monkeypatch.setattr(module, "prepare_checkout", prepare_spy)
     monkeypatch.setattr(
         launch_events,
@@ -672,8 +672,8 @@ def test_review_launch_reads_no_prior_sidecar(
     def forbidden_reader(path: Path) -> int:
         raise AssertionError(f"reader ran for {path}")
 
-    monkeypatch.setattr(devin_shell, "create_review_checkout", fake_create_review_checkout)
-    monkeypatch.setattr(devin_shell, "remove_review_checkout", fake_remove_review_checkout)
+    monkeypatch.setattr(checkout, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(checkout, "remove_review_checkout", fake_remove_review_checkout)
     devin_fixtures._install_fake_popen_worker(monkeypatch)
     monkeypatch.setattr(checkout, "_prior_inconclusive_count", forbidden_reader)
 

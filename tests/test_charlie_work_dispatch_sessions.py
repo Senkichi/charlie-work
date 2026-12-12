@@ -28,6 +28,7 @@ from _dispatch_fixtures import (
 )
 from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # noqa: F401
 from _fakes_github import FakeGitHub
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.config import (
     ConfigError,
     DevinConfig,
@@ -680,7 +681,6 @@ def test_empty_issue_numbers_dispatch_events_are_ignored(tmp_path: Path) -> None
 
 def test_dispatch_isolates_label_write_failure(tmp_path: Path, monkeypatch) -> None:
     """Issue #135: PARTIAL_FAILURE during dispatch label transition must be recorded."""
-    from charlie_work import devin_shell
     from charlie_work.labels import TransitionOutcome
     from charlie_work.worktree import WorktreeInfo
 
@@ -690,7 +690,7 @@ def test_dispatch_isolates_label_write_failure(tmp_path: Path, monkeypatch) -> N
     def _fake_create_worktree(repo_root, branch, **kwargs):
         return WorktreeInfo(path=wt_path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(devin_shell, "create_worktree", _fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", _fake_create_worktree)
 
     class LabelFailGitHub(FakeGitHub):
         def add_issue_label(self, number: int, label: str) -> bool:

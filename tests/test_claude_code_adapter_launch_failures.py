@@ -20,7 +20,8 @@ from _claude_adapter_fixtures import (
     _install_fake_create_worktree,
 )
 
-from charlie_work import claude_code, layout
+from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work import layout
 from charlie_work.claude_code import launch_claude_worker
 from charlie_work.worktree import WorktreeForeignWriterError
 
@@ -79,7 +80,7 @@ def test_launch_claude_worker_create_worktree_failure_does_not_raise(
     ):
         raise RuntimeError("git worktree add failed: branch already exists")
 
-    monkeypatch.setattr(claude_code, "create_worktree", failing_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
 
     record = launch_claude_worker(
         13,
@@ -135,7 +136,7 @@ def test_launch_claude_worker_foreign_writer_error_serializes_path_and_writes_cl
             session_id="abc",
         )
 
-    monkeypatch.setattr(claude_code, "create_worktree", foreign_writer_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", foreign_writer_create_worktree)
 
     # Must not raise: the shim converts this exception into a durable
     # error record.
@@ -284,7 +285,7 @@ def test_launch_claude_worker_remove_worktree_called_on_launch_failure(
         removed.append(worktree_path)
         return True
 
-    monkeypatch.setattr(claude_code, "remove_worktree", fake_remove_worktree)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", fake_remove_worktree)
 
     record = launch_claude_worker(
         21,
@@ -314,11 +315,11 @@ def test_launch_claude_worker_render_error_returns_error_record_and_tears_down_w
         return True
 
     monkeypatch.setattr(
-        claude_code,
+        launch_checkout,
         "create_worktree",
         lambda *args, **kwargs: _fake_worktree(tmp_path, "agent/issue-1"),
     )
-    monkeypatch.setattr(claude_code, "remove_worktree", tracking_remove_worktree)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
     # Template with an unknown placeholder that bypasses load validation
     record = launch_claude_worker(
@@ -360,11 +361,11 @@ def test_launch_claude_worker_prompt_write_failure_tears_down_worktree(
         return True
 
     monkeypatch.setattr(
-        claude_code,
+        launch_checkout,
         "create_worktree",
         lambda *args, **kwargs: _fake_worktree(tmp_path, "agent/issue-1"),
     )
-    monkeypatch.setattr(claude_code, "remove_worktree", tracking_remove_worktree)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
     # Monkeypatch Path.write_text to raise OSError on the prompt file
     original_write_text = Path.write_text
@@ -406,11 +407,11 @@ def test_launch_claude_worker_tmp_dir_creation_failure_tears_down_worktree(
         return True
 
     monkeypatch.setattr(
-        claude_code,
+        launch_checkout,
         "create_worktree",
         lambda *args, **kwargs: _fake_worktree(tmp_path, "agent/issue-1767"),
     )
-    monkeypatch.setattr(claude_code, "remove_worktree", tracking_remove_worktree)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
     # Fail only the new session-tmp-dir mkdir -- this is a mutation gate: if
     # sanitize_env's new mkdir call is ever wrapped in a swallowing
