@@ -33,6 +33,10 @@ class SidecarAccess:
     path: Callable[[Path, int], Path]
     # (Sidecar path, payload) -> None: the harness's own atomic JSON write.
     write: Callable[[Path, dict[str, Any]], None]
+    # The Terminal-record suffix: issue-<n>.<suffix>.terminal.json.
+    terminal_suffix: str
+    # The Quota ledger ``source`` this harness's classified deaths are noted under.
+    failure_source: str
 
 
 @dataclass(frozen=True)
@@ -54,8 +58,8 @@ class AdapterFateProfile:
     # Issue #2052: whether this harness's launcher runs the terminal-status
     # watcher (process_utils.start_terminal_status_watcher) that leaves a
     # durable ``issue-<n>.<suffix>.terminal.json`` when the spawned process
-    # exits. True for every Popen-backed harness (claude-code, api,
-    # devin-shell); command and manual never spawn a worker process, so
+    # exits. True for every Popen-backed harness (claude-code, api, opencode
+    # and devin-shell); command and manual never spawn a worker process, so
     # there is nothing to watch.
     writes_terminal_record: bool
     # Narrows a log to the harness's own provider-error records before any
@@ -164,8 +168,13 @@ def _claude_record_write_sidecar(path: Path, payload: dict[str, Any]) -> None:
 
 
 def _claude_record_sidecar(view_kind: str) -> SidecarAccess:
+    from . import claude_code
+
     return SidecarAccess(
-        path=_claude_record_sidecar_path(view_kind), write=_claude_record_write_sidecar
+        path=_claude_record_sidecar_path(view_kind),
+        write=_claude_record_write_sidecar,
+        terminal_suffix=claude_code._sidecar_suffix(view_kind),
+        failure_source="worker_failure_classification",
     )
 
 
@@ -206,7 +215,12 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             over_budget=None,
             writes_terminal_record=True,
             harness_auth_evidence=devin_harness_auth_evidence,
-            sidecar=SidecarAccess(path=_devin_sidecar_path, write=_devin_write_sidecar),
+            sidecar=SidecarAccess(
+                path=_devin_sidecar_path,
+                write=_devin_write_sidecar,
+                terminal_suffix="devin",
+                failure_source="devin_failure_classification",
+            ),
         ),
         "claude-code": AdapterFateProfile(
             harness="claude-code",
