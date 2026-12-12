@@ -40,7 +40,29 @@ class OpScript:
         return answer
 
 
+class ScriptedCiFleetClient:
+    def __init__(self, script: OpScript) -> None:
+        self._script = script
+
+    def run(
+        self,
+        args: list[str],
+        *,
+        json_output: bool = False,
+        allow_failure: bool = False,
+    ) -> Any:
+        return self._script.resolve(
+            "ci_fleet_client.run",
+            (list(args),),
+            {"json_output": json_output, "allow_failure": allow_failure},
+            default=lambda: [] if json_output else "",
+        )
+
+
 class NamedOpsFake:
+    def ci_fleet_client(self) -> ScriptedCiFleetClient:
+        return ScriptedCiFleetClient(self.ops)
+
     @property
     def ops(self) -> OpScript:
         script = self.__dict__.get("_named_ops")

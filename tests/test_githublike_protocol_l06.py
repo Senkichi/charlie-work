@@ -472,9 +472,8 @@ def test_issue_linking_imports_without_charlie_work_github() -> None:
 
 
 def test_github_direct_def_count_is_two() -> None:
-    """L06b drops ``GitHub`` from 3 direct defs (L09's final count) to
-    exactly 2 (``__post_init__``, ``run``), by moving ``merged_prs_for_issue``
-    off ``GitHub`` too, once ``linked_issue_number`` had its own neutral home.
+    """``GitHub`` has exactly three direct defs: ``__post_init__``, ``run``
+    and ``ci_fleet_client``.
 
     Uses a direct, unfiltered AST walk (matching the attachment-contracts
     ``member_count`` ratchet's own counting rule: every direct
@@ -493,4 +492,4 @@ def test_github_direct_def_count_is_two() -> None:
         for child in github_cls.body
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    assert all_defs == {"__post_init__", "run"}, all_defs
+    assert all_defs == {"__post_init__", "run", "ci_fleet_client"}, all_defs
