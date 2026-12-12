@@ -27,7 +27,9 @@ from _review_fixtures import (
     _set_review_dispatched_state,
     _write_review_packet,
 )
+import charlie_work.process_utils as process_utils
 from charlie_work import devin_review_resume
+from charlie_work.adapter_launch import spawned as spawned_phase
 from charlie_work.config import ConfigError, build_config_from_data
 from charlie_work.devin_review_resume import (
     build_resume_command,
@@ -101,11 +103,9 @@ class _Rig:
             monkeypatch.setattr(f"{seam}.remove_review_checkout", fake_remove_review_checkout)
         monkeypatch.setattr(devin_review_resume, "popen_worker", fake_popen)
         monkeypatch.setattr(devin_review_resume, "run_captured", fake_list)
-        monkeypatch.setattr(devin_review_resume, "_get_process_start_time", lambda pid: 1.0)
-        monkeypatch.setattr(
-            devin_review_resume, "maybe_start_terminal_status_watcher", lambda *a, **k: None
-        )
-        monkeypatch.setattr(devin_review_resume, "write_worktree_marker", lambda *a, **k: None)
+        monkeypatch.setattr(process_utils, "get_process_start_time", lambda pid: 1.0)
+        monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", lambda *a, **k: None)
+        monkeypatch.setattr(spawned_phase, "write_worktree_marker", lambda *a, **k: None)
         monkeypatch.setattr("charlie_work.worker_fate.is_alive", alive)
         monkeypatch.setattr("charlie_work.process_utils.is_pid_alive", alive)
 

@@ -11,8 +11,10 @@ from typing import Any
 import pytest
 from _adapter_launch_fixtures import _fake_worktree
 
+import charlie_work.process_utils as process_utils
 from charlie_work import claude_code, worker_fate
 from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work.adapter_launch import spawned as spawned_phase
 from charlie_work.process_utils import worker_terminal_status_path
 from charlie_work.worktree import WorktreeInfo
 
@@ -62,8 +64,8 @@ def launch_harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> SimpleNam
     monkeypatch.setattr(launch_checkout, "remove_worktree", lambda *args, **kwargs: None)
     monkeypatch.setattr(launch_checkout, "remove_review_checkout", lambda *args, **kwargs: None)
     monkeypatch.setattr(claude_code, "popen_worker", lambda *args, **kwargs: process)
-    monkeypatch.setattr(claude_code, "_get_process_start_time", lambda pid: 1.0)
-    monkeypatch.setattr(claude_code, "start_terminal_status_watcher", record_watcher)
+    monkeypatch.setattr(process_utils, "get_process_start_time", lambda pid: 1.0)
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", record_watcher)
     return SimpleNamespace(
         repo_root=repo_root,
         sessions_dir=sessions_dir,
