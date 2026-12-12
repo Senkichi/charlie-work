@@ -11,6 +11,7 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -239,24 +240,52 @@ def test_pr_create_failure_emits_once_per_fingerprint() -> None:
 
 
 @pytest.mark.parametrize(
-    ("max_redispatch", "escalated"),
-    [(1, True), (10, False)],
-    ids=["over-cap", "under-cap"],
+    ("max_redispatch", "escalated", "remote_probe_failed"),
+    [(1, True, False), (10, False, False), (10, False, True)],
+    ids=["over-cap", "under-cap", "failed-probe-keeps-history"],
 )
-def test_redispatch_cap(max_redispatch: int, escalated: bool) -> None:
+def test_redispatch_cap(max_redispatch: int, escalated: bool, remote_probe_failed: bool) -> None:
     from charlie_work.dead_worker_sweep.decide_common import orphan_head_fingerprint
 
-    fingerprint = orphan_head_fingerprint(None, None)
+    now = datetime.now(UTC).replace(microsecond=0)
+
+    def iso(minutes_ago: int) -> str:
+        return (now - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
+
+    stamp = now.isoformat().replace("+00:00", "Z")
+    remote = "a" * 40
+    local = "b" * 40
+    fingerprint = (
+        f"{remote}:{local}" if remote_probe_failed else orphan_head_fingerprint(None, None)
+    )
+    history = [iso(180), iso(120)]
     entry = dispatched(
+        dispatched_at=iso(20),
+        worker_pid=4242,
         orphan_redispatch_head_sha=fingerprint,
-        orphan_redispatch_at=["2026-09-30T11:50:00Z", "2026-09-30T11:55:00Z"],
-        orphan_redispatch_counted_dispatch="older-dispatch",
+        orphan_redispatch_counted_dispatch=f"{iso(90)}:4141",
+        orphan_redispatch_at=history,
     )
-    answers = _answers({FetchOpenIssues: IssuesResult({7: BARE_ISSUE})})
+    answer_overrides = {FetchOpenIssues: IssuesResult({7: BARE_ISSUE}), ReadClock: now}
+    repo = None
+    if remote_probe_failed:
+        answer_overrides.update(
+            {
+                SalvagePush: SalvagePushResult(pushed=False),
+                ProbeRemoteBranch: RemoteProbe(None, None, None, head_probe_failed=True),
+                ProbeWorktreeHead: local,
+            }
+        )
+        repo = RepoFacts(True, True, True)
+    answers = _answers(answer_overrides)
     facts = make_facts(
-        state_with({7: entry}), config=sweep_config(max_auto_redispatch=max_redispatch)
+        state_with({7: entry}),
+        config=sweep_config(max_auto_redispatch=max_redispatch),
+        repo=repo,
+        stamp=stamp,
+        now=now,
     )
-    _pre, lock, post = drive_all_phases(facts, answers)
+    pre, lock, post = drive_all_phases(facts, answers)
     reasons = [c.reason for c in lock.commits_of(Escalate)]
     if escalated:
         assert reasons == ["orphan_sweep_redispatch_cap_exceeded"]
@@ -265,6 +294,17 @@ def test_redispatch_cap(max_redispatch: int, escalated: bool) -> None:
     else:
         assert reasons == []
         assert not post.commits_of(TransitionLabel)
+
+    if remote_probe_failed:
+        assert ProbeRemoteBranch(7, BRANCH) in pre.requests
+        assert ProbeWorktreeHead(7, BRANCH) in pre.requests
+        (update,) = lock.commits_of(UpdateIssue)
+        persisted = dict(entry)
+        persisted.update(update.set_fields)
+        assert persisted["orphan_redispatch_head_sha"] == f"{remote}:{local}"
+        assert persisted["orphan_redispatch_at"] == history + [stamp]
+        expected_dispatch = f"{entry['dispatched_at']}:{entry['worker_pid']}"
+        assert persisted["orphan_redispatch_counted_dispatch"] == expected_dispatch
 
 
 # ------------------------------------------------------------------ with an open PR
