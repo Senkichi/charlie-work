@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import devin_shell
 from charlie_work.devin_shell import launch_devin_session, read_session_records
 from charlie_work.worker import iter_workers
@@ -96,10 +97,10 @@ def test_review_launch_uses_review_checkout_and_tears_down_on_spawn_failure(
             "review=True must not touch the worker worktree path (create_worktree/remove_worktree)"
         )
 
-    monkeypatch.setattr(devin_shell, "create_worktree", _forbid_worker_worktree_path)
-    monkeypatch.setattr(devin_shell, "remove_worktree", _forbid_worker_worktree_path)
-    monkeypatch.setattr(devin_shell, "create_review_checkout", fake_create_review_checkout)
-    monkeypatch.setattr(devin_shell, "remove_review_checkout", fake_remove_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_worktree", _forbid_worker_worktree_path)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", _forbid_worker_worktree_path)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "remove_review_checkout", fake_remove_review_checkout)
 
     popen_calls: list[dict[str, Any]] = []
     spawn_failure = {"enabled": False}

@@ -12,7 +12,8 @@ from unittest.mock import patch
 import pytest
 from _rework_dispatch_fixtures import _wg
 
-from charlie_work import claude_code, worker_fate
+from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work import worker_fate
 from charlie_work.config import (
     ConfigError,
     OrchestratorConfig,
@@ -255,7 +256,7 @@ def test_launch_wipes_stale_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: 
         path.mkdir(exist_ok=True)
         return WorktreeInfo(path=path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "host"))
     sessions = tmp_path / "sessions"
     stale = opencode_data_dir(sessions, 9) / "opencode.db"

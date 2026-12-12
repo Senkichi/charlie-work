@@ -36,6 +36,7 @@ from _devin_shell_fixtures import (
     _write_fake_devin,
 )
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import devin_shell, worker_fate
 from charlie_work.devin_shell import launch_devin_session
 from charlie_work.no_pr_orphan_fate import resolve_no_pr_orphan_fate
@@ -198,8 +199,8 @@ def test_devin_review_launch_writes_terminal_record_without_outcome(
     def fail_remove_review_checkout(*args: object, **kwargs: object) -> None:
         raise AssertionError("no review-checkout teardown on a successful launch")
 
-    monkeypatch.setattr(devin_shell, "create_review_checkout", fake_create_review_checkout)
-    monkeypatch.setattr(devin_shell, "remove_review_checkout", fail_remove_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "remove_review_checkout", fail_remove_review_checkout)
 
     script = _write_fake_devin(tmp_path, "import sys\nsys.exit(1)\n")
     record = launch_devin_session(

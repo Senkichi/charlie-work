@@ -38,7 +38,6 @@ from charlie_work.process_utils import CpuPriority, popen_worker
 from . import launch_events
 from .adapter_launch import (
     CheckoutFailed,
-    CheckoutOps,
     CheckoutPlan,
     ReviewCheckout,
     WorkerCheckout,
@@ -68,10 +67,6 @@ from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, run_captured
 from .attempt_resume import apply_resume_notice
 from .worktree import (
-    create_review_checkout,
-    create_worktree,
-    remove_review_checkout,
-    remove_worktree,
     apply_rework_conflict_notice,
     write_worktree_marker,
 )
@@ -306,9 +301,6 @@ def launch_devin_session(
         )
 
     # --- worktree creation ---------------------------------------------------
-    checkout_ops = CheckoutOps(
-        create_worktree, create_review_checkout, remove_worktree, remove_review_checkout
-    )
     prepared = prepare_checkout(
         CheckoutPlan(
             repo_root=repo_root,
@@ -330,7 +322,6 @@ def launch_devin_session(
                 else None,
             ),
         ),
-        checkout_ops,
     )
     if isinstance(prepared, CheckoutFailed):
         record = SessionRecord(
@@ -393,7 +384,7 @@ def launch_devin_session(
                 encoding="utf-8",
             )
         except OSError as exc:
-            teardown_checkout(prepared, checkout_ops)
+            teardown_checkout(prepared)
             return _fail(
                 f"failed to append rework conflict notice to prompt file: {exc}",
                 error_class=launch_events.LAUNCH_ERR_PROMPT,
@@ -409,7 +400,7 @@ def launch_devin_session(
                 encoding="utf-8",
             )
         except OSError as exc:
-            teardown_checkout(prepared, checkout_ops)
+            teardown_checkout(prepared)
             return _fail(
                 f"failed to append attempt-resume notice to prompt file: {exc}",
                 error_class=launch_events.LAUNCH_ERR_PROMPT,
@@ -426,7 +417,7 @@ def launch_devin_session(
             worker_model=worker_model,
         )
     except (KeyError, IndexError, ValueError) as exc:
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         return _fail(
             f"command template rendering failed: {exc}",
             error_class=launch_events.LAUNCH_ERR_RENDER,
@@ -443,7 +434,7 @@ def launch_devin_session(
     try:
         sanitized_env = sanitize_env(worktree.path, config=config)
     except OSError as exc:
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         return _fail(
             f"failed to prepare worker environment: {exc}",
             error_class=launch_events.LAUNCH_ERR_ENV,
@@ -480,7 +471,7 @@ def launch_devin_session(
         # Capture process creation time immediately after spawn to verify identity later
         process_start_time = _get_process_start_time(pid)
     except OSError as exc:
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         error = f"failed to launch devin: {exc}"
         _emit_launch_failed(launch_events.LAUNCH_ERR_SPAWN, error)
 
@@ -557,7 +548,7 @@ def launch_devin_session(
         except OSError as exc:
             # Never leave a running Worker that no Sidecar records.
             abort_spawned_worker(process.pid, process_start_time, worktree.path, session_id)
-            teardown_checkout(prepared, checkout_ops)
+            teardown_checkout(prepared)
             error = f"post-spawn Sidecar write failed: {exc}"
             _emit_launch_failed(launch_events.LAUNCH_ERR_INTERNAL, error)
             record = replace(record, pid=None, error=error, xdist_cap=None, uv_no_sync=None)

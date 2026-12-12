@@ -33,6 +33,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code, tee_splitter
 from charlie_work.adapters import AdapterSettings, SessionRequest, dispatch_sessions
 from charlie_work.config import (
@@ -192,7 +193,7 @@ def _dispatch_claude(
         worktree_path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=worktree_path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     # Default command template, resolved to the test double: launch never sees
     # a "is claude installed here" question — only what argv it builds.
     monkeypatch.setattr(claude_code, "_WORKER_COMMAND_TEMPLATE", script_argv)

@@ -19,7 +19,7 @@ from _claude_adapter_fixtures import (
 )
 from _worker_marker_wait import read_worker_marker
 
-from charlie_work import claude_code
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.claude_code import launch_claude_worker
 from charlie_work.env_sanitize import sanitize_env
 from charlie_work.worktree import WorktreeInfo
@@ -275,7 +275,7 @@ def test_launch_sanitizes_with_worktree_venv(
     def fake_create_worktree(*args, **kwargs):
         return WorktreeInfo(path=worktree_path, branch="agent/issue-117-venv", venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
     # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
@@ -393,7 +393,7 @@ def test_launch_override_precedence_with_worktree_venv(
             path=worktree_path, branch="agent/issue-117-override-venv", venv_junction=None
         )
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
     # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
