@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from charlie_work import claude_code
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.config import (
     ApiProviderConfig,
     ApiWorkerConfig,
@@ -596,7 +596,7 @@ def test_api_worker_launch_strips_provider_key_but_routes_auth_token(
     ):
         return WorktreeInfo(path=worktree_path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     monkeypatch.setenv("MOONSHOT_API_KEY", "sk-test-key-value-1234")
 
     script_path = tmp_path / "env_probe.py"

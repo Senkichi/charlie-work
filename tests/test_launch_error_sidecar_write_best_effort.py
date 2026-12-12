@@ -8,6 +8,7 @@ from typing import Any
 import pytest
 from _devin_shell_fixtures import _fake_worktree
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code, devin_shell
 from charlie_work.adapters import AdapterSettings, SessionRequest, dispatch_sessions
 from charlie_work.config import OrchestratorConfig
@@ -44,11 +45,10 @@ def test_spawn_failure_with_locked_sidecar_emits_launch_failed_once(
     repo_root.mkdir()
     prompt_path = tmp_path / "prompt.md"
     prompt_path.write_text("prompt", encoding="utf-8")
-    for module in (claude_code, devin_shell):
-        monkeypatch.setattr(
-            module, "create_worktree", lambda *a, **k: _fake_worktree(tmp_path, "b")
-        )
-        monkeypatch.setattr(module, "remove_worktree", lambda *a, **k: True)
+    monkeypatch.setattr(
+        launch_checkout, "create_worktree", lambda *a, **k: _fake_worktree(tmp_path, "b")
+    )
+    monkeypatch.setattr(launch_checkout, "remove_worktree", lambda *a, **k: True)
     module = claude_code if adapter == "claude-code" else devin_shell
     monkeypatch.setattr(module, write_attr, _locked_sidecar_write)
 

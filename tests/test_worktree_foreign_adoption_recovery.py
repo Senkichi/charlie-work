@@ -31,7 +31,7 @@ from _worktree_fixtures import (
     _push_sibling_commit,
 )
 
-from charlie_work import claude_code, devin_shell
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import worktree as worktree_mod
 from charlie_work.claude_code import launch_claude_worker
 from charlie_work.config import (
@@ -317,10 +317,10 @@ def test_claude_launch_failure_preserves_adopted_worktree(
     adopted = WorktreeInfo(
         path=foreign_wt, branch="agent/issue-1476", venv_junction=None, foreign_adopted=True
     )
-    monkeypatch.setattr(claude_code, "create_worktree", lambda *a, **k: adopted)
+    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: adopted)
     removed: list[Path] = []
     monkeypatch.setattr(
-        claude_code, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
+        launch_checkout, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
     )
 
     record = launch_claude_worker(
@@ -353,10 +353,10 @@ def test_devin_launch_failure_preserves_adopted_worktree(
     adopted = WorktreeInfo(
         path=foreign_wt, branch="agent/issue-1476", venv_junction=None, foreign_adopted=True
     )
-    monkeypatch.setattr(devin_shell, "create_worktree", lambda *a, **k: adopted)
+    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: adopted)
     removed: list[Path] = []
     monkeypatch.setattr(
-        devin_shell, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
+        launch_checkout, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
     )
 
     record = launch_devin_session(
@@ -389,10 +389,10 @@ def test_devin_launch_failure_still_removes_managed_worktree(
     prompt_path.write_text("prompt\n", encoding="utf-8")
 
     managed = WorktreeInfo(path=managed_wt, branch="agent/issue-1476", venv_junction=None)
-    monkeypatch.setattr(devin_shell, "create_worktree", lambda *a, **k: managed)
+    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: managed)
     removed: list[Path] = []
     monkeypatch.setattr(
-        devin_shell, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
+        launch_checkout, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
     )
 
     record = launch_devin_session(

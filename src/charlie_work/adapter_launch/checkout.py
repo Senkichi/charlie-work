@@ -27,6 +27,10 @@ from ..worktree import (
     WorktreeInfo,
     WorktreeProbeFailedError,
     WorktreeUnsafeError,
+    create_review_checkout,
+    create_worktree,
+    remove_review_checkout,
+    remove_worktree,
 )
 
 
@@ -164,8 +168,18 @@ def _prior_inconclusive_count(path: Path) -> int:
         return 0
 
 
-def prepare_checkout(plan: CheckoutPlan, ops: CheckoutOps) -> CheckoutReady | CheckoutFailed:
+def _module_ops() -> CheckoutOps:
+    return CheckoutOps(
+        create_worktree, create_review_checkout, remove_worktree, remove_review_checkout
+    )
+
+
+def prepare_checkout(
+    plan: CheckoutPlan, ops: CheckoutOps | None = None
+) -> CheckoutReady | CheckoutFailed:
     """Create the planned checkout, returning failure fields instead of raising."""
+    if ops is None:
+        ops = _module_ops()
     spec = plan.spec
     recovery = spec.recovery if isinstance(spec, WorkerCheckout) else None
     if (
@@ -222,8 +236,10 @@ def prepare_checkout(plan: CheckoutPlan, ops: CheckoutOps) -> CheckoutReady | Ch
     )
 
 
-def teardown_checkout(ready: CheckoutReady, ops: CheckoutOps) -> None:
+def teardown_checkout(ready: CheckoutReady, ops: CheckoutOps | None = None) -> None:
     """Run the one removal action decided when the checkout was prepared."""
+    if ops is None:
+        ops = _module_ops()
     plan = ready.plan
     spec = plan.spec
     if ready.teardown is Teardown.REMOVE_REVIEW_CHECKOUT:

@@ -25,7 +25,8 @@ from pathlib import Path
 
 import pytest
 
-from charlie_work import claude_code, devin_shell, worktree
+from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work import worktree
 from charlie_work.claude_code import PROMPT_FILENAME, launch_claude_worker
 from charlie_work.devin_shell import launch_devin_session
 from charlie_work.subprocess_runner import RunResult
@@ -199,7 +200,7 @@ def test_launch_claude_worker_appends_notice_to_prompt_file(
     def fake_create_worktree(*args, **kwargs):
         return _fake_worktree(tmp_path, "agent/issue-1", rework_conflict=conflict)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
     record = launch_claude_worker(
         1,
@@ -229,7 +230,7 @@ def test_launch_claude_worker_prompt_file_unchanged_without_conflict(
     def fake_create_worktree(*args, **kwargs):
         return _fake_worktree(tmp_path, "agent/issue-2", rework_conflict=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
     record = launch_claude_worker(
         2,
@@ -269,7 +270,7 @@ def test_launch_devin_session_appends_notice_to_prompt_file_in_place(
     def fake_create_worktree(*args, **kwargs):
         return _fake_worktree(tmp_path, "agent/issue-3", rework_conflict=conflict)
 
-    monkeypatch.setattr(devin_shell, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
     script = tmp_path / "fake_devin.py"
     script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")
@@ -303,7 +304,7 @@ def test_launch_devin_session_prompt_file_unchanged_without_conflict(
     def fake_create_worktree(*args, **kwargs):
         return _fake_worktree(tmp_path, "agent/issue-4", rework_conflict=None)
 
-    monkeypatch.setattr(devin_shell, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
     script = tmp_path / "fake_devin.py"
     script.write_text("import sys\nsys.exit(0)\n", encoding="utf-8")

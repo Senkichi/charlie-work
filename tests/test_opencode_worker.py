@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code, opencode_worker, role_quota_ledger
 from charlie_work.adapter_fate_profile import profile_for
 from charlie_work.config import (
@@ -50,7 +51,7 @@ def _fake_create_worktree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
         path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
 
 @pytest.fixture(autouse=True)
@@ -251,7 +252,7 @@ def test_review_launch_pins_model_variant_and_deny_policy(
     review effort folded in as provider/model#variant, --agent/session-movers
     stripped, --standalone pinned, claude review pins absent, env carries the
     deny permission policy."""
-    monkeypatch.setattr(claude_code, "create_review_checkout", _fake_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", _fake_review_checkout)
     record, sessions_dir = _launch(
         tmp_path,
         review=True,
@@ -296,7 +297,7 @@ def test_review_launch_pins_model_variant_and_deny_policy(
 
 
 def test_review_launch_requires_head_sha(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(claude_code, "create_review_checkout", _fake_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", _fake_review_checkout)
     record, _ = _launch(tmp_path, review=True)
     assert not record.ok
     assert "head_sha" in record.error
@@ -309,7 +310,7 @@ def test_review_launch_rotates_stale_events_file(
     round must be rotated before the opencode launch: opencode never tees
     into it, so otherwise the summary/metrics readers attribute the stale
     transcript to this session (the #2036 invariant devin_shell enforces)."""
-    monkeypatch.setattr(claude_code, "create_review_checkout", _fake_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", _fake_review_checkout)
     sessions_dir = tmp_path / "sessions"  # the dir _launch passes through
     sessions_dir.mkdir(parents=True)
     stale = sessions_dir / "issue-42-review.events.jsonl"

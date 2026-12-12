@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+import pytest
 from _src_ast import parsed
 
 from charlie_work import claude_code, devin_shell
@@ -14,6 +15,7 @@ SRC = REPO_ROOT / "src" / "charlie_work"
 REQUIRED_SCAN_FILES = {
     "adapter_launch/__init__.py",
     "adapter_launch/checkout.py",
+    "adapter_launch/spawned.py",
     "launch_post_spawn.py",
 }
 ADAPTER_MODULES = {"claude_code", "devin_shell", "adapters", "workflow"}
@@ -76,25 +78,67 @@ def test_launch_phase_sources_import_no_adapter_module() -> None:
     assert findings == []
 
 
-def _worktree_function_import_lines(tree: ast.AST) -> list[int]:
-    return [
-        node.lineno
+def _worktree_function_imports(tree: ast.AST) -> set[str]:
+    return {
+        alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
-        and any(alias.name in WORKTREE_FUNCTIONS for alias in node.names)
-    ]
+        for alias in node.names
+        if alias.name in WORKTREE_FUNCTIONS
+    }
 
 
 def test_worktree_functions_are_bound_in_one_place() -> None:
-    files = _scan_files()
-    findings: list[str] = []
-    for path in files:
-        for line in _worktree_function_import_lines(parsed(path)):
-            findings.append(f"{path.relative_to(SRC)}:{line}")
-    assert findings == []
-    assert _worktree_function_import_lines(
-        ast.parse("from ..worktree import create_worktree\n")
-    ) == [1]
+    imports_by_file = {
+        path.relative_to(SRC).as_posix(): _worktree_function_imports(parsed(path))
+        for path in _scan_files()
+    }
+    assert set(imports_by_file["adapter_launch/checkout.py"]) == WORKTREE_FUNCTIONS
+    for rel, imported in imports_by_file.items():
+        if rel != "adapter_launch/checkout.py":
+            assert imported == set(), f"{rel} imports {sorted(imported)}"
+    assert _worktree_function_imports(ast.parse("from ..worktree import create_worktree")) == {
+        "create_worktree"
+    }
     for module in (claude_code, devin_shell):
         for name in WORKTREE_FUNCTIONS:
-            assert callable(getattr(module, name))
+            assert not hasattr(module, name)
+
+
+def _function_tree(module_name: str, function_name: str) -> ast.FunctionDef:
+    tree = parsed(SRC / f"{module_name}.py")
+    for node in tree.body:
+        if isinstance(node, ast.FunctionDef) and node.name == function_name:
+            return node
+    raise AssertionError(f"{module_name}.{function_name} not found")
+
+
+def _called_names(tree: ast.AST) -> list[str]:
+    names: list[str] = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.Call):
+            continue
+        if isinstance(node.func, ast.Name):
+            names.append(node.func.id)
+        elif isinstance(node.func, ast.Attribute):
+            names.append(node.func.attr)
+    return names
+
+
+@pytest.mark.parametrize(
+    ("module_name", "function_name"),
+    [
+        pytest.param("claude_code", "launch_claude_worker", id="launch_claude_worker"),
+        pytest.param("devin_shell", "launch_devin_session", id="launch_devin_session"),
+        pytest.param(
+            "devin_review_resume", "resume_exec_rejected_review", id="resume_exec_rejected_review"
+        ),
+    ],
+)
+def test_post_spawn_tail_goes_through_complete_launch(
+    module_name: str, function_name: str
+) -> None:
+    calls = _called_names(_function_tree(module_name, function_name))
+    assert calls.count("complete_launch") == 1
+    for direct in ("write_worktree_marker", "start_watcher_best_effort", "abort_spawned_worker"):
+        assert direct not in calls

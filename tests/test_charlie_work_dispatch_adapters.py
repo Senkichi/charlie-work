@@ -9,6 +9,7 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 from _fakes_github import FakeGitHub
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.config import (
     ClaudeCodeConfig,
     DevinConfig,
@@ -208,7 +209,6 @@ def test_string_dispatch_command_rejects_issue_title(tmp_path: Path) -> None:
 
 
 def test_devin_shell_dispatch_launches_and_labels_in_progress(tmp_path: Path, monkeypatch) -> None:
-    from charlie_work import devin_shell
     from charlie_work.worktree import WorktreeInfo
 
     wt_path = tmp_path / "worktrees" / "agent-issue-123-fix-search"
@@ -217,7 +217,7 @@ def test_devin_shell_dispatch_launches_and_labels_in_progress(tmp_path: Path, mo
     def _fake_create_worktree(repo_root, branch, **kwargs):
         return WorktreeInfo(path=wt_path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(devin_shell, "create_worktree", _fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", _fake_create_worktree)
 
     config = OrchestratorConfig(
         devin=DevinConfig(shell_command=(sys.executable, "-c", "import sys; sys.exit(0)")),

@@ -29,6 +29,7 @@ from _devin_shell_fixtures import (
 )
 from _fakes_github import FakeGitHub
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 import charlie_work.process_utils as process_utils
 from charlie_work import (
     atomic_write,
@@ -218,8 +219,8 @@ def _install_remove_recorders(monkeypatch, module, events) -> None:
         events.append(("remove", "remove_review_checkout"))
         return True
 
-    monkeypatch.setattr(module, "remove_worktree", remove_worktree_recorder)
-    monkeypatch.setattr(module, "remove_review_checkout", remove_review_checkout_recorder)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", remove_worktree_recorder)
+    monkeypatch.setattr(launch_checkout, "remove_review_checkout", remove_review_checkout_recorder)
 
 
 def _install_fake_review_checkout(monkeypatch, module) -> None:
@@ -235,7 +236,7 @@ def _install_fake_review_checkout(monkeypatch, module) -> None:
         checkout.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=checkout, branch=head_sha, venv_junction=None)
 
-    monkeypatch.setattr(module, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
 
 
 def _launch_arrangement(monkeypatch, tmp_path, site, mode, events) -> SimpleNamespace:
@@ -746,25 +747,30 @@ def test_sidecar_write_failure_kills_before_teardown(
 
 
 def test_devin_start_time_probe_raising_oserror(monkeypatch, tmp_path, fake_host) -> None:
-    def configure(control: _TailControl) -> None:
-        control.start_time_error = OSError("probe failed")
-
+    """A raising probe escapes, the approved behaviour matching ``launch_claude_worker``."""
+    fake_host(clock=FakeClock(start=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)))
+    monkeypatch.setattr(uuid, "uuid4", lambda: FIXED_UUID)
     events: list[Any] = []
-    outcome = _drive_site(
-        monkeypatch, tmp_path, fake_host, "devin-shell", "worker", events, configure_tail=configure
-    )
+    arrangement = _launch_arrangement(monkeypatch, tmp_path, "devin-shell", "worker", events)
+    control = _install_tail(monkeypatch, "devin-shell", events)
+    control.start_time_error = OSError("probe failed")
+    popen_calls: list[list[str]] = []
 
-    record = outcome.result
-    assert record.error == "failed to launch devin: probe failed"
-    assert record.pid == PID
-    assert ("launch_failed", "spawn") in events
-    assert ("remove", "remove_worktree") in events
-    assert "watcher" not in _event_names(events)
-    assert "marker" not in _event_names(events)
-    assert "info" not in _event_names(events)
-    sidecar = json.loads((outcome.sessions_dir / "issue-41.json").read_text(encoding="utf-8"))
-    assert sidecar["pid"] == PID
-    assert sidecar["error"] == "failed to launch devin: probe failed"
+    def counting_popen(command: Any, *args: Any, **kwargs: Any) -> _FakeProcess:
+        popen_calls.append(list(command))
+        return _FakeProcess()
+
+    monkeypatch.setattr(devin_shell, "popen_worker", counting_popen)
+    try:
+        with pytest.raises(OSError, match="probe failed"):
+            _invoke_launch(arrangement, "devin-shell", "worker")
+    finally:
+        control.close()
+
+    assert len(popen_calls) == 1
+    assert ("remove", "remove_worktree") not in events
+    assert not any(isinstance(event, tuple) and event[0] == "launch_failed" for event in events)
+    assert not (arrangement.sessions_dir / "issue-41.json").exists()
 
 
 def test_record_for_fields_exist_on_both_record_types() -> None:

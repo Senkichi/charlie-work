@@ -24,6 +24,7 @@ from typing import Any
 import pytest
 from _devin_shell_fixtures import _fake_worktree
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import api_worker, claude_code, devin_review_resume, devin_shell
 from charlie_work.adapters import AdapterSettings, SessionRequest, dispatch_sessions
 from charlie_work.api_worker import launch_api_worker
@@ -56,24 +57,22 @@ def _launch_failed(repo_root: Path) -> list[dict[str, Any]]:
 
 
 def _install_fake_worktree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Fake ``create_worktree`` on both adapters (each binds its own name)."""
-    for module in (claude_code, devin_shell):
-        monkeypatch.setattr(
-            module, "create_worktree", lambda *a, **k: _fake_worktree(tmp_path, "b")
-        )
+    """Fake ``create_worktree`` on the shared checkout phase."""
+    monkeypatch.setattr(
+        launch_checkout, "create_worktree", lambda *a, **k: _fake_worktree(tmp_path, "b")
+    )
 
 
 def _install_fake_review_checkout(monkeypatch: pytest.MonkeyPatch, reviews_dir: Path) -> None:
-    """Fake ``create_review_checkout``/``remove_review_checkout`` on both adapters."""
+    """Fake the review-checkout pair on the shared checkout phase."""
 
     def fake_checkout(repo_root: Path, pr_number: int, head_sha: str, *, reviews_dir: Path):
         checkout = reviews_dir / f"pr-{pr_number}"
         checkout.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=checkout, branch=f"pr-{pr_number}", venv_junction=None)
 
-    for module in (claude_code, devin_shell):
-        monkeypatch.setattr(module, "create_review_checkout", fake_checkout)
-        monkeypatch.setattr(module, "remove_review_checkout", lambda *a, **k: True)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_checkout)
+    monkeypatch.setattr(launch_checkout, "remove_review_checkout", lambda *a, **k: True)
 
 
 def _api_worker_config() -> ApiWorkerConfig:

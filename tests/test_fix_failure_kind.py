@@ -37,7 +37,7 @@ from pathlib import Path
 
 import pytest
 
-from charlie_work import claude_code, devin_shell
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.adapters import AdapterSettings, SessionRequest, dispatch_sessions
 from charlie_work.config import DETERMINISTIC_ESCALATION_FAILURE_KINDS
 from charlie_work.worktree import ReworkBranchConflictError, WorktreeUnsafeError
@@ -94,7 +94,7 @@ def test_dispatch_sessions_claude_code_propagates_rework_branch_conflict(
     failure_kind="rework_branch_conflict" on the SessionDispatchResult returned
     by dispatch_sessions(), unchanged."""
     monkeypatch.setattr(
-        claude_code, "create_worktree", _fake_create_worktree_raising(_conflict_error)
+        launch_checkout, "create_worktree", _fake_create_worktree_raising(_conflict_error)
     )
 
     repo_root = tmp_path / "repo"
@@ -134,7 +134,7 @@ def test_dispatch_sessions_claude_code_propagates_worktree_unsafe(
         return WorktreeUnsafeError("worktree has uncommitted modifications")
 
     monkeypatch.setattr(
-        claude_code, "create_worktree", _fake_create_worktree_raising(_unsafe_error)
+        launch_checkout, "create_worktree", _fake_create_worktree_raising(_unsafe_error)
     )
 
     repo_root = tmp_path / "repo"
@@ -178,7 +178,7 @@ def test_dispatch_sessions_devin_shell_propagates_worktree_unsafe_kind(
         return WorktreeUnsafeError("worktree has local commits not on remote branch")
 
     monkeypatch.setattr(
-        devin_shell, "create_worktree", _fake_create_worktree_raising(_unsafe_error)
+        launch_checkout, "create_worktree", _fake_create_worktree_raising(_unsafe_error)
     )
 
     repo_root = tmp_path / "repo"
@@ -214,7 +214,7 @@ def test_dispatch_sessions_devin_shell_propagates_rework_branch_conflict(
     (OSError, SubprocessError, ValueError, RuntimeError) handler first.
     """
     monkeypatch.setattr(
-        devin_shell, "create_worktree", _fake_create_worktree_raising(_conflict_error)
+        launch_checkout, "create_worktree", _fake_create_worktree_raising(_conflict_error)
     )
 
     repo_root = tmp_path / "repo"
@@ -240,7 +240,7 @@ def test_dispatch_sessions_preserves_per_request_failure_kind_in_mixed_batch(
     """A batch with one failing and one succeeding request must not smear the
     failing request's failure_kind onto the successful one (or vice versa) --
     covers an ordering/matching bug as an alternative shape to a straight drop."""
-    real_create_worktree = claude_code.create_worktree
+    real_create_worktree = launch_checkout.create_worktree
 
     def selective_create_worktree(repo_root, branch, **kwargs):
         if kwargs.get("issue_number") == 533:
@@ -249,7 +249,7 @@ def test_dispatch_sessions_preserves_per_request_failure_kind_in_mixed_batch(
         # about matching-by-issue_number rather than matching-by-position.
         return real_create_worktree(repo_root, branch, **kwargs)
 
-    monkeypatch.setattr(claude_code, "create_worktree", selective_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", selective_create_worktree)
 
     import subprocess
 
