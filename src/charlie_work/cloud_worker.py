@@ -87,17 +87,14 @@ def release_log_path(sessions_dir: Path, issue_number: int) -> Path:
 
 
 def release_command(
-    issue_number: int,
-    sessions_dir: Path,
-    repo_root: Path,
-    worktree: Path,
-    config: OrchestratorConfig,
+    issue_number: int, sessions_dir: Path, repo_root: Path, config: OrchestratorConfig
 ) -> list[str]:
     """The argv that stops the issue's recorded session and removes its branches.
 
     It carries no secret: the stop message and the branch removals need only
-    the CLI and git. It is a list, never a template, so every part reaches the
-    process as written.
+    the CLI and git, run from ``repo_root``. It is a list, never a template, so
+    every part reaches the process as written. The reap appends
+    ``--expect-session`` (``release_on_reap``).
     """
     return [
         sys.executable,
@@ -111,11 +108,8 @@ def release_command(
         str(sessions_dir),
         "--repo-root",
         str(repo_root),
-        "--worktree",
-        str(worktree),
         "--log-file",
         str(release_log_path(sessions_dir, issue_number)),
-        # Last: it takes the rest of the argv.
         "--claude-command",
         *(config.cloud.command or ("claude",)),
     ]
@@ -126,13 +120,11 @@ def _record_release_command(
 ) -> None:
     """Add the release command to the launched worker's sidecar. Never raises.
 
-    The worktree's path is known only once the launch has made it, so the
-    command is added after the sidecar is first written.
+    ``ClaudeWorkerRecord`` has a fixed field set, so the command is added to the
+    sidecar's JSON after the launch has written it.
     """
     path = _sidecar_path(sessions_dir, record.issue_number, ADAPTER_KIND)
-    argv = release_command(
-        record.issue_number, sessions_dir, repo_root, Path(record.worktree_path), config
-    )
+    argv = release_command(record.issue_number, sessions_dir, repo_root, config)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(payload, dict):
@@ -166,9 +158,12 @@ def release_on_reap(
 
     The release (a stop message and two branch removals over the network) runs
     in its own process, so the dead-worker sweep that calls this never waits
-    on it. Nothing here raises for a session that cannot be released: the
-    next attempt's watcher releases it again before it starts. ``sidecar`` is
-    the worker's sidecar, which holds the command to run, and must still exist.
+    on it. The command is pinned to the session recorded now
+    (``--expect-session``), so a newer attempt's session, begun before the
+    release process looks, is left alone. Nothing here raises for a session
+    that cannot be released: the next attempt's watcher releases it again
+    before it starts. ``sidecar`` is the worker's sidecar, which holds the
+    command to run, and must still exist.
     """
     recorded = cloud_state.load(cloud_state.state_path(sessions_dir, issue_number))
     if recorded is None or recorded.finished:
@@ -184,7 +179,7 @@ def release_on_reap(
         return
     try:
         popen_worker(
-            argv,
+            [*argv, "--expect-session", recorded.session_id],
             priority=CpuPriority.BELOW_NORMAL,
             cwd=str(sessions_dir),
             env=subscription_env(os.environ),

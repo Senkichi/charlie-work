@@ -136,10 +136,19 @@ issue that is never redispatched does not leave a session running.
 The reap never calls it inline: a release is a CLI send and two branch pushes over the network,
 and the dead-worker sweep must not wait on a worker's network. The launch stores the release
 command in the worker's sidecar (`release_argv`, an argv list with no secret). On a reap whose
-session record is unfinished, `WorkerView.reap_sidecar` starts that command as a detached process
+session record is unfinished, `WorkerView.reap_sidecar` starts that command, with
+`--expect-session <id>` of the session it just read, as a detached process
 (`python -m charlie_work.cloud_session.watch --release-only ...`), emits
-`cloud_session_release_started` and returns. The process logs to `issue-<n>.cloud-release.log`
-and exits 8 when the stop was not delivered, leaving the record unfinished for the next attempt.
+`cloud_session_release_started` and returns. The process runs git and the CLI from the repo root
+and logs to `issue-<n>.cloud-release.log`. It exits 8 when the stop was not delivered, leaving the
+record unfinished for the next attempt.
+
+A reap can be followed at once by a redispatch, whose watcher releases the old session itself and
+then saves a newer record. `release_session` therefore acts only on the session it was told to
+expect (a record holding another one is left alone, and the process exits 0), and re-reads the
+record before it saves the finished state, saving only while the file still holds the session it
+acted on. The re-read and the save are not one atomic step, so a newer record written between them
+can still be overwritten; the window is two file operations wide.
 
 ## Open questions
 

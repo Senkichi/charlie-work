@@ -13,6 +13,7 @@ import logging
 import os
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -39,6 +40,7 @@ RELEASE_ARGV = [
     "--issue",
     str(ISSUE),
 ]
+PINNED_ARGV = [*RELEASE_ARGV, "--expect-session", SESSION_ID]
 
 
 @pytest.fixture(autouse=True)
@@ -122,7 +124,7 @@ def test_reap_of_an_unfinished_session_starts_the_release_and_returns(
     _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
 
     [(argv, kwargs)] = spawns.calls
-    assert argv == RELEASE_ARGV
+    assert argv == PINNED_ARGV
     assert [key for key in kwargs["env"] if is_billing_variable(key)] == []
     assert kwargs["env"]["KEEP_ME"] == "yes"
     assert kwargs["stdin"] == subprocess.DEVNULL
@@ -151,7 +153,7 @@ def test_reap_without_a_state_dir_still_starts_the_release(
 
     _view(sessions_dir).reap_sidecar(sessions_dir)
 
-    assert [argv for argv, _ in spawns.calls] == [RELEASE_ARGV]
+    assert [argv for argv, _ in spawns.calls] == [PINNED_ARGV]
     assert not (tmp_path / "state").exists()
 
 
@@ -282,12 +284,17 @@ def test_an_unexpected_failure_in_the_release_start_never_fails_the_reap(
 
 
 class SendRecorder:
+    """Stands in for ``ClaudeCloudRoutine.send``; ``on_send`` runs while the stop is in flight."""
+
     def __init__(self, delivers: bool = True) -> None:
         self.delivers = delivers
+        self.on_send: Callable[[], None] | None = None
         self.calls: list[tuple[str, str, Path, dict[str, str]]] = []
 
     def __call__(self, session_id: str, text: str, *, cwd: Path, env: Any) -> bool:
         self.calls.append((session_id, text, cwd, dict(env)))
+        if self.on_send is not None:
+            self.on_send()
         return self.delivers
 
 
@@ -311,7 +318,11 @@ def deleted(monkeypatch: pytest.MonkeyPatch) -> list[tuple[Path, str]]:
 
 
 def _release_argv(
-    tmp_path: Path, *, worktree: Path | None, repo_root: Path, log_file: Path | None = None
+    tmp_path: Path,
+    *,
+    repo_root: Path,
+    log_file: Path | None = None,
+    expect: str | None = None,
 ) -> list[str]:
     argv = [
         "--release-only",
@@ -319,10 +330,9 @@ def _release_argv(
         "--sessions-dir", str(tmp_path / "sessions"),
         "--repo-root", str(repo_root),
         "--log-file", str(log_file or tmp_path / "release.log"),
+        "--claude-command", "claude",
     ]  # fmt: skip
-    if worktree is not None:
-        argv += ["--worktree", str(worktree)]
-    return [*argv, "--claude-command", "claude"]
+    return argv if expect is None else [*argv, "--expect-session", expect]
 
 
 def test_release_only_stops_the_session_and_finishes_the_record(
@@ -332,55 +342,28 @@ def test_release_only_stops_the_session_and_finishes_the_record(
     deleted: list[tuple[Path, str]],
 ) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-should-not-travel")
-    worktree, repo_root = tmp_path / "worktree", tmp_path / "repo"
-    worktree.mkdir()
+    repo_root = tmp_path / "repo"
     repo_root.mkdir()
     path = state.state_path(tmp_path / "sessions", ISSUE)
     state.save(path, _record())
     log_file = tmp_path / "release.log"
 
     code = watch.main(
-        _release_argv(tmp_path, worktree=worktree, repo_root=repo_root, log_file=log_file)
+        _release_argv(tmp_path, repo_root=repo_root, log_file=log_file, expect=SESSION_ID)
     )
 
     assert code == watch.EXIT_OK
     [(session_id, text, cwd, env)] = sends.calls
     assert (session_id, text) == (SESSION_ID, bootstrap.STOP_TEXT)
-    assert cwd == worktree
+    assert cwd == repo_root
     assert [key for key in env if is_billing_variable(key)] == []
     record = state.load(path)
     assert record is not None and record.finished
     assert deleted == [
-        (worktree, f"fleet-prompt/issue-{ISSUE}-a1"),
-        (worktree, f"fleet-outcome/issue-{ISSUE}-a1"),
+        (repo_root, f"fleet-prompt/issue-{ISSUE}-a1"),
+        (repo_root, f"fleet-outcome/issue-{ISSUE}-a1"),
     ]
     assert SESSION_ID in log_file.read_text(encoding="utf-8")
-
-
-def test_release_only_falls_back_to_the_repo_root_when_the_worktree_is_gone(
-    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
-) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    state.save(state.state_path(tmp_path / "sessions", ISSUE), _record())
-
-    code = watch.main(_release_argv(tmp_path, worktree=tmp_path / "gone", repo_root=repo_root))
-
-    assert code == watch.EXIT_OK
-    assert [call[2] for call in sends.calls] == [repo_root]
-    assert {repo for repo, _ in deleted} == {repo_root}
-
-
-def test_release_only_without_a_worktree_argument_uses_the_repo_root(
-    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
-) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    state.save(state.state_path(tmp_path / "sessions", ISSUE), _record())
-
-    assert watch.main(_release_argv(tmp_path, worktree=None, repo_root=repo_root)) == 0
-
-    assert [call[2] for call in sends.calls] == [repo_root]
 
 
 def test_release_only_with_an_undelivered_stop_exits_nonzero_and_keeps_the_record_open(
@@ -393,9 +376,7 @@ def test_release_only_with_an_undelivered_stop_exits_nonzero_and_keeps_the_recor
     state.save(path, _record())
     log_file = tmp_path / "release.log"
 
-    code = watch.main(
-        _release_argv(tmp_path, worktree=None, repo_root=repo_root, log_file=log_file)
-    )
+    code = watch.main(_release_argv(tmp_path, repo_root=repo_root, log_file=log_file))
 
     assert code == watch.EXIT_STOP_UNDELIVERED
     assert code != watch.EXIT_OK
@@ -410,7 +391,7 @@ def test_release_only_without_a_record_exits_zero_and_sends_nothing(
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
 
-    assert watch.main(_release_argv(tmp_path, worktree=None, repo_root=repo_root)) == 0
+    assert watch.main(_release_argv(tmp_path, repo_root=repo_root)) == 0
 
     assert sends.calls == [] and deleted == []
 
@@ -427,14 +408,151 @@ def test_release_only_turns_an_unexpected_error_into_a_watcher_error(
 
     monkeypatch.setattr(watch, "release_session", boom)
 
-    code = watch.main(
-        _release_argv(tmp_path, worktree=None, repo_root=repo_root, log_file=log_file)
-    )
+    code = watch.main(_release_argv(tmp_path, repo_root=repo_root, log_file=log_file))
 
     assert code == watch.EXIT_WATCHER_ERROR
     assert f"{watch.MARK_WATCHER_ERROR}: RuntimeError: surprise" in log_file.read_text(
         encoding="utf-8"
     )
+
+
+NEWER_SESSION = "session_02Def"
+
+
+def _newer_record() -> state.CloudSessionState:
+    return state.CloudSessionState(
+        attempt=2,
+        session_id=NEWER_SESSION,
+        url="https://claude.ai/code/session_02Def",
+        prompt_branch=f"fleet-prompt/issue-{ISSUE}-a2",
+        outcome_branch=f"fleet-outcome/issue-{ISSUE}-a2",
+        started_at="2026-12-11T10:30:00+00:00",
+    )
+
+
+def test_a_release_pinned_to_another_session_touches_nothing(
+    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
+) -> None:
+    path = state.state_path(tmp_path / "sessions", ISSUE)
+    state.save(path, _newer_record())
+    before = path.read_bytes()
+    logged: list[str] = []
+
+    result = watch.release_session(
+        tmp_path / "sessions",
+        ISSUE,
+        tmp_path / "repo",
+        ClaudeCloudRoutine("", ""),
+        env={},
+        log=logged.append,
+        expected_session_id=SESSION_ID,
+    )
+
+    assert result == _newer_record()
+    assert sends.calls == [] and deleted == []
+    assert path.read_bytes() == before
+    assert [line for line in logged if NEWER_SESSION in line and SESSION_ID in line]
+
+
+def test_release_only_pinned_to_a_superseded_session_exits_zero_and_changes_nothing(
+    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    path = state.state_path(tmp_path / "sessions", ISSUE)
+    state.save(path, _newer_record())
+    before = path.read_bytes()
+
+    code = watch.main(_release_argv(tmp_path, repo_root=repo_root, expect=SESSION_ID))
+
+    assert code == watch.EXIT_OK
+    assert sends.calls == [] and deleted == []
+    assert path.read_bytes() == before
+
+
+def test_a_record_replaced_during_the_release_survives_unchanged(
+    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
+) -> None:
+    path = state.state_path(tmp_path / "sessions", ISSUE)
+    state.save(path, _record())
+    written: list[bytes] = []
+
+    def a_newer_attempt_starts() -> None:
+        state.save(path, _newer_record())
+        written.append(path.read_bytes())
+
+    sends.on_send = a_newer_attempt_starts
+    logged: list[str] = []
+
+    result = watch.release_session(
+        tmp_path / "sessions",
+        ISSUE,
+        tmp_path / "repo",
+        ClaudeCloudRoutine("", ""),
+        env={},
+        log=logged.append,
+        expected_session_id=SESSION_ID,
+    )
+
+    assert [call[0] for call in sends.calls] == [SESSION_ID]
+    assert path.read_bytes() == written[0]
+    assert result == _newer_record()
+    assert len([line for line in logged if path.name in line]) == 1
+
+
+def test_a_record_removed_during_the_release_is_not_brought_back(
+    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
+) -> None:
+    path = state.state_path(tmp_path / "sessions", ISSUE)
+    state.save(path, _record())
+    sends.on_send = path.unlink
+
+    result = watch.release_session(
+        tmp_path / "sessions", ISSUE, tmp_path / "repo", ClaudeCloudRoutine("", ""), env={}
+    )
+
+    assert not path.exists()
+    assert result is not None and not result.finished
+
+
+def test_release_only_exits_zero_when_a_newer_attempt_replaced_the_record(
+    tmp_path: Path, sends: SendRecorder, deleted: list[tuple[Path, str]]
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    path = state.state_path(tmp_path / "sessions", ISSUE)
+    state.save(path, _record())
+    sends.on_send = lambda: state.save(path, _newer_record())
+
+    code = watch.main(_release_argv(tmp_path, repo_root=repo_root, expect=SESSION_ID))
+
+    assert code == watch.EXIT_OK
+    assert state.load(path) == _newer_record()
+
+
+@pytest.mark.parametrize("expected", [None, SESSION_ID], ids=["unpinned", "pinned-to-it"])
+def test_a_release_finishes_the_session_it_was_asked_about(
+    tmp_path: Path,
+    sends: SendRecorder,
+    deleted: list[tuple[Path, str]],
+    expected: str | None,
+) -> None:
+    path = state.state_path(tmp_path / "sessions", ISSUE)
+    state.save(path, _record())
+
+    result = watch.release_session(
+        tmp_path / "sessions",
+        ISSUE,
+        tmp_path / "repo",
+        ClaudeCloudRoutine("", ""),
+        env={},
+        expected_session_id=expected,
+    )
+
+    assert result == _record(finished=True)
+    assert state.load(path) == _record(finished=True)
+    assert [call[:2] for call in sends.calls] == [(SESSION_ID, bootstrap.STOP_TEXT)]
+    assert len(deleted) == 2
 
 
 def test_release_only_needs_a_repo_root(tmp_path: Path) -> None:
@@ -539,7 +657,8 @@ def test_the_launcher_records_a_release_command_the_watcher_parses(launched: Any
     assert args.issue == ISSUE
     assert args.sessions_dir == sessions_dir
     assert args.repo_root == repo_root
-    assert args.worktree == Path(record.worktree_path)
+    assert "--worktree" not in argv
+    assert args.expect_session is None
     assert args.log_file == sessions_dir / f"issue-{ISSUE}.cloud-release.log"
     assert args.claude_command == ["claude"]
 
@@ -594,7 +713,7 @@ def test_the_recorded_release_command_runs_as_a_real_process(
     launched: Any, tmp_path: Path
 ) -> None:
     _, _, sessions_dir = launched()
-    argv = _sidecar(sessions_dir)[cloud_worker.RELEASE_ARGV_KEY]
+    argv = [*_sidecar(sessions_dir)[cloud_worker.RELEASE_ARGV_KEY], "--expect-session", SESSION_ID]
 
     proc = subprocess.run(
         argv, cwd=tmp_path, capture_output=True, text=True, encoding="utf-8", timeout=120
@@ -624,4 +743,11 @@ def test_the_release_command_survives_the_sidecar_writes_before_the_reap(
 
     view.reap_sidecar(sessions_dir)
 
-    assert [argv for argv, _ in recorder.calls] == [stored]
+    [(spawned_argv, _)] = recorder.calls
+    assert spawned_argv == [*stored, "--expect-session", SESSION_ID]
+    args = watch.build_parser().parse_args(spawned_argv[4:])
+    assert (args.release_only, args.expect_session, args.claude_command) == (
+        True,
+        SESSION_ID,
+        ["claude"],
+    )

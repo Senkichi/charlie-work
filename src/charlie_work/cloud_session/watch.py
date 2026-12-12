@@ -26,7 +26,9 @@ argparse exits 2 on a usage error. Run as
 working directory. With ``--release-only`` it instead stops the issue's
 recorded session and removes its branches, from any directory: the fleet
 starts that process when it reaps a watcher that died before its session
-finished.
+finished, naming that session with ``--expect-session``. Release-only exits 0
+when the session was released, when there is none, and when a newer attempt
+has replaced it.
 """
 
 from __future__ import annotations
@@ -127,6 +129,10 @@ def _delete_branches(repo: Path, branches: Sequence[str], log: Callable[[str], N
             log(f"cloud: could not delete branch {branch} on origin")
 
 
+def _same_session(a: state.CloudSessionState, b: state.CloudSessionState) -> bool:
+    return (a.attempt, a.session_id) == (b.attempt, b.session_id)
+
+
 def _save_state(path: Path, record: state.CloudSessionState, log: Callable[[str], None]) -> bool:
     try:
         state.save(path, record)
@@ -144,6 +150,7 @@ def release_session(
     *,
     env: Mapping[str, str],
     log: Callable[[str], None] = print,
+    expected_session_id: str | None = None,
 ) -> state.CloudSessionState | None:
     """Stop the issue's recorded session if it never finished, and remove its branches.
 
@@ -153,10 +160,23 @@ def release_session(
     state comes back finished only once the stop was delivered (or none was
     needed) and the record was saved; otherwise it stays unfinished on disk
     and the next call tries again. Safe to call any number of times.
+
+    With ``expected_session_id`` the call acts only on that session: a record
+    that holds another one (a newer attempt began after the caller looked) is
+    returned untouched, with nothing stopped or removed. The finished record
+    is likewise saved only while the file still holds the session acted on, so
+    a newer attempt's record is never overwritten; the newer record is
+    returned then.
     """
     path = state.state_path(sessions_dir, issue_number)
     recorded = state.load(path)
     if recorded is None or recorded.finished:
+        return recorded
+    if expected_session_id is not None and recorded.session_id != expected_session_id:
+        log(
+            f"cloud: {path.name} holds session {recorded.session_id}, "
+            f"not {expected_session_id}; nothing to release"
+        )
         return recorded
     stopped = _send_stop(driver, recorded.session_id, repo, env)
     if not stopped:
@@ -166,6 +186,10 @@ def release_session(
     _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log)
     if not stopped:
         return recorded
+    current = state.load(path)
+    if current is None or not _same_session(current, recorded):
+        log(f"cloud: {path.name} no longer holds session {recorded.session_id}; left as it is")
+        return recorded if current is None else current
     finished = recorded.finish()
     return finished if _save_state(path, finished, log) else recorded
 
@@ -354,7 +378,7 @@ def run(
 # Arguments that only a process starting a session uses, and only one releasing
 # a session uses. Each mode requires its own and refuses the other's.
 _START_ARGUMENTS = ("branch", "prompt_path", "trigger_id", "fire_token_env")
-_RELEASE_ARGUMENTS = ("repo_root", "worktree", "log_file")
+_RELEASE_ARGUMENTS = ("repo_root", "expect_session", "log_file")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -377,8 +401,11 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--trigger-id")
     start.add_argument("--fire-token-env")
     release = parser.add_argument_group("releasing a session (--release-only)")
-    release.add_argument("--repo-root", type=Path, help="checkout used once --worktree is gone")
-    release.add_argument("--worktree", type=Path, help="checkout git and the CLI run from")
+    release.add_argument("--repo-root", type=Path, help="checkout git and the CLI run from")
+    release.add_argument(
+        "--expect-session",
+        help="release only this session; a record holding another one is left alone",
+    )
     release.add_argument("--log-file", type=Path, help="appended to; default is standard output")
     parser.add_argument("--claude-command", nargs="+", default=["claude"])
     return parser
@@ -415,23 +442,27 @@ def _file_log(path: Path) -> Callable[[str], None]:
 
 
 def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
-    """Release the issue's session from its worktree, or from the repo root once that is gone."""
-    worktree: Path | None = args.worktree
-    repo = worktree if worktree is not None and worktree.is_dir() else args.repo_root
+    """Release the issue's session from the repo root.
+
+    Exits 0 for a record that is absent, finished, or now holds a session other
+    than ``--expect-session``: a newer attempt owns the issue's session then.
+    """
     # A release starts no session, so the trigger id and token variable go unused.
     driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))
     released = release_session(
         args.sessions_dir,
         args.issue,
-        repo,
+        args.repo_root,
         driver,
         env=subscription_env(os.environ),
         log=log,
+        expected_session_id=args.expect_session,
     )
     if released is None:
         log(f"cloud: issue {args.issue} has no recorded session")
         return EXIT_OK
-    return EXIT_OK if released.finished else EXIT_STOP_UNDELIVERED
+    superseded = args.expect_session is not None and released.session_id != args.expect_session
+    return EXIT_OK if released.finished or superseded else EXIT_STOP_UNDELIVERED
 
 
 def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
