@@ -701,7 +701,7 @@ info
 No operator gate: each step proceeds on the signal named.
 
 - [ ] **Step 1: Land Tasks 1 to 8** as one PR per task (or one PR if the repo's review flow prefers), each through the repo's normal review and merge queue. The harness is inert until a role chain names it.
-- [ ] **Step 2: Put `claude-cloud` first in the pilot repo's worker chain only**, in that repo's own config layer, keeping the current chain as its fallbacks (`role_chain.MAX_FALLBACKS` is 3; if the chain is already full, drop the last fallback for the pilot). The model is the task's (Sonnet, set when the task was made); the chain entry's model is not used. Set `cloud.trigger_id`, `cloud.fire_token_env` and `cloud.launch_prefix` in the same config layer. Run `charlie doctor`. Expected: all three cloud checks pass.
+- [ ] **Step 2: Put `claude-cloud` first in the pilot repo's worker chain only**, in that repo's own config layer, keeping the current chain as its fallbacks (`role_chain.MAX_FALLBACKS` is 3; if the chain is already full, drop the last fallback for the pilot). The model is the task's (Sonnet, set when the task was made); the chain entry's model is not used. Set `cloud.trigger_id`, `cloud.fire_token_env` and `cloud.launch_prefix` in the same config layer. Run `charlie doctor --adapter-probe`. Expected: all three cloud checks pass.
 - [ ] **Step 3: Watch the first ten cloud dispatches.** Pre-set thresholds, all read from the event log and the PR list:
   - at least 8 of 10 end in an opened PR without a human touching them;
   - no `CLOUD_OUTCOME_INVALID`;

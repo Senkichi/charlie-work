@@ -1665,11 +1665,13 @@ Once per repo, by the operator:
 
 ### Signals to act on
 
+The doctor's cloud checks run only under `charlie doctor --adapter-probe`.
+
 | Signal | Meaning | Action |
 |---|---|---|
-| `CLOUD_UNAVAILABLE` on every launch | the token was regenerated or the task deleted (401/404), the fire cap was hit (429), or the endpoint changed (it is labelled experimental) | run the doctor; read the fire response in the watcher log; regenerate and re-store the token, or recreate the task and update `cloud.trigger_id` |
+| `CLOUD_UNAVAILABLE` on every launch | the token was regenerated or the task deleted (401/404), the fire cap was hit (429), or the endpoint changed (it is labelled experimental) | run `charlie doctor --adapter-probe`; read the fire response in the watcher log; regenerate and re-store the token, or recreate the task and update `cloud.trigger_id` |
 | `CLOUD_OUTCOME_INVALID` more than once in ten sessions | sessions are not following the protocol | read one session's transcript at its URL; tighten `bootstrap._PROTOCOL` |
-| `fleet-prompt/*` or `fleet-outcome/*` branches older than a day | a watcher died without being reaped | `charlie doctor`; delete the branches; check the reap path |
+| `fleet-prompt/*` or `fleet-outcome/*` branches older than a day | a watcher died without being reaped | `charlie doctor --adapter-probe`; delete the branches; check the reap path |
 
 Also watch `CLOUD_SESSION_TIMEOUT`: a cluster of them can mean a usage limit hit
 inside the session, which holds a cloud slot for `cloud.max_session_minutes`.

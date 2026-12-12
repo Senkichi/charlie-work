@@ -88,3 +88,16 @@ def test_the_design_is_marked_built_and_holds_the_spec() -> None:
     design = _read("docs/design/2026-12-11-cloud-execution.md")
     assert re.search(r"^Status: built\b", design, re.M)
     assert "\n## Spec\n" in design
+
+
+@pytest.mark.parametrize(
+    ("path", "heading"),
+    [
+        ("docs/RUNBOOK.md", "Cloud workers (`claude-cloud`)"),
+        ("docs/WORKFLOWS.md", "(e) claude-cloud worker harness"),
+    ],
+)
+def test_the_cloud_docs_name_the_flag_that_runs_the_cloud_checks(path: str, heading: str) -> None:
+    section = _section(_read(path), heading)
+    assert "charlie doctor --adapter-probe" in section
+    assert not re.findall(r"charlie doctor(?! --adapter-probe)", section)

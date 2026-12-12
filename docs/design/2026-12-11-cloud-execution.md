@@ -144,8 +144,8 @@ a secret. Started from an argv list through `Popen`:
 - `cloud.trigger_id`, `cloud.fire_token_env` and `cloud.launch_prefix` are per-repo config, set in
   each repo's own config layer and never in this repo. An empty trigger id behaves as a cap of 0,
   so the harness, which ships on, is inert in a repo with no task.
-- The doctor checks that the variable reaches the watcher by running a no-op through the prefix.
-  It never fires the task.
+- Under `charlie doctor --adapter-probe`, the doctor checks that the variable reaches the watcher by
+  running a no-op through the prefix. It never fires the task.
 
 ## Where a harness's cap is read
 
