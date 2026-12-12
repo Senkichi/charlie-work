@@ -711,7 +711,7 @@ A watcher that is killed (stall reap, daemon stop, host reboot) leaves its cloud
 
 ```
 info
-# A reaped claude-cloud watcher's session was told to stop and its prompt and outcome branches were removed.
+# A reaped claude-cloud watcher's session was handed to a detached release process (stop message plus prompt/outcome branch removal).
 ```
 
 - [ ] **Step 5: Run** the new file plus `tests/test_instrumentation_event_kind_registry.py`. Expected: all pass.
