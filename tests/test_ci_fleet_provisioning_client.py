@@ -229,8 +229,10 @@ def test_minting_client_never_resends_a_mint_after_a_post_send_failure(
     gh, _, _ = make_github(tmp_path, http=http)
     client = _handed_client(_pool_scale_down, monkeypatch, tmp_path, gh)
 
-    with pytest.raises(GitHubError):
-        mint_remove_token(client)
+    minted, message = mint_remove_token(client)
+
+    assert minted is False
+    assert "i/o timeout" in message
     assert [(m, r) for m, r, _ in sent(http)] == [("POST", _RM)]
 
 

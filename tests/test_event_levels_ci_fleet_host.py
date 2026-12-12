@@ -4,7 +4,8 @@ ci-fleet logs through this package's sink, and ``test_event_kind_registry_exhaus
 fails on any of its kinds without an entry. This file pins the *level* of each:
 the eight that need an operator's eye are warnings, the rest are info. It also
 pins the six kinds ci-fleet 0.8.5 added -- registered ahead of the lock bump so
-adopting that release was a dependency-only change (issue #3227).
+adopting that release was a dependency-only change (issue #3227) -- and the two
+kinds ci-fleet 0.8.6 added (issue #3622).
 """
 
 from __future__ import annotations
@@ -72,6 +73,28 @@ def test_next_release_kind_is_registered_leveled_and_rollup_classified(
     test still pins each kind's level. A level file also makes the rollup
     classify the kind (ignored by default; no handler or ``KNOWN_IGNORED`` entry
     is needed), so ``is_classified`` is pinned here too.
+    """
+    assert has_level_entry(kind)
+    assert _LEVEL_BY_KIND[kind] == level
+    assert is_classified(kind)
+
+
+@pytest.mark.parametrize(
+    ("kind", "level"),
+    [
+        ("runner_health_env_gap", "warning"),
+        ("fleet_health", "info"),
+    ],
+)
+def test_ci_fleet_0_8_6_kind_is_registered_leveled_and_rollup_classified(
+    kind: str, level: str
+) -> None:
+    """Issue #3622: the two kinds ci-fleet 0.8.6 added are registered and leveled.
+
+    ``runner_health_env_gap`` is emitted with a literal kind, so the scanner in
+    ``test_event_kind_registry_exhaustive`` covers its registration. ``fleet_health``
+    is emitted through a module constant the scanner does not resolve, so this
+    test is the only thing that fails if its level file is removed.
     """
     assert has_level_entry(kind)
     assert _LEVEL_BY_KIND[kind] == level
