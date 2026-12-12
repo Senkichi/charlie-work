@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import inspect
 from datetime import UTC, datetime
 from typing import Any
@@ -9,20 +10,24 @@ from typing import Any
 import pytest
 
 from charlie_work.local_gate.model import (
+    ABORT_STREAK_KEYS,
     ABORT_STREAK_LIMIT,
     CLAIM_KEYS,
     CLEARED_CLAIM,
     COUNTER_KEYS,
+    DEFAULT_BOUNDS,
     GATE_UNESCALATE_KEYS,
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,
     MAX_ORPHANS,
     MAX_RESYNCS,
     PASSED_KEYS,
     AbortStreak,
+    GateBounds,
     GateClaim,
     GateCounters,
     GateState,
     RelaunchReason,
+    abort_streak_updates,
     claim_updates,
     decode_gate,
 )
@@ -202,6 +207,37 @@ def test_claim_round_trip() -> None:
 
     assert decoded.claim == claim
     assert decoded.counters == counters
+
+
+def test_abort_streak_round_trip_pins_key_order_and_values() -> None:
+    streak = AbortStreak(count=2, patch_id="abc123")
+
+    updates = abort_streak_updates(streak)
+
+    assert ABORT_STREAK_KEYS == ("local_gate_abort_streak", "local_gate_abort_streak_patch_id")
+    assert list(updates) == list(ABORT_STREAK_KEYS)
+    assert updates == {
+        "local_gate_abort_streak": 2,
+        "local_gate_abort_streak_patch_id": "abc123",
+    }
+    assert decode_gate(updates).abort_streak == streak
+
+
+def test_default_bounds_equal_the_model_constants() -> None:
+    assert DEFAULT_BOUNDS == GateBounds()
+    assert DEFAULT_BOUNDS.max_resyncs == MAX_RESYNCS
+    assert DEFAULT_BOUNDS.max_orphans == MAX_ORPHANS
+    assert DEFAULT_BOUNDS.max_infra_relaunches == LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES
+    assert DEFAULT_BOUNDS.abort_streak_limit == ABORT_STREAK_LIMIT
+
+
+@pytest.mark.parametrize(
+    "field",
+    ["max_resyncs", "max_orphans", "max_infra_relaunches", "abort_streak_limit"],
+)
+def test_gate_bounds_are_frozen(field: str) -> None:
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(DEFAULT_BOUNDS, field, 0)
 
 
 def test_cleared_claim_never_names_a_counter() -> None:
