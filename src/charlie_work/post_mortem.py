@@ -1480,9 +1480,9 @@ def merge_attempt_snapshot(
 ) -> None:
     """Append an ``AttemptSnapshot`` (issue #261) onto an existing post-mortem sidecar.
 
-    Called by the adapters right after ``create_worktree`` returns from a
-    redispatch: if a branch tip was preserved for this issue immediately
-    before the redispatch reset it, the ref name and ahead-of-main count
+    Called by the shared checkout phase right after ``create_worktree``
+    returns from a redispatch: if a branch tip was preserved for this issue
+    immediately before the redispatch reset it, the ref name and ahead-of-main count
     describe the attempt that just died — the same one this post-mortem
     sidecar (if any) already describes. No-op when there is no existing
     sidecar (nothing to attach the ref to) or when the snapshot itself has

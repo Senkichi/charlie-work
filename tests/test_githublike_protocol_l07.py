@@ -112,22 +112,13 @@ def test_close_issue_delegate_forwards_through_run(tmp_path: Path) -> None:
     assert sent(http) == [("PATCH", "repos/{owner}/{repo}/issues/5", {"state": "closed"})]
 
 
-def test_close_issue_delegate_returns_false_on_githuberror(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """``close_issue`` swallows ``GitHubError`` and returns ``False`` -- the
-    identity-sensitive ``ci_fleet.github.GitHubError`` imported into
-    ``issues.py`` must be the *same* type ``run`` raises, or this ``except``
-    would not catch it.
-    """
-
-    def fake_run(self: GitHub, args: list[str]) -> str:
-        raise _github_module.GitHubError("boom")
-
-    monkeypatch.setattr(GitHub, "run", fake_run)
-
-    gh = GitHub(tmp_path)
+def test_close_issue_delegate_returns_false_on_githuberror(tmp_path: Path) -> None:
+    """A failed PATCH surfaces as ``GitHubError`` inside ``close_issue``, which returns False."""
+    gh, http, _ = make_github(
+        tmp_path, http=FakeAdapter("http", [ok({"message": "Validation Failed"}, status=422)])
+    )
     assert gh.close_issue(5) is False
+    assert sent(http) == [("PATCH", "repos/{owner}/{repo}/issues/5", {"state": "closed"})]
 
 
 def test_issue_view_delegate_forwards_through_run(tmp_path: Path) -> None:

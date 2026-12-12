@@ -225,6 +225,10 @@ A tripwire for a worker that is alive but whose log has stayed frozen at the lau
 **Restart intensity**:
 How many times a stuck worker has been redispatched automatically. When it hits its cap, the issue is escalated instead of redispatched again.
 
+**Workflow run**:
+One run of a GitHub Actions workflow for one commit, identified by its run ID. It can be listed, re-run or cancelled through GitHub. It belongs to GitHub, not to the orchestrator: it is not a Repo pass, a Fleet pass or a Worker.
+_Avoid_: A bare "run" (it already names a Repo pass, a Worker launch and `GitHub.run`), build
+
 ### Foreman
 
 **Foreman**:
@@ -291,6 +295,10 @@ _Avoid_: gh call, HTTP plan
 **Transport fallback**:
 Re-sending a failed request through the gh CLI for that one call, when the failure is a connect error, an unavailable token or an adapter defect. The `gh_transport: gh` kill switch sends every request that way.
 _Avoid_: gh call, HTTP plan
+
+**Edge client**:
+The one object charlie-work hands to ci_fleet for ci_fleet's one-method `run(argv)` protocol. It accepts only the read-only `["api", PATH]` reads ci_fleet sends and refuses everything else. It is reached through `GitHubLike.ci_fleet_client()`. The provisioning and scale-down hand-offs, which mint runner tokens, use the separate provisioning client instead.
+_Avoid_: Adapter (reserved for worker launch), Host port, fleet client
 
 ### Flow measures
 

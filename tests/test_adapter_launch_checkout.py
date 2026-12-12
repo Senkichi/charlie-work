@@ -9,8 +9,11 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import _devin_shell_fixtures as devin_fixtures
 
+import charlie_work.adapter_launch.checkout as checkout
 from charlie_work import claude_code, devin_shell, launch_events
+from charlie_work.attempt_refs import AttemptSnapshot
 from charlie_work.adapter_launch import (
     CheckoutFailed,
     CheckoutOps,
@@ -486,3 +489,204 @@ def test_patched_create_worktree_is_what_the_phase_calls(
     assert len(phase_calls) == 1
     assert len(calls) == 1
     assert record.error == "worktree creation failed: sentinel"
+
+
+@pytest.mark.parametrize(
+    ("sidecar_bytes", "recovery", "expected_recovery", "reader_must_not_run"),
+    [
+        pytest.param(
+            b'{"inconclusive_probe_deferred_count": 3}',
+            {"worker_pid": 999},
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 3},
+            False,
+            id="sidecar_count_seeds",
+        ),
+        pytest.param(
+            b'{"inconclusive_probe_deferred_count": 3}',
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 7},
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 7},
+            False,
+            id="caller_value_wins",
+        ),
+        pytest.param(
+            None,
+            {"worker_pid": 999},
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 0},
+            False,
+            id="missing_file_seeds_zero",
+        ),
+        pytest.param(
+            b"\xff\xfe not utf-8 {",
+            {"worker_pid": 999},
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 0},
+            False,
+            id="undecodable_seeds_zero",
+        ),
+        pytest.param(
+            b"[]",
+            {"worker_pid": 999},
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 0},
+            False,
+            id="non_dict_seeds_zero",
+        ),
+        pytest.param(
+            b'{"inconclusive_probe_deferred_count": "x"}',
+            {"worker_pid": 999},
+            {"worker_pid": 999, "inconclusive_probe_deferred_count": 0},
+            False,
+            id="non_numeric_seeds_zero",
+        ),
+        pytest.param(None, None, None, True, id="no_recovery_reads_nothing"),
+    ],
+)
+def test_prepare_checkout_seeds_recovery_counter(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    sidecar_bytes: bytes | None,
+    recovery: dict[str, Any] | None,
+    expected_recovery: dict[str, Any] | None,
+    reader_must_not_run: bool,
+) -> None:
+    prior_sidecar = tmp_path / "prior-sidecar.json"
+    if sidecar_bytes is not None:
+        prior_sidecar.write_bytes(sidecar_bytes)
+    caller_recovery = None if recovery is None else dict(recovery)
+
+    if reader_must_not_run:
+
+        def forbidden_reader(path: Path) -> int:
+            raise AssertionError(f"reader ran for {path}")
+
+        monkeypatch.setattr(checkout, "_prior_inconclusive_count", forbidden_reader)
+
+    ops, calls = _recording_ops(_info(tmp_path))
+    ready = prepare_checkout(
+        CheckoutPlan(
+            repo_root=tmp_path / "repo",
+            number=NUMBER,
+            sessions_dir=tmp_path / "sessions",
+            spec=WorkerCheckout(BRANCH, recovery=recovery, prior_sidecar=prior_sidecar),
+        ),
+        ops,
+    )
+
+    assert isinstance(ready, CheckoutReady)
+    assert len(calls) == 1
+    assert calls[0][2]["recovery"] == expected_recovery
+    if recovery is None:
+        assert calls[0][2]["recovery"] is None
+    else:
+        assert calls[0][2]["recovery"] is not recovery
+        assert recovery == caller_recovery
+
+
+@pytest.mark.parametrize(
+    ("snapshot", "create_raises", "expected_merge_calls"),
+    [
+        pytest.param(
+            AttemptSnapshot("refs/attempts/issue-41/attempt-1", "abc123", 2),
+            None,
+            1,
+            id="snapshot_with_ref_merges",
+        ),
+        pytest.param(
+            AttemptSnapshot(None, None, None),
+            None,
+            0,
+            id="snapshot_without_ref_skips",
+        ),
+        pytest.param(None, None, 0, id="no_snapshot_skips"),
+        pytest.param(
+            AttemptSnapshot("refs/attempts/issue-41/attempt-1", "abc123", 2),
+            RuntimeError("checkout failed"),
+            0,
+            id="checkout_failure_never_merges",
+        ),
+    ],
+)
+def test_prepare_checkout_merges_attempt_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    snapshot: AttemptSnapshot | None,
+    create_raises: BaseException | None,
+    expected_merge_calls: int,
+) -> None:
+    info = WorktreeInfo(
+        path=tmp_path / "wt",
+        branch=BRANCH,
+        venv_junction=None,
+        attempt_snapshot=snapshot,
+    )
+    ops, _calls = _recording_ops(info, raises=create_raises)
+    merge_calls: list[tuple[Any, ...]] = []
+
+    def record_merge(*args: Any) -> None:
+        merge_calls.append(args)
+
+    monkeypatch.setattr(checkout, "merge_attempt_snapshot", record_merge)
+    sessions_dir = tmp_path / "sessions"
+
+    prepared = prepare_checkout(
+        CheckoutPlan(
+            repo_root=tmp_path / "repo",
+            number=NUMBER,
+            sessions_dir=sessions_dir,
+            spec=WorkerCheckout(BRANCH),
+        ),
+        ops,
+    )
+
+    if create_raises is None:
+        assert isinstance(prepared, CheckoutReady)
+    else:
+        assert isinstance(prepared, CheckoutFailed)
+    expected = [] if expected_merge_calls == 0 else [(sessions_dir, NUMBER, snapshot)]
+    assert merge_calls == expected
+
+
+def test_review_launch_reads_no_prior_sidecar(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    reviews_dir = tmp_path / "reviews"
+    prompt_path = tmp_path / "review-prompt.md"
+    prompt_path.write_text("review the diff\n", encoding="utf-8")
+
+    def fake_create_review_checkout(
+        repo_root_arg: Path,
+        pr_number: int,
+        head_sha: str,
+        *,
+        reviews_dir: Path,
+    ) -> WorktreeInfo:
+        checkout_path = reviews_dir / f"pr-{pr_number}"
+        checkout_path.mkdir(parents=True, exist_ok=True)
+        return WorktreeInfo(path=checkout_path, branch=head_sha, venv_junction=None)
+
+    def fake_remove_review_checkout(
+        repo_root_arg: Path, pr_number: int, *, reviews_dir: Path
+    ) -> bool:
+        return True
+
+    def forbidden_reader(path: Path) -> int:
+        raise AssertionError(f"reader ran for {path}")
+
+    monkeypatch.setattr(devin_shell, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(devin_shell, "remove_review_checkout", fake_remove_review_checkout)
+    devin_fixtures._install_fake_popen_worker(monkeypatch)
+    monkeypatch.setattr(checkout, "_prior_inconclusive_count", forbidden_reader)
+
+    record = devin_shell.launch_devin_session(
+        77,
+        BRANCH,
+        prompt_path,
+        repo_root=repo_root,
+        sessions_dir=reviews_dir,
+        review=True,
+        head_sha="abc",
+        recovery={"worker_pid": 999},
+    )
+
+    assert record.error is None
+    assert record.pid == 4242
