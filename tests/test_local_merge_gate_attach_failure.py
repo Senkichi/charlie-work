@@ -21,13 +21,11 @@ from typing import Any
 
 import pytest
 
-from charlie_work import local_suite_runner
 from charlie_work.orchestration import local_merge_gate
 from charlie_work.state import load_state_locked
 from charlie_work.workflow import OrchestratorApp
 
 from _local_gate_async_fixtures import (  # noqa: E402
-    UNALLOCATABLE_PID,
     _adopt_and_approve,
     _events_of_kind,
     _init_repo,
@@ -35,6 +33,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     _make_branch,
     _no_windows_child_enumeration,  # noqa: F401 -- registers the kill-stub autouse fixture
 )
+from _local_gate_journal import install_fake_launch
 
 
 @pytest.fixture
@@ -44,27 +43,9 @@ def lane_repo() -> Path:
     return Path(tempfile.mkdtemp(prefix="cw-gate-attach-"))
 
 
-def _fake_launch_suite_gate(
-    worktree_path: Path,
-    suite_argv: Any,
-    *,
-    paths: local_suite_runner.SuiteGatePaths,
-    head_sha: str,
-    base_sha: str | None,
-    env: Any = None,
-) -> local_suite_runner.SuiteGateLaunch:
-    """Same scrub as ``local_suite_runner.launch_suite_gate``, then no spawn."""
-    paths.gate_dir.mkdir(parents=True, exist_ok=True)
-    for stale in (paths.result, paths.pid_file, paths.runner_stderr):
-        stale.unlink(missing_ok=True)
-    return local_suite_runner.SuiteGateLaunch(
-        pid=UNALLOCATABLE_PID, process_start_time=None, paths=paths
-    )
-
-
 @pytest.fixture
 def gate(lane_repo: Path, monkeypatch: pytest.MonkeyPatch) -> OrchestratorApp:
-    monkeypatch.setattr(local_suite_runner, "launch_suite_gate", _fake_launch_suite_gate)
+    install_fake_launch(monkeypatch, write_pid_file=False)
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
