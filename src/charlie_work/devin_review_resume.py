@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from . import launch_events
+from .adapter_launch import SidecarWriteFailed, SpawnOps, complete_launch
 from .atomic_write import write_text_atomic
 from .claude_code import _events_path, _rotate_old_log
 from .devin_review_mode import (
@@ -51,7 +52,6 @@ from .devin_shell import (
 )
 from .devin_terminal_record import maybe_start_terminal_status_watcher
 from .env_sanitize import sanitize_env
-from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .process_utils import CpuPriority, popen_worker, worker_terminal_status_path
 from .state import utc_now
 from .subprocess_runner import run_captured
@@ -290,36 +290,36 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
         _restore_original_log()
         return _fail(f"launch_failed: {exc}", error_class=launch_events.LAUNCH_ERR_SPAWN)
 
-    pid = process.pid
-    start_time = _get_process_start_time(pid)
-    start_watcher_best_effort(
-        maybe_start_terminal_status_watcher, process, reviews_dir, pr_number, worktree_path=None
-    )
     marker_session_id = record.session_id or str(uuid.uuid4())
-    try:
-        write_worktree_marker(checkout, pid, marker_session_id, process_start_time=start_time)
-    except OSError:
-        pass
-    try:
-        _write_json(
-            _sidecar_path(reviews_dir, pr_number),
-            replace(
-                record,
-                command=command,
-                pid=pid,
-                started_at=utc_now(),
-                process_start_time=start_time,
-                error=None,
-            ).to_dict(),
+
+    def start_watcher(p: subprocess.Popen[Any], wt: Path | None) -> object:
+        return maybe_start_terminal_status_watcher(p, reviews_dir, pr_number, worktree_path=wt)
+
+    def write_sidecar(payload: dict[str, Any]) -> None:
+        _write_json(_sidecar_path(reviews_dir, pr_number), payload)
+
+    def record_for(spawned: Any) -> Any:
+        return replace(
+            record,
+            command=command,
+            pid=spawned.pid,
+            started_at=utc_now(),
+            process_start_time=spawned.process_start_time,
+            error=None,
         )
-    except OSError as exc:
-        # Never leave a running Reviewer that no Sidecar records.
-        abort_spawned_worker(pid, start_time, checkout, marker_session_id)
+
+    resumed = complete_launch(
+        process,
+        checkout_path=checkout,
+        session_id=marker_session_id,
+        outcome_worktree=None,
+        record_for=record_for,
+        ops=SpawnOps(_get_process_start_time, start_watcher, write_worktree_marker, write_sidecar),
+    )
+    if isinstance(resumed, SidecarWriteFailed):
         _restore_original_log()
-        return _fail(
-            f"post-spawn Sidecar write failed: {exc}",
-            error_class=launch_events.LAUNCH_ERR_INTERNAL,
-        )
+        return _fail(resumed.error, error_class=launch_events.LAUNCH_ERR_INTERNAL)
+    pid, start_time = resumed.pid, resumed.process_start_time
 
     relaunched_at = utc_now()
 
