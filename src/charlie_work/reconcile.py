@@ -48,7 +48,6 @@ from .github import (
     GitHubLike,
     GraphQLBudgetError,
     _LIST_LIMIT,  # noqa: F401 (re-export: tests import it from here)
-    build_branch_issue_validator,
     build_branch_issue_validator_from_issues,
     label_names,
 )
@@ -436,6 +435,13 @@ def _fetch_issues(gh: GitHubLike) -> list[dict[str, Any]]:
     return all_issues
 
 
+def _fetch_issue_list(gh: GitHubLike) -> list[dict[str, Any]]:
+    """Fetch the round's full issue list through the backend's issue surface."""
+    if publishes_pull_requests(gh):
+        return _fetch_issues(gh)
+    return gh.issue_list(state="all")
+
+
 @dataclass(frozen=True)
 class DriftSnapshot:
     prs: tuple[dict[str, Any], ...]
@@ -455,10 +461,9 @@ def gather_drift_snapshot(
     round_now = now if now is not None else _host.current().clock.now()
     if publishes_pull_requests(gh):
         prs = _fetch_prs(gh)
-        issues = _fetch_issues(gh)
     else:
         prs = []
-        issues = gh.issue_list(state="all")
+    issues = _fetch_issue_list(gh)
 
     check_runs_by_head: dict[str, list[dict[str, Any]] | None] = {}
     for pr in prs:
@@ -1015,7 +1020,7 @@ def detect_mergequeue_wedged(
     The detectors stay separate because each detects a distinct drift class.
     Within a Reconcile round ``detect_all_drift`` hands each the same snapshot:
     one PR walk, one issue walk, and one check-run read per ``blocked`` head.
-    Called without a snapshot, this detector fetches its own PR list as before.
+    Called without a snapshot, this detector fetches its own PR and issue lists.
     """
     mergequeue_label = config.auto_merge.mergequeue_label
     if not mergequeue_label:
@@ -1030,16 +1035,15 @@ def detect_mergequeue_wedged(
     # only and safe unvalidated -- see the scoping comments there), this
     # detector's ``issue_number`` drives an issue-level escalation
     # (``_escalate_issue`` + ``gh.add_issue_label``/``gh.remove_issue_label``
-    # in ``apply_fixes``'s ``mergequeue_wedged`` branch). A stale branch-name
-    # binding to a closed/nonexistent issue would escalate the WRONG issue, so
-    # the validator is threaded through here. These are OPEN merge-queue PRs
-    # whose linked issue is still OPEN (not yet merged), so an open-issue
-    # validator accepts legitimate bindings and rejects only stale ones -- the
-    # same OPEN-PR/OPEN-issue pairing as the dispatch-claim and dead-session
-    # sweeps. ``build_branch_issue_validator`` returns None on an API outage,
-    # in which case ``linked_issue_number`` preserves the pre-#1229 trust
-    # behavior (fail open) rather than blocking the wedge sweep.
-    branch_validator = build_branch_issue_validator(gh)
+    # in ``apply_fixes``'s ``mergequeue_wedged`` branch). Validate the
+    # branch-name binding against the OPEN issues of the round's issue list --
+    # the same snapshot ``detect_drift`` validates against. Validation always
+    # runs: without a snapshot the issue-list read either succeeds or raises,
+    # so an unreadable issue list cannot make a stale branch name trusted.
+    issue_rows = snapshot.issues if snapshot is not None else _fetch_issue_list(gh)
+    branch_validator = build_branch_issue_validator_from_issues(
+        i for i in issue_rows if _issue_state(i) == "OPEN"
+    )
     pr_rows = snapshot.prs if snapshot is not None else _fetch_prs(gh)
     for pr in pr_rows:
         if is_queue_bot_pr(pr, config):
@@ -1374,7 +1378,7 @@ def detect_drift(
     # *already-fetched* ``issues`` snapshot
     # (state=all, filtered to OPEN) via
     # ``build_branch_issue_validator_from_issues`` rather than re-fetching via
-    # ``build_branch_issue_validator(gh)`` (which would issue a third
+    # ``build_branch_issue_validator`` (which would issue a third
     # ``issue_list(state="open")`` call). The snapshot is in hand, so there is
     # no fetch-outage fail-open path -- validation always runs.
     branch_validator = build_branch_issue_validator_from_issues(
