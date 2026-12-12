@@ -6,6 +6,7 @@ tests can reuse them -- test modules must never import each other.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from collections.abc import Iterator
@@ -177,6 +178,11 @@ def _wait_for_result(app: OrchestratorApp, pr_number: int, timeout_seconds: floa
 def _wait_pid_dead(pid: int, timeout_seconds: float = 15) -> None:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        if hasattr(os, "WNOHANG"):
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
         if not is_pid_alive(pid):
             return
         time.sleep(0.1)
