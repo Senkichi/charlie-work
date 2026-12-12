@@ -383,6 +383,8 @@ class RemoteProbe:
     ahead_count: int | None
     ahead_error: str | None
     head_sha: str | None
+    # True only when head_sha is None because the remote probe failed, not absence on origin.
+    head_probe_failed: bool = False
 
 
 @dataclass(frozen=True)

@@ -3,7 +3,8 @@
 Counts dead *dispatches* (not sweep passes) in a windowed timestamp list on the
 entry and compares the branch head fingerprint across attempts: a moving head is
 progress (the salvage path's job), an unchanged one counts toward the cap.
-Provider-throttle deaths never count (#1917).
+Provider-throttle deaths never count (#1917). A failed remote head probe is not
+head progress.
 """
 
 from __future__ import annotations
@@ -35,10 +36,11 @@ def decide_redispatch_cap(
     stamp: str,
     now: datetime,
 ) -> RedispatchVerdict:
-    current_head = orphan_head_fingerprint(
-        head_details.get("remote_head_sha"), head_details.get("local_head_sha")
-    )
     prior_head = entry.get("orphan_redispatch_head_sha")
+    remote_half = head_details.get("remote_head_sha")
+    if head_details.get("remote_head_probe_failed") is True and isinstance(prior_head, str):
+        remote_half = prior_head.split(":", 1)[0]
+    current_head = orphan_head_fingerprint(remote_half, head_details.get("local_head_sha"))
     head_changed = prior_head is not None and current_head != prior_head
     first_observation = prior_head is None
     dispatch_identity = (
