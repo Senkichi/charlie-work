@@ -13,7 +13,7 @@ forever. A closed tracker issue with stale ``agent:pr-open`` /
 stripped the labels and the packet phase re-applied ``review_started``
 every pass.
 
-Three delegates live here:
+Two delegates live here:
 
 * ``_local_finalize_landed`` -- the terminal edge. Kills a stray claimed
   suite (its result is moot once the record is terminal) and hands the
@@ -25,11 +25,6 @@ Three delegates live here:
   the branch and closes the issue); decline to rebuild a packet (or apply
   the ``review_started`` edge) for a record whose tracker issue is already
   closed when the branch cannot prove unmerged content.
-* ``_local_gate_abort_streak_tick`` -- the bounded backstop. The
-  livelock's signature is one "record left approved" gate abort per review
-  cycle under an unchanged ``reviewed_patch_id``; the streak counts them so
-  the gate can escalate mechanically at ``LOCAL_GATE_ABORT_STREAK_LIMIT``
-  instead of looping forever if the shape ever re-forms.
 
 Every top-level ``def`` is installed on ``OrchestratorApp`` by
 ``workflow_delegation._install_delegates``; lane members are reached
@@ -195,29 +190,3 @@ def _local_landed_or_closed_skip(
             )
             return {"issue": issue_number, "reason": "issue_closed"}
     return None
-
-
-def _local_gate_abort_streak_tick(self, pr_key: str, record: dict[str, Any]) -> int:
-    """Bump the consecutive "record left approved" abort streak; return it.
-
-    Issue #2739: the zero-net-diff livelock aborted the claimed suite once
-    per review cycle while the approved patch-id never changed. The streak
-    counts those aborts so the caller can escalate at
-    ``LOCAL_GATE_ABORT_STREAK_LIMIT``. It re-baselines when the recorded
-    patch-id changes (genuinely new content re-entered review) and resets
-    on the terminal write in ``_local_gate_finalize_merge`` plus the
-    unescalate/de-escalation reset maps.
-    """
-    patch_id = record.get("reviewed_patch_id")
-    streak = int(record.get("local_gate_abort_streak") or 0)
-    if streak and record.get("local_gate_abort_streak_patch_id") != patch_id:
-        streak = 0
-    streak += 1
-    self._local_gate_update(
-        pr_key,
-        {
-            "local_gate_abort_streak": streak,
-            "local_gate_abort_streak_patch_id": patch_id,
-        },
-    )
-    return streak
