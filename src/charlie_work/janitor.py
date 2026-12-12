@@ -75,27 +75,15 @@ _CONVENTIONAL_COMMIT_RE = re.compile(
     r"^(" + "|".join(sorted(CONVENTIONAL_COMMIT_TYPES)) + r")(\(|:|!)"
 )
 
-# External API/library call patterns. These are heuristic, not AST, and intentionally
-# broad: the gate is a warning, not a block, and the goal is to catch invented shapes.
+# External API/library call patterns: heuristic, warning-only, and intentionally broad.
 _LINE_EXTERNAL_API_RE = re.compile(
     r"""
-    \bgh\s+api\b
-    |
-    \bcurl\b
-    |
-    \bwget\b
-    |
-    \brequests\.(?:get|post|put|delete|patch|head|options)\b
-    |
-    \bhttpx\.(?:get|post|put|delete|patch|head|options)\b
-    |
-    \burllib\.request\.(?:urlopen|Request)\b
-    |
-    \bhttp\.client\.
-    |
-    \baiohttp\.(?:ClientSession|request|get|post)\b
-    |
-    ["']gh["']\s*,\s*["']api["']
+    \bgh\s+api\b | \bcurl\b | \bwget\b
+    | \brequests\.(?:get|post|put|delete|patch|head|options)\b
+    | \bhttpx\.(?:get|post|put|delete|patch|head|options)\b
+    | \burllib\.request\.(?:urlopen|Request)\b | \bhttp\.client\.
+    | \baiohttp\.(?:ClientSession|request|get|post)\b
+    | ["']gh["']\s*,\s*["']api["']
     """,
     re.IGNORECASE | re.VERBOSE,
 )
@@ -113,12 +101,18 @@ _MULTILINE_API_CALL_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
+# Typed GitHub request constructions.
+_REQUEST_CONSTRUCTION_RE = re.compile(
+    r"\b(?:RestRequest(?:\.of)?|GraphQLRequest\.of|JsonRead|RunListRead|CliRequest)\s*\("
+)
+
 # Path segment that identifies a vendored test fixture directory.
 _FIXTURE_PATH_RE = re.compile(r"fixtures?[/\\]", re.IGNORECASE)
 
 # Evidence in the PR body that the real external API/library shape was verified.
 _LIVE_PAYLOAD_EVIDENCE_RE = re.compile(
     r"(?:"
+    r"\bverbatim move from\s+\S+\.py:\d+|"
     r"\b(?:live payload|live call|transcript|fixture|captured|doc link|gh api|curl|wget)\b|"
     r"docs\.github\.com|api\.github\.com|https://docs\.|https://api\."
     r")",
@@ -840,11 +834,12 @@ def _check_external_api_fixtures(
 ) -> None:
     """Warn when the diff adds an external API/library call without live-payload evidence.
 
-    The check is heuristic: it looks for added lines exercising ``gh api`` or HTTP
-    client libraries in product files, then requires either a vendored fixture file in
-    the diff or explicit evidence in the PR body. Test files and exempt files are
-    excluded from call detection; fixture files are detected by a ``fixtures/`` path
-    segment.
+    The check is heuristic: it looks for added lines exercising ``gh api``, HTTP
+    client libraries, or typed request constructions in product files, then requires
+    either a vendored fixture file in the diff or explicit evidence in the PR body.
+    Test files and exempt files are excluded; fixture files are detected by a
+    ``fixtures/`` path segment. A request moved unchanged is cleared by
+    ``verbatim move from <path>.py:<line>`` in the PR body.
     """
     body = str(pr.get("body") or "")
     if _LIVE_PAYLOAD_EVIDENCE_RE.search(body):
@@ -876,7 +871,9 @@ def _check_external_api_fixtures(
             continue
 
         for line in added_lines:
-            line_match = _LINE_EXTERNAL_API_RE.search(line)
+            line_match = _LINE_EXTERNAL_API_RE.search(line) or _REQUEST_CONSTRUCTION_RE.search(
+                line
+            )
             if line_match:
                 added_calls.append(f"{_call_match_repr(line_match)} in {filename}")
                 break
@@ -892,6 +889,7 @@ def _check_external_api_fixtures(
         + ", ".join(added_calls[:3])
         + " with no test fixture sourced from a live payload or PR-body evidence. "
         "Add a fixture under tests/fixtures/ or include a live call transcript / doc link in the PR body."
+        " A request moved unchanged is cleared by 'verbatim move from <path>.py:<line>' in the PR body."
     )
 
 
