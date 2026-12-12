@@ -68,9 +68,10 @@ from dataclasses import dataclass
 from functools import partial
 from pathlib import Path
 
+from . import git_probes
 from .git_retry import RetryOutcome, run_git_with_retry
 from .github import GitHubLike, GitHubRunResult
-from .subprocess_runner import command_failure_message, run_captured
+from .subprocess_runner import RunResult, command_failure_message, run_captured
 
 # Ported verbatim (semantics, not literal syntax) from reclaim-main-ci.yml:
 #
@@ -85,6 +86,13 @@ _CANCELABLE_STATUSES = frozenset({"queued", "pending", "requested", "waiting"})
 
 _GIT_TIMEOUT_SECONDS = 30
 _FETCH_TIMEOUT_SECONDS = 120
+
+
+def _run_captured_late(*args, **kwargs) -> RunResult:
+    return run_captured(*args, **kwargs)
+
+
+_GIT = git_probes.GitExec(run=_run_captured_late, local_seconds=_GIT_TIMEOUT_SECONDS)
 
 
 @dataclass(frozen=True)
@@ -135,15 +143,10 @@ def _object_exists(repo_root: Path, sha: str) -> bool:
     exits non-zero both for "not an ancestor" and for "I have never heard of
     that object" -- conflating the two would let a not-yet-fetched commit
     read as "not an ancestor, therefore safe to cancel" instead of "unknown,
-    must skip". Mirrors ``worktree.py``'s ``_object_exists``; reimplemented
-    locally rather than imported since that helper is module-private.
+    must skip". Asks the shared ``git_probes.commit_exists`` probe; this
+    caller's policy remains that inconclusive is not proof of presence.
     """
-    result = run_captured(
-        ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
-        cwd=repo_root,
-        timeout_seconds=_GIT_TIMEOUT_SECONDS,
-    )
-    return result.ok
+    return git_probes.commit_exists(repo_root, sha, via=_GIT).yes
 
 
 def _is_strict_ancestor(repo_root: Path, ancestor_sha: str, descendant_sha: str) -> bool:
@@ -167,12 +170,7 @@ def _is_strict_ancestor(repo_root: Path, ancestor_sha: str, descendant_sha: str)
         repo_root, descendant_sha
     ):
         return False
-    result = run_captured(
-        ["git", "merge-base", "--is-ancestor", ancestor_sha, descendant_sha],
-        cwd=repo_root,
-        timeout_seconds=_GIT_TIMEOUT_SECONDS,
-    )
-    return result.ok
+    return git_probes.is_ancestor(repo_root, ancestor_sha, descendant_sha, via=_GIT).yes
 
 
 def _ssh_remote_url_to_https(url: str) -> str | None:
