@@ -41,10 +41,11 @@ every entry is restricted, selection returns ``None`` and the caller defers
 exactly as the per-repo window always did.
 
 Issue #2757: :func:`reselect_within_harness_caps` re-runs the selection with
-``fleet.max_concurrent_sessions_by_harness`` in mind -- an entry whose harness is
-at its ceiling is passed over (recorded as ``capped``, not ``skipped``, because
-it carries no quota window) so a worker chain can fall through to a harness with
-room. It is a no-op when the map is unset or the selected harness has room.
+the per-harness ceilings (``fleet_harness_caps.effective_harness_caps``) in mind --
+an entry whose harness is at its ceiling is passed over (recorded as ``capped``,
+not ``skipped``, because it carries no quota window) so a worker chain can fall
+through to a harness with room. It is a no-op when no ceiling applies or the
+selected harness has room.
 """
 
 from __future__ import annotations

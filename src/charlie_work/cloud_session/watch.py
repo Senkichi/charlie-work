@@ -87,8 +87,9 @@ _NO_PUSH_OUTCOMES = ("blocked", VERIFIED_NO_CHANGES_OUTCOME)
 # first, so one extra poll covers replication lag.
 HEAD_SETTLE_POLLS = 2
 
-# How much of a failed start's echoed output reaches the log. The end is kept:
-# a CLI's limit or error text is usually last.
+# How much of a failed start's echoed output (the fire endpoint's response body,
+# or a git error) reaches the log. The end is kept: a limit or error message is
+# usually last.
 ECHO_TAIL_CHARS = 1500
 
 

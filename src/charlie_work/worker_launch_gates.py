@@ -144,11 +144,14 @@ def _apply_harness_caps(
 ) -> tuple[role_selection.RoleSelection, Any]:
     """Bound the launch by the selected entry's harness ceiling (issue #2757).
 
-    ``fleet.max_concurrent_sessions_by_harness`` limits only the sessions that
-    draw on a given harness's quota, so it can only be enforced once the harness
-    is known -- i.e. after role-chain selection -- and, like the fleet cap, on a
-    live count taken under the fleet lock (the governor measured it). Unset map:
-    ``gov`` and ``selection`` come back untouched.
+    A per-harness ceiling (``fleet_harness_caps.effective_harness_caps``: the
+    ``fleet.max_concurrent_sessions_by_harness`` entry or, for a remote harness, the
+    ``cloud`` section's, which is 0 whenever the cloud is disabled or has no usable
+    task, whatever the map says) limits only the sessions that draw on a given
+    harness's quota, so it can only be enforced once the harness is known -- i.e.
+    after role-chain selection -- and, like the fleet cap, on a live count taken
+    under the fleet lock (the governor measured it; a ceiling of 0 needs none).
+    No ceilings at all: ``gov`` and ``selection`` come back untouched.
 
     * Selected entry's harness has no ceiling, or has room: the launch is bounded
       to the free slots (``clamped_by="harness_max"`` when that binds).

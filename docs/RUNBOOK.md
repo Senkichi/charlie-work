@@ -1554,26 +1554,40 @@ read the session's transcript.
 
 ### Log markers and exit codes
 
-Every watcher failure ends as one exit code and one marker line. Exit `0` means
-the outcome was delivered to the worktree; argparse exits `2` on a usage error.
+A failed run ends with a non-zero exit code and, as a rule, one marker line.
+Exit `0` means the outcome was delivered to the worktree. Two cases break the
+rule: argparse exits `2` on a usage error with no marker, and when the session
+record cannot be written at the end of a run, `CLOUD_WATCHER_ERROR` is logged
+beside the outcome's own exit code (`0`, `4`, `5` or `6`) instead of replacing
+it. A started watcher's first line is `CLOUD_WATCHER_START`, which is not a
+failure marker; release mode does not log it.
 
 | Marker | Exit | Meaning |
 |---|---|---|
-| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the prompt branch could not be published or a stale outcome branch not cleared (5). It is always the last line of the log. |
-| `CLOUD_BRANCH_REJECTED: could not publish <branch>` | 5 | origin refused the push of the worker's branch (a non-fast-forward, or branch protection). Not an outage: no fallback is selected for it. |
-| `CLOUD_OUTCOME_INVALID: <problem>` | 4 or 5 | The outcome branch held no usable `worker-outcome.json`, or its `head_sha` never matched the work branch within the settle window (4); or the worktree could not be fast-forwarded to the work branch (5). |
+| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the worker's branch or the prompt branch could not be published because origin was unreachable or the push could not run, or a stale outcome branch was not cleared (5). It is always the last line of the log. |
+| `CLOUD_BRANCH_REJECTED: could not publish <branch>` | 5 | origin refused the push of the worker's branch (a non-fast-forward, or branch protection). Not an outage: no fallback is selected for it. An unreachable origin at that step is `CLOUD_UNAVAILABLE` instead. |
+| `CLOUD_OUTCOME_INVALID: <problem>` | 4 or 5 | The outcome branch held no usable `worker-outcome.json`, or its `head_sha` never matched the work branch, or the worktree's fast-forward never landed on that head, within the settle window (4); or the worktree could not be fast-forwarded to the work branch (5). |
 | `CLOUD_SESSION_TIMEOUT: no outcome after <n> minutes` | 6 | `cloud.max_session_minutes` passed with no outcome. The watcher sent the stop message; `stop delivered=` says whether it arrived. |
 | `CLOUD_WATCHER_ERROR: <detail>` | 7 | The watcher failed on the host: an unwritable session record or outcome file, an unreadable prompt, or an unexpected error (a traceback follows it). When a session was already running unrecorded, the line says whether its stop was delivered. |
 | `CLOUD_STOP_UNDELIVERED: session <id> may still be running` | 8 | Release mode only: the stop message did not arrive, so the record stays unfinished and the next attempt's watcher tries again before it starts. A watcher that could not stop its predecessor logs the same marker and carries on. |
 
 ### When the cloud is unavailable
 
-A failed start logs `CLOUD_UNAVAILABLE` last in the log, which the failure
-classifier (claude-cloud logs only, line-anchored) maps to `cloud_unavailable`.
-That kind is in the quota ledger's restricting set and in the provider-throttle
-set, so it consumes no redispatch or rework cap: the next entry of the worker's
-role chain is used for 30 minutes (`role_fallback_selected` records it), and a
+A failed start logs `CLOUD_UNAVAILABLE` last in the log, and a log with no
+`CLOUD_WATCHER_START` line (a launch prefix that failed, a watcher that could not
+import) counts the same. The failure classifier (claude-cloud logs only; the
+marker is line-anchored, the banner is looked for in the whole log) maps either
+to `cloud_unavailable`, unless the end of the log also names a provider limit,
+which wins. That kind is in the quota ledger's restricting set and in the
+provider-throttle set, so it consumes no redispatch or rework cap: the next entry
+of the worker's role chain is used (`role_fallback_selected` records it), and a
 repo whose chain is only `claude-cloud` waits and retries.
+
+The restriction belongs to the cloud task (`cloud.trigger_id`), not to the
+harness: a repo with another task keeps launching on `claude-cloud`, and repos
+that share a task share the restriction. It lasts 30 minutes, then doubles for
+each consecutive failure after it expires, up to 4 hours, and resets after two
+quiet hours.
 
 ### Stopping a session by hand
 
@@ -1609,9 +1623,9 @@ open. The next attempt's watcher repeats the release before it starts.
   `0`, so launches move to the next role-chain entry; it also holds when
   `fleet.max_concurrent_sessions_by_harness` names the harness. It does not end
   a watcher that is already running.
-- **No task, no cloud:** an empty `cloud.trigger_id` is the same cap of `0`. The
-  harness ships on, so a repo that has not set up a task simply never launches
-  on it.
+- **No task, no cloud:** an empty `cloud.trigger_id`, or an empty
+  `cloud.fire_token_env`, is the same cap of `0`. The harness ships on, so a repo
+  that has not set up a task and its token variable simply never launches on it.
 - **Cap:** the harness's entry in `fleet.max_concurrent_sessions_by_harness`,
   else `cloud.max_concurrent_sessions`. Cloud sessions do not count against the
   host-wide session cap; a repo's own `dispatch.max_concurrent_sessions` still
@@ -1622,7 +1636,9 @@ open. The next attempt's watcher repeats the release before it starts.
 
 ### Setting up a repo
 
-Once per repo, by the operator:
+Once per repo, by the operator. Cloud workers are for private repos: the prompt
+branch puts the worker prompt on `origin`, where anyone can read it in a public
+repo, so a public repo needs the operator's approval before it gets a task.
 
 1. On claude.ai, create a cloud scheduled task for the repo. Give it no
    schedule (it only ever fires through the API; disabled or not, it still
@@ -1644,7 +1660,9 @@ Once per repo, by the operator:
    ```
 
    `launch_prefix` puts the token in the watcher's environment alone; the
-   daemon's environment never holds it. The variable must not be
+   daemon's environment never holds it. With an empty `launch_prefix` the token
+   has to be in the daemon's environment, and every local worker the daemon
+   starts inherits it; the doctor warns about that combination. The variable must not be
    `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; config refuses both, in any
    case.
 5. Put `claude-cloud` in the repo's worker chain, keeping local harnesses as its
@@ -1653,11 +1671,13 @@ Once per repo, by the operator:
    flag, and only when `claude-cloud` is in `worker.harness` or a
    `worker.fallbacks` entry:
 
-   | Check | Fails when |
+   | Check | Reports |
    |---|---|
-   | `claude cloud CLI probe` | `claude --version` (the `cloud.command` form) does not run |
-   | `claude cloud billing` | a billing variable (any case) is in the daemon's environment |
-   | `claude cloud task` | `cloud.fire_token_env` is empty, or the variable does not reach a process started through `cloud.launch_prefix`; an empty `cloud.trigger_id` is a warning, the valid "not set up" state |
+   | `claude cloud CLI probe` | fails when `claude --version` (the `cloud.command` form, run without the billing variables) does not run |
+   | `claude cloud billing` | fails when a billing variable (any case) is in the daemon's environment |
+   | `claude cloud task` | fails when `cloud.fire_token_env` is empty, or the variable does not reach a process started through `cloud.launch_prefix`; an empty `cloud.trigger_id` is a warning, the valid "not set up" state |
+   | `claude cloud repo visibility` | warns when the repo is public, or when `gh repo view` cannot say; checked only when `cloud.trigger_id` is set |
+   | `claude cloud token exposure` | warns when `cloud.fire_token_env` is set and `cloud.launch_prefix` is empty |
 
    The task check starts a Python no-op through the prefix and reads only its
    exit code. It never prints, logs or fires the token, because a real fire

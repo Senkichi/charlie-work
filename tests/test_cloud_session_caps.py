@@ -2,11 +2,10 @@
 
 ``claude-cloud`` workers run off the fleet host (``HarnessCapabilities.remote``), so
 they must not eat ``fleet.global_max_concurrent_sessions`` slots, and local workers
-must not eat the cloud cap. The cloud cap is
-``fleet.max_concurrent_sessions_by_harness`` when it names the harness, else the
-``cloud`` section's: 0 when ``cloud.enabled`` is false or ``cloud.trigger_id`` or
-``cloud.fire_token_env`` is empty (the repo has no cloud task to fire, or no token to
-fire it with), else ``cloud.max_concurrent_sessions``.
+must not eat the cloud cap. The cloud cap is 0 when ``cloud.enabled`` is false or
+``cloud.trigger_id`` or ``cloud.fire_token_env`` is empty (the repo has no cloud task to
+fire, or no token to fire it with), whatever ``fleet.max_concurrent_sessions_by_harness``
+says; otherwise that map's entry for the harness, else ``cloud.max_concurrent_sessions``.
 """
 
 from __future__ import annotations

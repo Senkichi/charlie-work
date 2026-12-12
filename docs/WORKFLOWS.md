@@ -324,10 +324,13 @@ works as it does for a local worker.
    `fleet-outcome/issue-<n>-a<k>` holding `worker-outcome.json` (including
    `pr_title`, `pr_body` and a `tests` object). It does not open the PR.
 5. **Collect.** Every `cloud.poll_seconds` the watcher lists the two branches.
-   Once the outcome branch holds a usable outcome whose `head_sha` is the
-   worker's branch's head on origin, it fast-forwards the worktree, writes
-   `.worker-outcome.json` (the file a local worker writes), deletes both aux
-   branches, records the session finished and exits `0`. An outcome that never
+   Once the outcome branch holds a usable outcome, it fast-forwards the worktree,
+   writes `.worker-outcome.json` (the file a local worker writes), deletes both
+   aux branches, records the session finished and exits `0`. A push outcome
+   (`push_succeeded`) is taken only once its `head_sha` is the worker's branch's
+   head on origin and the worktree's fast-forward lands on it; a `blocked` or
+   `verified_no_changes` outcome names no head and is taken as it stands (the
+   worktree is still fast-forwarded when the branch moved). An outcome that never
    agrees with the branch, or none by `cloud.max_session_minutes`, ends in an
    exit code and a marker line instead (see
    [RUNBOOK.md](RUNBOOK.md#log-markers-and-exit-codes)).
@@ -336,10 +339,13 @@ works as it does for a local worker.
    reconcile path.
 
 A launch that cannot start a session ends with `CLOUD_UNAVAILABLE` last in the
-log. The failure classifier turns that into `cloud_unavailable`, which restricts
-the `claude-cloud` entry for 30 minutes without consuming a redispatch or rework
-cap, so the next entry of the role chain launches and `role_fallback_selected`
-records it. See [Role chain](#role-chain-model-waterfall).
+log; a watcher that never ran leaves a log with no `CLOUD_WATCHER_START` line.
+The failure classifier turns either into `cloud_unavailable`, which restricts the
+`claude-cloud` entry for the repo's cloud task (30 minutes, doubling on each
+consecutive failure up to 4 hours) without consuming a redispatch or rework cap,
+so the next entry of the role chain launches and `role_fallback_selected` records
+it. A repo with another task is not restricted. See
+[Role chain](#role-chain-model-waterfall).
 
 ### The `cloud:` config section
 
@@ -348,12 +354,12 @@ records it. See [Role chain](#role-chain-model-waterfall).
 | `enabled` | `true` | Kill switch. `false` behaves as a harness cap of 0: new launches move to the next role-chain entry. |
 | `max_concurrent_sessions` | `5` | How many cloud sessions may be live across the fleet. Used when `fleet.max_concurrent_sessions_by_harness` has no `claude-cloud` entry, which otherwise wins. Cloud sessions do not count against the host-wide session cap; a repo's `dispatch.max_concurrent_sessions` still counts them. |
 | `command` | `[]` | The `claude` CLI invocation the watcher uses to message a running session. Empty means `["claude"]`. No placeholder is expanded. |
-| `poll_seconds` | `60` | How often the watcher looks for the session's outcome. |
-| `max_session_minutes` | `120` | How long the watcher waits before it tells the session to stop and exits as a failed launch (`CLOUD_SESSION_TIMEOUT`). |
+| `poll_seconds` | `60` | How often the watcher looks for the session's outcome. At least 1. |
+| `max_session_minutes` | `120` | How long the watcher waits before it tells the session to stop and exits as a failed launch (`CLOUD_SESSION_TIMEOUT`). At least 1. |
 | `worker_env` | `{}` | Merged into the watcher's environment after sanitisation. A key naming a billing variable (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, in any case) is rejected at config load. |
-| `trigger_id` | `""` | The repo's cloud scheduled task, fired to start each session. Empty behaves as a harness cap of 0. Per-repo: set it in the repo's own config layer, never in this repo. |
+| `trigger_id` | `""` | The repo's cloud scheduled task, fired to start each session. Empty behaves as a harness cap of 0, as does an empty `fire_token_env`. Per-repo: set it in the repo's own config layer, never in this repo. |
 | `fire_token_env` | `""` | The name of the environment variable that holds that task's token. The token itself never appears in config. A billing variable's name is rejected at config load. Per-repo. |
-| `launch_prefix` | `[]` | argv put before the watcher command, so a secret store can inject the token variable into the watcher alone. Empty means the variable must already be in the daemon's environment. No placeholder is expanded. Per-repo. |
+| `launch_prefix` | `[]` | argv put before the watcher command, so a secret store can inject the token variable into the watcher alone. Empty means the variable must already be in the daemon's environment, which hands it to every local worker the daemon starts; the doctor warns about that combination. No placeholder is expanded. Per-repo. |
 
 Every `claude` command this feature runs (the watcher, the stop message and the
 release process) is started with `ANTHROPIC_API_KEY` and
@@ -374,8 +380,9 @@ cloud:
 ### Preflight and operation
 
 `charlie doctor --adapter-probe` runs `claude cloud CLI probe`,
-`claude cloud billing` and `claude cloud task` whenever `claude-cloud` is the
-primary *or* any fallback entry. Setting up a repo's task and token, stopping a
+`claude cloud billing`, `claude cloud task`, `claude cloud repo visibility` and
+`claude cloud token exposure` whenever `claude-cloud` is the primary *or* any
+fallback entry. Setting up a repo's task and token, stopping a
 session by hand, what each log marker means and the signals to act on are in
 [RUNBOOK.md](RUNBOOK.md#cloud-workers-claude-cloud).
 

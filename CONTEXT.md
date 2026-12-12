@@ -98,7 +98,7 @@ The single-file branch `fleet-prompt/issue-<n>-a<k>` a watcher pushes to the rep
 _Avoid_: Prompt ref, task branch
 
 **Outcome branch**:
-The single-file branch `fleet-outcome/issue-<n>-a<k>` a cloud session pushes when it is done: one commit with no parent, holding `worker-outcome.json`. The watcher trusts it only once the worker's own branch on origin is at the commit the outcome names. `<k>` is the attempt number, so a superseded session's outcome is never read as the current one's.
+The single-file branch `fleet-outcome/issue-<n>-a<k>` a cloud session pushes when it is done: one commit with no parent, holding `worker-outcome.json`. For a push outcome the watcher trusts it only once the worker's own branch on origin is at the commit the outcome names; a blocked or verified-no-changes outcome names no commit and is taken as it stands. `<k>` is the attempt number, so a superseded session's outcome is never read as the current one's.
 _Avoid_: Result branch, report branch
 
 **Writer marker**:

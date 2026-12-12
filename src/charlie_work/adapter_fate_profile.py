@@ -274,7 +274,8 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
         ),
         # A claude-cloud session's local process is the watcher; its record is
         # a ClaudeWorkerRecord sidecar like opencode's, and its log is the
-        # watcher's own output plus the CLI text it echoes on a failed start.
+        # watcher's own output plus the fire endpoint's response body it echoes on
+        # a failed start.
         "claude-cloud": AdapterFateProfile(
             harness="claude-cloud",
             view_kinds=frozenset({"claude-cloud"}),
