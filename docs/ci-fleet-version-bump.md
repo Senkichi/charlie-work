@@ -13,10 +13,10 @@ checkout, and local cross-repo development.
 
 ```powershell
 # 1. Raise the floor on the `ci-fleet` entry in pyproject.toml's
-#    [project.dependencies] ONLY if the new release's changes require it —
-#    e.g. charlie_work starts calling an API that only exists in the new
-#    version. If the existing constraint already admits the release, skip
-#    this and let the lockfile carry the bump.
+#    [project.dependencies] to the release being consumed. The floor and
+#    the locked version must be equal
+#    (tests/test_ci_fleet_floor_guard.py), so the suite always runs on the
+#    oldest ci-fleet the pin admits.
 #
 # 2. Re-resolve ci-fleet. Plain `uv lock` prefers versions already in
 #    uv.lock, so --upgrade-package is what actually picks up the new release
@@ -32,8 +32,8 @@ uv run python -c "import importlib.metadata; print(importlib.metadata.version('c
 
 Commit `pyproject.toml` and `uv.lock` together: CI's Lint job runs
 `uv lock --check` as a lock-currency gate, so a constraint bump without a
-relock is a red check. If the constraint already admitted the release and only
-`uv.lock` moved, commit the lockfile alone.
+relock is a red check, and a relock without the matching floor fails the floor
+guard.
 
 ## The daemon-checkout gotcha
 
