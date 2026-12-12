@@ -27,12 +27,13 @@ from charlie_work.config import (
     ReviewDispatchConfig,
     ReviewerRoleConfig,
 )
-from charlie_work.host.fakes import FakeProcessProbe
+from charlie_work.host.fakes import FakeProcessProbe, FakeReviewLauncher
 from charlie_work.paths import runtime_paths
 from charlie_work.state import (
     load_state,
     save_state,
     state_lock,
+    utc_now,
 )
 from charlie_work.workflow import OrchestratorApp
 from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # noqa: F401
@@ -464,3 +465,169 @@ def test_dispatch_reviews_prevents_double_dispatch(monkeypatch, tmp_path: Path, 
     assert second.data["launched_count"] == 0
     assert len(launched) == 1
     assert second.data["deferred_count"] == 1
+def test_dispatch_reviews_empty_selection_still_saves_state_and_emits_review_dispatch(
+    monkeypatch, tmp_path: Path
+) -> None:
+    """A pass that reaches the claim step with nothing selected still records
+    exactly one ``review_dispatch`` Event -- empty ``launched``/``failed``,
+    ``quota_hit`` False -- and no ``review_dispatch_claim`` Event. The cadence
+    is what the empty-pass rollup consumes; the parity table's
+    ``review_dispatch cadence`` row relies on it."""
+    prs = [
+        {
+            "number": 100,
+            "title": "Fix #10",
+            "url": "https://example.test/pull/100",
+            "headRefName": "agent/issue-10-fix",
+            "baseRefName": "main",
+            "headRefOid": "sha-100",
+            "mergeStateStatus": "CLEAN",
+            "body": "Closes #10",
+            "labels": [],
+            "isCrossRepository": False,
+            "state": "OPEN",
+        }
+    ]
+    app = _dispatch_reviews_app(tmp_path, prs=prs)
+    _write_review_packet(tmp_path, 100, "sha-100")
+    # A fresh pending claim: nothing is selected, but the candidate is in the
+    # review queue, so the pass reaches the claim step.
+    with state_lock(app.paths.state_file):
+        state = load_state(app.paths.state_file)
+        state["prs"]["100"] = {
+            "number": 100,
+            "review_dispatch_status": "review_dispatch_pending",
+            "review_dispatch_pending_at": utc_now(),
+        }
+        save_state(app.paths.state_file, state)
+
+    events_before = len(load_state(app.paths.state_file)["events"])
+    result = app.dispatch_reviews()
+
+    assert result.data["launched_count"] == 0
+    new_events = load_state(app.paths.state_file)["events"][events_before:]
+    dispatch_events = [e for e in new_events if e["kind"] == "review_dispatch"]
+    assert len(dispatch_events) == 1
+    payload = dispatch_events[0]["payload"]
+    assert payload["launched"] == []
+    assert payload["failed"] == []
+    assert payload["quota_hit"] is False
+    assert not [e for e in new_events if e["kind"] == "review_dispatch_claim"]
+
+
+def test_dispatch_reviews_pending_claim_is_on_disk_before_first_launch(
+    monkeypatch, tmp_path: Path, fake_host
+) -> None:
+    """The batch claim must be durable before any launch starts: at the first
+    launch the record on disk is already ``review_dispatch_pending`` with a
+    non-None ``review_dispatch_pending_at``. Moving the pending-claim
+    ``save_state`` after the launch loop must fail this pin."""
+    prs = [
+        {
+            "number": 100,
+            "title": "Fix #10",
+            "url": "https://example.test/pull/100",
+            "headRefName": "agent/issue-10-fix",
+            "baseRefName": "main",
+            "headRefOid": "sha-100",
+            "mergeStateStatus": "CLEAN",
+            "body": "Closes #10",
+            "labels": [],
+            "isCrossRepository": False,
+            "state": "OPEN",
+        }
+    ]
+    app = _dispatch_reviews_app(tmp_path, prs=prs)
+    _write_review_packet(tmp_path, 100, "sha-100")
+
+    observed: list[tuple[Any, Any]] = []
+
+    def observe_inside(harness: str, kwargs: dict[str, Any]) -> ClaudeWorkerRecord:
+        state = load_state(app.paths.state_file)
+        record = state["prs"].get(str(kwargs["pr_number"]), {})
+        observed.append(
+            (record.get("review_dispatch_status"), record.get("review_dispatch_pending_at"))
+        )
+        return _fake_claude_worker_record(kwargs["pr_number"], kwargs.get("branch") or "")
+
+    fake_host(launch=FakeReviewLauncher([observe_inside]))
+
+    result = app.dispatch_reviews()
+
+    assert result.data["launched_count"] == 1
+    assert len(observed) == 1
+    status, pending_at = observed[0]
+    assert status == "review_dispatch_pending"
+    assert pending_at is not None
+
+
+def test_local_quota_ledger_write_precedes_the_settle_lock(
+    monkeypatch, tmp_path: Path, fake_host
+) -> None:
+    """Issue #2089: the Local path has no reviewer-quota gate. Its launch-time
+    quota hit still teaches the fleet Role-quota ledger -- written at the hit,
+    outside any state lock, while the record is still ``review_dispatch_pending``
+    (the settle lock runs later)."""
+    from _local_lane_fixtures import (
+        _git,
+        _init_repo,
+        _local_config,
+        _make_branch,
+        _parked_issue,
+    )
+    from charlie_work import role_selection
+    from charlie_work import workflow as workflow_module
+    from charlie_work.local_issues import LocalFileGitHub
+
+    repo = tmp_path / "localrepo"
+    repo.mkdir()
+    _init_repo(repo)
+    issues_dir = repo / "docs" / "issues"
+    config = _local_config(repo, issues_dir, review_dispatch={})
+    gh = LocalFileGitHub(repo_root=repo, issues_dir=issues_dir)
+    paths = runtime_paths(repo, config.runtime.state_dir)
+    app = OrchestratorApp(repo, paths, config, gh, fleet_dir_override=str(tmp_path / "fleet"))
+    _make_branch(repo, "agent/issue-7-x", "f7.py", "x = 7\n")
+    _git(repo, "checkout", "main")
+    _parked_issue(app, issues_dir, 7, "agent/issue-7-x")
+    app._local_review_packets()
+
+    quota_error = "You've hit your session limit · resets 4:40pm (America/Los_Angeles)"
+    fake_host(launch=FakeReviewLauncher([quota_error]))
+
+    depth = 0
+    real_lock = state_lock
+    import contextlib
+
+    @contextlib.contextmanager
+    def counting_lock(*args: Any, **kwargs: Any):
+        nonlocal depth
+        depth += 1
+        try:
+            with real_lock(*args, **kwargs):
+                yield
+        finally:
+            depth -= 1
+
+    monkeypatch.setattr(workflow_module, "state_lock", counting_lock)
+    monkeypatch.setattr("charlie_work.state.state_lock", counting_lock)
+
+    calls: list[tuple[int, str, Any]] = []
+    real_record = role_selection.record_error_quota_hit
+
+    def observing_record(selection: Any, error_text: Any, cfg: Any, *, source: str) -> bool:
+        state = load_state(app.paths.state_file)
+        record = state["prs"].get("7", {})
+        calls.append((depth, source, record.get("review_dispatch_status")))
+        return real_record(selection, error_text, cfg, source=source)
+
+    monkeypatch.setattr(role_selection, "record_error_quota_hit", observing_record)
+
+    result = app._local_dispatch_reviewers()
+
+    assert result["quota_hit"] is True
+    assert len(calls) == 1
+    call_depth, source, status = calls[0]
+    assert source == "local_launch_quota_hit"
+    assert call_depth == 0
+    assert status == "review_dispatch_pending"
