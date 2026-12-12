@@ -643,24 +643,41 @@ def load_repos() -> tuple[list[RepoInfo], str | None]:
     fleet_config, _fleet_err = load_orchestrator_config(fleet_dir() / FLEET_GLOBAL_CONFIG_FILENAME)
     repos: list[RepoInfo] = []
     for slug, entry in repos_map.items():
-        # A blank, null or absent repo_root is a stale entry, never the cwd.
-        if not entry.get("repo_root"):
-            continue
-        try:
-            config_path = Path(entry.get("config_path", ""))
-            repo_config, _config_err = load_orchestrator_config(config_path)
-            repos.append(
-                RepoInfo(
-                    slug=slug,
-                    repo_root=Path(entry["repo_root"]),
-                    state_dir=Path(entry["state_dir"]),
-                    config_path=config_path,
-                    local_issues_enabled=_local_issues_enabled(repo_config, fleet_config),
-                    retired=_repo_retired(repo_config),
-                )
+        if not isinstance(entry, dict):
+            return [], (
+                f"fleet.json entry {slug!r} is not an object (found {type(entry).__name__})"
             )
-        except KeyError:
+        root = entry.get("repo_root")
+        # A blank, null or absent repo_root is a stale entry, never the cwd.
+        if root is None or root == "":
             continue
+        if not isinstance(root, str):
+            return [], (
+                f"fleet.json entry {slug!r} has a non-string repo_root ({type(root).__name__})"
+            )
+        if "state_dir" not in entry:
+            continue
+        state_dir = entry["state_dir"]
+        if not isinstance(state_dir, str) or not state_dir:
+            return [], f"fleet.json entry {slug!r} has no usable state_dir ({state_dir!r})"
+        # charlie_work.repo_retirement.entry_config_path is the anchoring rule,
+        # reimplemented locally because this script must not import charlie_work;
+        # an unrecorded path means the Lane's own default config file.
+        raw = entry.get("config_path")
+        config_path = Path(str(raw) if raw else "orchestrator.config.yaml")
+        if not config_path.is_absolute():
+            config_path = Path(root) / config_path
+        repo_config, _config_err = load_orchestrator_config(config_path)
+        repos.append(
+            RepoInfo(
+                slug=slug,
+                repo_root=Path(root),
+                state_dir=Path(state_dir),
+                config_path=config_path,
+                local_issues_enabled=_local_issues_enabled(repo_config, fleet_config),
+                retired=_repo_retired(repo_config),
+            )
+        )
     return repos, None
 
 
