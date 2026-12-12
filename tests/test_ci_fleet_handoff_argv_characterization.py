@@ -88,12 +88,20 @@ def test_plain_client_refuses_both_token_mints(
     """Pin today's plain client: minting at provisioning goes through
     ``ProvisioningGitHubClient`` (issue 3352), whose own pins live in
     ``tests/test_ci_fleet_provisioning_client.py``.
+
+    The two mints report the refusal differently: ``mint_remove_token``
+    returns it as a ``(False, message)`` result, the registration mint raises.
     """
     gh, http, gh_adapter = make_github(tmp_path, dry_run=dry_run)
     client = _handed_client(gh)
 
-    with pytest.raises(GitHubError, match="unsupported argv"):
-        mint(client)
+    if mint is mint_remove_token:
+        minted, message = mint(client)
+        assert minted is False
+        assert "unsupported argv" in message
+    else:
+        with pytest.raises(GitHubError, match="unsupported argv"):
+            mint(client)
 
     assert http.calls == []
     assert gh_adapter.calls == []
