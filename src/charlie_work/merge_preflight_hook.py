@@ -173,12 +173,14 @@ def _load_fleet_roots() -> dict[str, Path] | None:
     The two failure shapes are deliberately distinct, because they demand
     opposite answers from an authorization gate:
 
-    - ``None``: the registry file exists but cannot be read or parsed. We
-      cannot confirm *any* repo is outside the fleet, so every merge-shaped
-      call must deny (fail closed) — on both the Bash and MCP paths.
-    - ``{}``: no registry file, or a well-formed registry with no repos.
-      Nothing is fleet-managed, so there is nothing for this hook to guard
-      and merges pass through to the normal permission flow.
+    - ``None``: the registry file exists but cannot be read or parsed, or
+      ``repos`` is present but not an object, an entry is not an object, or
+      an entry is without a non-empty string ``repo_root``. We cannot confirm
+      *any* repo is outside the fleet, so every merge-shaped call must deny
+      (fail closed) — on both the Bash and MCP paths.
+    - ``{}``: no registry file, no ``repos`` key, or an empty ``repos``
+      object. Nothing is fleet-managed, so there is nothing for this hook to
+      guard and merges pass through to the normal permission flow.
 
     ``fleet_registry._load_registry`` swallows read errors into an empty
     registry, which would collapse the two shapes; read the file directly.
@@ -195,11 +197,16 @@ def _load_fleet_roots() -> dict[str, Path] | None:
     if not isinstance(registry, dict):
         return None
     roots: dict[str, Path] = {}
-    repos = registry.get("repos")
-    for name, entry in repos.items() if isinstance(repos, dict) else ():
-        root = entry.get("repo_root") if isinstance(entry, dict) else None
-        if isinstance(root, str) and root:
-            roots[name.lower()] = Path(root)
+    repos = registry.get("repos", {})
+    if not isinstance(repos, dict):
+        return None
+    for name, entry in repos.items():
+        if not isinstance(entry, dict):
+            return None
+        root = entry.get("repo_root")
+        if not isinstance(root, str) or not root:
+            return None
+        roots[name.lower()] = Path(root)
     return roots
 
 
