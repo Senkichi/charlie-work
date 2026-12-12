@@ -21,7 +21,7 @@ from __future__ import annotations
 
 import charlie_work.workflow as _wf
 from charlie_work.command_result import CommandResult
-from dataclasses import asdict
+from dataclasses import asdict, replace
 
 from charlie_work.file_lock import try_acquire_byte_range_lock
 from charlie_work.github import GraphQLBudgetError
@@ -34,6 +34,7 @@ from charlie_work.reconcile import (
     detect_mergequeue_wedged,
 )
 from charlie_work.state import StateLockBusy
+from charlie_work.worker import iter_workers
 
 
 def reconcile(
@@ -48,16 +49,22 @@ def reconcile(
     merge-ready leaving `agent:in-progress` stale forever. Read-only unless
     ``fix`` is passed.
 
-    ``mop-up --fix`` is a state writer and must be mutually exclusive with
-    a supervised ``bash-rats``/fleet pass on the same repo. It acquires the
-    same ``supervisor.lock`` used by fleet/supervise. If either the
-    supervisor lock or the state lock is held, the call returns a skipped
-    value result rather than blocking or writing unlocked.
+    ``mop-up --fix`` first runs the dead-worker sweep under
+    ``supervisor.lock``, then repairs drift. It is a state writer and must
+    be mutually exclusive with a supervised ``bash-rats``/fleet pass on the
+    same repo. It acquires the same ``supervisor.lock`` used by
+    fleet/supervise. If either the supervisor lock or the state lock is
+    held, the call returns a skipped value result rather than blocking or
+    writing unlocked.
+
+    ``skip_dead_session_sweep`` is ignored on this entry point: the
+    dead-worker sweep owns dead Workers here. It remains in the signature
+    until a later unit removes it.
 
     This is the public entry point: acquire ``supervisor.lock`` (only
-    when ``fix``, matching today's behavior), then delegate everything
-    else to ``_reconcile_locked``, which requires the lock already be
-    held. Do not inline the body back here — the periodic in-loop caller
+    when ``fix``, matching today's behavior), then delegate drift
+    detection and repair to ``_reconcile_locked``, which requires the lock
+    already be held. Do not inline the body back here — the periodic in-loop caller
     (``_maybe_reconcile_drift``) already holds ``supervisor.lock`` via
     its own caller (``loop()``) and must call ``_reconcile_locked``
     directly; re-entering this method would always fail to reacquire the
@@ -77,11 +84,27 @@ def reconcile(
                 {"pass_skipped": True, "reason": "supervisor_lock_held"},
             )
     try:
-        return self._reconcile_locked(
+        reaped = None
+        if fix and not dry_run and iter_workers(self._layout.sessions_dir):
+            try:
+                reaped = _wf._classify_dead_sessions_and_update_throttle_state(
+                    self._layout.sessions_dir,
+                    self.paths.state_file,
+                    self.gh,
+                    self.config,
+                    write_gate=self.write_gate,
+                    fleet_dir_override=self.fleet_dir_override,
+                )
+            except StateLockBusy:
+                return _wf._state_lock_busy_result("reconcile deferred: state lock held")
+        result = self._reconcile_locked(
             fix=fix,
-            skip_dead_session_sweep=skip_dead_session_sweep,
+            skip_dead_session_sweep=True,
             dry_run=dry_run,
         )
+        if reaped is None:
+            return result
+        return replace(result, data={**result.data, "dead_workers_reaped": reaped})
     finally:
         if supervisor_lock is not None:
             supervisor_lock.release()

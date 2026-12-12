@@ -214,6 +214,13 @@ orchestrator, PR closed-unmerged with active labels still set, a `state.json`
 PR entry GitHub no longer knows about, an issue with active labels but no open
 PR, and contradictory label sets (a terminal label alongside active ones).
 
+Live `--fix` first runs the dead-worker sweep (the same one each Repo pass
+runs) under `supervisor.lock`, so a dead Worker's issue is relabelled,
+escalated by the Restart intensity cap, parked or salvaged exactly as on a
+Repo pass, with the sweep's Events; the JSON result then carries
+`dead_workers_reaped`, the list the sweep returned. `--dry-run` and read-only
+mop-up skip it.
+
 ## Rework-cap behavior
 
 Configured via `review.max_rework_cycles` (default `2` in `config.py` and in

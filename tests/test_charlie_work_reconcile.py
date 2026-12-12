@@ -8,23 +8,80 @@ from __future__ import annotations
 
 import dataclasses
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 import pytest
 from _fakes_github import FakeGitHub
+import charlie_work.workflow as workflow
+import charlie_work.orchestration.misc_reconcile as misc_reconcile
 from charlie_work.config import (
     OrchestratorConfig,
     PostMortemConfig,
 )
+from charlie_work.devin_shell import SessionRecord
 from charlie_work.paths import (
     resolved_layout,
     runtime_paths,
 )
 from charlie_work.state import (
+    StateLockBusy,
     empty_state,
     save_state,
 )
 from charlie_work.workflow import OrchestratorApp
 from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # noqa: F401
+
+
+def _reconcile_app(tmp_path: Path, *, dry_run: bool = False) -> OrchestratorApp:
+    config = OrchestratorConfig()
+    gh = FakeGitHub()
+    gh.issues = []
+    gh.prs = []
+    return OrchestratorApp(
+        tmp_path,
+        runtime_paths(tmp_path, config.runtime.state_dir),
+        config,
+        gh,
+        dry_run=dry_run,
+    )
+
+
+def _write_worker_sidecar(app: OrchestratorApp, issue_number: int = 9) -> None:
+    sessions_dir = app._layout.sessions_dir
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    log_path = sessions_dir / f"issue-{issue_number}.log"
+    log_path.write_text("worker log\n", encoding="utf-8")
+    record = SessionRecord(
+        issue_number=issue_number,
+        branch=f"agent/issue-{issue_number}-x",
+        worktree_path=str(app.repo_root / "worktree"),
+        prompt_path=str(sessions_dir / "prompt.md"),
+        command=("devin", "--prompt-file", str(sessions_dir / "prompt.md")),
+        pid=None,
+        started_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        log_path=str(log_path),
+        error=None,
+    )
+    (sessions_dir / f"issue-{issue_number}.json").write_text(
+        json.dumps(record.to_dict()), encoding="utf-8"
+    )
+
+
+def _patch_dead_worker_sweep(
+    monkeypatch: pytest.MonkeyPatch, order: list[str] | None = None
+) -> list[tuple[tuple[object, ...], dict[str, object]]]:
+    calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def _spy(*args: object, **kwargs: object) -> list[dict[str, int]]:
+        calls.append((args, kwargs))
+        if order is not None:
+            order.append("sweep")
+        return [{"issue": 9}]
+
+    monkeypatch.setattr(
+        "charlie_work.workflow._classify_dead_sessions_and_update_throttle_state", _spy
+    )
+    return calls
 
 
 def test_reconcile_wiring_reports_clean_repo(tmp_path: Path) -> None:
@@ -414,3 +471,138 @@ def test_detect_drift_api_dead_session_provider_auth(
     assert len(throttle_items) == 1
     assert throttle_items[0].issue_number == 4805
     assert "provider_auth" in throttle_items[0].detail
+
+
+def test_mop_up_fix_runs_the_dead_worker_sweep_once_before_detection_under_the_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _reconcile_app(tmp_path)
+    _write_worker_sidecar(app)
+    order: list[str] = []
+
+    class _LockHandle:
+        def release(self) -> None:
+            order.append("release")
+
+    def _try_acquire(_path: object) -> _LockHandle:
+        order.append("lock")
+        return _LockHandle()
+
+    monkeypatch.setattr(
+        misc_reconcile,
+        "try_acquire_byte_range_lock",
+        _try_acquire,
+    )
+    sweep_calls = _patch_dead_worker_sweep(monkeypatch, order)
+    real_detect_drift = misc_reconcile.detect_drift
+
+    def _detect_spy(*args: object, **kwargs: object):
+        order.append("detect")
+        return real_detect_drift(*args, **kwargs)
+
+    monkeypatch.setattr(misc_reconcile, "detect_drift", _detect_spy)
+
+    app.reconcile(fix=True)
+
+    assert order == ["lock", "sweep", "detect", "release"]
+    assert len(sweep_calls) == 1
+    _args, kwargs = sweep_calls[0]
+    assert kwargs["write_gate"] is app.write_gate
+    assert kwargs["fleet_dir_override"] == app.fleet_dir_override
+
+
+def test_mop_up_fix_result_carries_dead_workers_reaped(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _reconcile_app(tmp_path)
+    _write_worker_sidecar(app)
+    _patch_dead_worker_sweep(monkeypatch)
+
+    result = app.reconcile(fix=True)
+
+    assert result.data["dead_workers_reaped"] == [{"issue": 9}]
+
+
+@pytest.mark.parametrize(
+    ("fix", "dry_run"),
+    [
+        (False, False),
+        (True, True),
+        (False, True),
+    ],
+)
+def test_the_sweep_is_skipped_when_not_live_fix(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fix: bool, dry_run: bool
+) -> None:
+    app = _reconcile_app(tmp_path, dry_run=dry_run)
+    _write_worker_sidecar(app)
+    sweep_calls = _patch_dead_worker_sweep(monkeypatch)
+
+    result = app.reconcile(fix=fix)
+
+    assert sweep_calls == []
+    assert "dead_workers_reaped" not in result.data
+
+
+def test_the_sweep_is_skipped_with_no_sidecar(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _reconcile_app(tmp_path)
+    sweep_calls = _patch_dead_worker_sweep(monkeypatch)
+
+    result = app.reconcile(fix=True)
+
+    assert sweep_calls == []
+    assert "dead_workers_reaped" not in result.data
+
+
+def test_the_sweep_is_skipped_when_the_supervisor_lock_is_held(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _reconcile_app(tmp_path)
+    _write_worker_sidecar(app)
+    sweep_calls = _patch_dead_worker_sweep(monkeypatch)
+    monkeypatch.setattr(misc_reconcile, "try_acquire_byte_range_lock", lambda _path: None)
+
+    result = app.reconcile(fix=True)
+
+    assert result.data["pass_skipped"] is True
+    assert sweep_calls == []
+
+
+def test_state_lock_busy_from_the_sweep_maps_to_the_busy_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _reconcile_app(tmp_path)
+    _write_worker_sidecar(app)
+
+    def _busy_spy(*args: object, **kwargs: object) -> None:
+        raise StateLockBusy("held")
+
+    monkeypatch.setattr(
+        "charlie_work.workflow._classify_dead_sessions_and_update_throttle_state", _busy_spy
+    )
+    detect_calls: list[tuple[tuple[object, ...], dict[str, object]]] = []
+
+    def _detect_spy(*args: object, **kwargs: object) -> list[object]:
+        detect_calls.append((args, kwargs))
+        return []
+
+    monkeypatch.setattr(misc_reconcile, "detect_drift", _detect_spy)
+
+    result = app.reconcile(fix=True)
+
+    assert result == workflow._state_lock_busy_result("reconcile deferred: state lock held")
+    assert detect_calls == []
+
+
+def test_the_periodic_path_never_runs_the_sweep(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    app = _reconcile_app(tmp_path)
+    _write_worker_sidecar(app)
+    sweep_calls = _patch_dead_worker_sweep(monkeypatch)
+
+    app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=False)
+
+    assert sweep_calls == []
