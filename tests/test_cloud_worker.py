@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from charlie_work import claude_code, cloud_worker
+from charlie_work import claude_code, cloud_worker, launch_events
 from charlie_work.claude_code import _render_command
 from charlie_work.cloud_config import CloudConfig
 from charlie_work.cloud_session.billing import is_billing_variable
@@ -193,3 +193,67 @@ def test_the_watcher_environment_never_carries_a_billing_variable(
     assert [key for key in env if is_billing_variable(key)] == []
     assert env["FIRE_TOKEN"] == "fire"
     assert env["KEEP_ME"] == "yes"
+
+
+def _cloud_request(tmp_path: Path, *, prompt_text: str | None = "Do the issue.") -> Any:
+    from charlie_work.adapters import SessionRequest
+
+    prompt = tmp_path / "worker-prompt.md"
+    if prompt_text is not None:
+        prompt.write_text(prompt_text, encoding="utf-8")
+    return SessionRequest(7, "An issue", prompt, "agent/issue-7")
+
+
+def _cloud_settings() -> Any:
+    from charlie_work.adapters import AdapterSettings
+
+    return AdapterSettings(adapter="claude-cloud", config=OrchestratorConfig())
+
+
+@pytest.fixture
+def launch_failed_events(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The keyword arguments of every ``launch_failed`` emit, from either seam that makes one."""
+    emitted: list[dict[str, Any]] = []
+
+    def record(*_args: Any, **kwargs: Any) -> None:
+        emitted.append(kwargs)
+
+    monkeypatch.setattr(cloud_worker, "_emit_launch_failed", record)
+    monkeypatch.setattr("charlie_work.dispatch_results._emit_launch_failed", record)
+    return emitted
+
+
+def test_the_dispatch_adapter_reports_an_unreadable_prompt_as_a_failed_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_failed_events: list[dict[str, Any]],
+) -> None:
+    launches: list[object] = []
+    monkeypatch.setattr(cloud_worker, "launch_cloud_worker", lambda *a, **k: launches.append(a))
+    result = cloud_worker.run_claude_cloud_adapter(
+        tmp_path, _cloud_request(tmp_path, prompt_text=None), tmp_path, _cloud_settings()
+    )
+    assert result.ok is False
+    assert result.adapter == "claude-cloud"
+    assert result.error
+    assert [e["error_class"] for e in launch_failed_events] == [launch_events.LAUNCH_ERR_PROMPT]
+    assert launch_failed_events[0]["harness"] == "claude-cloud"
+    assert launches == []
+
+
+def test_the_dispatch_adapter_reports_a_launcher_that_raises_as_a_failed_result(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    launch_failed_events: list[dict[str, Any]],
+) -> None:
+    def explode(*_args: Any, **_kwargs: Any) -> None:
+        raise RuntimeError("worktree vanished")
+
+    monkeypatch.setattr(cloud_worker, "launch_cloud_worker", explode)
+    result = cloud_worker.run_claude_cloud_adapter(
+        tmp_path, _cloud_request(tmp_path), tmp_path, _cloud_settings()
+    )
+    assert result.ok is False
+    assert result.adapter == "claude-cloud"
+    assert "worktree vanished" in (result.error or "")
+    assert [e["error_class"] for e in launch_failed_events] == [launch_events.LAUNCH_ERR_INTERNAL]

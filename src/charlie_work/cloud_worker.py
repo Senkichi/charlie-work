@@ -16,17 +16,27 @@ import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
-from typing import IO, Any
+from typing import IO, TYPE_CHECKING, Any
 
 from .atomic_write import write_json_atomic
 from .claude_code import ClaudeWorkerRecord, launch_claude_worker
 from .cloud_session import state as cloud_state
 from .cloud_session.billing import subscription_env
 from .config import WORKER_OUTCOME_FILENAME, OrchestratorConfig
+from .dispatch_results import (
+    SessionDispatchResult,
+    _emit_launch_failed,
+    _launch_exc_result,
+    _record_result,
+    _result,
+)
 from .instrumentation import log_event
 from .layout import state_file_path
-from . import worker_fate
+from . import launch_events, worker_fate
 from .worker_launch import CpuPriority, popen_worker
+
+if TYPE_CHECKING:
+    from .adapters import AdapterSettings, SessionRequest
 
 logger = logging.getLogger(__name__)
 
@@ -280,3 +290,50 @@ def launch_cloud_worker(
     if record.error is None:
         _record_release_command(sessions_dir, record, repo_root, resolved)
     return record
+
+
+def run_claude_cloud_adapter(
+    repo_root: Path,
+    request: SessionRequest,
+    sessions_dir: Path,
+    settings: AdapterSettings,
+) -> SessionDispatchResult:
+    """Launch one claude-cloud worker for ``request``. Never raises.
+
+    The dispatch-table entry for ``claude-cloud`` in ``adapters`` calls this
+    for each request. A prompt that cannot be read and a launch that raises both
+    come back as failed results, each with one ``launch_failed`` event.
+    """
+    model = settings.config.worker.model if settings.config else ""
+    try:
+        prompt_text = request.prompt_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        _emit_launch_failed(
+            repo_root,
+            settings,
+            request,
+            harness=ADAPTER_KIND,
+            model=model,
+            error_class=launch_events.LAUNCH_ERR_PROMPT,
+            error=str(exc),
+        )
+        return _result(request, adapter=ADAPTER_KIND, ok=False, error=str(exc))
+    try:
+        record = launch_cloud_worker(
+            request.issue_number,
+            request.branch_name,
+            prompt_text,
+            repo_root=repo_root,
+            sessions_dir=sessions_dir,
+            worktrees_dir=settings.worktrees_dir,
+            worker_env=settings.worker_env,
+            rework=request.rework,
+            recovery=request.recovery,
+            base_ref=settings.base_ref,
+            config=settings.config,
+        )
+    except Exception as exc:
+        return _launch_exc_result(
+            repo_root, settings, request, adapter=ADAPTER_KIND, model=model, exc=exc
+        )
+    return _record_result(request, ADAPTER_KIND, record)

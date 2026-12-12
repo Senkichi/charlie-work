@@ -182,59 +182,17 @@ def _dispatch_opencode(
     )
 
 
-def _run_claude_cloud_adapter(
-    repo_root: Path,
-    request: SessionRequest,
-    sessions_dir: Path,
-    settings: AdapterSettings,
-) -> SessionDispatchResult:
-    """Launch a claude-cloud worker. Mirrors ``_run_opencode_adapter``."""
-    from .cloud_worker import ADAPTER_KIND, launch_cloud_worker
-
-    model = settings.config.worker.model if settings.config else ""
-    try:
-        prompt_text = request.prompt_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        _emit_launch_failed(
-            repo_root,
-            settings,
-            request,
-            harness=ADAPTER_KIND,
-            model=model,
-            error_class=launch_events.LAUNCH_ERR_PROMPT,
-            error=str(exc),
-        )
-        return _result(request, adapter=ADAPTER_KIND, ok=False, error=str(exc))
-    try:
-        record = launch_cloud_worker(
-            request.issue_number,
-            request.branch_name,
-            prompt_text,
-            repo_root=repo_root,
-            sessions_dir=sessions_dir,
-            worktrees_dir=settings.worktrees_dir,
-            worker_env=settings.worker_env,
-            rework=request.rework,
-            recovery=request.recovery,
-            base_ref=settings.base_ref,
-            config=settings.config,
-        )
-    except Exception as exc:
-        return _launch_exc_result(
-            repo_root, settings, request, adapter=ADAPTER_KIND, model=model, exc=exc
-        )
-    return _record_result(request, ADAPTER_KIND, record)
-
-
 def _dispatch_claude_cloud(
     repo_root: Path,
     requests: list[SessionRequest],
     sessions_dir: Path,
     settings: AdapterSettings,
 ) -> list[SessionDispatchResult]:
+    from .cloud_worker import run_claude_cloud_adapter
+
     return _launch_staggered(
         requests,
-        lambda request: _run_claude_cloud_adapter(repo_root, request, sessions_dir, settings),
+        lambda request: run_claude_cloud_adapter(repo_root, request, sessions_dir, settings),
         settings.launch_stagger_seconds,
     )
 
