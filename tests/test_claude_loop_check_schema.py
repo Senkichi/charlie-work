@@ -3,7 +3,7 @@ against the real Claude Code ``--output-format stream-json`` schema.
 
 Claude Code's stream-json never emits a ``tool_call`` event type: a tool
 call is an ``assistant`` event carrying a ``tool_use`` content block, timed
-by that event's top-level ISO ``timestamp``. ``claude_code.
+by that event's top-level ISO ``timestamp``. ``claude_tool_calls.
 last_tool_call_timestamp`` is the single parser for that; ``worker.
 classify_worker_health``'s Signal 5 reads it.
 """
@@ -17,7 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from unittest.mock import patch
 
-from charlie_work.claude_code import last_tool_call_timestamp
+from charlie_work.claude_tool_calls import last_tool_call_timestamp
 from charlie_work.config import OrchestratorConfig, WatchdogConfig
 from charlie_work.post_mortem import _events_path_from_log
 from charlie_work.worker import WorkerHealth, WorkerView, classify_worker_health
