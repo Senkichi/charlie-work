@@ -48,15 +48,6 @@ MIN_TIMEOUT_SAMPLES = 3
 MAX_TIMEOUT_SAMPLES = 10
 
 
-def gate_episode_counters(resync: int, orphan: int, infra: int) -> dict[str, int]:
-    """A launch's per gate episode relaunch counters, keyed by their lane-record field names."""
-    return {
-        "local_suite_resync_count": resync,
-        "local_suite_orphan_count": orphan,
-        "local_suite_infra_relaunch_count": infra,
-    }
-
-
 def derived_suite_timeout(results: list[dict[str, Any]]) -> int:
     """``clamp(4 x median(last <=10 ok durations), 3600, 10800)``; 3600 when <3 samples.
 
