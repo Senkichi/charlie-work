@@ -20,6 +20,7 @@ self._reconcile_locked`` call and the ``self._record_event`` sibling call stay
 from __future__ import annotations
 
 import charlie_work.workflow as _wf
+from charlie_work import host as _host
 from charlie_work.command_result import CommandResult
 from dataclasses import asdict, replace
 
@@ -166,6 +167,7 @@ def _reconcile_locked(
                 )
             new_state = state
             try:
+                now = _host.current().clock.now()
                 drift = (
                     detect_drift(
                         self.gh,
@@ -175,6 +177,7 @@ def _reconcile_locked(
                         skip_dead_session_sweep=skip_dead_session_sweep,
                         host_effects=fix and not dry_run,
                         state_path=self.paths.state_file,
+                        now=now,
                     )
                     + detect_aviator_stale_blocked(
                         self.gh, self.config, repo_root=self.repo_root, state=state
@@ -183,7 +186,7 @@ def _reconcile_locked(
                         self.gh, self.config, repo_root=self.repo_root
                     )
                     + detect_mergequeue_wedged(
-                        self.gh, self.config, state, repo_root=self.repo_root
+                        self.gh, self.config, state, repo_root=self.repo_root, now=now
                     )
                 )
                 fixed = False
@@ -202,6 +205,7 @@ def _reconcile_locked(
                     # for failed adds/removes, and apply_fixes records the outcome in the
                     # reconcile event. Re-detect against the new state to verify the repairs
                     # actually landed before reporting success.
+                    now = _host.current().clock.now()
                     post_fix_drift = (
                         detect_drift(
                             self.gh,
@@ -211,6 +215,7 @@ def _reconcile_locked(
                             # The dead-Worker sweep persists the probe counter; do not re-run it.
                             skip_dead_session_sweep=True,
                             state_path=self.paths.state_file,
+                            now=now,
                         )
                         + detect_aviator_stale_blocked(
                             self.gh,
@@ -222,7 +227,7 @@ def _reconcile_locked(
                             self.gh, self.config, repo_root=self.repo_root
                         )
                         + detect_mergequeue_wedged(
-                            self.gh, self.config, new_state, repo_root=self.repo_root
+                            self.gh, self.config, new_state, repo_root=self.repo_root, now=now
                         )
                     )
                     fixed = len(post_fix_drift) == 0

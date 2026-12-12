@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import host_routing, reconcile_salvage, reconcile_worker_sweep, worker_fate
+from . import host as _host, host_routing, reconcile_salvage, reconcile_worker_sweep, worker_fate
 from .config import (
     DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS,
     OrchestratorConfig,
@@ -45,7 +45,7 @@ from .github import (
     GitHubError,
     GitHubLike,
     GraphQLBudgetError,
-    _LIST_LIMIT,
+    _LIST_LIMIT,  # noqa: F401 (re-export: tests import it from here)
     build_branch_issue_validator,
     build_branch_issue_validator_from_issues,
     label_names,
@@ -926,8 +926,11 @@ def detect_mergequeue_wedged(
     state: dict[str, Any],
     *,
     repo_root: Path | None = None,  # noqa: ARG001 -- signature parity with siblings
+    now: datetime | None = None,
 ) -> list[DriftItem]:
     """Detect PRs wedged in Aviator's merge queue and route them to escalation.
+
+    ``now`` is the detection round's wall-clock sample; when omitted, the host clock is read.
 
     Issue #1401: a PR handed to Aviator (carrying the ``mergequeue`` label) can
     sit in the queue indefinitely with no progress, yet stay invisible after
@@ -984,7 +987,7 @@ def detect_mergequeue_wedged(
     wedge_hours = config.auto_merge.mergequeue_wedge_hours
     drift: list[DriftItem] = []
     prs_state = state.get("prs", {})
-    now = datetime.now(UTC)
+    now = now if now is not None else _host.current().clock.now()
     # Issue #1229: unlike ``detect_aviator_stale_blocked`` and
     # ``detect_mergequeue_not_approved`` (whose ``issue_number`` is PR-level-
     # only and safe unvalidated -- see the scoping comments there), this
@@ -1244,7 +1247,7 @@ def detect_drift(
     sufficient, remaining, reset_at = gh.check_graphql_rate_limit(threshold)
     if not sufficient:
         raise GraphQLBudgetError(remaining, reset_at, threshold)
-    now = now if now is not None else datetime.now(UTC)
+    now = now if now is not None else _host.current().clock.now()
 
     labels_cfg = config.labels
     # Issue #1266: a mechanical escalation parks on operator_queue instead of
@@ -1281,13 +1284,6 @@ def detect_drift(
     # Spec C2 (host_routing): issues another host owns, and the PRs bound to them,
     # are that host's to reconcile. They are skipped, never reported as drift.
     foreign_issues = host_routing.foreign_issue_numbers(issues, config)
-    # Issue #762: issues are now fetched via a paginated REST ``issues``
-    # snapshot. The list is either complete (we stopped because GitHub returned
-    # an under-full page) or the fetch raised. It is no longer a fixed
-    # ``_LIST_LIMIT`` page, so the snapshot is not permanently incomplete.
-    # The per-item ``issue is None`` checks below already fail safe on any
-    # genuinely missing issue, and the warning remains defensive dead code.
-    issue_snapshot_truncated = False
     state_prs: dict[str, Any] = state.get("prs", {})
     # Issue #1844: on a no-remote backend ``_fetch_prs`` returns [] by
     # construction, but a local lane record in ``state["prs"]`` IS the live
@@ -1305,12 +1301,6 @@ def detect_drift(
         _synth = synthesize_open_pr(_local_entry)
         if _synth is not None:
             prs.append(_synth)
-    # Issue #762: PRs are now fetched via a paginated REST ``pulls`` snapshot.
-    # The list is either complete (we stopped because GitHub returned an
-    # under-full page) or the fetch raised. It is no longer a fixed
-    # ``_LIST_LIMIT`` page, so the snapshot is not permanently incomplete.
-    # state_pr_missing_on_github therefore runs unconditionally below.
-    pr_snapshot_incomplete = False
 
     drift: list[DriftItem] = []
     prs_linking_issue: dict[int, list[dict[str, Any]]] = {}
@@ -1703,7 +1693,8 @@ def detect_drift(
     # This must happen AFTER the PR loop (to populate open_prs_by_issue) but BEFORE
     # the issue loop (to populate issues_handled_by_session_relabel for mutual exclusion)
     if repo_root is not None:
-        now = reconcile_worker_sweep.sweep_worker_sessions(
+        # The round keeps the single ``now`` it sampled.
+        reconcile_worker_sweep.sweep_worker_sessions(
             config=config,
             repo_root=repo_root,
             drift=drift,
@@ -2122,9 +2113,9 @@ def detect_drift(
     # worker saw the issue close). Finalize the state and strip any labels that
     # still look active.
     #
-    # Issue #857: this loop used to be gated behind `if not
-    # issue_snapshot_truncated`, skipping the whole sweep whenever the issue
-    # list hit the page limit. That outer gate was unjustified -- the per-item
+    # Issue #857: this loop used to be gated behind a global issue-snapshot
+    # truncation flag that no longer exists, skipping the whole sweep whenever
+    # the issue list hit the page limit. That outer gate was unjustified -- the per-item
     # lookup two lines below already fails safe on a missing issue (`.get()` ->
     # None -> continue), which is exactly the same "missing is unanswerable,
     # skip per-item" reasoning the issue_status_normalized loop below makes in
@@ -2195,8 +2186,8 @@ def detect_drift(
     # just confirms target_status == current_status and continues without
     # emitting drift.
     #
-    # Issue #859 (PER-ITEM, not the global pr_snapshot_incomplete flag -- see
-    # the elif branch below for why): a per-issue index of PRs state.json
+    # Issue #859 (PER-ITEM, not the since-deleted global PR-snapshot flag --
+    # see the elif branch below for why): a per-issue index of PRs state.json
     # itself still tracks as open (status not yet "closed"/"merged") whose PR
     # number does not appear anywhere in this pass's `prs` snapshot at all
     # (`pr_numbers_on_github`, built above alongside state_pr_missing_on_github).
@@ -2249,8 +2240,8 @@ def detect_drift(
             # closed, and falling through to `target_status = None` would
             # strip its "closed" status -- a mass wipe with no signal in
             # the drift log to explain it. Skip unconditionally rather
-            # than gating on issue_snapshot_truncated: a missing issue is
-            # equally unanswerable regardless of *why* it's missing.
+            # than gating on the since-deleted global issue-snapshot flag:
+            # a missing issue is equally unanswerable regardless of *why* it's missing.
             continue
         if _issue_state(issue) == "CLOSED":
             target_status: str | None = "closed"
@@ -2258,9 +2249,9 @@ def detect_drift(
             target_status = PASSIVE_OPEN_STATUS
         elif untrusted_open_pr_by_issue.get(issue_number):
             # Issue #859 review: the first version of this fix gated on the
-            # GLOBAL `pr_snapshot_incomplete` flag, which is monotonic under
-            # `--state all` -- once total PR count crosses _LIST_LIMIT it is
-            # True on every future pass, forever, turning a `continue` here
+            # GLOBAL PR-snapshot-incompleteness flag that no longer exists,
+            # which was monotonic under `--state all` -- once total PR count crossed
+            # _LIST_LIMIT it was True on every future pass, forever, turning a `continue` here
             # into a permanent repo-wide kill switch on issue_status_normalized
             # (exactly what issue #857/#860 already fixed once, for the issue
             # side of this same loop, in commit 09721d5: "the per-item lookup
@@ -2317,9 +2308,9 @@ def detect_drift(
 
     # Issue #859 review comment 4: name what was actually deferred rather than
     # going silent. This fires only on passes where the per-item check above
-    # actually deferred at least one issue -- unlike the two blanket
-    # truncation warnings below, it is not tied to a global len(...) >=
-    # _LIST_LIMIT flag, so it stays proportionate to what really happened.
+    # actually deferred at least one issue -- it is tied to what was actually
+    # deferred, not to a global page-limit flag, so it stays proportionate to
+    # what really happened.
     if issue_status_normalization_deferred:
         logger.warning(
             "[repo=%s] issue_status_normalized deferred for %d issue(s) whose "
@@ -2347,69 +2338,6 @@ def detect_drift(
                     "re-run once the tracked PR reappears in the snapshot or "
                     "its state record converges to closed/merged",
                     "see issue #859",
-                ),
-            )
-        )
-
-    # Issue #15 / issue #259 / issue #857: if the issue snapshot hit the page
-    # limit, it is provably incomplete. state_active_status_issue_closed and
-    # issue_status_normalized above still ran against every issue inside the
-    # snapshot window -- only issue numbers that fell outside the (created-desc)
-    # page were silently skipped per-item (see the `issue is None` checks
-    # above). Emit a warning that reports that partial coverage honestly rather
-    # than claiming the sweeps were skipped outright.
-    if issue_snapshot_truncated:
-        logger.warning(
-            "[repo=%s] Issue snapshot is truncated at the page limit (%d); "
-            "state_active_status_issue_closed and issue_status_normalized ran "
-            "against the %d issues in the snapshot, but issues outside that "
-            "page window were not evaluated this pass",
-            _repo_slug(gh),
-            _LIST_LIMIT,
-            len(issues),
-        )
-        drift.append(
-            DriftItem(
-                kind="snapshot_truncated",
-                issue_number=None,
-                pr_number=None,
-                detail=(
-                    f"issue snapshot returned {_LIST_LIMIT} issues, matching the page limit; "
-                    "snapshot may be incomplete"
-                ),
-                fix_actions=(
-                    "state_active_status_issue_closed and issue_status_normalized "
-                    "ran against the in-window snapshot; issues outside the page "
-                    "window were not evaluated this pass",
-                    "full pagination is tracked in issue #857",
-                ),
-            )
-        )
-
-    # Defensive: this is dead code while _fetch_prs paginates to completion,
-    # but if the fetch is ever re-capped the warning (and DriftItem) must still
-    # carry the repo slug.
-    if pr_snapshot_incomplete:
-        logger.warning(
-            "[repo=%s] PR snapshot is incomplete (%d returned, %d tracked in state); "
-            "skipping state_pr_missing_on_github sweep for this pass",
-            _repo_slug(gh),
-            len(prs),
-            len(state_prs),
-        )
-        drift.append(
-            DriftItem(
-                kind="snapshot_truncated",
-                issue_number=None,
-                pr_number=None,
-                detail=(
-                    f"PR snapshot returned {len(prs)} PR(s) while state tracks "
-                    f"{len(state_prs)}; snapshot may be incomplete or the fetch may "
-                    "have failed"
-                ),
-                fix_actions=(
-                    "skip state_pr_missing_on_github sweep for this pass",
-                    "full pagination is tracked in issue #857",
                 ),
             )
         )
