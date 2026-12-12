@@ -1613,7 +1613,9 @@ it starts a detached `watch --release-only` process from the sidecar's
 `release_argv`, pinned with `--expect-session` and `--expect-attempt`, logs to
 `issue-<n>.cloud-release.log` and emits `cloud_session_release_started`. The
 process sends the stop message, removes both branches and marks the record
-finished. If a newer attempt already replaced the session it leaves it alone and
+finished. The command names the fire token's variable (`--fire-token-env`, never
+its value), and neither the environment the reap gives the process nor the
+process's own children hold that variable. If a newer attempt already replaced the session it leaves it alone and
 exits `0`; if it could not deliver the stop it exits `8` and the record stays
 open. The next attempt's watcher repeats the release before it starts.
 

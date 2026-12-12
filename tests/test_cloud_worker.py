@@ -16,6 +16,7 @@ import pytest
 from charlie_work import claude_code, cloud_worker, launch_events
 from charlie_work.claude_code import _render_command
 from charlie_work.cloud_config import CloudConfig
+from charlie_work.cloud_session import watch
 from charlie_work.cloud_session.billing import is_billing_variable
 from charlie_work.config import WORKER_OUTCOME_FILENAME, OrchestratorConfig
 from charlie_work.worktree import WorktreeInfo
@@ -120,6 +121,31 @@ def test_braces_in_configured_values_survive_template_rendering(tmp_path: Path) 
     assert command[command.index("--issue") + 1] == "7"
     assert command[command.index("--branch") + 1] == "agent/x"
     assert command[command.index("--prompt-path") + 1] == "prompt.md"
+
+
+def test_the_release_command_names_the_token_variable_and_never_its_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("FIRE_TOKEN", "s3cret-token-value")
+    argv = cloud_worker.release_command(7, tmp_path / "s", tmp_path / "repo", _cloud_config())
+
+    assert argv[argv.index("--fire-token-env") + 1] == "FIRE_TOKEN"
+    assert argv.index("--fire-token-env") < argv.index("--claude-command")
+    assert "s3cret-token-value" not in argv
+    parser = watch.build_parser()
+    args = parser.parse_args(argv[4:])
+    watch._check_arguments(parser, args)
+    assert args.fire_token_env == "FIRE_TOKEN"
+    assert args.claude_command == ["claude"]
+
+
+@pytest.mark.parametrize("name", ["", "  "])
+def test_the_release_command_omits_an_empty_token_variable(tmp_path: Path, name: str) -> None:
+    config = _cloud_config(fire_token_env=name)
+
+    argv = cloud_worker.release_command(7, tmp_path / "s", tmp_path / "repo", config)
+
+    assert "--fire-token-env" not in argv
 
 
 def test_launch_runs_exactly_the_watcher_command(

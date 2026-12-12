@@ -80,6 +80,7 @@ def release_argv(
     log_file: Path | None = None,
     expect: str | None = None,
     attempt: int | None = None,
+    fire_token_env: str | None = None,
 ) -> list[str]:
     argv = [
         "--release-only",
@@ -89,6 +90,11 @@ def release_argv(
         "--log-file", str(log_file or tmp_path / "release.log"),
         "--claude-command", "claude",
     ]  # fmt: skip
+    if fire_token_env is not None:
+        argv[argv.index("--claude-command") : argv.index("--claude-command")] = [
+            "--fire-token-env",
+            fire_token_env,
+        ]
     if expect is not None:
         argv += ["--expect-session", expect]
     if attempt is not None:

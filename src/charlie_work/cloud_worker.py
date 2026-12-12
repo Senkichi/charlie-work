@@ -22,6 +22,7 @@ from .atomic_write import write_json_atomic
 from .claude_code import ClaudeWorkerRecord, launch_claude_worker
 from .cloud_session import state as cloud_state
 from .cloud_session.billing import subscription_env
+from .cloud_session.secret_env import take_variable
 from .config import WORKER_OUTCOME_FILENAME, OrchestratorConfig
 from .dispatch_results import (
     SessionDispatchResult,
@@ -104,10 +105,13 @@ def release_command(
     """The argv that stops the issue's recorded session and removes its branches.
 
     It carries no secret: the stop message and the branch removals need only
-    the CLI and git, run from ``repo_root``. It is a list, never a template, so
-    every part reaches the process as written. The reap appends
+    the CLI and git, run from ``repo_root``. It names the fire token's variable
+    (never its value) so the release process, and the reap that starts it,
+    can keep that variable out of their environments. It is a list, never a
+    template, so every part reaches the process as written. The reap appends
     ``--expect-session`` (``release_on_reap``).
     """
+    token_env = config.cloud.fire_token_env
     return [
         sys.executable,
         "-P",
@@ -122,6 +126,8 @@ def release_command(
         str(repo_root),
         "--log-file",
         str(release_log_path(sessions_dir, issue_number)),
+        *(("--fire-token-env", token_env) if token_env.strip() else ()),
+        # Last: it takes the rest of the arguments up to the next flag.
         "--claude-command",
         *(config.cloud.command or ("claude",)),
     ]
@@ -165,6 +171,18 @@ def _stored_release_argv(sidecar: Path) -> list[str] | None:
     if isinstance(argv, list) and argv and all(isinstance(part, str) for part in argv):
         return argv
     return None
+
+
+def _release_env(argv: list[str]) -> dict[str, str]:
+    """The environment of the release process: the subscription's, less the fire token variable.
+
+    The variable is the one ``--fire-token-env`` in ``argv`` names; a command
+    without it leaves the environment as the subscription filter returns it.
+    """
+    env = subscription_env(os.environ)
+    if "--fire-token-env" in argv[:-1]:
+        take_variable(env, argv[argv.index("--fire-token-env") + 1])
+    return env
 
 
 def release_on_reap(
@@ -222,7 +240,7 @@ def release_on_reap(
                 pinned,
                 priority=CpuPriority.BELOW_NORMAL,
                 cwd=str(sessions_dir),
-                env=subscription_env(os.environ),
+                env=_release_env(argv),
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=stderr,

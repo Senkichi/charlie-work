@@ -8,6 +8,7 @@ all write the record of that session.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from dataclasses import replace
@@ -27,7 +28,7 @@ from _cloud_release_fixtures import (  # noqa: F401
     session_record,
 )
 from charlie_work import state as fleet_state
-from charlie_work.cloud_session import bootstrap, state, watch
+from charlie_work.cloud_session import aux_branch, bootstrap, state, watch
 from charlie_work.cloud_session.billing import is_billing_variable
 from charlie_work.cloud_session.driver import ClaudeCloudRoutine
 
@@ -431,3 +432,72 @@ def test_a_record_that_is_locked_too_long_leaves_the_release_unfinished(
     assert code == watch.EXIT_STOP_UNDELIVERED
     assert state.load(path) == session_record()
     assert watch.MARK_WATCHER_ERROR in log_file.read_text(encoding="utf-8")
+
+
+# --- the fire token never reaches the release process's children ----------------------
+
+TOKEN_ENV = "TOKEN_ENV_PLACEHOLDER"
+
+
+def _holds_token(env: object) -> bool:
+    return any(key.strip().upper() == TOKEN_ENV for key in env)  # type: ignore[attr-defined]
+
+
+@pytest.fixture
+def git_envs(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """The environment every branch removal is given."""
+    seen: list[object] = []
+
+    def delete_branch(repo: Path, branch: str, *, env: object = None) -> bool:
+        seen.append(env)
+        return True
+
+    monkeypatch.setattr(aux_branch, "delete_branch", delete_branch)
+    return seen
+
+
+@pytest.mark.parametrize("name", [TOKEN_ENV, TOKEN_ENV.lower(), f" {TOKEN_ENV} "])
+def test_release_only_removes_the_fire_token_variable_before_any_child_runs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sends: SendRecorder,
+    git_envs: list[object],
+    name: str,
+) -> None:
+    monkeypatch.setenv(TOKEN_ENV, "s3cret-token-value")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    state.save(state.state_path(tmp_path / "sessions", ISSUE), session_record())
+
+    code = watch.main(
+        release_argv(
+            tmp_path, repo_root=repo_root, fire_token_env=name, expect=SESSION_ID, attempt=1
+        )
+    )
+
+    assert code == watch.EXIT_OK
+    [(_, _, _, send_env)] = sends.calls
+    assert git_envs, "the branches were removed"
+    for env in [send_env, *git_envs]:
+        assert not _holds_token(env)
+        assert env["KEEP_ME"] == "yes"
+    assert not _holds_token(os.environ)
+
+
+def test_release_only_without_a_token_name_leaves_the_environment_as_it_was(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    sends: SendRecorder,
+    git_envs: list[object],
+) -> None:
+    monkeypatch.setenv(TOKEN_ENV, "s3cret-token-value")
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    state.save(state.state_path(tmp_path / "sessions", ISSUE), session_record())
+
+    code = watch.main(release_argv(tmp_path, repo_root=repo_root, expect=SESSION_ID, attempt=1))
+
+    assert code == watch.EXIT_OK
+    [(_, _, _, send_env)] = sends.calls
+    assert _holds_token(send_env) and _holds_token(os.environ)

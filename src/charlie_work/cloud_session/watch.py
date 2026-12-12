@@ -421,8 +421,10 @@ def run(
         sleep(cfg.poll_seconds)
 
 
-# Arguments that only a process starting a session uses, and only one releasing
-# a session uses. Each mode requires its own and refuses the other's.
+# Arguments that only a process starting a session requires, and only one releasing
+# a session uses. Start mode requires its own and refuses the release ones. Release
+# mode requires only ``repo_root`` and refuses nothing: it ignores the start ones,
+# except ``fire_token_env``, which it uses to drop the token from its environment.
 _START_ARGUMENTS = ("branch", "prompt_path", "trigger_id", "fire_token_env")
 _RELEASE_ARGUMENTS = ("repo_root", "expect_session", "expect_attempt", "log_file")
 
@@ -445,7 +447,10 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--max-session-minutes", type=float, default=120.0)
     start.add_argument("--session-label", default="fleet")
     start.add_argument("--trigger-id")
-    start.add_argument("--fire-token-env")
+    start.add_argument(
+        "--fire-token-env",
+        help="the fire token's variable; --release-only removes it from its environment",
+    )
     release = parser.add_argument_group("releasing a session (--release-only)")
     release.add_argument("--repo-root", type=Path, help="checkout git and the CLI run from")
     release.add_argument(
@@ -499,6 +504,9 @@ def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
     attempt other than ``--expect-session`` and ``--expect-attempt`` name: a
     newer attempt owns the issue's session then.
     """
+    # The reap's environment may still hold the fire token (an empty launch prefix
+    # keeps it in the daemon's): drop it before any child process starts.
+    take_variable(os.environ, args.fire_token_env or "")
     # A release starts no session, so the trigger id and token variable go unused.
     driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))
     released = release_session(

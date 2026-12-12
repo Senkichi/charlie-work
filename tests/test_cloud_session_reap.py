@@ -46,6 +46,7 @@ RELEASE_ARGV = [
     str(ISSUE),
 ]
 PINNED_ARGV = [*RELEASE_ARGV, "--expect-session", SESSION_ID, "--expect-attempt", "1"]
+TOKEN_ENV = "TOKEN_ENV_PLACEHOLDER"
 
 
 @pytest.fixture(autouse=True)
@@ -102,6 +103,40 @@ def _view(sessions_dir: Path, adapter_kind: str = "claude-cloud") -> WorkerView:
 def _events(state_dir: Path) -> list[dict[str, Any]]:
     log = instrumentation.read_event_log(state_dir / "state.json")
     return [event for event in log if event["kind"] == EVENT_KIND]
+
+
+@pytest.mark.parametrize("name", [TOKEN_ENV, TOKEN_ENV.lower(), f" {TOKEN_ENV} "])
+def test_the_release_process_gets_an_environment_without_the_fire_token(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spawns: SpawnRecorder, name: str
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setenv(TOKEN_ENV, "s3cret-token-value")
+    monkeypatch.setenv("KEEP_ME", "yes")
+    argv = [*RELEASE_ARGV, "--fire-token-env", name]
+    _write_sidecar(sessions_dir, "cloud", release_argv=argv)
+    state.save(state.state_path(sessions_dir, ISSUE), session_record())
+
+    _view(sessions_dir).reap_sidecar(sessions_dir)
+
+    [(spawned, kwargs)] = spawns.calls
+    assert spawned == [*argv, "--expect-session", SESSION_ID, "--expect-attempt", "1"]
+    assert [key for key in kwargs["env"] if key.strip().upper() == TOKEN_ENV] == []
+    assert kwargs["env"]["KEEP_ME"] == "yes"
+    assert os.environ[TOKEN_ENV] == "s3cret-token-value", "the daemon's own environment is kept"
+
+
+def test_a_release_command_with_no_token_name_gets_the_environment_as_it_was(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, spawns: SpawnRecorder
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    monkeypatch.setenv(TOKEN_ENV, "s3cret-token-value")
+    _write_sidecar(sessions_dir, "cloud", release_argv=RELEASE_ARGV)
+    state.save(state.state_path(sessions_dir, ISSUE), session_record())
+
+    _view(sessions_dir).reap_sidecar(sessions_dir)
+
+    [(_, kwargs)] = spawns.calls
+    assert kwargs["env"][TOKEN_ENV] == "s3cret-token-value"
 
 
 def test_reap_of_an_unfinished_session_starts_the_release_and_returns(
@@ -432,8 +467,11 @@ def test_the_release_command_carries_the_configured_cli_verbatim_and_no_secret(
         "claude",
         "{weird}",
     ]
-    for secret_part in ("secretenv", "FIRE_TOKEN", "trig_01Xyz", "--trigger-id"):
+    for secret_part in ("secretenv", "trig_01Xyz", "--trigger-id"):
         assert secret_part not in argv
+    # The variable's name is not a secret; it is how the release drops the token.
+    assert argv.count("FIRE_TOKEN") == 1
+    assert argv[argv.index("FIRE_TOKEN") - 1] == "--fire-token-env"
 
 
 def test_a_launch_that_failed_records_no_release_command(
