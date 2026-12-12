@@ -1,0 +1,2 @@
+warning
+# ci-fleet runner health sweep: a runner instance's .env is missing, unreadable or lacks a provisioned key. One event per bad instance per sweep; the payload names the remediation.

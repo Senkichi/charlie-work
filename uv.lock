@@ -24,7 +24,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ci-fleet", specifier = ">=0.8.5" },
+    { name = "ci-fleet", specifier = ">=0.8.6" },
     { name = "psutil", specifier = ">=5.9" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8" },
     { name = "pytest-split", marker = "extra == 'dev'", specifier = ">=0.11" },
@@ -38,7 +38,7 @@ provides-extras = ["dev"]
 
 [[package]]
 name = "ci-fleet"
-version = "0.8.5"
+version = "0.8.6"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "filelock" },
@@ -46,7 +46,7 @@ dependencies = [
     { name = "pyyaml" },
 ]
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/84/5d/f80cc5e235ac5c55586e87fa3ae446db2a326b1e773b51dce5f6b0c7ec63/ci_fleet-0.8.5-py3-none-any.whl", hash = "sha256:d59cfc05db78df191e4b4d67024a3f811d326af4011ca1bb60e09210272d1af4", size = 588104, upload-time = "2026-11-30T01:41:02.955Z" },
+    { url = "https://files.pythonhosted.org/packages/48/da/b14fda5f60f6efb975a8458c86aa43e24ac14bdc600472cd0e9c8cfa7584/ci_fleet-0.8.6-py3-none-any.whl", hash = "sha256:3369a786c137a883c8eb6607df1e301c2307f8dfb30bc97f2ea3f17161cf82cd", size = 615880, upload-time = "2026-12-12T00:44:22.833Z" },
 ]
 
 [[package]]
