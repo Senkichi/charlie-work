@@ -130,6 +130,9 @@ def _called_names(tree: ast.AST) -> list[str]:
     [
         pytest.param("claude_code", "launch_claude_worker", id="launch_claude_worker"),
         pytest.param("devin_shell", "launch_devin_session", id="launch_devin_session"),
+        pytest.param(
+            "devin_review_resume", "resume_exec_rejected_review", id="resume_exec_rejected_review"
+        ),
     ],
 )
 def test_post_spawn_tail_goes_through_complete_launch(
