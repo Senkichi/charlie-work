@@ -44,6 +44,19 @@ assumes the fleet host.
 5. Where the task names a directory on the fleet host, use the root of your
    repository checkout instead.
 6. If you receive the message `{stop_text}`, stop at once and push nothing more.
+7. The task's scratch-file rule (`$TMPDIR` only, never a literal `/tmp/...` path)
+   guards a host that sessions share. This VM is yours alone, so `/tmp` is private
+   to this session: rule 3 uses it, and so do you whenever `$TMPDIR` is unset.
+8. If the task's test command starts with the path of a fleet-host executable (as
+   `ci-fleet test ... --` does), that tool is not installed here. Run the part
+   after its `--` instead, on the test files your diff touches and the tests that
+   cover the modules it changes. Run the full suite only when the diff changes a
+   public signature, a return shape, an exception another module consumes, a DB
+   schema or a module re-export.
+9. A task step that runs the fleet's own tooling (for example
+   `python -m charlie_work.attachment_contracts`) applies only if that command
+   runs here; if it does not, skip it and say so in `pr_body`. Post no comment on
+   a pull request: none exists yet. Put what it would say in `pr_body`.
 
 ---
 
