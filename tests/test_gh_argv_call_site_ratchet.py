@@ -34,7 +34,6 @@ _COUNTED_CLASS_NAMES = frozenset({"GitHub", "LocalFileGitHub"})
 
 EXPECTED_RUN_CALL_SITES: dict[str, int] = {
     "aggregate_job_heal.py": 2,
-    "ci_fleet_provisioning_client.py": 1,
     "doctor.py": 4,
     "fleet_registry.py": 1,
     "github.py": 2,

@@ -135,6 +135,8 @@ from ci_fleet.charlie_work_adapter import (
     save_allocation_skip,
     scale_down_idle_runners,
 )
+from ci_fleet.github import GitHubClient
+
 from .state import save_state, state_lock, utc_now
 from .subprocess_runner import RunResult, no_console_window_kwargs, run_captured
 from .preflight import PreflightPaths, run_preflight
@@ -291,7 +293,7 @@ def _ci_fleet_worktree_dirty(module_file: Path | None = None) -> _CiFleetDirtyCh
 
 
 def run_allocation_pass_with_ci_fleet_guard(
-    gh: GitHub,
+    gh: GitHubClient,
     allocation: Any,
     *,
     managed_root_fallback: str,
@@ -302,6 +304,9 @@ def run_allocation_pass_with_ci_fleet_guard(
     full_pass_interval_seconds: int,
 ) -> tuple[Any, _CiFleetDirtyCheck]:
     """Run ci_fleet's ``run_allocation_pass`` with the #927 actuation guard applied.
+
+    ``gh`` is the read-only Edge client (``GitHub.ci_fleet_client()``), which
+    this wrapper only forwards to ci_fleet.
 
     This is the single point of enforcement for the dirty-worktree guard:
     every caller that can start or park a runner listener must go through
@@ -729,7 +734,7 @@ def _run_fleet_allocation_prologue(
     # this pass plans and reports but never parks or starts a runner. See the
     # wrapper's docstring for why the guard lives there and not inline here.
     result, dirty_check = run_allocation_pass_with_ci_fleet_guard(
-        gh,
+        gh.ci_fleet_client(),
         allocation,
         managed_root_fallback=getattr(runner_scaling, "managed_root", "") or "",
         fleet_dir_override=fleet_dir_override,
@@ -956,7 +961,9 @@ def _run_fleet_autoscale_prologue(
     gh = GitHub(repo_root=repo_root, runtime=config.runtime, dry_run=dry_run)
 
     # Observe current pool state
-    state = observe_runner_pool(gh, config.runner_scaling, state_dir=paths.root, dry_run=dry_run)
+    state = observe_runner_pool(
+        gh.ci_fleet_client(), config.runner_scaling, state_dir=paths.root, dry_run=dry_run
+    )
 
     # Check cooldown and idle duration
     in_cooldown = is_in_cooldown(paths.root, config.runner_scaling.cooldown_minutes)

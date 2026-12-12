@@ -2142,7 +2142,7 @@ class OrchestratorApp:
                 # threaded anyway so the call site stays honest if one is ever
                 # added, and so the dry-run call-site guard stays a bright line.
                 pool_state = observe_runner_pool(
-                    self.gh, self.config.runner_scaling, dry_run=self.gh.dry_run
+                    self.gh.ci_fleet_client(), self.config.runner_scaling, dry_run=self.gh.dry_run
                 )
                 runners_data = format_runner_pool_state(pool_state)
             except Exception:
