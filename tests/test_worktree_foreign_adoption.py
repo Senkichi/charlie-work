@@ -15,8 +15,8 @@ work — on disk.
 This module covers the ordinary-rework gate and adoption semantics: the
 safety refusals, the branch matcher, registered-path resolution, the adoption
 event, and borrowed-checkout mutation containment (scaffolding repair, .venv
-junctions). Recovery-mode adoption, the liveness probe, and launch-failure
-teardown live in ``tests/test_worktree_foreign_adoption_recovery.py`` — the
+junctions). Recovery-mode adoption and the liveness probe live in
+``tests/test_worktree_foreign_adoption_recovery.py`` — the
 file-size ratchet (issue #1442) required the split, and the shared
 remote/clone helpers moved to ``tests/_worktree_fixtures.py``.
 """
