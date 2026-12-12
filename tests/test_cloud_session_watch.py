@@ -11,6 +11,7 @@ import pytest
 
 from charlie_work.cloud_session import aux_branch, bootstrap, state, watch
 from charlie_work.cloud_session.driver import CloudStart
+from charlie_work.verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 
 BRANCH = "agent/issue-7-fix-thing"
 
@@ -179,6 +180,23 @@ def test_blocked_session_writes_the_blocked_outcome(rig: Rig) -> None:
     blocked = {"outcome": "blocked", "reason_kind": "needs_host", "detail": "needs the host"}
     assert rig.run(FakeDriver(), lambda: rig.session_reports(blocked)) == watch.EXIT_OK
     assert rig.local_outcome() == blocked
+
+
+def test_verified_no_changes_session_is_carried_verbatim_without_moving_the_branch(
+    rig: Rig,
+) -> None:
+    claim = {"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "pytest -q: 3 passed", "extra": 1}
+    before = _git(rig.worktree, "rev-parse", "HEAD")
+    driver = FakeDriver()
+
+    assert rig.run(driver, lambda: rig.session_reports(claim)) == watch.EXIT_OK
+
+    assert rig.local_outcome() == claim
+    assert _git(rig.worktree, "rev-parse", "HEAD") == before
+    assert rig.remote_branches() == {"main", BRANCH}
+    saved = state.load(state.state_path(rig.sessions, 7))
+    assert saved is not None and saved.finished
+    assert driver.sent == []
 
 
 def test_failed_start_reports_unavailable_and_cleans_up(rig: Rig) -> None:

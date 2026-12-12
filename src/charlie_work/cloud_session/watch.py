@@ -24,6 +24,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..atomic_write import write_json_atomic
+from ..verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 from . import aux_branch, bootstrap, state
 from .driver import ClaudeCloudRoutine, CloudDriver
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
@@ -39,6 +40,10 @@ EXIT_TIMEOUT = 6
 MARK_UNAVAILABLE = "CLOUD_UNAVAILABLE"
 MARK_OUTCOME_INVALID = "CLOUD_OUTCOME_INVALID"
 MARK_TIMEOUT = "CLOUD_SESSION_TIMEOUT"
+
+# Outcomes a session reports without pushing work: the local outcome file
+# carries them as written, with no ``pr_created`` added.
+_NO_PUSH_OUTCOMES = ("blocked", VERIFIED_NO_CHANGES_OUTCOME)
 
 # Polls to wait for the work branch to show the head the outcome names. The
 # session pushes its work first, so one extra poll covers replication lag.
@@ -104,7 +109,7 @@ def _stop_earlier_session(
 
 def _write_local_outcome(cfg: WatchConfig, outcome: Mapping[str, object]) -> None:
     payload = dict(outcome)
-    if payload.get("outcome") != "blocked":
+    if payload.get("outcome") not in _NO_PUSH_OUTCOMES:
         payload.setdefault("pr_created", False)
     write_json_atomic(cfg.worktree / cfg.local_outcome_filename, payload)
 
@@ -189,6 +194,10 @@ def run(
             if outcome.get("outcome") == "blocked":
                 _write_local_outcome(cfg, outcome)
                 log(f"cloud: session reported blocked ({outcome.get('reason_kind')})")
+                return finish(EXIT_OK)
+            if outcome.get("outcome") == VERIFIED_NO_CHANGES_OUTCOME:
+                _write_local_outcome(cfg, outcome)
+                log(f"cloud: session reported {VERIFIED_NO_CHANGES_OUTCOME}")
                 return finish(EXIT_OK)
             if heads.get(cfg.branch) == outcome["head_sha"]:
                 try:

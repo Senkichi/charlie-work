@@ -12,6 +12,7 @@ import pytest
 
 from charlie_work.cloud_session import aux_branch, bootstrap, driver, outcome
 from charlie_work.subprocess_runner import no_console_window_kwargs
+from charlie_work.verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -150,6 +151,13 @@ def test_blocked_outcome_accepted() -> None:
     assert outcome.parse_outcome(json.dumps(blocked)) == blocked
 
 
+def test_verified_no_changes_outcome_accepted_as_written() -> None:
+    verified = {"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "ran the checks; all passed"}
+    assert outcome.parse_outcome(json.dumps(verified)) == verified
+    bare = {"outcome": VERIFIED_NO_CHANGES_OUTCOME}
+    assert outcome.parse_outcome(json.dumps(bare)) == bare
+
+
 @pytest.mark.parametrize(
     "text",
     [
@@ -160,6 +168,7 @@ def test_blocked_outcome_accepted() -> None:
         json.dumps({**_PUSH, "pr_title": ""}),
         json.dumps({key: value for key, value in _PUSH.items() if key != "pr_body"}),
         json.dumps({"outcome": "blocked"}),
+        json.dumps({"outcome": "unknown_outcome", "detail": "d"}),
     ],
 )
 def test_unusable_outcome_rejected(text: str) -> None:
