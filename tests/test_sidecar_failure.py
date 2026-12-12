@@ -35,7 +35,7 @@ def _access(kind: str) -> adapter_fate_profile.SidecarAccess:
     return profile.sidecar
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_payload(path: Path, payload: dict[str, Any]) -> None:
     path.write_text(json.dumps(payload), encoding="utf-8")
 
 
@@ -59,13 +59,13 @@ def _seed_sidecar(
         "failure_kind": failure_kind,
     }
     sidecar_path = _access(kind).path(sessions_dir, 9)
-    _write_json(sidecar_path, payload)
+    _write_payload(sidecar_path, payload)
     return sidecar_path, payload, log_path
 
 
 def _write_terminal(sessions_dir: Path, kind: str, payload: dict[str, Any]) -> None:
     terminal_path = worker_terminal_status_path(sessions_dir, 9, _access(kind).terminal_suffix)
-    _write_json(terminal_path, payload)
+    _write_payload(terminal_path, payload)
 
 
 def _sidecar_payload(path: Path) -> dict[str, Any]:
@@ -185,6 +185,6 @@ def test_harness_auth_allowed(
     expected: bool,
 ) -> None:
     if terminal is not None:
-        _write_json(tmp_path / "issue-9.devin.terminal.json", terminal)
+        _write_payload(tmp_path / "issue-9.devin.terminal.json", terminal)
 
     assert sidecar_failure._harness_auth_allowed(tmp_path, 9, "devin", 123, config) is expected
