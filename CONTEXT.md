@@ -201,8 +201,12 @@ A long-running process that repeats passes on a fixed cadence and can relaunch i
 _Avoid_: Using "loop" for a single pass
 
 **Supervisor**:
-The sweep inside each repo pass that checks worker health and applies tripwires.
+The sweep inside each repo pass that checks worker health and applies tripwires. The code calls it the stalled sweep.
 _Avoid_: Fleet, daemon
+
+**Dead-worker sweep**:
+The sweep inside each repo pass that owns what happens to a worker that is no longer alive: failure classification, restart intensity, park or salvage, and sidecar reap. `charlie mop-up --fix` runs it too.
+_Avoid_: Dead-session sweep, dead-session lane
 
 **Worker health**:
 How the supervisor classifies a live worker: healthy, slow, stalled, runaway, dead, or orphaned.
@@ -214,6 +218,9 @@ _Avoid_: Outcome (the worker's own report is only one input), status
 **Tripwire**:
 A configured limit on a worker (stall, wall-clock time, no-progress loop, cost) that triggers an intervention when crossed.
 _Avoid_: Watchdog, alarm
+
+**Launch stall**:
+A tripwire for a worker that is alive but whose log has stayed frozen at the launch shim marker past the launch grace; the supervisor kills it and the dead-worker sweep reclaims its issue.
 
 **Restart intensity**:
 How many times a stuck worker has been redispatched automatically. When it hits its cap, the issue is escalated instead of redispatched again.

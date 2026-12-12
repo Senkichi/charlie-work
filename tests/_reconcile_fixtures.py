@@ -107,6 +107,9 @@ class FakeGitHub:
             return [] if json_output else ""
         raise AssertionError(f"unexpected gh.run call: {args}")
 
+    def pr_list(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        return [pr for pr in self._prs if str(pr.get("state") or "OPEN").upper() == "OPEN"]
+
     def add_issue_label(self, number: int, label: str) -> bool:
         self.labels_added.append((number, label))
         return (number, label) not in self._fail_add_labels

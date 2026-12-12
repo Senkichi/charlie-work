@@ -490,10 +490,12 @@ def test_reconcile_dry_run_never_reaches_salvage_push_branch(
     # test's subject is the ``apply_drift_fixes`` dry-run gate, not the
     # host-effects gate, so wrap ``detect_drift`` to force
     # ``host_effects=True`` and keep the fixture's drift item live.
+    # ``reconcile()`` now always skips Reconcile's own dead-Worker block.
     real_detect_drift = detect_drift
 
     def _detect_drift_with_host_effects(*args: object, **kwargs: object) -> list[DriftItem]:
         kwargs["host_effects"] = True
+        kwargs["skip_dead_session_sweep"] = False
         return real_detect_drift(*args, **kwargs)
 
     monkeypatch.setattr(

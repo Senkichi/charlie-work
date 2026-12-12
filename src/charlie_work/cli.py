@@ -238,8 +238,9 @@ def build_parser() -> argparse.ArgumentParser:
         "--fix",
         action="store_true",
         help=(
-            "Apply label/state repairs for detected drift. Without this flag "
-            "reconcile repairs nothing and never signals or reaps a Worker."
+            "Apply label/state repairs for detected drift, after running the "
+            "dead-worker sweep. Without this flag reconcile repairs nothing "
+            "and never signals or reaps a Worker."
         ),
     )
 
