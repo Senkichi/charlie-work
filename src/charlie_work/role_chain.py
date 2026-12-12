@@ -26,8 +26,9 @@ behaves exactly as a role did before this module existed.
 
 from __future__ import annotations
 
+import hashlib
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any
 
@@ -62,11 +63,40 @@ class RoleEntry:
 
     @property
     def key(self) -> tuple[str, str]:
-        """The quota-ledger key: a provider restriction is per (harness, model)."""
+        """The quota-ledger key of a local entry: a provider restriction is per (harness, model).
+
+        What a remote entry is keyed by depends on the repo's config, so
+        launches, selection and window attribution take it from
+        :func:`ledger_key`.
+        """
         return (self.harness, self.model)
 
     def to_payload(self) -> dict[str, str]:
         return {"harness": self.harness, "model": self.model}
+
+
+def ledger_key(entry: RoleEntry, config: Any) -> tuple[str, str]:
+    """The quota-ledger key of ``entry`` for the repo ``config`` belongs to.
+
+    The ledger is fleet-wide, so a key shared by every repo lets one repo's
+    failure restrict all of them. A harness whose registry entry is ``remote``
+    runs on a per-repo cloud task, so its key's model slot is a short hash of
+    that task's id (never the id itself, which the ledger and the sidecars would
+    then hold): a failure of one task restricts that task's entry in every repo
+    that uses it, and no other. Any other entry keeps its own
+    ``(harness, model)``. The one place the key is derived, for the launch
+    stamp, the ledger lookups and the window attribution alike.
+    """
+    capabilities = HARNESS_REGISTRY.get(entry.harness)
+    if capabilities is None or not capabilities.remote:
+        return entry.key
+    task = str(config.cloud.trigger_id).strip()
+    return (entry.harness, "task:" + hashlib.sha256(task.encode("utf-8")).hexdigest()[:12])
+
+
+def ledger_keys(chain: Sequence[RoleEntry], config: Any) -> tuple[tuple[str, str], ...]:
+    """:func:`ledger_key` of every entry of ``chain``, in order."""
+    return tuple(ledger_key(entry, config) for entry in chain)
 
 
 def chain_of(role: Any) -> tuple[RoleEntry, ...]:
