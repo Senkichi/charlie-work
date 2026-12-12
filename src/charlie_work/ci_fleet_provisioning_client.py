@@ -12,12 +12,12 @@ so the two token-mint POSTs have no row and ``GitHub.run`` raises
 ``ProvisioningGitHubClient`` is the provisioning-only exception, constructed
 inline at the provisioning and scale-down hand-off sites and nowhere else
 (pinned by the census test in ``tests/test_ci_fleet_provisioning_client.py``).
-Every allocation and observation hand-off keeps the bare client, which keeps
-refusing both POSTs, so allocation can never mint through charlie-work.
-Everything this client does not explicitly accept -- every other argv, and
-every wrapped client with no guarded transport -- is relayed to the wrapped
-``run`` unchanged, so reads behave exactly as today and every other mutating
-spelling still raises.
+Every allocation and observation hand-off passes the read-only Edge client,
+so allocation can never mint through charlie-work. Everything this client
+does not explicitly accept -- every other argv, and every wrapped client with
+no guarded transport -- is relayed to the wrapped client's Edge client. Reads
+render exactly as the wrapped ``run`` did, and every unsupported or mutating
+spelling raises there.
 
 The minted value is a credential: this module never caches, logs or writes
 it. The response travels from ``transport.send`` to the same outcome
@@ -47,11 +47,13 @@ _MINT_ARGV = frozenset(
 class ProvisioningGitHubClient:
     """A ``ci_fleet.github.GitHubClient`` that accepts the two token-mint POSTs.
 
-    Wraps the client charlie-work would otherwise hand ``ci_fleet`` directly.
-    Bound inline at the provisioning/scale-down hand-off sites only; every
-    other hand-off passes the bare client, so a mint attempted outside
-    provisioning is refused: the registration mint raises ``GitHubError``, and
-    ``mint_remove_token`` returns the refusal as ``(False, message)``.
+    Reads and every other non-mint argv relay through the wrapped client's
+    Edge client; only the two token-mint POSTs are sent through the wrapped
+    client's guarded transport. Bound inline at the provisioning/scale-down
+    hand-off sites only; every other hand-off passes the Edge client, so a mint attempted
+    outside provisioning is refused: the registration mint raises
+    ``GitHubError``, and ``mint_remove_token`` returns the refusal as
+    ``(False, message)``.
     """
 
     gh: Any
@@ -65,7 +67,9 @@ class ProvisioningGitHubClient:
     ) -> Any:
         transport = getattr(self.gh, "_transport_v2", None)
         if transport is None or tuple(args) not in _MINT_ARGV:
-            return self.gh.run(args, json_output=json_output, allow_failure=allow_failure)
+            return self.gh.ci_fleet_client().run(
+                args, json_output=json_output, allow_failure=allow_failure
+            )
         command = " ".join(["gh", *args])
         if self.gh.dry_run:
             # The shape run_legacy returns for a suppressed mutation; ci_fleet
