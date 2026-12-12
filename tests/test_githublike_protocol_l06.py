@@ -227,29 +227,12 @@ def test_merged_pr_list_delegate_forwards_through_run(tmp_path: Path) -> None:
     }
 
 
-def test_merged_pr_list_delegate_raises_githuberror_on_bad_shape(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """``merged_pr_list`` must still raise ``GitHubError`` (not some
-    PullRequests-local, unrelated exception type) when ``gh api`` returns a
-    non-list shape, exercising the identity-sensitive
-    ``ci_fleet.github.GitHubError`` import this leaf adds to
-    ``pull_requests.py`` (see that module's import block: a local
-    re-declaration would be a structurally identical but unrelated type that
-    no ``except GitHubError`` handler in the rest of the codebase would
-    catch).
-    """
-
-    def fake_run(
-        self: GitHub, args: list[str], *, json_output: bool = False, long_call: bool = False
-    ) -> dict:
-        return {"unexpected": "shape"}
-
-    monkeypatch.setattr(GitHub, "run", fake_run)
-
-    gh = GitHub(tmp_path)
-    with pytest.raises(_github_module.GitHubError):
+def test_merged_pr_list_delegate_raises_githuberror_on_bad_shape(tmp_path: Path) -> None:
+    """A non-list page body makes ``merged_pr_list`` raise ``GitHubError``."""
+    gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok({"unexpected": "shape"})]))
+    with pytest.raises(_github_module.GitHubError, match="no parseable list for page 1"):
         gh.merged_pr_list()
+    assert len(http.api_requests) == 1
 
 
 def test_pr_view_delegate_forwards_through_run(tmp_path: Path) -> None:
