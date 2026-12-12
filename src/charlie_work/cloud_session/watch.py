@@ -8,8 +8,10 @@ local worktree, writes the outcome file a local worker would have written,
 and exits. Nothing downstream of the launch needs to know the work ran
 elsewhere.
 
-Run as ``python -m charlie_work.cloud_session.watch`` with the worktree as
-the working directory.
+Every failure ends as an exit code from the set below and a marker line in
+the log; nothing escapes as a traceback. Run as
+``python -m charlie_work.cloud_session.watch`` with the worktree as the
+working directory.
 """
 
 from __future__ import annotations
@@ -18,7 +20,8 @@ import argparse
 import os
 import sys
 import time
-from collections.abc import Callable, Mapping
+import traceback
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -26,27 +29,36 @@ from pathlib import Path
 from ..atomic_write import write_json_atomic
 from ..verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 from . import aux_branch, bootstrap, state
-from .driver import ClaudeCloudRoutine, CloudDriver
+from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
 
+# Exit codes. argparse exits 2 on a usage error. 7 is a failure of this
+# process on the host (an unwritable record or outcome file, an unreadable
+# prompt, an unexpected error), as opposed to 3 to 6, which describe the
+# cloud session or its branches.
 EXIT_OK = 0
 EXIT_START_FAILED = 3
 EXIT_OUTCOME_INVALID = 4
 EXIT_BRANCH = 5
 EXIT_TIMEOUT = 6
+EXIT_WATCHER_ERROR = 7
 
 # Log markers. The failure classifier keys on MARK_UNAVAILABLE to move the
-# role chain off the cloud harness for a while.
+# role chain off the cloud harness for a while, so only a failure to reach
+# the cloud (the prompt branch push, the session start) carries it.
 MARK_UNAVAILABLE = "CLOUD_UNAVAILABLE"
+MARK_BRANCH_REJECTED = "CLOUD_BRANCH_REJECTED"
 MARK_OUTCOME_INVALID = "CLOUD_OUTCOME_INVALID"
 MARK_TIMEOUT = "CLOUD_SESSION_TIMEOUT"
+MARK_WATCHER_ERROR = "CLOUD_WATCHER_ERROR"
 
 # Outcomes a session reports without pushing work: the local outcome file
 # carries them as written, with no ``pr_created`` added.
 _NO_PUSH_OUTCOMES = ("blocked", VERIFIED_NO_CHANGES_OUTCOME)
 
-# Polls to wait for the work branch to show the head the outcome names. The
-# session pushes its work first, so one extra poll covers replication lag.
+# Polls to wait for the work branch to show the head the outcome names, or
+# for the outcome branch to become readable. The session pushes its work
+# first, so one extra poll covers replication lag.
 HEAD_SETTLE_POLLS = 2
 
 
@@ -67,6 +79,31 @@ def _now_iso() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
+def _send_stop(driver: CloudDriver, session_id: str, repo: Path, env: Mapping[str, str]) -> bool:
+    """True when the stop message was delivered, or when there is no session to stop."""
+    if not session_id:
+        return True
+    try:
+        return driver.send(session_id, bootstrap.STOP_TEXT, cwd=repo, env=env)
+    except Exception:
+        return False
+
+
+def _delete_branches(repo: Path, branches: Sequence[str], log: Callable[[str], None]) -> None:
+    for branch in branches:
+        if not aux_branch.delete_branch(repo, branch):
+            log(f"cloud: could not delete branch {branch} on origin")
+
+
+def _save_state(path: Path, record: state.CloudSessionState, log: Callable[[str], None]) -> bool:
+    try:
+        state.save(path, record)
+    except OSError as exc:
+        log(f"{MARK_WATCHER_ERROR}: could not write {path.name}: {exc}")
+        return False
+    return True
+
+
 def release_session(
     sessions_dir: Path,
     issue_number: int,
@@ -80,21 +117,23 @@ def release_session(
 
     The single place a cloud session is let go of: the watcher calls it before
     starting a new attempt, and the fleet calls it when it reaps a dead
-    watcher. Returns the recorded state (now finished), or None when the issue
-    has none. Safe to call any number of times.
+    watcher. Returns the recorded state, or None when the issue has none. The
+    state comes back finished only once the stop was delivered (or none was
+    needed) and the record was saved; otherwise it stays unfinished on disk
+    and the next call tries again. Safe to call any number of times.
     """
     path = state.state_path(sessions_dir, issue_number)
     recorded = state.load(path)
     if recorded is None or recorded.finished:
         return recorded
+    stopped = _send_stop(driver, recorded.session_id, repo, env)
     if recorded.session_id:
-        sent = driver.send(recorded.session_id, bootstrap.STOP_TEXT, cwd=repo, env=env)
-        log(f"cloud: stop sent to session {recorded.session_id} (delivered={sent})")
-    aux_branch.delete_branch(repo, recorded.prompt_branch)
-    aux_branch.delete_branch(repo, recorded.outcome_branch)
+        log(f"cloud: stop sent to session {recorded.session_id} (delivered={stopped})")
+    _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log)
+    if not stopped:
+        return recorded
     finished = recorded.finish()
-    state.save(path, finished)
-    return finished
+    return finished if _save_state(path, finished, log) else recorded
 
 
 def _stop_earlier_session(
@@ -107,11 +146,18 @@ def _stop_earlier_session(
     return 1 if earlier is None else earlier.attempt + 1
 
 
-def _write_local_outcome(cfg: WatchConfig, outcome: Mapping[str, object]) -> None:
+def _write_local_outcome(
+    cfg: WatchConfig, outcome: Mapping[str, object], log: Callable[[str], None]
+) -> bool:
     payload = dict(outcome)
     if payload.get("outcome") not in _NO_PUSH_OUTCOMES:
         payload.setdefault("pr_created", False)
-    write_json_atomic(cfg.worktree / cfg.local_outcome_filename, payload)
+    try:
+        write_json_atomic(cfg.worktree / cfg.local_outcome_filename, payload)
+    except OSError as exc:
+        log(f"{MARK_WATCHER_ERROR}: could not write {cfg.local_outcome_filename}: {exc}")
+        return False
+    return True
 
 
 def run(
@@ -127,13 +173,18 @@ def run(
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)
     suffix = f"issue-{cfg.issue_number}-a{attempt}"
-    prompt_branch = f"fleet-prompt/{suffix}"
+    prompt_branch = f"{bootstrap.PROMPT_BRANCH_PREFIX}{suffix}"
     outcome_branch = f"fleet-outcome/{suffix}"
+    aux_branches = (prompt_branch, outcome_branch)
     path = state.state_path(cfg.sessions_dir, cfg.issue_number)
 
     try:
         aux_branch.push_head(repo, cfg.branch)
         start_head = aux_branch.remote_heads(repo, [cfg.branch]).get(cfg.branch)
+    except aux_branch.AuxBranchError as exc:
+        log(f"{MARK_BRANCH_REJECTED}: could not publish {cfg.branch}: {exc}")
+        return EXIT_BRANCH
+    try:
         aux_branch.push_file_branch(
             repo,
             prompt_branch,
@@ -143,19 +194,22 @@ def run(
             ),
         )
     except aux_branch.AuxBranchError as exc:
-        log(f"{MARK_UNAVAILABLE}: could not publish the branch or the prompt: {exc}")
+        log(f"{MARK_UNAVAILABLE}: could not publish the prompt branch: {exc}")
         return EXIT_BRANCH
 
-    start = driver.start(
-        bootstrap.build_fire_text(prompt_branch),
-        cwd=repo,
-        session_name=f"{cfg.session_label}-{suffix}",
-        env=env,
-    )
+    try:
+        start = driver.start(
+            bootstrap.build_fire_text(prompt_branch),
+            cwd=repo,
+            session_name=f"{cfg.session_label}-{suffix}",
+            env=env,
+        )
+    except Exception as exc:
+        start = CloudStart(ok=False, output=f"{type(exc).__name__}: {exc}")
     if not start.ok:
         log(f"{MARK_UNAVAILABLE}: no cloud session was created (exit {start.returncode})")
         log(start.output)
-        aux_branch.delete_branch(repo, prompt_branch)
+        _delete_branches(repo, (prompt_branch,), log)
         return EXIT_START_FAILED
 
     current = state.CloudSessionState(
@@ -166,13 +220,20 @@ def run(
         outcome_branch=outcome_branch,
         started_at=_now_iso(),
     )
-    state.save(path, current)
+    if not _save_state(path, current, log):
+        stopped = _send_stop(driver, start.session_id, repo, env)
+        log(
+            f"{MARK_WATCHER_ERROR}: session {start.session_id or '(no id)'} is running "
+            f"unrecorded (stop delivered={stopped})"
+        )
+        _delete_branches(repo, aux_branches, log)
+        return EXIT_WATCHER_ERROR
     log(f"cloud: session {start.session_id or '(no id)'} started {start.url}")
 
-    def finish(code: int) -> int:
-        aux_branch.delete_branch(repo, prompt_branch)
-        aux_branch.delete_branch(repo, outcome_branch)
-        state.save(path, current.finish())
+    def finish(code: int, *, stopped: bool = True) -> int:
+        _delete_branches(repo, aux_branches, log)
+        if stopped:
+            _save_state(path, current.finish(), log)
         return code
 
     def mirror_branch() -> str | None:
@@ -183,8 +244,47 @@ def run(
             log(f"{MARK_OUTCOME_INVALID}: could not fast-forward the worktree: {exc}")
             return None
 
-    deadline = monotonic() + cfg.max_session_minutes * 60
+    def complete(outcome: Mapping[str, object], summary: str) -> int:
+        if not _write_local_outcome(cfg, outcome, log):
+            return finish(EXIT_WATCHER_ERROR)
+        log(summary)
+        return finish(EXIT_OK)
+
     unsettled = 0
+
+    def decide(heads: Mapping[str, str]) -> int | None:
+        """The exit code once the outcome branch holds a usable outcome; None while unsettled."""
+        nonlocal unsettled
+        text = aux_branch.read_file_branch(repo, outcome_branch, OUTCOME_FILENAME)
+        if text is None:
+            problem = f"could not read {OUTCOME_FILENAME} from {outcome_branch}"
+        else:
+            outcome = parse_outcome(text)
+            if outcome is None:
+                log(f"{MARK_OUTCOME_INVALID}: {outcome_branch} holds no usable {OUTCOME_FILENAME}")
+                return finish(EXIT_OUTCOME_INVALID)
+            kind = outcome.get("outcome")
+            if kind in _NO_PUSH_OUTCOMES:
+                if heads.get(cfg.branch) != start_head and mirror_branch() is None:
+                    return finish(EXIT_BRANCH)
+                reason = f" ({outcome.get('reason_kind')})" if kind == "blocked" else ""
+                return complete(outcome, f"cloud: session reported {kind}{reason}")
+            if heads.get(cfg.branch) == outcome["head_sha"]:
+                head = mirror_branch()
+                if head is None:
+                    return finish(EXIT_BRANCH)
+                return complete(outcome, f"cloud: session completed at {head[:12]}")
+            problem = (
+                f"outcome names head {outcome['head_sha'][:12]} "
+                f"but {cfg.branch} is at {heads.get(cfg.branch, 'absent')[:12]}"
+            )
+        unsettled += 1
+        if unsettled > HEAD_SETTLE_POLLS:
+            log(f"{MARK_OUTCOME_INVALID}: {problem}")
+            return finish(EXIT_OUTCOME_INVALID)
+        return None
+
+    deadline = monotonic() + cfg.max_session_minutes * 60
     while True:
         try:
             heads = aux_branch.remote_heads(repo, [cfg.branch, outcome_branch])
@@ -195,43 +295,17 @@ def run(
             log(f"cloud: waiting, {cfg.branch} at {heads.get(cfg.branch, 'absent')[:12]}")
 
         if outcome_branch in heads:
-            text = aux_branch.read_file_branch(repo, outcome_branch, OUTCOME_FILENAME)
-            outcome = parse_outcome(text) if text is not None else None
-            if outcome is None:
-                log(f"{MARK_OUTCOME_INVALID}: {outcome_branch} holds no usable {OUTCOME_FILENAME}")
-                return finish(EXIT_OUTCOME_INVALID)
-            if outcome.get("outcome") == "blocked":
-                _write_local_outcome(cfg, outcome)
-                log(f"cloud: session reported blocked ({outcome.get('reason_kind')})")
-                return finish(EXIT_OK)
-            if outcome.get("outcome") == VERIFIED_NO_CHANGES_OUTCOME:
-                if heads.get(cfg.branch) != start_head and mirror_branch() is None:
-                    return finish(EXIT_BRANCH)
-                _write_local_outcome(cfg, outcome)
-                log(f"cloud: session reported {VERIFIED_NO_CHANGES_OUTCOME}")
-                return finish(EXIT_OK)
-            if heads.get(cfg.branch) == outcome["head_sha"]:
-                head = mirror_branch()
-                if head is None:
-                    return finish(EXIT_BRANCH)
-                _write_local_outcome(cfg, outcome)
-                log(f"cloud: session completed at {head[:12]}")
-                return finish(EXIT_OK)
-            unsettled += 1
-            if unsettled > HEAD_SETTLE_POLLS:
-                log(
-                    f"{MARK_OUTCOME_INVALID}: outcome names head {outcome['head_sha'][:12]} "
-                    f"but {cfg.branch} is at {heads.get(cfg.branch, 'absent')[:12]}"
-                )
-                return finish(EXIT_OUTCOME_INVALID)
+            code = decide(heads)
+            if code is not None:
+                return code
 
         if monotonic() >= deadline:
-            sent = driver.send(start.session_id, bootstrap.STOP_TEXT, cwd=repo, env=env)
+            stopped = _send_stop(driver, start.session_id, repo, env)
             log(
                 f"{MARK_TIMEOUT}: no outcome after {cfg.max_session_minutes:g} minutes "
-                f"(stop delivered={sent})"
+                f"(stop delivered={stopped})"
             )
-            return finish(EXIT_TIMEOUT)
+            return finish(EXIT_TIMEOUT, stopped=stopped)
         sleep(cfg.poll_seconds)
 
 
@@ -250,23 +324,29 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--claude-command", nargs="+", default=["claude"])
     args = parser.parse_args(argv)
 
-    cfg = WatchConfig(
-        issue_number=args.issue,
-        branch=args.branch,
-        worktree=Path.cwd(),
-        sessions_dir=args.sessions_dir,
-        prompt_text=args.prompt_path.read_text(encoding="utf-8"),
-        local_outcome_filename=args.local_outcome_filename,
-        poll_seconds=args.poll_seconds,
-        max_session_minutes=args.max_session_minutes,
-        session_label=args.session_label,
-    )
-
     def log(line: str) -> None:
         print(line, flush=True)
 
-    driver = ClaudeCloudRoutine(args.trigger_id, args.fire_token_env, tuple(args.claude_command))
-    return run(cfg, driver, env=os.environ, log=log)
+    try:
+        cfg = WatchConfig(
+            issue_number=args.issue,
+            branch=args.branch,
+            worktree=Path.cwd(),
+            sessions_dir=args.sessions_dir,
+            prompt_text=args.prompt_path.read_text(encoding="utf-8"),
+            local_outcome_filename=args.local_outcome_filename,
+            poll_seconds=args.poll_seconds,
+            max_session_minutes=args.max_session_minutes,
+            session_label=args.session_label,
+        )
+        driver = ClaudeCloudRoutine(
+            args.trigger_id, args.fire_token_env, tuple(args.claude_command)
+        )
+        return run(cfg, driver, env=os.environ, log=log)
+    except Exception as exc:
+        log(f"{MARK_WATCHER_ERROR}: {type(exc).__name__}: {exc}")
+        log(traceback.format_exc().rstrip())
+        return EXIT_WATCHER_ERROR
 
 
 if __name__ == "__main__":

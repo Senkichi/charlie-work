@@ -36,7 +36,10 @@ assumes the fleet host.
    A push outcome must carry `"push_succeeded": true`, `"pr_title"`, `"pr_body"`
    and `"head_sha"` (the output of `git rev-parse HEAD` after your final push).
    A blocked outcome must carry `"outcome": "blocked"`, `"reason_kind"` and
-   `"detail"`. Delivering the outcome is the last thing you do.
+   `"detail"`. Every outcome shape is delivered this way, including
+   `verified_no_changes`, even where the task says to push nothing for it: the
+   outcome branch is the only way the fleet hears of it. Delivering the outcome
+   is the last thing you do.
 4. Add a `"tests"` object to the outcome: the command you ran, how many tests
    passed and failed, and under `"environment_only"` the ids of tests that fail
    only because this VM lacks something the fleet host has. Do not change code

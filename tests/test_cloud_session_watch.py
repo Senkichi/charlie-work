@@ -14,6 +14,11 @@ from charlie_work.cloud_session.driver import CloudStart
 from charlie_work.verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 
 BRANCH = "agent/issue-7-fix-thing"
+BLOCKED = {"outcome": "blocked", "reason_kind": "needs_host", "detail": "needs the host"}
+NO_PUSH_CLAIMS = [
+    pytest.param(BLOCKED, id="blocked"),
+    pytest.param({"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "all passed"}, id="verified"),
+]
 
 
 def _git(cwd: Path, *args: str) -> str:
@@ -30,8 +35,9 @@ def _git(cwd: Path, *args: str) -> str:
 class FakeDriver:
     name = "fake"
 
-    def __init__(self, start: CloudStart | None = None) -> None:
+    def __init__(self, start: CloudStart | None = None, *, delivers: bool = True) -> None:
         self._start = start or CloudStart(ok=True, session_id="session_new", url="https://x/new")
+        self._delivers = delivers
         self.started: list[tuple[str, Path, str]] = []
         self.sent: list[tuple[str, str]] = []
 
@@ -41,7 +47,7 @@ class FakeDriver:
 
     def send(self, session_id: str, text: str, *, cwd: Path, env: object) -> bool:
         self.sent.append((session_id, text))
-        return True
+        return self._delivers
 
 
 class Rig:
@@ -161,6 +167,7 @@ def test_completed_session_lands_in_the_worktree(rig: Rig) -> None:
     assert "`/tmp` is private" in seen["prompt"]
     assert "that tool is not installed here" in seen["prompt"]
     assert "Post no comment on" in seen["prompt"]
+    assert "Every outcome shape is delivered this way" in seen["prompt"]
     assert _git(rig.worktree, "rev-parse", "HEAD") == seen["head"]
     assert rig.local_outcome() == {
         "push_succeeded": True,
@@ -177,9 +184,8 @@ def test_completed_session_lands_in_the_worktree(rig: Rig) -> None:
 
 
 def test_blocked_session_writes_the_blocked_outcome(rig: Rig) -> None:
-    blocked = {"outcome": "blocked", "reason_kind": "needs_host", "detail": "needs the host"}
-    assert rig.run(FakeDriver(), lambda: rig.session_reports(blocked)) == watch.EXIT_OK
-    assert rig.local_outcome() == blocked
+    assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
+    assert rig.local_outcome() == BLOCKED
 
 
 def test_verified_no_changes_session_is_carried_verbatim_without_moving_the_branch(
@@ -199,8 +205,10 @@ def test_verified_no_changes_session_is_carried_verbatim_without_moving_the_bran
     assert driver.sent == []
 
 
-def test_verified_no_changes_claim_over_a_pushed_branch_mirrors_the_branch(rig: Rig) -> None:
-    claim = {"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "nothing to change"}
+@pytest.mark.parametrize("claim", NO_PUSH_CLAIMS)
+def test_no_push_outcome_over_a_pushed_branch_mirrors_the_branch(
+    rig: Rig, claim: dict[str, str]
+) -> None:
     pushed: list[str] = []
 
     def session() -> None:
@@ -215,8 +223,10 @@ def test_verified_no_changes_claim_over_a_pushed_branch_mirrors_the_branch(rig: 
     assert rig.remote_branches() == {"main", BRANCH}
 
 
-def test_verified_no_changes_claim_that_cannot_be_mirrored_fails_like_a_push(rig: Rig) -> None:
-    claim = {"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "nothing to change"}
+@pytest.mark.parametrize("claim", NO_PUSH_CLAIMS)
+def test_no_push_outcome_that_cannot_be_mirrored_fails_like_a_push(
+    rig: Rig, claim: dict[str, str]
+) -> None:
     done: list[bool] = []
 
     def session() -> None:
@@ -324,3 +334,246 @@ def test_release_session_without_a_record_is_a_no_op(rig: Rig) -> None:
     driver = FakeDriver()
     assert watch.release_session(rig.sessions, 7, rig.worktree, driver, env={}) is None
     assert driver.sent == []
+
+
+class RaisingStartDriver(FakeDriver):
+    def start(self, description: str, *, cwd: Path, session_name: str, env: object) -> CloudStart:
+        raise RuntimeError("incomplete read")
+
+
+@pytest.mark.parametrize("delivers", [True, False])
+def test_session_that_cannot_be_recorded_is_stopped_and_released(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, delivers: bool
+) -> None:
+    def unwritable(path: Path, record: state.CloudSessionState) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(watch.state, "save", unwritable)
+    driver = FakeDriver(delivers=delivers)
+
+    assert rig.run(driver) == watch.EXIT_WATCHER_ERROR
+
+    assert driver.sent == [("session_new", bootstrap.STOP_TEXT)]
+    assert any(
+        line.startswith(watch.MARK_WATCHER_ERROR) and f"stop delivered={delivers}" in line
+        for line in rig.log
+    )
+    assert rig.remote_branches() == {"main", BRANCH}
+    assert rig.local_outcome() is None
+
+
+def test_finished_record_that_cannot_be_written_leaves_the_outcome_standing(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_save = state.save
+
+    def save(path: Path, record: state.CloudSessionState) -> None:
+        if record.finished:
+            raise OSError("disk full")
+        real_save(path, record)
+
+    monkeypatch.setattr(watch.state, "save", save)
+
+    assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
+
+    assert rig.local_outcome() == BLOCKED
+    assert rig.remote_branches() == {"main", BRANCH}
+    assert any(line.startswith(watch.MARK_WATCHER_ERROR) for line in rig.log)
+    saved = state.load(state.state_path(rig.sessions, 7))
+    assert saved is not None and not saved.finished
+
+
+def test_local_outcome_that_cannot_be_written_is_a_watcher_error(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unwritable(path: Path, value: object) -> None:
+        raise OSError("read-only")
+
+    monkeypatch.setattr(watch, "write_json_atomic", unwritable)
+
+    assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_WATCHER_ERROR
+
+    assert rig.local_outcome() is None
+    assert any(line.startswith(watch.MARK_WATCHER_ERROR) for line in rig.log)
+    assert rig.remote_branches() == {"main", BRANCH}
+    saved = state.load(state.state_path(rig.sessions, 7))
+    assert saved is not None and saved.finished
+
+
+def test_start_that_raises_is_a_failed_start(rig: Rig) -> None:
+    assert rig.run(RaisingStartDriver()) == watch.EXIT_START_FAILED
+
+    assert rig.log[0].startswith(watch.MARK_UNAVAILABLE)
+    assert "RuntimeError: incomplete read" in rig.log
+    assert rig.remote_branches() == {"main", BRANCH}
+    assert state.load(state.state_path(rig.sessions, 7)) is None
+
+
+def test_rejected_branch_push_is_a_branch_failure_not_unavailable(rig: Rig) -> None:
+    root = rig.worktree.parent
+    other = root / "other"
+    _git(root, "clone", "--quiet", str(root / "origin.git"), "other")
+    (other / "partial.txt").write_text("partial\n", encoding="utf-8")
+    _git(other, "add", "partial.txt")
+    _git(other, "commit", "--quiet", "-m", "partial work")
+    _git(other, "push", "--quiet", "origin", f"HEAD:refs/heads/{BRANCH}")
+    driver = FakeDriver()
+
+    assert rig.run(driver) == watch.EXIT_BRANCH
+
+    assert rig.log[0].startswith(watch.MARK_BRANCH_REJECTED)
+    assert not any(watch.MARK_UNAVAILABLE in line for line in rig.log)
+    assert driver.started == []
+    assert state.load(state.state_path(rig.sessions, 7)) is None
+
+
+def test_outcome_branch_that_reads_badly_once_still_completes(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_read = aux_branch.read_file_branch
+    reads: list[str] = []
+
+    def flaky(repo: Path, branch: str, filename: str) -> str | None:
+        reads.append(branch)
+        return None if len(reads) == 1 else real_read(repo, branch, filename)
+
+    monkeypatch.setattr(watch.aux_branch, "read_file_branch", flaky)
+
+    assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
+
+    assert len(reads) == 2
+    assert rig.local_outcome() == BLOCKED
+
+
+def test_outcome_branch_that_never_reads_is_rejected_after_the_settle_polls(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    reads: list[str] = []
+
+    def unreadable(repo: Path, branch: str, filename: str) -> None:
+        reads.append(branch)
+
+    monkeypatch.setattr(watch.aux_branch, "read_file_branch", unreadable)
+
+    code = rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED))
+
+    assert code == watch.EXIT_OUTCOME_INVALID
+    assert len(reads) == watch.HEAD_SETTLE_POLLS + 1
+    assert any(line.startswith(watch.MARK_OUTCOME_INVALID) for line in rig.log)
+    assert rig.local_outcome() is None
+
+
+def test_timeout_with_an_undelivered_stop_leaves_the_session_unfinished(rig: Rig) -> None:
+    assert rig.run(FakeDriver(delivers=False), max_session_minutes=3.0) == watch.EXIT_TIMEOUT
+
+    assert any("stop delivered=False" in line for line in rig.log)
+    assert rig.remote_branches() == {"main", BRANCH}
+    saved = state.load(state.state_path(rig.sessions, 7))
+    assert saved is not None and not saved.finished
+
+
+def test_release_session_retries_a_stop_that_was_not_delivered(rig: Rig) -> None:
+    path = state.state_path(rig.sessions, 7)
+    state.save(
+        path,
+        state.CloudSessionState(
+            attempt=1,
+            session_id="session_old",
+            url="https://x/old",
+            prompt_branch="fleet-prompt/issue-7-a1",
+            outcome_branch="fleet-outcome/issue-7-a1",
+            started_at="2026-12-11T00:00:00+00:00",
+        ),
+    )
+    lost = FakeDriver(delivers=False)
+    first = watch.release_session(rig.sessions, 7, rig.worktree, lost, env={}, log=rig.log.append)
+    assert first is not None and not first.finished
+    saved = state.load(path)
+    assert saved is not None and not saved.finished
+
+    delivered = FakeDriver()
+    second = watch.release_session(
+        rig.sessions, 7, rig.worktree, delivered, env={}, log=rig.log.append
+    )
+
+    assert second is not None and second.finished
+    assert delivered.sent == [("session_old", bootstrap.STOP_TEXT)]
+    saved = state.load(path)
+    assert saved is not None and saved.finished
+
+
+def test_a_branch_that_cannot_be_deleted_is_logged(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(watch.aux_branch, "delete_branch", lambda repo, branch: False)
+
+    assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
+
+    lines = [line for line in rig.log if "could not delete branch" in line]
+    assert [line.split()[-3] for line in lines] == [
+        "fleet-prompt/issue-7-a1",
+        "fleet-outcome/issue-7-a1",
+    ]
+
+
+def _main_argv(root: Path, prompt: Path) -> list[str]:
+    return [
+        "--issue", "7",
+        "--branch", BRANCH,
+        "--prompt-path", str(prompt),
+        "--sessions-dir", str(root / "sessions"),
+        "--trigger-id", "trigger-placeholder",
+        "--fire-token-env", "TOKEN_ENV_PLACEHOLDER",
+    ]  # fmt: skip
+
+
+def test_main_reports_an_unreadable_prompt_as_a_watcher_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    code = watch.main(_main_argv(tmp_path, tmp_path / "missing.md"))
+
+    assert code == watch.EXIT_WATCHER_ERROR
+    assert watch.MARK_WATCHER_ERROR in capsys.readouterr().out
+
+
+def test_main_turns_an_unexpected_error_into_a_watcher_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Fix it.\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+
+    def boom(*args: object, **kwargs: object) -> int:
+        raise RuntimeError("surprise")
+
+    monkeypatch.setattr(watch, "run", boom)
+
+    assert watch.main(_main_argv(tmp_path, prompt)) == watch.EXIT_WATCHER_ERROR
+    out = capsys.readouterr().out
+    assert f"{watch.MARK_WATCHER_ERROR}: RuntimeError: surprise" in out
+    assert "Traceback" in out
+
+
+def test_main_runs_the_session_in_the_working_directory_and_returns_its_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Fix it.\n", encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    seen: dict[str, object] = {}
+
+    def fake_run(cfg: watch.WatchConfig, driver: object, **kwargs: object) -> int:
+        seen.update(cfg=cfg, driver=driver)
+        return watch.EXIT_TIMEOUT
+
+    monkeypatch.setattr(watch, "run", fake_run)
+
+    assert watch.main(_main_argv(tmp_path, prompt)) == watch.EXIT_TIMEOUT
+
+    cfg = seen["cfg"]
+    assert isinstance(cfg, watch.WatchConfig)
+    assert (cfg.issue_number, cfg.branch, cfg.worktree) == (7, BRANCH, Path.cwd())
+    assert cfg.prompt_text == "Fix it.\n"
+    assert getattr(seen["driver"], "name", None) == "claude-cloud"
