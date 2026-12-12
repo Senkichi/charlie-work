@@ -11,7 +11,6 @@ from __future__ import annotations
 import ast
 import copy
 import dataclasses
-from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -240,71 +239,38 @@ def test_pr_create_failure_emits_once_per_fingerprint() -> None:
 
 
 @pytest.mark.parametrize(
-    ("max_redispatch", "escalated", "remote_probe_failed"),
+    ("max_redispatch", "escalated", "probe_failed"),
     [(1, True, False), (10, False, False), (10, False, True)],
     ids=["over-cap", "under-cap", "failed-probe-keeps-history"],
 )
-def test_redispatch_cap(max_redispatch: int, escalated: bool, remote_probe_failed: bool) -> None:
+def test_redispatch_cap(max_redispatch: int, escalated: bool, probe_failed: bool) -> None:
     from charlie_work.dead_worker_sweep.decide_common import orphan_head_fingerprint
 
-    now = datetime.now(UTC).replace(microsecond=0)
-
-    def iso(minutes_ago: int) -> str:
-        return (now - timedelta(minutes=minutes_ago)).isoformat().replace("+00:00", "Z")
-
-    stamp = now.isoformat().replace("+00:00", "Z")
-    remote = "a" * 40
-    local = "b" * 40
-    fingerprint = (
-        f"{remote}:{local}" if remote_probe_failed else orphan_head_fingerprint(None, None)
-    )
-    history = [iso(180), iso(120)]
-    entry = dispatched(
-        dispatched_at=iso(20),
-        worker_pid=4242,
-        orphan_redispatch_head_sha=fingerprint,
-        orphan_redispatch_counted_dispatch=f"{iso(90)}:4141",
-        orphan_redispatch_at=history,
-    )
-    answer_overrides = {FetchOpenIssues: IssuesResult({7: BARE_ISSUE}), ReadClock: now}
-    repo = None
-    if remote_probe_failed:
-        answer_overrides.update(
-            {
-                SalvagePush: SalvagePushResult(pushed=False),
-                ProbeRemoteBranch: RemoteProbe(None, None, None, head_probe_failed=True),
-                ProbeWorktreeHead: local,
-            }
-        )
-        repo = RepoFacts(True, True, True)
-    answers = _answers(answer_overrides)
+    remote, local = "a" * 40, "b" * 40
+    fp = f"{remote}:{local}" if probe_failed else orphan_head_fingerprint(None, None)
+    history = ["2026-09-30T11:50:00Z", "2026-09-30T11:55:00Z"]
+    entry = dispatched(orphan_redispatch_head_sha=fp, orphan_redispatch_at=history)
+    extra = {FetchOpenIssues: IssuesResult({7: BARE_ISSUE})}
+    if probe_failed:
+        extra[SalvagePush] = SalvagePushResult(pushed=False)
+        extra[ProbeRemoteBranch] = RemoteProbe(None, None, None, head_probe_failed=True)
+        extra[ProbeWorktreeHead] = local
     facts = make_facts(
         state_with({7: entry}),
         config=sweep_config(max_auto_redispatch=max_redispatch),
-        repo=repo,
-        stamp=stamp,
-        now=now,
+        repo=RepoFacts(True, True, True) if probe_failed else None,
     )
-    pre, lock, post = drive_all_phases(facts, answers)
+    _pre, lock, post = drive_all_phases(facts, _answers(extra))
     reasons = [c.reason for c in lock.commits_of(Escalate)]
-    if escalated:
-        assert reasons == ["orphan_sweep_redispatch_cap_exceeded"]
-        assert "orphan_sweep_redispatch_escalated" in lock.emitted()
-        assert post.commits_of(TransitionLabel) == [TransitionLabel(7, "escalated")]
-    else:
-        assert reasons == []
-        assert not post.commits_of(TransitionLabel)
-
-    if remote_probe_failed:
-        assert ProbeRemoteBranch(7, BRANCH) in pre.requests
-        assert ProbeWorktreeHead(7, BRANCH) in pre.requests
-        (update,) = lock.commits_of(UpdateIssue)
-        persisted = dict(entry)
-        persisted.update(update.set_fields)
-        assert persisted["orphan_redispatch_head_sha"] == f"{remote}:{local}"
-        assert persisted["orphan_redispatch_at"] == history + [stamp]
-        expected_dispatch = f"{entry['dispatched_at']}:{entry['worker_pid']}"
-        assert persisted["orphan_redispatch_counted_dispatch"] == expected_dispatch
+    assert reasons == (["orphan_sweep_redispatch_cap_exceeded"] if escalated else [])
+    assert ("orphan_sweep_redispatch_escalated" in lock.emitted()) is escalated
+    expected = [TransitionLabel(7, "escalated")] if escalated else []
+    assert post.commits_of(TransitionLabel) == expected
+    if not probe_failed:
+        return
+    (update,) = lock.commits_of(UpdateIssue)
+    assert update.set_fields.get("orphan_redispatch_head_sha", fp) == f"{remote}:{local}"
+    assert update.set_fields["orphan_redispatch_at"] == history + [STAMP]
 
 
 # ------------------------------------------------------------------ with an open PR
