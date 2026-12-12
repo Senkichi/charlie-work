@@ -29,14 +29,16 @@ _SRC_ROOT = Path(__file__).parents[1] / "src" / "charlie_work"
 # ``apply_fixes`` is imported as ``apply_drift_fixes`` in
 # orchestration/misc_reconcile.py; both spellings name the same function and
 # are matched receiver-agnostically (bare ``Name`` or ``Attribute``).
-_APPLY_FIXES_NAMES = {"apply_fixes", "apply_drift_fixes"}
+_APPLY_FIXES_NAMES = frozenset({"apply_fixes", "apply_drift_fixes"})
 
 
-def _apply_fixes_call_name(node: ast.Call) -> str | None:
+def _apply_fixes_call_name(
+    node: ast.Call, *, names: frozenset[str] = _APPLY_FIXES_NAMES
+) -> str | None:
     func = node.func
-    if isinstance(func, ast.Name) and func.id in _APPLY_FIXES_NAMES:
+    if isinstance(func, ast.Name) and func.id in names:
         return func.id
-    if isinstance(func, ast.Attribute) and func.attr in _APPLY_FIXES_NAMES:
+    if isinstance(func, ast.Attribute) and func.attr in names:
         return func.attr
     return None
 
@@ -72,6 +74,8 @@ def _falsy_test_excludes_dry_run(test: ast.expr) -> bool:
 
 def _apply_fixes_call_sites(
     tree: ast.AST,
+    *,
+    names: frozenset[str] = _APPLY_FIXES_NAMES,
 ) -> list[tuple[ast.Call, tuple[tuple[ast.expr, bool], ...]]]:
     """Every ``apply_fixes``/``apply_drift_fixes`` call with its guard stack.
 
@@ -130,7 +134,7 @@ def _apply_fixes_call_sites(
             for stmt in node.orelse:
                 visit(stmt, guards)
         else:
-            if isinstance(node, ast.Call) and _apply_fixes_call_name(node):
+            if isinstance(node, ast.Call) and _apply_fixes_call_name(node, names=names):
                 sites.append((node, guards))
             for child in ast.iter_child_nodes(node):
                 visit(child, guards)
@@ -447,3 +451,13 @@ def test_every_apply_fixes_call_site_is_dry_run_gated() -> None:
         "apply_fixes call site(s) not dominated by a `not dry_run` guard "
         f"(issue #1475): {violations}"
     )
+
+
+def test_dead_worker_sweep_call_in_misc_reconcile_is_dry_run_gated() -> None:
+    path = _SRC_ROOT / "orchestration" / "misc_reconcile.py"
+    sites = _apply_fixes_call_sites(
+        parsed(path), names=frozenset({"_classify_dead_sessions_and_update_throttle_state"})
+    )
+
+    assert len(sites) == 1
+    assert _site_is_dry_run_gated(sites[0][1])
