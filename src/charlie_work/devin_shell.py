@@ -40,7 +40,11 @@ from .adapter_launch import (
     CheckoutFailed,
     CheckoutPlan,
     ReviewCheckout,
+    SidecarWriteFailed,
+    SpawnedWorker,
+    SpawnOps,
     WorkerCheckout,
+    complete_launch,
     prepare_checkout,
     teardown_checkout,
 )
@@ -62,7 +66,6 @@ from .devin_review_mode import (  # noqa: F401 (deliberate re-export; #2069-rewo
 )
 from .devin_terminal_record import maybe_start_terminal_status_watcher
 from .env_sanitize import resolve_pytest_cap, resolve_uv_no_sync, sanitize_env
-from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, run_captured
 from .attempt_resume import apply_resume_notice
@@ -455,7 +458,6 @@ def launch_devin_session(
 
     pid: int | None = None
     error: str | None = None
-    process_start_time: float | None = None
     try:
         with log_path.open("w", encoding="utf-8") as log_handle:
             process = popen_worker(
@@ -473,35 +475,43 @@ def launch_devin_session(
         error = f"failed to launch devin: {exc}"
         _emit_launch_failed(launch_events.LAUNCH_ERR_SPAWN, error)
 
-    if pid is not None and error is None:
-        # Capture process creation time immediately after spawn to verify identity later
-        process_start_time = _get_process_start_time(pid)
-        # Issue #2052: devin-shell joins the terminal-record contract. The
-        # profile gate and watcher start live in devin_terminal_record
-        # (extracted under the file-size ratchet on PR #2069 rework) -- it
-        # leaves ``issue-<n>.devin.terminal.json`` when this process exits,
-        # the durable exit evidence ``worker_fate.resolve_fate`` reads back
-        # adapter-agnostically. Review launches pass ``worktree_path=None``
-        # (claude_code's #1354 parity: a review checkout holds no worker
-        # outcome file). Best-effort: the Sidecar still records the pid.
-        start_watcher_best_effort(
-            maybe_start_terminal_status_watcher,
+    snapshot = worktree.attempt_snapshot
+    if error is not None:
+        record = SessionRecord(
+            issue_number=issue_number,
+            branch=branch,
+            worktree_path=str(worktree.path),
+            prompt_path=str(prompt_path),
+            command=command,
+            pid=pid,
+            started_at=utc_now(),
+            log_path=str(log_path),
+            error=error,
+            process_start_time=None,
+            reclaimed=worktree.reclaimed,
+            attempt_ref=snapshot.ref_name if snapshot else None,
+            attempt_ahead_of_main=snapshot.ahead_of_main_count if snapshot else None,
+            session_id=session_id,
+            xdist_cap=None,
+            uv_no_sync=None,
+        )
+        launch_events.write_launch_sidecar(
+            _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
+        )
+        return record
+
+    def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> None:
+        maybe_start_terminal_status_watcher(
             process,
             sessions_dir,
             issue_number,
-            worktree_path=None if review else worktree.path,
+            worktree_path=outcome_worktree,
         )
 
-        # Write the worktree writer marker so this process is recorded as the
-        # legitimate occupant of the worktree (issue #400).
-        try:
-            write_worktree_marker(
-                worktree.path, pid, session_id, process_start_time=process_start_time
-            )
-        except OSError:
-            # Best-effort marker write must not derail a successful launch.
-            pass
+    def write_sidecar(payload: dict[str, Any]) -> None:
+        _write_json(_sidecar_path(sessions_dir, issue_number), payload)
 
+    def announce(spawned: SpawnedWorker) -> None:
         # Issue #646: launch-time INFO log so a reader can answer "how many
         # suites were running at <time>, from which worktrees, at what cap"
         # without process forensics. Paired with the exit-side census log in
@@ -512,7 +522,7 @@ def launch_devin_session(
             "xdist_cap=%s(%s) uv_no_sync=%s(%s) at=%s",
             issue_number,
             worktree.path,
-            pid,
+            spawned.pid,
             session_id,
             xdist_cap,
             xdist_cap_source,
@@ -521,41 +531,46 @@ def launch_devin_session(
             datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         )
 
-    record = SessionRecord(
-        issue_number=issue_number,
-        branch=branch,
-        worktree_path=str(worktree.path),
-        prompt_path=str(prompt_path),
-        command=command,
-        pid=pid,
-        started_at=utc_now(),
-        log_path=str(log_path),
-        error=error,
-        process_start_time=process_start_time,
-        reclaimed=worktree.reclaimed,
-        attempt_ref=worktree.attempt_snapshot.ref_name if worktree.attempt_snapshot else None,
-        attempt_ahead_of_main=(
-            worktree.attempt_snapshot.ahead_of_main_count if worktree.attempt_snapshot else None
-        ),
+    def record_for(spawned: SpawnedWorker) -> SessionRecord:
+        return SessionRecord(
+            issue_number=issue_number,
+            branch=branch,
+            worktree_path=str(worktree.path),
+            prompt_path=str(prompt_path),
+            command=command,
+            pid=spawned.pid,
+            started_at=utc_now(),
+            log_path=str(log_path),
+            error=None,
+            process_start_time=spawned.process_start_time,
+            reclaimed=worktree.reclaimed,
+            attempt_ref=snapshot.ref_name if snapshot else None,
+            attempt_ahead_of_main=snapshot.ahead_of_main_count if snapshot else None,
+            session_id=session_id,
+            xdist_cap=xdist_cap,
+            uv_no_sync=uv_no_sync,
+        )
+
+    result = complete_launch(
+        process,
+        checkout_path=worktree.path,
         session_id=session_id,
-        xdist_cap=xdist_cap if pid is not None and error is None else None,
-        uv_no_sync=uv_no_sync if pid is not None and error is None else None,
+        outcome_worktree=None if review else worktree.path,
+        record_for=record_for,
+        ops=SpawnOps(_get_process_start_time, start_watcher, write_worktree_marker, write_sidecar),
+        announce=announce,
     )
-    if error is None:
-        try:
-            _write_json(_sidecar_path(sessions_dir, issue_number), record.to_dict())
-            return record
-        except OSError as exc:
-            # Never leave a running Worker that no Sidecar records.
-            abort_spawned_worker(process.pid, process_start_time, worktree.path, session_id)
-            teardown_checkout(prepared)
-            error = f"post-spawn Sidecar write failed: {exc}"
-            _emit_launch_failed(launch_events.LAUNCH_ERR_INTERNAL, error)
-            record = replace(record, pid=None, error=error, xdist_cap=None, uv_no_sync=None)
-    launch_events.write_launch_sidecar(
-        _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
-    )
-    return record
+    if isinstance(result, SidecarWriteFailed):
+        teardown_checkout(prepared)
+        _emit_launch_failed(launch_events.LAUNCH_ERR_INTERNAL, result.error)
+        record = replace(
+            result.record, pid=None, error=result.error, xdist_cap=None, uv_no_sync=None
+        )
+        launch_events.write_launch_sidecar(
+            _write_json, _sidecar_path(sessions_dir, issue_number), record.to_dict()
+        )
+        return record
+    return result
 
 
 _DEVIN_SIDECAR_STEM_RE = re.compile(r"^issue-\d+$")
