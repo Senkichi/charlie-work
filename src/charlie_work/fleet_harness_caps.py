@@ -12,13 +12,15 @@ ceiling to the harness it protects::
         devin-shell: 3                     # the shared-account ceiling
 
 Keys are harness names (``harnesses.HARNESS_REGISTRY``), values non-negative ints
-(``0`` blocks the harness outright); a harness not named has no ceiling of its own and
-is bounded only by the total. Absent or empty -- the default -- changes nothing.
+(``0`` blocks the harness outright); a harness not named and not remote has no ceiling
+of its own and is bounded only by the total. Absent or empty -- the default -- changes
+nothing for a worker chain with no remote harness.
 
 A harness whose registry entry is ``remote`` (sessions run off the fleet host, e.g.
-``claude-cloud``) also has a cap of its own when it appears in the worker chain,
-read from the ``cloud`` section; see :func:`effective_harness_caps`, the one function
-through which a harness's cap is read.
+``claude-cloud``) always has a cap of its own when it appears in the worker chain,
+read from the ``cloud`` section unless the map names it, and its sessions are left
+out of the total; see :func:`effective_harness_caps`, the one function through which
+a harness's cap is read.
 
 Where each half lives:
 
