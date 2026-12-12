@@ -56,9 +56,9 @@ class Labels(CapabilityCollaborator):
     """Issue/PR label capability collaborator.
 
     Moved from ``GitHub`` verbatim (Track 2, issue #1587; design doc Section
-    5, L03). Bodies still say ``self._run_bool(...)``/``self.run(...)``,
-    which resolve through ``CapabilityCollaborator.__getattr__`` to the
-    owner's ``_run_bool``/``run`` (design doc Section 3.3).
+    5, L03). Bodies use typed sends through the owner's guarded transport;
+    owner attributes resolve through ``CapabilityCollaborator.__getattr__``
+    (design doc Section 3.3).
     """
 
     def _add_label(self, number: int, label: str) -> bool:

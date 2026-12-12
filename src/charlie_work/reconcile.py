@@ -261,46 +261,6 @@ def _issue_state(issue: dict[str, Any] | None) -> str:
     return str(issue.get("state") or "OPEN").upper()
 
 
-def _fetch_snapshot(gh: GitHubLike, args: list[str], *, what: str) -> list[dict[str, Any]]:
-    """Run a ``gh ... list --json`` query, refusing to degrade a failed read to ``[]``.
-
-    As of issue #756, ``GitHub.run`` itself raises ``GitHubError`` on the
-    *success-with-empty-stdout* path (``returncode == 0``, ``allow_failure=False``,
-    ``json_output=True``, empty output) rather than returning ``None`` -- so this
-    method's own ``isinstance`` check is now defense-in-depth against test
-    doubles (``GitHubLike`` fakes) that still return a non-list, plus any future
-    ``gh.run`` implementation that reintroduces the ambiguity. Coercing a
-    non-list result to ``[]`` here, as both fetchers used to before #742, makes
-    "I could not read GitHub" indistinguishable from "GitHub has zero ``what``".
-
-    That distinction is load-bearing. ``detect_drift`` answers "GitHub has zero
-    PRs" by flagging every tracked PR ``state_pr_missing_on_github``, and the
-    fix handler drops each one out of ``state["prs"]`` -- erasing ``decision``
-    and ``reviewed_head_sha`` fleet-wide, so approved PRs read as un-approved.
-
-    It cannot be recovered downstream: ``detect_drift`` receives bit-identical
-    inputs (``prs=[]`` plus a non-empty ``state["prs"]``) from a genuinely
-    empty GitHub and from a failed fetch, which is exactly why a "suspiciously
-    empty" heuristic there is unsound in both directions. The non-list value is
-    only visible *here*, so this is the one layer that can preserve it -- after
-    which ``[]`` unambiguously means "GitHub has zero ``what``" and the
-    downstream sweep is correct by construction rather than by heuristic.
-
-    Raises ``GitHubError`` so existing caller handling applies: the periodic
-    in-loop pass records ``reconcile_pass_failed`` and leaves state untouched,
-    and the ``reconcile``/``mop-up`` CLI paths surface it through their
-    ``except GitHubError`` handlers instead of mutating state on a bad read.
-    """
-    result = gh.run(args, json_output=True)
-    if not isinstance(result, list):
-        raise GitHubError(
-            f"reconcile: `gh {args[0]} list` returned {type(result).__name__}, not a list; "
-            f"refusing to treat an unreadable {what} snapshot as an empty one "
-            "(that reading would drop every tracked item from state.json)"
-        )
-    return result
-
-
 def _normalize_reconcile_pr(pr: dict[str, Any]) -> dict[str, Any]:
     """Normalize a REST ``pulls`` response to the ``gh pr list --json`` shape.
 

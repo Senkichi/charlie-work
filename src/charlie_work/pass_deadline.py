@@ -107,7 +107,7 @@ class PassDeadlineExceeded(BaseException):
     ``allow_failure=True`` too, because every existing allow_failure
     consumer reads a refusal-shaped result as a real gh failure
     (``pr_checks`` -> ``None`` -> unavailable -> merge-attempt counter,
-    ``_run_bool`` -> ``False`` -> handoff-failed counter,
+    ``add_pr_label`` -> ``False`` -> no handoff state write,
     ``issue_dependencies`` -> fail-open ``{}`` corrupting the dependency
     gate). A refusal is control flow -- "stop now, the budget is spent" --
     not a transport failure, so it is never fed to the circuit breaker

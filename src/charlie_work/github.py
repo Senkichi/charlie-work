@@ -337,7 +337,7 @@ class GitHub:
             long_call=long_call,
         )
 
-    # _run_bool/_list_json moved to github_capabilities/transport.py (Track 2,
+    # _list_json moved to github_capabilities/transport.py (Track 2,
     # issue #1593; design doc Section 5, L09) -- reached through the
     # installed `_transport` delegate.
 
