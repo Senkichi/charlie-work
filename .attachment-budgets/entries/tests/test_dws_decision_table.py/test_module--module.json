@@ -1,0 +1,8 @@
+{
+ "boundary": 31.0,
+ "bumps": [],
+ "file": "tests/test_dws_decision_table.py",
+ "identity": "tests/test_dws_decision_table.py::module",
+ "kind": "test_module",
+ "member_count": 41
+}

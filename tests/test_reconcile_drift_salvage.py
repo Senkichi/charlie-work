@@ -500,7 +500,7 @@ def test_reconcile_dry_run_never_reaches_salvage_push_branch(
         return real_detect_drift(*args, **kwargs)
 
     monkeypatch.setattr(
-        "charlie_work.orchestration.misc_reconcile.detect_drift",
+        "charlie_work.reconcile.detect_drift",
         _detect_drift_with_host_effects,
     )
 

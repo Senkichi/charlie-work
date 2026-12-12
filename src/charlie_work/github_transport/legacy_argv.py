@@ -9,8 +9,8 @@ count).
 
 Every argv maps to exactly one of:
 
-* a ``RestRequest`` / ``GraphQLRequest`` for the ``gh api`` REST-GET and
-  GraphQL-query shapes, plus the two ``gh run cancel|rerun`` mutations,
+* a ``RestRequest`` for the ``gh api`` REST-GET shape and the two
+  ``gh run cancel|rerun`` mutations,
 * a ``JsonRead`` / ``RunListRead`` for the ``gh issue|pr|run ... --json``
   reads (executed over GraphQL / REST, ``json_read.py``),
 * a ``CliRequest`` for the gh-local commands, or
@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl
 
-from .request import ACCEPT_JSON, CliCommand, CliRequest, GraphQLRequest, Request, RestRequest
+from .request import ACCEPT_JSON, CliCommand, CliRequest, Request, RestRequest
 
 if TYPE_CHECKING:  # json_read imports the guard, which imports this module
     from .json_read import JsonRead, RunListRead
@@ -40,50 +40,6 @@ if TYPE_CHECKING:  # json_read imports the guard, which imports this module
 # Endpoint path suffix whose request follows a redirect: the Actions job-log
 # endpoint answers 302 to a signed URL with a raw-text body (gt-design G3).
 _REDIRECT_PATH_SUFFIXES = ("/logs",)
-_GRAPHQL_KNOWN_FIELDS = ("query", "owner", "name")
-
-
-# ---------------------------------------------------------------------------
-# gh api argv parsing
-# ---------------------------------------------------------------------------
-
-
-def graphql_field_value(args: list[str], field: str) -> str | None:
-    """Return the raw value of a `gh api graphql -f/--field name=value` pair.
-
-    Handles detached (`-f query=...`), attached shorthand (`-fquery=...`),
-    and `--field=query=...` spellings (#919). Returns `None` if the field is
-    absent or its value is missing.
-    """
-    for i, arg in enumerate(args):
-        if arg in ("-f", "--raw-field", "-F", "--field"):
-            next_arg = args[i + 1] if i + 1 < len(args) else ""
-            if "=" in next_arg and next_arg.split("=", 1)[0] == field:
-                return next_arg.split("=", 1)[1]
-        elif arg.startswith("-f") and len(arg) > 2:
-            rest = arg[2:].lstrip("=")
-            if "=" in rest and rest.split("=", 1)[0] == field:
-                return rest.split("=", 1)[1]
-        elif arg.startswith(("--field=", "--raw-field=")):
-            rest = arg.split("=", 1)[1]
-            if "=" in rest and rest.split("=", 1)[0] == field:
-                return rest.split("=", 1)[1]
-    return None
-
-
-def is_graphql_query(args: list[str]) -> bool:
-    """A `gh api graphql -f query='query { ... }'` is a read-only query.
-
-    Fails closed: only an operation that *starts* with the GraphQL `query`
-    keyword is a query. `mutation` or anything unparseable is not, so it has
-    no row.
-    """
-    if len(args) < 2 or args[0] != "api" or args[1] != "graphql":
-        return False
-    query = graphql_field_value(args, "query")
-    if not query:
-        return False
-    return query.lstrip()[:5].lower() == "query"
 
 
 # ---------------------------------------------------------------------------
@@ -156,53 +112,6 @@ def _rest_row(args: list[str], long_call: bool) -> Translated | None:
     except ValueError:
         return None
     return Translated(request, paginate=paginate)
-
-
-def _graphql_args_are_recognized(args: list[str]) -> bool:
-    """Every arg after ``api graphql`` is a ``-f``/``--field`` spelling of one
-    of the fields the row understands (query, owner, name)."""
-    i = 2
-    while i < len(args):
-        arg = args[i]
-        if arg in ("-f", "--raw-field", "-F", "--field"):
-            if i + 1 >= len(args):
-                return False
-            name = args[i + 1].split("=", 1)[0] if "=" in args[i + 1] else None
-            if name not in _GRAPHQL_KNOWN_FIELDS:
-                return False
-            i += 2
-            continue
-        if arg.startswith("-f") and len(arg) > 2:
-            rest = arg[2:].lstrip("=")
-            name = rest.split("=", 1)[0] if "=" in rest else None
-            if name not in _GRAPHQL_KNOWN_FIELDS:
-                return False
-            i += 1
-            continue
-        if arg.startswith(("--field=", "--raw-field=")):
-            rest = arg.split("=", 1)[1]
-            name = rest.split("=", 1)[0] if "=" in rest else None
-            if name not in _GRAPHQL_KNOWN_FIELDS:
-                return False
-            i += 1
-            continue
-        return False
-    return True
-
-
-def _graphql_row(args: list[str], long_call: bool) -> Translated | None:
-    if not _graphql_args_are_recognized(args):
-        return None
-    query = graphql_field_value(args, "query") or ""
-    variables = {
-        name: value
-        for name in ("owner", "name")
-        if (value := graphql_field_value(args, name)) is not None
-    }
-    try:
-        return Translated(GraphQLRequest.of(query, variables, long_call=long_call))
-    except ValueError:
-        return None
 
 
 def _run_row(args: list[str], long_call: bool) -> Translated | None:
@@ -363,14 +272,10 @@ def request_for_argv(args: list[str], *, long_call: bool = False) -> Translated 
         return _run_row(args, long_call) or _run_list_row(args, long_call)
     if not args or args[0] != "api":
         return None
-    if is_graphql_query(args):
-        return _graphql_row(args, long_call)
     return _rest_row(args, long_call)
 
 
 __all__ = [
     "Translated",
-    "graphql_field_value",
-    "is_graphql_query",
     "request_for_argv",
 ]

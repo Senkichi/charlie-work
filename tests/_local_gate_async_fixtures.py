@@ -6,6 +6,7 @@ tests can reuse them -- test modules must never import each other.
 
 from __future__ import annotations
 
+import os
 import subprocess
 import time
 from collections.abc import Iterator
@@ -177,6 +178,11 @@ def _wait_for_result(app: OrchestratorApp, pr_number: int, timeout_seconds: floa
 def _wait_pid_dead(pid: int, timeout_seconds: float = 15) -> None:
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
+        if hasattr(os, "WNOHANG"):
+            try:
+                os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                pass
         if not is_pid_alive(pid):
             return
         time.sleep(0.1)
@@ -229,13 +235,23 @@ def _gate_identity(app: OrchestratorApp, number: int) -> tuple[int, Any]:
     return int(record["local_suite_pid"]), record["local_suite_process_start_time"]
 
 
-def _seed_dead_claim(app: OrchestratorApp, repo_root: Path, number: int, head: str) -> None:
+def _seed_dead_claim(
+    app: OrchestratorApp,
+    repo_root: Path,
+    number: int,
+    head: str,
+    *,
+    resync_count: int | None = None,
+    orphan_count: int | None = None,
+    infra_relaunch_count: int | None = None,
+) -> None:
     """Persist a claim whose runner is deterministically dead (``UNALLOCATABLE_PID``,
     no fingerprint), as left behind by a wrapper that exited without reporting."""
     paths = _gate_paths(app, number)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
-        state["prs"][str(number)].update(
+        record = state["prs"][str(number)]
+        record.update(
             {
                 "local_suite_pid": UNALLOCATABLE_PID,
                 "local_suite_process_start_time": None,
@@ -246,6 +262,12 @@ def _seed_dead_claim(app: OrchestratorApp, repo_root: Path, number: int, head: s
                 "local_suite_base_sha": branch_head_sha(repo_root, "main"),
             }
         )
+        if resync_count is not None:
+            record["local_suite_resync_count"] = resync_count
+        if orphan_count is not None:
+            record["local_suite_orphan_count"] = orphan_count
+        if infra_relaunch_count is not None:
+            record["local_suite_infra_relaunch_count"] = infra_relaunch_count
         save_state(app.paths.state_file, state)
 
 

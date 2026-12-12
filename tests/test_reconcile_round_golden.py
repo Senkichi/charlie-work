@@ -429,15 +429,13 @@ def test_fixing_reconcile_pass_list_read_counts(
 
     result = app.reconcile(fix=True)
 
-    # These counts are today's repeated list-walk cost, not a target; the
-    # snapshot unit lowers them.
-    assert counts == {"prs": 8, "issues": 2, "validator": 2}
+    # The per-round snapshot reads each list once per round; the verify round
+    # gathers again after the repairs.
+    assert counts == {"prs": 2, "issues": 2, "validator": 2}
     assert result.data["drift_before"] == 21
     assert gh.commit_check_runs_calls == [
         "sha-106",
         "sha-108",
-        "sha-108",
         "sha-106",
-        "sha-108",
         "sha-108",
     ]

@@ -33,7 +33,7 @@ if TYPE_CHECKING:
 # Counts are indicative only — `tests/test_ci_fleet_seams.py` is the guard, and
 # it asserts the identity directly, so deleting or re-declaring this fails the
 # suite rather than degrading silently. Fix the seam, never the assertion.
-from ci_fleet.github import GitHubError  # noqa: F401  (deliberate re-export)
+from ci_fleet.github import GitHubClient, GitHubError  # noqa: F401  (deliberate re-export)
 
 from .checks import _run_id_from_link  # noqa: F401  (deliberate re-export)
 from .github_body_scan import (  # noqa: F401  (deliberate re-export)
@@ -86,6 +86,7 @@ from .github_capabilities._outcome import (  # noqa: F401  (deliberate re-export
     GitHubNotFoundError,
     is_not_found_gh_error as _is_not_found_gh_error,
 )
+from .ci_fleet_client import CiFleetClient
 from .github_capabilities.legacy_run import run_legacy
 from .github_capabilities.transport_wiring import build_guarded_transport
 from .github_transport.guarded import Adapters
@@ -337,7 +338,11 @@ class GitHub:
             long_call=long_call,
         )
 
-    # _run_bool/_list_json moved to github_capabilities/transport.py (Track 2,
+    def ci_fleet_client(self) -> GitHubClient:
+        """The read-only Edge client to hand to ci_fleet, and nowhere else."""
+        return CiFleetClient(self._transport_v2)
+
+    # _list_json moved to github_capabilities/transport.py (Track 2,
     # issue #1593; design doc Section 5, L09) -- reached through the
     # installed `_transport` delegate.
 
@@ -380,8 +385,8 @@ class GitHubLike(
     without subclassing the frozen dataclass (issue #593).
 
     Redeclared (Track 2, issue #1585; design doc Section 4.1) as the union of
-    the seven capability sub-protocols plus the two members that stay on the
-    owner (``dry_run``, ``run``). Five members below are *also* inherited
+    the seven capability sub-protocols plus the members that stay on the
+    owner (``dry_run``, ``run``, ``ci_fleet_client``). Five members below are *also* inherited
     from a sub-protocol but are redeclared directly in this body: Protocol
     inheritance puts an inherited member in the *sub-protocol's* ``__dict__``,
     not the union's, and five existing tests assert
@@ -409,6 +414,8 @@ class GitHubLike(
         allow_failure: bool = False,
         long_call: bool = False,
     ) -> Any: ...
+
+    def ci_fleet_client(self) -> GitHubClient: ...
 
     # Redeclared directly (see class docstring): inherited from MergeBranchLike.
     def branch_protection(self, base: str) -> dict[str, Any] | None: ...

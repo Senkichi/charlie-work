@@ -20,15 +20,18 @@ enforced by ``test_event_kind_registry_exhaustive`` in
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 
 import pytest
 
+from charlie_work import instrumentation
 from charlie_work.instrumentation import (
     _EVENT_LEVELS_DIR,
     _LEVEL_BY_KIND,
     _LEVEL_VALUES,
     LevelRegistryError,
+    log_event,
     _load_level_registry,
     _parse_level_entry,
 )
@@ -59,6 +62,17 @@ def test_shipped_registry_has_one_file_per_kind() -> None:
     stems = {p.name[: -len(".level")] for p in files}
     assert len(files) == len(stems), "two files resolved to the same kind"
     assert stems == set(_LEVEL_BY_KIND)
+
+
+def test_local_merge_gate_result_reused_is_registered_at_info(
+    tmp_path, caplog, monkeypatch
+) -> None:
+    assert _LEVEL_BY_KIND.get("local_merge_gate_result_reused") == "info"
+
+    monkeypatch.setattr(instrumentation, "_unknown_kind_warned", set())
+    with caplog.at_level(logging.WARNING, logger="charlie_work.instrumentation"):
+        log_event(tmp_path / "state.json", "local_merge_gate_result_reused", {"pr_number": 7})
+    assert "Unknown event kind" not in caplog.text
 
 
 def test_parse_level_entry_accepts_level_then_comments() -> None:

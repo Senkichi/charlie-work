@@ -11,20 +11,28 @@ pagination/normalization and guard tests live in
 from __future__ import annotations
 
 import logging
+from dataclasses import replace
 from datetime import (
     UTC,
     datetime,
     timedelta,
 )
 from pathlib import Path
+from typing import Any
+
+import pytest
 from _reconcile_fixtures import (
     FakeGitHub,
     _issue,
     _pr,
 )
+import charlie_work.reconcile as reconcile_module
 from charlie_work.config import OrchestratorConfig
+from charlie_work.host.fakes import FakeClock
+from charlie_work.paths import runtime_paths
 from charlie_work.reconcile import (
     detect_drift,
+    detect_mergequeue_wedged,
     _LIST_LIMIT as reconcile_list_limit,
 )
 from charlie_work.state import (
@@ -32,6 +40,7 @@ from charlie_work.state import (
     empty_state,
     is_claim_stale,
 )
+from charlie_work.workflow import OrchestratorApp
 
 
 def test_detect_drift_makes_zero_mutating_calls() -> None:
@@ -563,3 +572,88 @@ def test_detect_drift_surfaces_stale_dispatch_pending_claims() -> None:
     finally:
         # Restore original function
         reconcile_module.is_claim_stale = original_reconcile_is_claim_stale
+
+
+def test_detect_drift_reads_the_host_clock_when_now_is_not_injected(fake_host: Any) -> None:
+    config = OrchestratorConfig()
+    gh = FakeGitHub(prs=[], issues=[_issue(894, [config.labels.human_needed])])
+    state = empty_state()
+    state["issues"]["894"] = {
+        "number": 894,
+        "status": "escalated",
+        "terminal_since": "2026-01-05T00:00:00Z",
+    }
+    fake_host(clock=FakeClock(start=datetime(2026, 1, 10, tzinfo=UTC)))
+
+    drift = detect_drift(gh, state, config)
+
+    matches = [item for item in drift if item.kind == "terminal_state_stale"]
+    assert len(matches) == 1
+    assert matches[0].issue_number == 894
+    assert "5.0 day" in matches[0].detail
+
+
+def test_detect_mergequeue_wedged_uses_the_injected_now() -> None:
+    config = replace(
+        OrchestratorConfig(),
+        auto_merge=replace(
+            OrchestratorConfig().auto_merge,
+            mergequeue_label="mergequeue",
+            mergequeue_wedge_hours=24.0,
+        ),
+    )
+    pr = {
+        **_pr(1751, "OPEN"),
+        "headRefOid": "sha-frozen",
+        "labels": [{"name": "mergequeue"}],
+    }
+    gh = FakeGitHub(prs=[pr], issues=[])
+    state = empty_state()
+    state["prs"]["1751"] = {
+        "mergequeue_since": "2026-01-01T00:00:00+00:00",
+        "mergequeue_head_sha": "sha-frozen",
+        "status": "mergequeue",
+    }
+
+    wedged = detect_mergequeue_wedged(gh, config, state, now=datetime(2026, 1, 2, 4, tzinfo=UTC))
+    not_wedged = detect_mergequeue_wedged(
+        gh, config, state, now=datetime(2026, 1, 1, 2, tzinfo=UTC)
+    )
+
+    assert len(wedged) == 1
+    assert wedged[0].kind == "mergequeue_wedged"
+    assert wedged[0].pr_number == 1751
+    assert not_wedged == []
+
+
+def test_reconcile_round_passes_one_clock_sample_to_both_detectors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
+) -> None:
+    clock = FakeClock(start=datetime(2026, 1, 10, tzinfo=UTC))
+    fake_host(clock=clock)
+    config = OrchestratorConfig()
+    gh = FakeGitHub(prs=[], issues=[])
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    app = OrchestratorApp(tmp_path, paths, config, gh)
+    recorded: dict[str, datetime | None] = {}
+    original_detect_drift = reconcile_module.detect_drift
+    original_detect_mergequeue_wedged = reconcile_module.detect_mergequeue_wedged
+
+    def recording_detect_drift(*args: Any, **kwargs: Any) -> Any:
+        recorded["detect_drift"] = kwargs["now"]
+        return original_detect_drift(*args, **kwargs)
+
+    def recording_detect_mergequeue_wedged(*args: Any, **kwargs: Any) -> Any:
+        recorded["detect_mergequeue_wedged"] = kwargs["now"]
+        return original_detect_mergequeue_wedged(*args, **kwargs)
+
+    monkeypatch.setattr(reconcile_module, "detect_drift", recording_detect_drift)
+    monkeypatch.setattr(
+        reconcile_module, "detect_mergequeue_wedged", recording_detect_mergequeue_wedged
+    )
+
+    result = app.reconcile(fix=False)
+
+    assert result.ok is True
+    assert recorded["detect_drift"] == clock.now()
+    assert recorded["detect_mergequeue_wedged"] == clock.now()

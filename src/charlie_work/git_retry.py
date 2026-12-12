@@ -29,13 +29,11 @@ Scope, deliberately narrow -- callers must not point this at anything else:
   :func:`charlie_work.transient_errors.is_transient_network_error`'s
   allowlist, so the loop below never retries them -- this is enforced by
   the classifier, not by a second check here.
-- ``worktree.py``'s ``_run_remote_captured`` -- the repo's own chokepoint
-  fronting ~15 more read-only ``git fetch``/``git ls-remote`` call sites,
-  including the phantom-reap ``ls-remote`` probes -- was wired in a follow-up
-  landing (issue #1778): it runs this primitive around ``run_captured`` with
-  its own ``_REMOTE_TIMEOUT_SECONDS``, keeping its pre-existing
-  retry-once-on-timeout second chance layered on top (a bare timeout has no
-  classifiable stderr, so the loop below would never retry one itself).
+- ``run_remote_read`` composes this primitive with one immediate second
+  attempt after a bare timeout for read-only remote reads. ``worktree.py``'s
+  ``_run_remote_captured`` binding uses it with its own
+  ``_REMOTE_TIMEOUT_SECONDS``; a bare timeout has no classifiable stderr, so
+  the loop below would never retry one itself.
 """
 
 from __future__ import annotations
@@ -45,7 +43,7 @@ import random
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
 from . import subprocess_runner
 from .subprocess_runner import RunResult
@@ -194,4 +192,62 @@ def run_git_with_retry(
     if attempts > 1 and on_retry is not None:
         on_retry(RetryOutcome(attempts=attempts, ok=result.ok, error=result.error))
 
+    return result
+
+
+def run_remote_read(
+    command: list[str],
+    *,
+    cwd: Path | str,
+    timeout_seconds: int,
+    run_command: Callable[..., RunResult] | None = None,
+    extra_env: dict[str, str] | None = None,
+) -> RunResult:
+    """Run one idempotent, read-only remote ``git`` command with retry.
+
+    Only idempotent, read-only remote git commands may go through this runner
+    (``git fetch``, ``git ls-remote``); never a push or any other command that
+    mutates the remote. Never raises: ``run_command`` (default
+    ``subprocess_runner.run_captured``) already guarantees "errors come back
+    as values", and this wrapper preserves that contract exactly -- the
+    returned ``RunResult`` is whatever the last attempt produced.
+
+    ``run_command`` defaults to ``None`` and is resolved inside the function
+    body for the same reason as in ``run_git_with_retry``: a default-argument
+    binding is captured once at import time, while resolving the module
+    attribute on every call keeps a monkeypatch of
+    ``charlie_work.subprocess_runner.run_captured`` effective.
+
+    ``extra_env`` is only forwarded to ``run_command`` when it is truthy --
+    narrow test stubs may take no ``extra_env`` parameter, and unconditionally
+    passing ``extra_env=None`` through would break those call sites even though
+    they never asked for extra env vars.
+    """
+    if run_command is None:
+        run_command = subprocess_runner.run_captured
+    kwargs: dict[str, Any] = {"extra_env": extra_env} if extra_env else {}
+
+    def _invoke(cmd: list[str], *, cwd: Path | str, timeout_seconds: int) -> RunResult:
+        return run_command(cmd, cwd=cwd, timeout_seconds=timeout_seconds, **kwargs)
+
+    # Issue #1778: every command routed through this runner is a
+    # read-only/idempotent remote call (``git fetch``, ``git ls-remote``), so
+    # ``run_git_with_retry``'s shared transient-network classifier applies --
+    # a TLS/connection blip is retried in place rather than collapsing into
+    # the same failure value as "branch genuinely missing" on probes such as
+    # the worktree phantom-reap ``ls-remote`` reads.
+    result = run_git_with_retry(
+        command,
+        cwd=cwd,
+        timeout_seconds=timeout_seconds,
+        run_command=_invoke,
+    )
+    # Retry once on timeout: a transient network stall should not permanently
+    # fail the read. ``run_git_with_retry`` never retries a bare timeout
+    # itself -- "command timed out after Ns" matches none of the shared
+    # allowlist's substrings, and a stalled connection often produces no
+    # classifiable stderr at all -- so this second attempt stays layered on
+    # top of it, with no backoff sleep.
+    if result.timed_out:
+        result = _invoke(command, cwd=cwd, timeout_seconds=timeout_seconds)
     return result
