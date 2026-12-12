@@ -115,33 +115,80 @@ def test_the_manifest_instructions_describe_the_cloud_watcher() -> None:
     assert "Devin" not in text
 
 
-def test_dispatching_a_cloud_request_fails_as_a_value(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def _dispatch_one_cloud_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, write_prompt: bool = True
+) -> tuple[adapters.SessionDispatchResult, list[dict[str, object]]]:
     events: list[dict[str, object]] = []
     monkeypatch.setattr(
         launch_events, "emit_launch_failed", lambda state_path, **kwargs: events.append(kwargs)
     )
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
+    prompt_path = tmp_path / "prompt.md"
+    if write_prompt:
+        prompt_path.write_text("Do the thing.", encoding="utf-8")
     request = adapters.SessionRequest(
-        issue_number=51,
-        issue_title="t",
-        prompt_path=tmp_path / "prompt.md",
-        branch_name="agent/issue-51",
+        issue_number=51, issue_title="t", prompt_path=prompt_path, branch_name="agent/issue-51"
     )
     settings = adapters.AdapterSettings(
         adapter="claude-cloud", sessions_dir=sessions_dir, config=OrchestratorConfig()
     )
-
     [result] = adapters.dispatch_sessions(
         tmp_path, tmp_path / "manifest.json", tmp_path / "results.json", settings, [request]
     )
+    return result, events
+
+
+def test_a_cloud_launch_failure_is_a_failed_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failed_launch(issue_number, branch, prompt_text, **kwargs):
+        return replace(
+            _cloud_record(tmp_path, issue_number), pid=None, error="worktree creation failed: x"
+        )
+
+    monkeypatch.setattr("charlie_work.cloud_worker.launch_cloud_worker", failed_launch)
+
+    result, _ = _dispatch_one_cloud_request(tmp_path, monkeypatch)
 
     assert result.ok is False
     assert result.adapter == "claude-cloud"
-    assert result.error
-    assert [(e["harness"], e["error_class"]) for e in events] == [("claude-cloud", "config")]
+    assert result.error == "worktree creation failed: x"
+
+
+def test_a_raising_cloud_launcher_is_a_failed_result_not_an_exception(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def raising_launch(issue_number, branch, prompt_text, **kwargs):
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr("charlie_work.cloud_worker.launch_cloud_worker", raising_launch)
+
+    result, events = _dispatch_one_cloud_request(tmp_path, monkeypatch)
+
+    assert result.ok is False
+    assert result.adapter == "claude-cloud"
+    assert "boom" in (result.error or "")
+    assert [(e["harness"], e["error_class"]) for e in events] == [
+        ("claude-cloud", launch_events.LAUNCH_ERR_INTERNAL)
+    ]
+
+
+def test_an_unreadable_cloud_prompt_is_a_failed_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def unexpected_launch(*args, **kwargs):
+        raise AssertionError("the launcher must not run without a prompt")
+
+    monkeypatch.setattr("charlie_work.cloud_worker.launch_cloud_worker", unexpected_launch)
+
+    result, events = _dispatch_one_cloud_request(tmp_path, monkeypatch, write_prompt=False)
+
+    assert result.ok is False
+    assert result.adapter == "claude-cloud"
+    assert [(e["harness"], e["error_class"]) for e in events] == [
+        ("claude-cloud", launch_events.LAUNCH_ERR_PROMPT)
+    ]
 
 
 def _cloud_record(tmp_path: Path, issue: int) -> ClaudeWorkerRecord:

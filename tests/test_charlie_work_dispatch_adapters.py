@@ -10,6 +10,7 @@ import sys
 from pathlib import Path
 from _fakes_github import FakeGitHub
 from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work.cloud_config import CloudConfig
 from charlie_work.config import (
     ClaudeCodeConfig,
     DevinConfig,
@@ -271,6 +272,70 @@ def test_claude_code_dispatch_routes_and_labels(tmp_path: Path, monkeypatch) -> 
     assert "Issue #123" in str(captured["prompt_text"])  # rendered prompt fed through
     assert captured["venv_source"] is None  # issue #274: no shared venv by default
     assert (123, "agent:in-progress") in fake_gh.labels_added
+
+
+def test_claude_cloud_dispatch_routes_and_labels(tmp_path: Path, monkeypatch) -> None:
+    from charlie_work.claude_code import ClaudeWorkerRecord
+
+    captured: dict[str, object] = {}
+
+    def _fake_launch(issue_number, branch, prompt_text, **kwargs):
+        captured["branch"] = branch
+        captured["prompt_text"] = prompt_text
+        captured["venv_source"] = kwargs.get("venv_source")
+        captured["worker_env"] = kwargs.get("worker_env")
+        return ClaudeWorkerRecord(
+            issue_number=issue_number,
+            branch=branch,
+            worktree_path=str(tmp_path / "wt"),
+            prompt_path=str(tmp_path / "wt" / ".orchestrator-prompt.md"),
+            command=("python", "-m", "charlie_work.cloud_session.watch"),
+            pid=4242,
+            started_at="2026-12-11T00:00:00Z",
+            log_path=str(tmp_path / "log"),
+            adapter_kind="claude-cloud",
+        )
+
+    monkeypatch.setattr("charlie_work.cloud_worker.launch_cloud_worker", _fake_launch)
+    config = OrchestratorConfig(
+        worker=WorkerRoleConfig(harness="claude-cloud"),
+        cloud=CloudConfig(
+            trigger_id="trig_01Xyz", fire_token_env="FIRE_TOKEN", worker_env={"CLOUD_X": "1"}
+        ),
+    )
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    app.gh.prs[0]["state"] = "CLOSED"
+    result = app.dispatch(limit=1)
+
+    assert result.ok is True
+    assert "Issue #123" in str(captured["prompt_text"])  # rendered prompt fed through
+    assert str(captured["branch"]).startswith("agent/issue-123")
+    assert captured["venv_source"] is None
+    assert dict(captured["worker_env"])["CLOUD_X"] == "1"  # type: ignore[call-overload]
+    assert (123, "agent:in-progress") in fake_gh.labels_added
+    assert result.data["dispatch_results"][0]["adapter"] == "claude-cloud"
+
+
+def test_adapter_settings_claude_cloud_branch_carries_the_cloud_section(tmp_path: Path) -> None:
+    """The claude-cloud adapter takes its environment from ``cloud.worker_env``,
+    not from another harness's section, and never materializes a virtualenv."""
+    config = OrchestratorConfig(
+        worker=WorkerRoleConfig(harness="claude-code"),
+        claude_code=ClaudeCodeConfig(venv_source=".venv", worker_env={"CLAUDE_ONLY": "1"}),
+        cloud=CloudConfig(worker_env={"CLOUD_X": "1"}),
+    )
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
+
+    settings = app._adapter_settings(adapter="claude-cloud")
+
+    assert settings.adapter == "claude-cloud"
+    assert settings.venv_source is None
+    assert settings.worker_env["CLOUD_X"] == "1"
+    assert "CLAUDE_ONLY" not in settings.worker_env
 
 
 def test_claude_code_dispatch_failure_stays_out_of_progress(tmp_path: Path, monkeypatch) -> None:
