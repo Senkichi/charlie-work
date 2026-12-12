@@ -4,12 +4,12 @@ New file, not appended to ``test_githublike_protocol.py`` (deliberate test-
 layout change, matching every earlier leaf) -- shares the AST/signature
 helpers via ``tests/_githublike_protocol_helpers.py``.
 
-L09 is the final Track 2 leaf: it moves the twelve non-``GitHubLike``
-internals off ``GitHub`` and onto the ``Transport`` capability collaborator
+L09 is the final Track 2 leaf: it moves the non-``GitHubLike`` internals
+off ``GitHub`` and onto the ``Transport`` capability collaborator
 (design doc Section 3.2/5). Unlike every prior leaf, ``Transport`` is not a
 ``GitHubLike`` sub-protocol cluster -- there is no ``TransportLike`` Protocol
 and no ``isinstance`` conformance claim to make for it. What this file covers
-instead: the twelve delegates exist and route correctly, ``run`` (the
+instead: the moved-member delegates exist and route correctly, ``run`` (the
 134-patch-site interception seam) and ``__post_init__`` are provably
 unaffected, retry/timeout constants still flow from ``RuntimeConfig`` through
 ``run`` via the now-relocated ``_max_retries``/``_retry_base_seconds``/
@@ -68,7 +68,7 @@ GITHUB_STAYING_MEMBERS = ("__post_init__", "run")
 def test_github_isinstance_githublike(tmp_path: Path) -> None:
     """``GitHub`` must still satisfy ``GitHubLike`` after the L09 move.
 
-    None of the twelve moved names are ``GitHubLike`` protocol members (design
+    None of the moved names are ``GitHubLike`` protocol members (design
     doc Section 3.2: Transport is not a sub-protocol cluster), so this is a
     pure regression check that removing them did not disturb the protocol's
     structural conformance -- covering the task's "isinstance sites in
@@ -78,7 +78,7 @@ def test_github_isinstance_githublike(tmp_path: Path) -> None:
 
 
 def test_transport_members_are_not_lexical_github_defs() -> None:
-    """``GitHub`` must no longer lexically define any of the twelve moved members.
+    """``GitHub`` must no longer lexically define any of the moved members.
 
     Track 2 L09 (issue #1593) moved them to ``Transport``; they are now served
     on ``GitHub`` by generated delegates (class-level assignments, not
@@ -136,7 +136,7 @@ def test_github_direct_def_count_is_two() -> None:
 
 
 def test_transport_routes_point_at_the_transport_collaborator() -> None:
-    """``_ROUTES`` must route all twelve moved names to ``_transport``."""
+    """``_ROUTES`` must route every moved name to ``_transport``."""
     for name in TRANSPORT_MOVED_MEMBERS:
         assert _ROUTES[name] == "_transport"
 
@@ -347,7 +347,7 @@ class _SubclassOverridesRepoOwnerName(GitHub):
     test: the L09 PR body's census (every ``GitHub.<name>`` attribute access,
     every ``monkeypatch.setattr``/``patch``/``patch.object`` at class,
     instance, and subclass granularity) found zero current tests that
-    actually rely on a subclass override of any of the twelve moved names
+    actually rely on a subclass override of any of the moved names
     being observed by another moved member's internal call. This class exists
     solely to demonstrate what such a bypass would look like, per the task's
     instruction to document the hazard the way L07 did for

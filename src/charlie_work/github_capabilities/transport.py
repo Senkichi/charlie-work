@@ -171,7 +171,7 @@ class Transport(CapabilityCollaborator):
     ``self._repo_owner_name``; ``_graphql_issue_states``/
     ``_graphql_issue_dependencies`` call both ``self._repo_owner_name`` and
     ``self._graphql_query``; ``validate_field_lists`` calls
-    ``self._timeout_seconds``. An exhaustive census (every ``GitHub.<name>``
+    ``self._repo_owner_name``. An exhaustive census (every ``GitHub.<name>``
     attribute access, ``patch``/``monkeypatch.setattr`` at class, instance,
     and ``patch.object`` granularity, and every ``FakeGitHub``-lineage double)
     found zero existing tests patch any of these specific internal-call
@@ -181,11 +181,10 @@ class Transport(CapabilityCollaborator):
     (disclosed in the L09 PR body with a positive control demonstrating what
     a bypass would look like).
 
-    Bodies still say ``self.run(...)``/``self.dry_run``/``self.repo_root``/
-    ``self.runtime``/``self._list_cache``, which resolve through
-    ``CapabilityCollaborator.__getattr__`` to the owner (design doc Section
-    3.3). Several also reference module-level bare globals relocated
-    alongside them: ``_max_retries``/``_retry_base_seconds``/
+    Bodies still say ``self.repo_root``/``self.runtime``/``self._list_cache``,
+    which resolve through ``CapabilityCollaborator.__getattr__`` to the owner
+    (design doc Section 3.3). Several also reference module-level bare globals
+    relocated alongside them: ``_max_retries``/``_retry_base_seconds``/
     ``_timeout_seconds`` use the ``_DEFAULT_GH_*`` constants above;
     ``_graphql_issue_states``/``_graphql_issue_dependencies`` use
     ``_GRAPHQL_BATCH_SIZE``/``_GRAPHQL_BLOCKED_BY_FIRST``; ``_repo_owner_name``
