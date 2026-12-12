@@ -1,0 +1,2 @@
+{"type":"assistant","message":{"model":"<synthetic>","error":"authentication_failed","content":[{"type":"text","text":"Failed to authenticate: this login reached its time limit and cannot be renewed"}],"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}
+{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":null,"duration_api_ms":0,"duration_ms":12,"num_turns":1,"total_cost_usd":0,"result":"Failed to authenticate: this login reached its time limit and cannot be renewed"}

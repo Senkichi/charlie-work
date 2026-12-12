@@ -118,12 +118,14 @@ def test_near_misses_do_not_match_but_their_positive_controls_do(
     assert devin_harness_auth_evidence(near_miss) is None
 
 
+# These two leaf names are collect-only-gate wire contracts: renaming one
+# requires the operator exemption.
 def test_only_the_devin_harness_declares_a_matcher() -> None:
     profiles = adapter_fate_profile._build_profiles()
     declaring = sorted(h for h, p in profiles.items() if p.harness_auth_evidence is not None)
-    assert declaring == [HARNESS]
+    assert declaring == ["claude-code", HARNESS]
     silent = [p for p in profiles.values() if p.harness_auth_evidence is None]
-    assert {"claude-code", "api"} <= {k for p in silent for k in p.view_kinds}
+    assert {"api"} <= {k for p in silent for k in p.view_kinds}
 
 
 def test_classify_for_is_devin_only_and_unchanged_elsewhere(tmp_path: Path) -> None:
@@ -132,6 +134,15 @@ def test_classify_for_is_devin_only_and_unchanged_elsewhere(tmp_path: Path) -> N
     # classified as a watcher that never started.
     log.write_text(f"{CLOUD_WATCHER_BANNER}\n{NOT_LOGGED_IN}\n", encoding="utf-8")
     assert adapter_fate_profile.classify_for("devin", log) == (HARNESS_AUTH_FAILED_KIND, None)
+    claude_log = tmp_path / "claude.log"
+    claude_stream = (
+        Path(__file__).parent / "fixtures" / "claude_code_auth_failed_stream.jsonl"
+    ).read_text(encoding="utf-8")
+    claude_log.write_text(claude_stream, encoding="utf-8")
+    assert adapter_fate_profile.classify_for("claude-code", claude_log) == (
+        HARNESS_AUTH_FAILED_KIND,
+        None,
+    )
     profiles = adapter_fate_profile._build_profiles().values()
     for profile in profiles:
         if profile.harness_auth_evidence is not None:
