@@ -1220,10 +1220,10 @@ def _write_failure_kind_to_sidecar(
 ) -> None:
     """Write ``failure_kind`` into the adapter-specific sidecar for ``worker``.
 
-    This is the hook exploited to make ``update_session_record_with_failure_
-    classification`` / ``update_worker_record_with_failure_classification``
-    no-op via their existing "skip if already classified" short-circuit —
-    see devin_shell.py / claude_code.py. Best-effort: any I/O failure here
+    This is the hook exploited to make the shared Sidecar failure writer,
+    ``sidecar_failure.record_sidecar_failure`` (reached through
+    ``AdapterFateProfile.record_failure``), no-op via its existing "skip if
+    already classified" short-circuit. Best-effort: any I/O failure here
     just means the existing log-tail classifier runs normally instead.
     """
     # Lazy: ``worker_fate`` imports ``worker``, which imports this module.
@@ -1422,13 +1422,13 @@ def classify_and_record(
 ) -> str | None:
     """Extract a post-mortem for a just-reaped dead ``worker`` and record it.
 
-    Must be called BEFORE the adapter's own log-tail classification
-    (``update_session_record_with_failure_classification`` /
-    ``update_worker_record_with_failure_classification``) — when this
-    detects a ``worker_blocked`` signature, it writes ``failure_kind``
-    directly into the sidecar, which makes those functions' existing
-    "skip if already classified" short-circuit take over. This keeps the
-    integration additive: no rewrite of either adapter's regex classifier.
+    Must be called BEFORE the shared log-tail classification,
+    ``sidecar_failure.record_sidecar_failure`` (reached through
+    ``AdapterFateProfile.record_failure``) — when this detects a
+    ``worker_blocked`` signature, it writes ``failure_kind`` directly into
+    the sidecar, which makes the writer's existing "skip if already
+    classified" short-circuit take over. This keeps the integration additive:
+    no rewrite of the shared regex classifier.
 
     Tries the sessions.db extraction first (``_classify_via_sessions_db``);
     when that misses, falls back to the worker's own log tail

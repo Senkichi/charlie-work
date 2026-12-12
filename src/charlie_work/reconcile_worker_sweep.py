@@ -226,8 +226,8 @@ def sweep_worker_sessions(
                     # produced real, committable work -- skip log-tail
                     # marker matching entirely rather than let it treat
                     # the session's own completion-summary prose as a
-                    # provider-throttle signature. See claude_code.
-                    # update_worker_record_with_failure_classification.
+                    # provider-throttle signature. See sidecar_failure.record_sidecar_failure,
+                    # reached through AdapterFateProfile.record_failure.
                     if profile is not None and profile.record_failure is not None:
                         failure_kind, throttled_until = profile.record_failure(
                             sessions_dir,

@@ -3,8 +3,8 @@
 Split out of ``tests/test_devin_shell.py`` (issue #1542, Track-1 pilot):
 ``worker_fate.classify_for`` log-tail classification, rate-limit
 ``get_rate_limit_defer_until`` parsing, ``set_throttled_until``
-accumulation, and ``update_session_record_with_failure_classification``
-sidecar updates.
+accumulation, and ``sidecar_failure.record_sidecar_failure`` sidecar
+updates.
 """
 
 from __future__ import annotations
@@ -18,10 +18,8 @@ from _devin_shell_fixtures import _make_session_sidecar
 
 from charlie_work import worker_fate
 from charlie_work.config import OrchestratorConfig, RuntimeConfig
-from charlie_work.devin_shell import (
-    get_rate_limit_defer_until,
-    update_session_record_with_failure_classification,
-)
+from charlie_work.devin_shell import get_rate_limit_defer_until
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.state import set_throttled_until
 
 _classify_session_failure = partial(worker_fate.classify_for, "devin")
@@ -265,9 +263,7 @@ def test_update_session_record_with_failure_classification(tmp_path: Path) -> No
         encoding="utf-8",
     )
 
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42
-    )
+    failure_kind, throttled_until = record_sidecar_failure("devin", sessions_dir, 42)
 
     assert failure_kind == "rate_limited"
     assert throttled_until is not None
@@ -313,8 +309,8 @@ def test_update_session_record_with_failure_classification_includes_resume_margi
     config = OrchestratorConfig(runtime=RuntimeConfig(throttle_resume_margin_s=90))
     now = datetime.now(UTC).replace(microsecond=0)
     os.utime(log_path, (now.timestamp(), now.timestamp()))
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42, config=config, now=now
+    failure_kind, throttled_until = record_sidecar_failure(
+        "devin", sessions_dir, 42, config=config, now=now
     )
 
     assert failure_kind == "rate_limited"
@@ -359,8 +355,8 @@ def test_update_session_record_with_failure_classification_session_completed_ski
         encoding="utf-8",
     )
 
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="unpublished_work", session_completed=True
+    failure_kind, throttled_until = record_sidecar_failure(
+        "devin", sessions_dir, 42, fallback_kind="unpublished_work", session_completed=True
     )
 
     assert failure_kind == "unpublished_work"
@@ -402,9 +398,7 @@ def test_update_session_record_skips_already_classified(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42
-    )
+    failure_kind, throttled_until = record_sidecar_failure("devin", sessions_dir, 42)
 
     # Should return the existing classification, not re-classify
     assert failure_kind == "rate_limited"
@@ -451,8 +445,8 @@ def test_update_session_record_tool_rejected_is_not_rate_limited(tmp_path: Path)
     )
     sidecar_path = _make_session_sidecar(sessions_dir, 42, log_path)
 
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="stalled"
+    failure_kind, throttled_until = record_sidecar_failure(
+        "devin", sessions_dir, 42, fallback_kind="stalled"
     )
 
     assert failure_kind == "stalled"
@@ -473,8 +467,8 @@ def test_update_session_record_unknown_tail_falls_back_to_stalled(tmp_path: Path
     )
     sidecar_path = _make_session_sidecar(sessions_dir, 42, log_path)
 
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42, fallback_kind="stalled"
+    failure_kind, throttled_until = record_sidecar_failure(
+        "devin", sessions_dir, 42, fallback_kind="stalled"
     )
 
     assert failure_kind == "stalled"
@@ -498,8 +492,8 @@ def test_update_session_record_custom_throttle_markers(tmp_path: Path) -> None:
     config = OrchestratorConfig(
         runtime=RuntimeConfig(throttle_error_markers=("frobnicate limit exceeded",))
     )
-    failure_kind, throttled_until = update_session_record_with_failure_classification(
-        sessions_dir, 42, config=config
+    failure_kind, throttled_until = record_sidecar_failure(
+        "devin", sessions_dir, 42, config=config
     )
 
     assert failure_kind == "rate_limited"

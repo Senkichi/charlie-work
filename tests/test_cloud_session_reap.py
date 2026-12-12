@@ -35,6 +35,7 @@ from charlie_work.cloud_config import CloudConfig
 from charlie_work.cloud_session import state, watch
 from charlie_work.cloud_session.billing import is_billing_variable
 from charlie_work.config import OrchestratorConfig
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.worker import WorkerView
 from charlie_work.write_gate import WriteGate
 from charlie_work.worktree import WorktreeInfo
@@ -586,9 +587,7 @@ def test_the_release_command_survives_the_sidecar_writes_before_the_reap(
 
     worker.update_worker_log_stat(sessions_dir, view, tool_released_at="2026-12-11T10:00:00Z")
     role_quota_ledger.stamp_session(sessions_dir / f"issue-{ISSUE}.cloud.json", {"role": "worker"})
-    claude_code.update_worker_record_with_failure_classification(
-        sessions_dir, ISSUE, fallback_kind="stalled", adapter_kind="claude-cloud"
-    )
+    record_sidecar_failure("claude-cloud", sessions_dir, ISSUE, fallback_kind="stalled")
     assert _sidecar(sessions_dir)["failure_kind"] == "stalled"
     recorder = SpawnRecorder()
     monkeypatch.setattr(subprocess, "Popen", recorder)

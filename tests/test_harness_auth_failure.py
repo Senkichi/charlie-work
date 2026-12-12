@@ -10,6 +10,7 @@ launch). Every negative assertion sits next to a planted positive control.
 
 from __future__ import annotations
 
+import functools
 import os
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -40,10 +41,8 @@ from charlie_work import role_quota_ledger as ledger
 from charlie_work.config import OrchestratorConfig, WorkerRoleConfig
 from charlie_work.dead_worker_sweep.decide_dead_sessions import redispatch_verdict
 from charlie_work.dead_worker_sweep.decide_redispatch import decide_redispatch_cap
-from charlie_work.devin_failure_classification import (
-    update_session_record_with_failure_classification as classify_devin_death,
-)
 from charlie_work.failure_classifier import CLOUD_WATCHER_BANNER
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.rework_attempt_exemption import (
     PROVIDER_THROTTLE_EXEMPT_KINDS,
     is_provider_throttle_rework_death,
@@ -56,6 +55,9 @@ from charlie_work.throttle_signatures import (
     is_provider_throttle_failure,
 )
 from charlie_work.worker_fate import persisted_failure
+
+classify_devin_death = functools.partial(record_sidecar_failure, "devin")
+
 
 UNKNOWN_MODEL_EMPTY = "Error: Unknown model: 'swe-9'\nAvailable:\n"
 

@@ -53,7 +53,6 @@ from .claude_code import _events_path, _rotate_old_log
 from .config import OrchestratorConfig
 from .devin_failure_classification import (  # noqa: F401 (deliberate re-export; #1442 extraction keeps devin_shell under its mark)
     get_rate_limit_defer_until,
-    update_session_record_with_failure_classification,
 )
 from .devin_review_mode import (  # noqa: F401 (deliberate re-export; #2069-rework extraction keeps devin_shell under its mark)
     REVIEW_EXEC_SECTION_HEADING,
@@ -633,7 +632,6 @@ __all__ = [
     "launch_devin_session",
     "read_session_records",
     "probe_devin",
-    "update_session_record_with_failure_classification",
     "get_rate_limit_defer_until",
     "_get_process_start_time",
     "_sidecar_path",
