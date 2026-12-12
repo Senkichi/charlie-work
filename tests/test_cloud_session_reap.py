@@ -587,9 +587,7 @@ def test_the_release_command_survives_the_sidecar_writes_before_the_reap(
 
     worker.update_worker_log_stat(sessions_dir, view, tool_released_at="2026-12-11T10:00:00Z")
     role_quota_ledger.stamp_session(sessions_dir / f"issue-{ISSUE}.cloud.json", {"role": "worker"})
-    record_sidecar_failure(
-        "claude-cloud", sessions_dir, ISSUE, fallback_kind="stalled"
-    )
+    record_sidecar_failure("claude-cloud", sessions_dir, ISSUE, fallback_kind="stalled")
     assert _sidecar(sessions_dir)["failure_kind"] == "stalled"
     recorder = SpawnRecorder()
     monkeypatch.setattr(subprocess, "Popen", recorder)
