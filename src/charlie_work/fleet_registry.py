@@ -104,23 +104,31 @@ def _load_registry(fleet_json_path: Path) -> dict[str, Any]:
     return data
 
 
+def _well_formed_entries(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
+    """Registry entries that are JSON objects; warn once for each one that is not."""
+    entries: dict[str, dict[str, Any]] = {}
+    for key, entry in repos.items():
+        if isinstance(entry, dict):
+            entries[key] = entry
+        else:
+            logger.warning(
+                "fleet registry entry %r is not a JSON object (%s); skipping it",
+                key,
+                type(entry).__name__,
+            )
+    return entries
+
+
 def _select_repos(
     registry: dict[str, Any],
     repos: tuple[str, ...] | None,
 ) -> list[tuple[str, dict[str, Any]]]:
     """Select and order repos for a fleet pass.
 
-    If repos is provided, use exactly that subset in the given order.
-    Otherwise, return all repos sorted by oldest last_seen first.
-
-    Args:
-        registry: The fleet registry dict with a "repos" map.
-        repos: Optional tuple of repo keys to select explicitly.
-
-    Returns:
-        A list of (repo_key, entry) tuples in the order to process.
+    Explicit selections keep their requested order; otherwise repos sort by
+    oldest ``last_seen`` first.
     """
-    repos_map = registry.get("repos", {})
+    repos_map = _well_formed_entries(registry.get("repos", {}))
     if repos:
         # Explicit subset: use exactly the given keys in the given order
         # Skip keys that don't exist in the registry
@@ -355,7 +363,7 @@ def _iter_registered_repo_contexts(
     """
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     data = _load_registry(fleet_json_path)
-    repos = data.get("repos", {})
+    repos = _well_formed_entries(data.get("repos", {}))
 
     for name_with_owner, entry in repos.items():
         repo_root_str = entry.get("repo_root")
@@ -600,9 +608,6 @@ def count_fleet_runners(
     total and busy runners using the GitHub API. Tolerates vanished/moved repo dirs
     by skipping them and returning a list of skipped repo keys for operator visibility.
 
-    Args:
-        fleet_dir_override: Optional override for the fleet directory path.
-
     Returns:
         A tuple of (total_runners, total_busy_runners, skipped_repos) where
         skipped_repos is a list of name_with_owner keys whose repo_root no longer
@@ -610,7 +615,7 @@ def count_fleet_runners(
     """
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     data = _load_registry(fleet_json_path)
-    repos = data.get("repos", {})
+    repos = _well_formed_entries(data.get("repos", {}))
 
     total_runners = 0
     total_busy_runners = 0
@@ -768,7 +773,7 @@ def managed_repo_roots(fleet_dir_override: str | None) -> Mapping[str, Path]:
     """
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     data = _load_registry(fleet_json_path)
-    repos = _retirement.active_registry_repos(data.get("repos", {}))
+    repos = _well_formed_entries(_retirement.active_registry_repos(data.get("repos", {})))
     roots: dict[str, Path] = {}
     owners_by_name: dict[str, str] = {}
     for name_with_owner, entry in repos.items():

@@ -44,6 +44,7 @@ from .fleet_paths import fleet_dir, warn_fleet_dir_virtualization_on_write
 from .fleet_registry import (
     _load_registry,
     _select_repos,
+    _well_formed_entries,
     count_fleet_live_sessions,
     count_fleet_runners,
 )
@@ -450,7 +451,7 @@ def compute_api_worker_fleet_report(
 
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     registry = _load_registry(fleet_json_path)
-    repos = registry.get("repos", {})
+    repos = _well_formed_entries(registry.get("repos", {}))
     if not repos:
         return None
 
@@ -673,7 +674,7 @@ def _run_fleet_allocation_prologue(
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     registry = _load_registry(fleet_json_path)
     anchor_root: Path | None = None
-    for entry in registry.get("repos", {}).values():
+    for entry in _well_formed_entries(registry.get("repos", {})).values():
         candidate = Path(entry.get("repo_root") or "")
         # Issue #3348: no recorded root is a stale entry, never the cwd.
         if entry.get("repo_root") and candidate.is_dir():
@@ -914,7 +915,7 @@ def _run_fleet_autoscale_prologue(
     # knobs) and for the subsequent autoscale observation/actions.
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     registry = _load_registry(fleet_json_path)
-    repos_map = registry.get("repos", {})
+    repos_map = _well_formed_entries(registry.get("repos", {}))
 
     representative_repo = None
     for repo_key, entry in repos_map.items():
@@ -2664,7 +2665,7 @@ def _take_fleet_snapshot(
     """Capture a cheap, network-free snapshot across all registered fleet repos."""
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     registry = _load_registry(fleet_json_path)
-    repos = registry.get("repos", {})
+    repos = _well_formed_entries(registry.get("repos", {}))
 
     repo_snapshots: set[tuple[str, LocalSnapshot]] = set()
     for repo_key, entry in repos.items():
