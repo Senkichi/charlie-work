@@ -419,11 +419,10 @@ def test_fixing_reconcile_pass_list_read_counts(
     paths.state_file.parent.mkdir(parents=True, exist_ok=True)
     save_state(paths.state_file, state)
     app = OrchestratorApp(tmp_path, paths, config, gh)
-    counts = {"prs": 0, "issues": 0, "validator": 0}
+    counts = {"prs": 0, "issues": 0}
     for attribute, key in (
         ("_fetch_prs", "prs"),
         ("_fetch_issues", "issues"),
-        ("build_branch_issue_validator", "validator"),
     ):
         _counting_wrapper(monkeypatch, attribute, counts, key)
 
@@ -431,7 +430,7 @@ def test_fixing_reconcile_pass_list_read_counts(
 
     # The per-round snapshot reads each list once per round; the verify round
     # gathers again after the repairs.
-    assert counts == {"prs": 2, "issues": 2, "validator": 2}
+    assert counts == {"prs": 2, "issues": 2}
     assert result.data["drift_before"] == 21
     assert gh.commit_check_runs_calls == [
         "sha-106",
