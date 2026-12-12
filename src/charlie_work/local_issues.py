@@ -38,6 +38,7 @@ from typing import Any, ClassVar
 from .config import DispatchConfig, OrchestratorConfig
 from .github import GitHubError, GitHubLike, GitHubRunResult
 from .github_capabilities.pull_requests import MergedPRSearchResult
+from .local_no_remote import NO_REMOTE as _NO_REMOTE, no_remote_result, refuse_no_remote
 from .outbound_body_guard import (
     OutboundBodyGuardError,
     check_outbound_write,
@@ -68,8 +69,6 @@ from .local_lane import (
 from .safe_path import require_contained
 
 logger = logging.getLogger(__name__)
-
-_NO_REMOTE = "local-file issue source: this repo has no GitHub remote"
 
 # Per-flush commit verbs (issue #2434): the frontmatter key a write touched
 # maps to the ``<verb>`` in ``chore(issues): <verb> #<n>``. ``close_issue``
@@ -572,11 +571,8 @@ class LocalFileGitHub:
     ) -> Any:
         """There is no ``gh`` to run. Same failure contract as the real client."""
         if allow_failure:
-            return GitHubRunResult(ok=False, returncode=1, stdout="", stderr="", error=_NO_REMOTE)
-        raise GitHubError(f"{_NO_REMOTE} (gh {' '.join(args[:2])})")
-
-    def _fail(self) -> GitHubRunResult:
-        return self.run([], allow_failure=True)
+            return no_remote_result()
+        refuse_no_remote("gh " + " ".join(args[:2]))
 
     # -- RepoMetaLike ------------------------------------------------------
 
@@ -597,7 +593,7 @@ class LocalFileGitHub:
         return None
 
     def commit(self, sha: str) -> GitHubRunResult:
-        return self._fail()
+        return no_remote_result()
 
     def invalidate_list_cache(self) -> None:
         return None
@@ -633,16 +629,16 @@ class LocalFileGitHub:
         return MergedPRSearchResult([], ok=True)
 
     def pr_ready(self, number: int) -> GitHubRunResult:
-        return self._fail()
+        return no_remote_result()
 
     def pr_close(self, number: int) -> GitHubRunResult:
-        return self._fail()
+        return no_remote_result()
 
     def pr_reopen(self, number: int) -> GitHubRunResult:
-        return self._fail()
+        return no_remote_result()
 
     def push_empty_commit(self, branch: str) -> GitHubRunResult:
-        return self._fail()
+        return no_remote_result()
 
     def merge_pr(
         self,
