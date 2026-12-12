@@ -73,10 +73,10 @@ def _routable_members(collab_cls: type) -> Iterator[tuple[str, Callable[..., Any
     collaborator class.
 
     Dunder names are excluded (never GitHubLike/internal members to route);
-    single-underscore internals (``_run_bool``, ``_max_retries``, etc.) are
-    included deliberately -- moved method bodies still call them by name via
-    ``self.<name>``, and the owner has no ``__getattr__`` fallback to catch
-    them (design doc Section 3.3).
+    single-underscore internals (``_max_retries``, ``validate_field_lists``,
+    etc.) are included deliberately -- moved method bodies still call them by
+    name via ``self.<name>``, and the owner has no ``__getattr__`` fallback
+    to catch them (design doc Section 3.3).
     """
     for name, member in vars(collab_cls).items():
         if name.startswith("__") and name.endswith("__"):

@@ -4,12 +4,12 @@ New file, not appended to ``test_githublike_protocol.py`` (deliberate test-
 layout change, matching every earlier leaf) -- shares the AST/signature
 helpers via ``tests/_githublike_protocol_helpers.py``.
 
-L09 is the final Track 2 leaf: it moves the twelve non-``GitHubLike``
-internals off ``GitHub`` and onto the ``Transport`` capability collaborator
+L09 is the final Track 2 leaf: it moves the non-``GitHubLike`` internals
+off ``GitHub`` and onto the ``Transport`` capability collaborator
 (design doc Section 3.2/5). Unlike every prior leaf, ``Transport`` is not a
 ``GitHubLike`` sub-protocol cluster -- there is no ``TransportLike`` Protocol
 and no ``isinstance`` conformance claim to make for it. What this file covers
-instead: the twelve delegates exist and route correctly, ``run`` (the
+instead: the moved-member delegates exist and route correctly, ``run`` (the
 134-patch-site interception seam) and ``__post_init__`` are provably
 unaffected, retry/timeout constants still flow from ``RuntimeConfig`` through
 ``run`` via the now-relocated ``_max_retries``/``_retry_base_seconds``/
@@ -43,7 +43,6 @@ from charlie_work.github_delegation import _build_routes
 from _githublike_protocol_helpers import _compatible_signature, _lexical_github_defs
 
 TRANSPORT_MOVED_MEMBERS = (
-    "_run_bool",
     "_list_json",
     "_repo_owner_name",
     "_graphql_query",
@@ -69,7 +68,7 @@ GITHUB_STAYING_MEMBERS = ("__post_init__", "run")
 def test_github_isinstance_githublike(tmp_path: Path) -> None:
     """``GitHub`` must still satisfy ``GitHubLike`` after the L09 move.
 
-    None of the twelve moved names are ``GitHubLike`` protocol members (design
+    None of the moved names are ``GitHubLike`` protocol members (design
     doc Section 3.2: Transport is not a sub-protocol cluster), so this is a
     pure regression check that removing them did not disturb the protocol's
     structural conformance -- covering the task's "isinstance sites in
@@ -79,7 +78,7 @@ def test_github_isinstance_githublike(tmp_path: Path) -> None:
 
 
 def test_transport_members_are_not_lexical_github_defs() -> None:
-    """``GitHub`` must no longer lexically define any of the twelve moved members.
+    """``GitHub`` must no longer lexically define any of the moved members.
 
     Track 2 L09 (issue #1593) moved them to ``Transport``; they are now served
     on ``GitHub`` by generated delegates (class-level assignments, not
@@ -137,7 +136,7 @@ def test_github_direct_def_count_is_two() -> None:
 
 
 def test_transport_routes_point_at_the_transport_collaborator() -> None:
-    """``_ROUTES`` must route all twelve moved names to ``_transport``."""
+    """``_ROUTES`` must route every moved name to ``_transport``."""
     for name in TRANSPORT_MOVED_MEMBERS:
         assert _ROUTES[name] == "_transport"
 
@@ -241,78 +240,6 @@ def test_run_stays_lexical_not_a_delegate() -> None:
     """
     assert "run" in GitHub.__dict__
     assert not hasattr(GitHub.__dict__["run"], "__wrapped__")
-
-
-def test_run_monkeypatchable_at_class_level_with_moved_body_observing_it(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """A class-level ``monkeypatch.setattr(GitHub, "run", ...)`` must still be
-    observed by a MOVED body's internal ``self.run(...)`` call -- proving the
-    134 existing `run` patch sites keep intercepting after ``_run_bool``/etc.
-    move to ``Transport``. ``_run_bool`` (moved) calls ``self.run(...)``, which
-    resolves via ``CapabilityCollaborator.__getattr__`` to the owner's ``run``
-    -- patched here at the class level, unaffected by which collaborator
-    ``self`` is. (``_list_json`` used to be the probe; it reads over GraphQL
-    now and no longer goes through ``run``.)
-    """
-    calls: list[list[str]] = []
-
-    def fake_run(
-        self: GitHub,
-        args: list[str],
-        *,
-        json_output: bool = False,
-        allow_failure: bool = False,
-        long_call: bool = False,
-    ):
-        calls.append(args)
-        return _github_module.GitHubRunResult(
-            ok=True, returncode=0, stdout="", stderr="", value=None
-        )
-
-    monkeypatch.setattr(GitHub, "run", fake_run)
-
-    gh = GitHub(tmp_path)
-    result = gh._run_bool(["label", "create", "x"])
-
-    assert result is True
-    assert calls == [["label", "create", "x"]]
-
-
-def test_run_monkeypatchable_at_instance_level_with_moved_body_observing_it(
-    tmp_path: Path,
-) -> None:
-    """Instance-level ``run`` patching, with a moved body observing it.
-
-    ``GitHub`` is a frozen dataclass, so ``monkeypatch.setattr(gh, "run",
-    fake)`` raises ``FrozenInstanceError`` -- not a viable pattern for a real
-    ``GitHub`` instance, and confirmed absent from the existing test suite's
-    134 patch sites (all are class-level). The one sanctioned escape hatch is
-    ``object.__setattr__``, the same one ``__post_init__`` itself uses to set
-    ``_list_cache`` and the collaborator attributes on a frozen instance. This
-    test proves that hatch also works for ``run`` and that a moved body
-    (``_run_bool``) observes it -- covering "still monkeypatchable ... at
-    instance level" for the one construction that is actually possible on a
-    frozen dataclass.
-    """
-    from dataclasses import FrozenInstanceError
-
-    gh = GitHub(tmp_path)
-    with pytest.raises(FrozenInstanceError):
-        gh.run = lambda *a, **k: None  # type: ignore[method-assign]
-
-    calls: list[list[str]] = []
-
-    def fake_run(args: list[str], *, allow_failure: bool = False):
-        calls.append(args)
-        return _github_module.GitHubRunResult(
-            ok=True, returncode=0, stdout="", stderr="", value=None
-        )
-
-    object.__setattr__(gh, "run", fake_run)
-
-    assert gh._run_bool(["label", "create", "x"]) is True
-    assert calls == [["label", "create", "x"]]
 
 
 def test_normalize_rest_pr_delegate_reachable(tmp_path: Path) -> None:
@@ -420,7 +347,7 @@ class _SubclassOverridesRepoOwnerName(GitHub):
     test: the L09 PR body's census (every ``GitHub.<name>`` attribute access,
     every ``monkeypatch.setattr``/``patch``/``patch.object`` at class,
     instance, and subclass granularity) found zero current tests that
-    actually rely on a subclass override of any of the twelve moved names
+    actually rely on a subclass override of any of the moved names
     being observed by another moved member's internal call. This class exists
     solely to demonstrate what such a bypass would look like, per the task's
     instruction to document the hazard the way L07 did for

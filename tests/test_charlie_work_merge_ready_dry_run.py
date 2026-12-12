@@ -58,7 +58,7 @@ def test_merge_ready_dry_run_mergequeue_does_not_label_or_persist(tmp_path: Path
     and must return the computed readiness verdict without persisting.
 
     This is the highest-severity blast radius: without the gate, the dry-run
-    stub's _run_bool returns True, state records status='mergequeue', and the
+    label write reports success, state records status='mergequeue', and the
     PR is silently stranded — the orchestrator believes Aviator owns it but
     Aviator never received the label."""
     config = OrchestratorConfig(auto_merge=_mergequeue_automerge())

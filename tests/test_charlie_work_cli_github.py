@@ -25,6 +25,7 @@ from _fake_transport import (
 from _fakes_github import FakeGitHub
 from charlie_work import cli, github as github_module
 from charlie_work.config_validation import ConfigError
+from charlie_work.github_capabilities._outcome import to_run_result
 from charlie_work.github_transport import GraphQLError, GraphQLRequest, Response, RestRequest
 from charlie_work.state import load_state
 from charlie_work.workflow import OrchestratorApp
@@ -218,11 +219,8 @@ def test_github_run_parses_allow_failure_json_stdout(tmp_path: Path) -> None:
     )
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [partial]))
 
-    result = gh.run(
-        ["api", "graphql", "-f", "query=query { viewer { login } }"],
-        json_output=True,
-        allow_failure=True,
-    )
+    outcome = gh._transport_v2.send(GraphQLRequest.of("query { viewer { login } }"))
+    result = to_run_result(outcome, json_output=True, command="gh api graphql")
 
     # allow_failure=True now returns a structured result with an ok flag.
     assert isinstance(result, github_module.GitHubRunResult)
