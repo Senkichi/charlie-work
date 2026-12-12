@@ -18,9 +18,9 @@ from typing import TYPE_CHECKING, Any
 
 from .claude_code import (
     ClaudeWorkerRecord,
-    last_tool_call_timestamp,
     read_worker_records,
 )
+from .claude_tool_calls import last_tool_call_timestamp
 from .config import WRITER_MARKER_FILENAME, OrchestratorConfig
 from .devin_shell import SessionRecord, read_session_records
 from .post_mortem import (
