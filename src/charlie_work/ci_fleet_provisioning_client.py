@@ -50,7 +50,8 @@ class ProvisioningGitHubClient:
     Wraps the client charlie-work would otherwise hand ``ci_fleet`` directly.
     Bound inline at the provisioning/scale-down hand-off sites only; every
     other hand-off passes the bare client, so a mint attempted outside
-    provisioning still raises ``GitHubError``.
+    provisioning is refused: the registration mint raises ``GitHubError``, and
+    ``mint_remove_token`` returns the refusal as ``(False, message)``.
     """
 
     gh: Any

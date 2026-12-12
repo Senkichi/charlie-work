@@ -5,8 +5,7 @@ fails on any of its kinds without an entry. This file pins the *level* of each:
 the eight that need an operator's eye are warnings, the rest are info. It also
 pins the six kinds ci-fleet 0.8.5 added -- registered ahead of the lock bump so
 adopting that release was a dependency-only change (issue #3227) -- and the two
-kinds ci-fleet 0.8.6 added, registered in the change that moved the lock to it
-(issue #3622).
+kinds ci-fleet 0.8.6 added (issue #3622).
 """
 
 from __future__ import annotations

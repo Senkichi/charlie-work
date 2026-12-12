@@ -1,2 +1,2 @@
 info
-# ci-fleet: the heartbeat verdict for each in-progress self-hosted job, one record per allocation pass that observed a job. Recorded only; nothing acts on it.
+# ci-fleet: one record per allocation pass that observed a self-hosted job, with a heartbeat verdict row per job (in-progress jobs classified, others UNCLASSIFIED). Recorded only; nothing acts on it.
