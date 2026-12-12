@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code, cloud_worker, launch_events
 from charlie_work.claude_code import _render_command
 from charlie_work.cloud_config import CloudConfig
@@ -33,7 +34,7 @@ def worktree_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict
         path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     return calls
 
 
@@ -183,7 +184,7 @@ def test_a_worktree_failure_comes_back_as_a_value(
     def failing_create_worktree(repo_root, branch, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(claude_code, "create_worktree", failing_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
     record, _, _ = _launch(tmp_path, _cloud_config())
     assert record.pid is None
     assert record.error and "disk full" in record.error

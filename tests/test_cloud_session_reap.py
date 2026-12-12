@@ -27,6 +27,7 @@ from _cloud_release_fixtures import (
     newer_session_record,
     session_record,
 )
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code, cloud_worker, instrumentation, role_quota_ledger, worker
 from charlie_work.cloud_config import CloudConfig
 from charlie_work.cloud_session import state, watch
@@ -401,7 +402,7 @@ def launched(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
         return WorktreeInfo(path=path, branch=branch, venv_junction=None)
 
     real_popen_worker = claude_code.popen_worker
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     monkeypatch.setattr(
         claude_code,
         "popen_worker",
@@ -480,7 +481,7 @@ def test_a_launch_that_failed_records_no_release_command(
     def failing_create_worktree(repo_root, branch, **kwargs):
         raise OSError("disk full")
 
-    monkeypatch.setattr(claude_code, "create_worktree", failing_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
 
     record, _, sessions_dir = launched()
 
