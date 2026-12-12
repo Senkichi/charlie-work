@@ -1,8 +1,9 @@
 """Doctor probes for the claude-cloud harness: CLI, billing posture and cloud task.
 
-These exercise ``doctor_cloud`` through ``run_doctor`` with a fake ``probe_claude``
-seam, so no real ``claude`` binary is spawned. The token-reach check runs a real
-interpreter, since what it proves is that a variable survives a process boundary.
+These exercise ``doctor_cloud`` through ``run_doctor`` with a fake ``--version``
+run and a fake visibility lookup, so no real ``claude`` or ``gh`` is spawned. The
+token-reach check runs a real interpreter, since what it proves is that a variable
+survives a process boundary.
 """
 
 from __future__ import annotations
@@ -26,6 +27,7 @@ from charlie_work.subprocess_runner import RunResult
 TOKEN_VAR = "CLOUD_FIRE_TOKEN_TEST"
 SENTINEL = "sentinel-token-value-0123"
 TRIGGER = "trig_XXXX"
+_REAL_REPO_VISIBILITY = getattr(doctor_cloud, "_repo_visibility", None)
 BILLING_MESSAGE = (
     "ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN is set in the daemon environment; "
     "cloud sessions must run on the subscription login"
@@ -51,16 +53,32 @@ def _cloud_config(cloud: CloudConfig | None = None, *, primary: bool = True) -> 
     return _config(worker=worker, cloud=cloud or CloudConfig())
 
 
+class _VersionRuns(list):
+    """The ``--version`` argv tuples the doctor ran; ``envs`` holds each run's base environment."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.envs: list[dict[str, str]] = []
+
+
 @pytest.fixture(autouse=True)
-def _subscription_login(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
-    """A passing ``claude --version`` probe, and neither billing variable in the daemon env."""
-    seen: list[tuple[str, ...]] = []
+def _subscription_login(monkeypatch: pytest.MonkeyPatch) -> _VersionRuns:
+    """A passing ``claude --version`` probe, a private repo, and no billing variable in the env."""
+    seen = _VersionRuns()
+    real_run = doctor_cloud.run_captured
 
-    def fake_probe(repo_root, *, command=None, **_kw):
-        seen.append(tuple(command))
-        return RunResult(returncode=0, stdout="2.1.337 (Claude Code)\n", stderr="")
+    def fake_run(command, **kwargs):
+        if command and command[-1] == "--version":
+            seen.append(tuple(command))
+            seen.envs.append(dict(kwargs.get("base_env") or {}))
+            return RunResult(returncode=0, stdout="2.1.337 (Claude Code)\n", stderr="")
+        return real_run(command, **kwargs)
 
-    monkeypatch.setattr("charlie_work.claude_code.probe_claude", fake_probe)
+    monkeypatch.setattr(doctor_cloud, "resolve_cli_binary", lambda name: name)
+    monkeypatch.setattr(doctor_cloud, "run_captured", fake_run)
+    monkeypatch.setattr(
+        doctor_cloud, "_repo_visibility", lambda repo_root: "PRIVATE", raising=False
+    )
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     monkeypatch.delenv("ANTHROPIC_AUTH_TOKEN", raising=False)
     monkeypatch.delenv(TOKEN_VAR, raising=False)
@@ -117,8 +135,9 @@ def test_cli_probe_runs_the_configured_cloud_command(
 
 def test_cli_probe_failure_is_reported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(
-        "charlie_work.claude_code.probe_claude",
-        lambda repo_root, **_kw: RunResult(
+        doctor_cloud,
+        "run_captured",
+        lambda command, **_kw: RunResult(
             returncode=None, stdout="", stderr="", error="claude: not found"
         ),
     )
@@ -253,7 +272,7 @@ def test_the_token_probe_is_a_bounded_argv_run_in_the_subscription_environment(
     prefix = ("secret-store", "run", TOKEN_VAR, "--")
     cloud = CloudConfig(trigger_id=TRIGGER, fire_token_env=TOKEN_VAR, launch_prefix=prefix)
     results: list[tuple[str, bool, str]] = []
-    doctor_cloud._probe_cloud(
+    doctor_cloud._check_cloud_task(
         lambda name, ok, detail, **_kw: results.append((name, ok, detail)),
         tmp_path,
         _cloud_config(cloud),
@@ -319,3 +338,152 @@ def test_the_cloud_section_reaches_the_doctor_through_layered_config(tmp_path: P
     config = replace(_cloud_config(), cloud=CloudConfig(trigger_id=TRIGGER))
     _, by_name = _run(tmp_path, config)
     assert by_name["claude cloud task"].detail == "cloud.fire_token_env is empty"
+
+
+# --- the CLI probe's environment -------------------------------------------------------
+
+
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "Anthropic_Auth_Token"])
+def test_the_cli_probe_runs_in_the_subscription_environment(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    _subscription_login: _VersionRuns,
+    name: str,
+) -> None:
+    monkeypatch.setenv(name, "placeholder")
+
+    _run(tmp_path, _cloud_config())
+
+    assert _subscription_login.envs
+    assert all(env for env in _subscription_login.envs), "the probe must get a complete env"
+    for env in _subscription_login.envs:
+        assert not [key for key in env if key.upper().startswith("ANTHROPIC_A")]
+
+
+# --- a public repo ---------------------------------------------------------------------
+
+
+def _visibility(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
+    monkeypatch.setattr(doctor_cloud, "_repo_visibility", lambda repo_root: value)
+
+
+def test_a_public_repo_with_a_cloud_task_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _visibility(monkeypatch, "PUBLIC")
+
+    ok, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id=TRIGGER)))
+
+    check = by_name["claude cloud repo visibility"]
+    assert check.ok is False
+    assert check.severity == "warning"
+    assert "public" in check.detail
+    assert "prompt branch" in check.detail
+    assert "operator" in check.detail
+    assert TRIGGER not in check.detail
+
+
+@pytest.mark.parametrize("value", ["PRIVATE", "INTERNAL"])
+def test_a_private_repo_passes_the_visibility_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, value: str
+) -> None:
+    _visibility(monkeypatch, value)
+
+    _, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id=TRIGGER)))
+
+    assert by_name["claude cloud repo visibility"].ok is True
+
+
+def test_a_visibility_lookup_failure_is_a_warning_not_an_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _visibility(monkeypatch, None)
+
+    ok, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id=TRIGGER)))
+
+    check = by_name["claude cloud repo visibility"]
+    assert check.ok is False
+    assert check.severity == "warning"
+    assert "could not" in check.detail
+
+
+def test_a_repo_with_no_cloud_task_is_not_checked_for_visibility(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def refuse(repo_root: Path) -> str:
+        raise AssertionError("the visibility was looked up for a repo with no cloud task")
+
+    monkeypatch.setattr(doctor_cloud, "_repo_visibility", refuse)
+
+    _, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id="  ")))
+
+    assert "claude cloud repo visibility" not in by_name
+
+
+@pytest.mark.parametrize(
+    ("result", "expected"),
+    [
+        (RunResult(returncode=0, stdout='{"visibility":"PUBLIC"}\n', stderr=""), "PUBLIC"),
+        (RunResult(returncode=0, stdout='{"visibility":"private"}', stderr=""), "PRIVATE"),
+        (RunResult(returncode=0, stdout="not json", stderr=""), None),
+        (RunResult(returncode=0, stdout='{"visibility":7}', stderr=""), None),
+        (RunResult(returncode=0, stdout="[]", stderr=""), None),
+        (RunResult(returncode=1, stdout="", stderr="no remote", error="exited 1"), None),
+        (
+            RunResult(returncode=None, stdout="", stderr="", timed_out=True, error="timed out"),
+            None,
+        ),
+    ],
+)
+def test_the_visibility_lookup_reads_gh_as_a_bounded_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, result: RunResult, expected: str | None
+) -> None:
+    runner = _RecordingRunner(result)
+    monkeypatch.setattr(doctor_cloud, "run_captured", runner)
+
+    assert _REAL_REPO_VISIBILITY(tmp_path) == expected
+
+    ((command, kwargs),) = runner.calls
+    assert command[:3] == ["gh", "repo", "view"]
+    assert "visibility" in command
+    assert kwargs["cwd"] == tmp_path
+    assert 0 < kwargs["timeout_seconds"] <= 60
+
+
+# --- an empty launch prefix ------------------------------------------------------------
+
+
+def test_a_token_variable_with_no_launch_prefix_is_a_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv(TOKEN_VAR, SENTINEL)
+    cloud = CloudConfig(trigger_id=TRIGGER, fire_token_env=TOKEN_VAR)
+
+    ok, by_name = _run(tmp_path, _cloud_config(cloud))
+
+    check = by_name["claude cloud token exposure"]
+    assert check.ok is False
+    assert check.severity == "warning"
+    assert "launch_prefix" in check.detail
+    assert "every local worker" in check.detail
+    assert all(SENTINEL not in c.detail for c in by_name.values())
+
+
+def test_a_launch_prefix_clears_the_exposure_warning(tmp_path: Path) -> None:
+    wrapper = tmp_path / "wrap.py"
+    wrapper.write_text(_INJECTING_WRAPPER, encoding="utf-8")
+    cloud = CloudConfig(
+        trigger_id=TRIGGER,
+        fire_token_env=TOKEN_VAR,
+        launch_prefix=(sys.executable, str(wrapper), TOKEN_VAR, "--"),
+    )
+
+    _, by_name = _run(tmp_path, _cloud_config(cloud))
+
+    assert by_name["claude cloud token exposure"].ok is True
+
+
+def test_no_token_variable_means_no_exposure_to_warn_about(tmp_path: Path) -> None:
+    _, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id=TRIGGER)))
+
+    assert "claude cloud token exposure" not in by_name

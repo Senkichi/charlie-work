@@ -1,4 +1,4 @@
-"""Doctor checks for the claude-cloud harness: its CLI, its billing posture and its cloud task.
+"""Doctor checks for the claude-cloud harness: its CLI, billing posture, cloud task and exposure.
 
 Lives outside ``doctor`` because ``doctor.py`` is over the module cap and
 pinned by the file-size ratchet (see ``doctor_local_backend``).
@@ -10,6 +10,7 @@ check only asks whether the variable that holds it reaches a child process.
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from collections.abc import Mapping
@@ -28,18 +29,33 @@ _TOKEN_REACH_CODE = "import os, sys; sys.exit(0 if os.environ.get(sys.argv[1]) e
 # A secret-store prefix decrypts or reads a store before it runs the command.
 _TOKEN_PROBE_TIMEOUT_SECONDS = 30
 
+_CLI_PROBE_TIMEOUT_SECONDS = 15
+_VISIBILITY_TIMEOUT_SECONDS = 30
+
 
 def _probe_cloud(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
     _probe_cloud_cli(add, repo_root, config)
     _check_cloud_billing(add, os.environ)
     _check_cloud_task(add, repo_root, config)
+    _check_token_exposure(add, config)
+    _check_repo_visibility(add, repo_root, config)
 
 
 def _probe_cloud_cli(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
-    from .claude_code import probe_claude
+    """Run ``<command> --version`` in the environment cloud commands get (no billing variable).
 
+    The harness's CLI calls all run under ``subscription_env``; probing under the
+    daemon's own environment could pass on an API key the real call never sees.
+    argv[0] resolves as ``probe_claude`` resolves it, so an npm ``.cmd`` shim is found.
+    """
     command = config.cloud.command or ("claude",)
-    probe = probe_claude(repo_root, command=(*command, "--version"))
+    argv = [resolve_cli_binary(command[0]), *command[1:], "--version"]
+    probe = run_captured(
+        argv,
+        cwd=repo_root,
+        timeout_seconds=_CLI_PROBE_TIMEOUT_SECONDS,
+        base_env=subscription_env(os.environ),
+    )
     add(
         "claude cloud CLI probe",
         probe.ok,
@@ -116,3 +132,81 @@ def _check_cloud_task(add: Any, repo_root: Path, config: OrchestratorConfig) -> 
     if result.returncode is None and result.error:
         detail = f"{detail} ({result.error})"
     add(name, False, detail)
+
+
+def _check_token_exposure(add: Any, config: OrchestratorConfig) -> None:
+    """Warn when the token variable can only come from the daemon's own environment.
+
+    With no ``launch_prefix`` nothing supplies the variable to the watcher, so it
+    has to be in the daemon's environment, and every local worker the daemon starts
+    inherits it. Skipped while the repo has no task or no token variable.
+    """
+    cloud = config.cloud
+    name = "claude cloud token exposure"
+    if not (cloud.trigger_id.strip() and cloud.fire_token_env):
+        return
+    if cloud.launch_prefix:
+        add(name, True, "cloud.launch_prefix supplies the token variable to the watcher alone")
+        return
+    add(
+        name,
+        False,
+        f"cloud.fire_token_env is {cloud.fire_token_env} but cloud.launch_prefix is empty: "
+        "the token must be in the daemon's environment, which every local worker inherits; "
+        "set launch_prefix to a secret-store wrapper that supplies it to the watcher alone",
+        severity="warning",
+    )
+
+
+def _repo_visibility(repo_root: Path) -> str | None:
+    """The repo's visibility as ``gh`` reports it (``PUBLIC``, ``PRIVATE``, ``INTERNAL``).
+
+    ``None`` when ``gh`` cannot run, times out, or answers something that is not a
+    visibility string.
+    """
+    result = run_captured(
+        ["gh", "repo", "view", "--json", "visibility"],
+        cwd=repo_root,
+        timeout_seconds=_VISIBILITY_TIMEOUT_SECONDS,
+    )
+    if result.returncode != 0:
+        return None
+    try:
+        payload = json.loads(result.stdout)
+    except ValueError:
+        return None
+    visibility = payload.get("visibility") if isinstance(payload, dict) else None
+    return (
+        visibility.strip().upper() if isinstance(visibility, str) and visibility.strip() else None
+    )
+
+
+def _check_repo_visibility(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
+    """Warn when the repo with a cloud task is public, or when that cannot be told.
+
+    The watcher publishes the worker prompt on a prompt branch of ``origin``, so on
+    a public repo anyone can read it. Cloud workers are for private repos; a public
+    one needs the operator's approval. Skipped while the repo has no task.
+    """
+    if not config.cloud.trigger_id.strip():
+        return
+    name = "claude cloud repo visibility"
+    visibility = _repo_visibility(repo_root)
+    if visibility is None:
+        add(
+            name,
+            False,
+            "could not read the repo's visibility from gh; cloud workers are for private repos",
+            severity="warning",
+        )
+    elif visibility == "PUBLIC":
+        add(
+            name,
+            False,
+            "the repo is public and the watcher publishes the worker prompt on a prompt "
+            "branch of origin; cloud workers are for private repos, so a public repo "
+            "needs the operator's approval",
+            severity="warning",
+        )
+    else:
+        add(name, True, f"the repo is {visibility.lower()}")

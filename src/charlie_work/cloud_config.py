@@ -49,7 +49,10 @@ class CloudConfig:
     ``launch_prefix``: argv put before the watcher command, so a secret store
     can inject the token variable into the watcher alone (for example
     ``["secretenv", "run", "<NAME>", "--"]``). Empty means the variable must
-    already be in the daemon's environment. No placeholder is expanded.
+    already be in the daemon's environment, and the daemon hands its
+    environment to every local worker it starts, so the token reaches them
+    all; ``charlie doctor --adapter-probe`` warns about that combination. No
+    placeholder is expanded.
     """
 
     enabled: Annotated[bool, Typed] = True
