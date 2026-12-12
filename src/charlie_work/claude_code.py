@@ -1194,9 +1194,7 @@ def launch_claude_worker(
     try:
         if review:
             if not head_sha:
-                raise ValueError(
-                    f"launch_claude_worker(review=True) requires head_sha for PR #{issue_number}"
-                )
+                raise ValueError(f"review launch requires head_sha for PR #{issue_number}")
             worktree: WorktreeInfo = create_review_checkout(
                 repo_root,
                 issue_number,
