@@ -14,6 +14,7 @@ import pytest
 from _fakes_github import FakeGitHub
 import charlie_work.workflow as workflow
 import charlie_work.orchestration.misc_reconcile as misc_reconcile
+import charlie_work.reconcile as reconcile_module
 from charlie_work.config import (
     OrchestratorConfig,
     PostMortemConfig,
@@ -494,13 +495,13 @@ def test_mop_up_fix_runs_the_dead_worker_sweep_once_before_detection_under_the_l
         _try_acquire,
     )
     sweep_calls = _patch_dead_worker_sweep(monkeypatch, order)
-    real_detect_drift = misc_reconcile.detect_drift
+    real_detect_drift = reconcile_module.detect_drift
 
     def _detect_spy(*args: object, **kwargs: object):
         order.append("detect")
         return real_detect_drift(*args, **kwargs)
 
-    monkeypatch.setattr(misc_reconcile, "detect_drift", _detect_spy)
+    monkeypatch.setattr(reconcile_module, "detect_drift", _detect_spy)
 
     app.reconcile(fix=True)
 
@@ -588,7 +589,7 @@ def test_state_lock_busy_from_the_sweep_maps_to_the_busy_result(
         detect_calls.append((args, kwargs))
         return []
 
-    monkeypatch.setattr(misc_reconcile, "detect_drift", _detect_spy)
+    monkeypatch.setattr(reconcile_module, "detect_drift", _detect_spy)
 
     result = app.reconcile(fix=True)
 
