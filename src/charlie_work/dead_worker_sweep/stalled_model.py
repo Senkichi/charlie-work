@@ -80,9 +80,10 @@ class ReleaseBlockedTool:
 
 @dataclass(frozen=True)
 class RecordFailure:
-    """Classify the sidecar via the adapter profile: ``(failure_kind, throttled_until)``."""
+    """Classify the sidecar with this fallback kind: ``(failure_kind, throttled_until)``."""
 
     issue: int
+    fallback_kind: str = "stalled"
 
 
 @dataclass(frozen=True)
@@ -123,9 +124,12 @@ class AdapterFacts:
 
 @dataclass(frozen=True)
 class HealthProbe:
+    """Real-activity probe, health, next inconclusive count, and launch-stall flag."""
+
     probe: Any  # RealActivityProbe | None
     health: Any  # WorkerHealth
     next_inconclusive_count: int
+    launch_stalled: bool = False
 
 
 @dataclass(frozen=True)
