@@ -468,14 +468,14 @@ def launch_devin_session(
                 env=worker_env_dict,
             )
         pid = process.pid
-        # Capture process creation time immediately after spawn to verify identity later
-        process_start_time = _get_process_start_time(pid)
     except OSError as exc:
         teardown_checkout(prepared)
         error = f"failed to launch devin: {exc}"
         _emit_launch_failed(launch_events.LAUNCH_ERR_SPAWN, error)
 
     if pid is not None and error is None:
+        # Capture process creation time immediately after spawn to verify identity later
+        process_start_time = _get_process_start_time(pid)
         # Issue #2052: devin-shell joins the terminal-record contract. The
         # profile gate and watcher start live in devin_terminal_record
         # (extracted under the file-size ratchet on PR #2069 rework) -- it
