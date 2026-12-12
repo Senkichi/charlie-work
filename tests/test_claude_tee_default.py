@@ -44,7 +44,7 @@ from charlie_work.config import (
     WatchdogConfig,
     load_config,
 )
-from charlie_work.claude_code import update_worker_record_with_failure_classification
+from charlie_work.sidecar_failure import record_sidecar_failure
 from charlie_work.failure_classifier import (
     classify_failure,
 )
@@ -564,9 +564,7 @@ def test_completed_session_stream_json_log_records_no_failure(tmp_path: Path) ->
             encoding="utf-8",
         )
 
-        kind, throttled = update_worker_record_with_failure_classification(
-            sessions_dir, 9, config=config
-        )
+        kind, throttled = record_sidecar_failure("claude-code", sessions_dir, 9, config=config)
 
         assert (kind, throttled) == (None, None)
         payload = json.loads(sidecar.read_text(encoding="utf-8"))
