@@ -91,7 +91,7 @@ New, all under `src/charlie_work/`:
 | `cloud_session/watch.py` | the watcher loop, `release_session`, the `python -m` entry point |
 | `cloud_worker.py` | `launch_cloud_worker`: builds the watcher command and calls `launch_claude_worker` |
 | `cloud_config.py` | `CloudConfig`, the `cloud:` config section |
-| `event_levels/cloud_session_released.level` | level for the one new event kind |
+| `event_levels/cloud_session_release_started.level` | level for the one new event kind |
 
 Modified: `harnesses.py`, `adapter_fate_profile.py`, `adapters.py`, `claude_code.py` (sidecar suffix map only), `worker.py` (`iter_workers`, `reap_sidecar`), `config.py` (one import, one field), `orchestration/misc_adapters.py`, `failure_classifier.py`, `role_quota_ledger.py`, the concurrency governor, `doctor.py`, and docs.
 
@@ -696,16 +696,17 @@ using whatever local name the function gives the log tail and following its exis
 
 ### Task 7: Reaping a dead watcher lets the session go
 
-A watcher that is killed (stall reap, daemon stop, host reboot) leaves its cloud session running. `watch.release_session` is the one place that ends it; the next attempt's watcher already calls it. This task calls it from the reap path too, so a session whose issue is never redispatched is also stopped.
+A watcher that is killed (stall reap, daemon stop, host reboot) leaves its cloud session running. `watch.release_session` is the one place that ends it; the next attempt's watcher already calls it. This task has the reap path start it too, so a session whose issue is never redispatched is also stopped. The reap never waits on the stop message or the branch removals (network calls): it starts a detached `watch --release-only` process for the session and returns.
 
 **Files:**
-- Modify: `src/charlie_work/worker.py` (`WorkerView.reap_sidecar`, where the opencode data directory is removed)
-- Create: `src/charlie_work/event_levels/cloud_session_released.level`
-- Test: `tests/test_cloud_session_reap.py`
+- Modify: `src/charlie_work/cloud_session/watch.py` (`--release-only`, `--expect-session`, `--expect-attempt`, `--repo-root`, `--log-file`), `src/charlie_work/cloud_session/state.py` (the record's lock), `src/charlie_work/cloud_worker.py` (the launcher stores the release command in the sidecar; `release_on_reap` starts it), `src/charlie_work/worker.py` (`WorkerView.reap_sidecar`, where the opencode data directory is removed)
+- Create: `src/charlie_work/event_levels/cloud_session_release_started.level`
+- Test: `tests/test_cloud_session_reap.py`, `tests/test_cloud_session_release.py`
 
-- [ ] **Step 1: Write the failing test:** a `claude-cloud` `WorkerView` with a dead pid and an unfinished `issue-7.cloud-state.json` in its sessions directory; patch `charlie_work.cloud_session.driver.ClaudeCloudRoutine.send` to record calls and return `True`; call `reap_sidecar`; assert one `send` with the recorded session id and `bootstrap.STOP_TEXT`, the state file now `finished`, and one `cloud_session_released` event carrying the issue number and session id. A second test: a finished state file → no `send`, no event. A third: a non-cloud worker → `ClaudeCloudRoutine` is never constructed.
+- [ ] **Step 1: Write the failing test:** a `claude-cloud` `WorkerView` with a dead pid, a sidecar holding `release_argv`, and an unfinished `issue-7.cloud-state.json` in its sessions directory; patch `subprocess.Popen` to record calls; call `reap_sidecar`; assert one spawn of `release_argv` plus `--expect-session <id> --expect-attempt <n>`, windowless and without billing variables, its standard error appended to the release log, and one `cloud_session_release_started` event carrying the issue number and session id. A second test: a finished state file, or no state file → no spawn, no event. A third: a non-cloud worker → the cloud state is never read. The release process is tested by running `watch.main(["--release-only", ...])` with `ClaudeCloudRoutine.send` patched: one `send` with the recorded session id and `bootstrap.STOP_TEXT`, and the state file now `finished`.
 - [ ] **Step 2: Run and see it fail.**
-- [ ] **Step 3: Implement** in `reap_sidecar`, gated on `self.adapter_kind == cloud_worker.ADAPTER_KIND` (import lazily, as the opencode cleanup there does): load the state; if it exists and is unfinished, call `watch.release_session(sessions_dir, self.issue_number, Path(self.worktree_path), ClaudeCloudRoutine(config.cloud.trigger_id, config.cloud.fire_token_env, config.cloud.command or ("claude",)), env=os.environ, log=logger.info)` (only the driver's CLI `send` runs here, which needs no token) inside a `try` that logs and swallows `Exception` (a reap must not fail because a stop could not be sent), then `log_event("cloud_session_released", ...)`. If the worktree no longer exists, pass the repo root instead: the branch deletions only need a checkout of the same remote.
+- [ ] **Step 3: Implement** in `reap_sidecar`, gated on `self.adapter_kind == cloud_worker.ADAPTER_KIND` (import lazily, inside a `try` that logs and swallows `Exception`: a reap must not fail because a stop could not be started): `cloud_worker.release_on_reap` loads the state; if it exists and is unfinished, it starts the sidecar's `release_argv` (the launcher stored it) through `popen_worker`, then `log_event("cloud_session_release_started", ...)`. The release process runs `watch.release_session` from `--repo-root`; only the driver's CLI `send` and the branch deletions run there, which need no token. It exits 0 once the record is finished, gone, or taken over by a newer attempt, and 8 when the stop could not be delivered.
+- [ ] **Step 3b: Serialise the record.** The release process, the watcher and the next attempt's watcher all write `issue-N.cloud-state.json`; every write goes through `state.save` or `state.save_finished`, which hold `advisory_file_lock` around reading and writing only, never across a network call. `save_finished` re-reads the record under the lock and finishes it only while it still holds the session being released.
 - [ ] **Step 4: Create the level file:**
 
 ```

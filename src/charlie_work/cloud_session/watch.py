@@ -26,9 +26,9 @@ argparse exits 2 on a usage error. Run as
 working directory. With ``--release-only`` it instead stops the issue's
 recorded session and removes its branches, from any directory: the fleet
 starts that process when it reaps a watcher that died before its session
-finished, naming that session with ``--expect-session``. Release-only exits 0
-when the session was released, when there is none, and when a newer attempt
-has replaced it.
+finished, naming that session with ``--expect-session`` and ``--expect-attempt``.
+Release-only exits 0 when the session was released, when there is none, and
+when a newer attempt has replaced it.
 """
 
 from __future__ import annotations
@@ -44,6 +44,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from ..atomic_write import write_json_atomic
+from ..state import StateLockBusy
 from ..verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 from . import aux_branch, bootstrap, state
 from .billing import subscription_env
@@ -129,17 +130,40 @@ def _delete_branches(repo: Path, branches: Sequence[str], log: Callable[[str], N
             log(f"cloud: could not delete branch {branch} on origin")
 
 
-def _same_session(a: state.CloudSessionState, b: state.CloudSessionState) -> bool:
-    return (a.attempt, a.session_id) == (b.attempt, b.session_id)
-
-
 def _save_state(path: Path, record: state.CloudSessionState, log: Callable[[str], None]) -> bool:
     try:
         state.save(path, record)
-    except OSError as exc:
+    except (OSError, StateLockBusy) as exc:
         log(f"{MARK_WATCHER_ERROR}: could not write {path.name}: {exc}")
         return False
     return True
+
+
+def _finish_state(
+    path: Path, recorded: state.CloudSessionState, log: Callable[[str], None]
+) -> state.CloudSessionState | None:
+    """Record ``recorded`` as finished unless the file has moved on to another session.
+
+    Returns the record the file holds afterwards (None when it holds none), or
+    ``recorded`` itself, still unfinished, when the file could not be written.
+    """
+    try:
+        settled = state.save_finished(path, recorded)
+    except (OSError, StateLockBusy) as exc:
+        log(f"{MARK_WATCHER_ERROR}: could not write {path.name}: {exc}")
+        return recorded
+    if settled is None or not settled.is_same_session(recorded):
+        log(f"cloud: {path.name} no longer holds session {recorded.session_id}; left as it is")
+    return settled
+
+
+def _held_elsewhere(
+    record: state.CloudSessionState, session_id: str | None, attempt: int | None
+) -> bool:
+    """Whether ``record`` is not the session and attempt named; a name left None matches any."""
+    return (session_id is not None and record.session_id != session_id) or (
+        attempt is not None and record.attempt != attempt
+    )
 
 
 def release_session(
@@ -151,6 +175,7 @@ def release_session(
     env: Mapping[str, str],
     log: Callable[[str], None] = print,
     expected_session_id: str | None = None,
+    expected_attempt: int | None = None,
 ) -> state.CloudSessionState | None:
     """Stop the issue's recorded session if it never finished, and remove its branches.
 
@@ -161,21 +186,23 @@ def release_session(
     needed) and the record was saved; otherwise it stays unfinished on disk
     and the next call tries again. Safe to call any number of times.
 
-    With ``expected_session_id`` the call acts only on that session: a record
-    that holds another one (a newer attempt began after the caller looked) is
-    returned untouched, with nothing stopped or removed. The finished record
-    is likewise saved only while the file still holds the session acted on, so
-    a newer attempt's record is never overwritten; the newer record is
-    returned then.
+    With ``expected_session_id`` and ``expected_attempt`` the call acts only on
+    that session: a record that holds another one (a newer attempt began after
+    the caller looked) is returned untouched, with nothing stopped or removed.
+    The finished record is likewise saved only while the file still holds the
+    session acted on, under the record's lock (see ``state.save_finished``), so
+    a newer attempt's record is never overwritten; the call then returns what
+    the file holds, which is None when it holds nothing any more.
     """
     path = state.state_path(sessions_dir, issue_number)
     recorded = state.load(path)
     if recorded is None or recorded.finished:
         return recorded
-    if expected_session_id is not None and recorded.session_id != expected_session_id:
+    if _held_elsewhere(recorded, expected_session_id, expected_attempt):
         log(
-            f"cloud: {path.name} holds session {recorded.session_id}, "
-            f"not {expected_session_id}; nothing to release"
+            f"cloud: {path.name} holds session {recorded.session_id} "
+            f"(attempt {recorded.attempt}), not session {expected_session_id} "
+            f"(attempt {expected_attempt}); nothing to release"
         )
         return recorded
     stopped = _send_stop(driver, recorded.session_id, repo, env)
@@ -186,12 +213,7 @@ def release_session(
     _delete_branches(repo, (recorded.prompt_branch, recorded.outcome_branch), log)
     if not stopped:
         return recorded
-    current = state.load(path)
-    if current is None or not _same_session(current, recorded):
-        log(f"cloud: {path.name} no longer holds session {recorded.session_id}; left as it is")
-        return recorded if current is None else current
-    finished = recorded.finish()
-    return finished if _save_state(path, finished, log) else recorded
+    return _finish_state(path, recorded, log)
 
 
 def _stop_earlier_session(
@@ -299,7 +321,7 @@ def run(
     def finish(code: int, *, stopped: bool = True) -> int:
         _delete_branches(repo, aux_branches, log)
         if stopped:
-            _save_state(path, current.finish(), log)
+            _finish_state(path, current, log)
         return code
 
     def mirror_branch() -> str | None:
@@ -378,7 +400,7 @@ def run(
 # Arguments that only a process starting a session uses, and only one releasing
 # a session uses. Each mode requires its own and refuses the other's.
 _START_ARGUMENTS = ("branch", "prompt_path", "trigger_id", "fire_token_env")
-_RELEASE_ARGUMENTS = ("repo_root", "expect_session", "log_file")
+_RELEASE_ARGUMENTS = ("repo_root", "expect_session", "expect_attempt", "log_file")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -405,6 +427,11 @@ def build_parser() -> argparse.ArgumentParser:
     release.add_argument(
         "--expect-session",
         help="release only this session; a record holding another one is left alone",
+    )
+    release.add_argument(
+        "--expect-attempt",
+        type=int,
+        help="release only this attempt; a record holding another one is left alone",
     )
     release.add_argument("--log-file", type=Path, help="appended to; default is standard output")
     parser.add_argument("--claude-command", nargs="+", default=["claude"])
@@ -444,8 +471,9 @@ def _file_log(path: Path) -> Callable[[str], None]:
 def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
     """Release the issue's session from the repo root.
 
-    Exits 0 for a record that is absent, finished, or now holds a session other
-    than ``--expect-session``: a newer attempt owns the issue's session then.
+    Exits 0 for a record that is absent, finished, or holds a session or
+    attempt other than ``--expect-session`` and ``--expect-attempt`` name: a
+    newer attempt owns the issue's session then.
     """
     # A release starts no session, so the trigger id and token variable go unused.
     driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))
@@ -457,11 +485,12 @@ def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
         env=subscription_env(os.environ),
         log=log,
         expected_session_id=args.expect_session,
+        expected_attempt=args.expect_attempt,
     )
     if released is None:
         log(f"cloud: issue {args.issue} has no recorded session")
         return EXIT_OK
-    superseded = args.expect_session is not None and released.session_id != args.expect_session
+    superseded = _held_elsewhere(released, args.expect_session, args.expect_attempt)
     return EXIT_OK if released.finished or superseded else EXIT_STOP_UNDELIVERED
 
 

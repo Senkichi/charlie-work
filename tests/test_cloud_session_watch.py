@@ -11,6 +11,7 @@ import pytest
 
 from charlie_work.cloud_session import aux_branch, bootstrap, state, watch
 from charlie_work.cloud_session.driver import CloudStart
+from charlie_work.state import StateLockBusy
 from charlie_work.verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 
 BRANCH = "agent/issue-7-fix-thing"
@@ -395,11 +396,12 @@ class RaisingStartDriver(FakeDriver):
 
 
 @pytest.mark.parametrize("delivers", [True, False])
+@pytest.mark.parametrize("error", [OSError("disk full"), StateLockBusy("held elsewhere")])
 def test_session_that_cannot_be_recorded_is_stopped_and_released(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch, delivers: bool
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, delivers: bool, error: Exception
 ) -> None:
     def unwritable(path: Path, record: state.CloudSessionState) -> None:
-        raise OSError("disk full")
+        raise error
 
     monkeypatch.setattr(watch.state, "save", unwritable)
     driver = FakeDriver(delivers=delivers)
@@ -415,17 +417,14 @@ def test_session_that_cannot_be_recorded_is_stopped_and_released(
     assert rig.local_outcome() is None
 
 
+@pytest.mark.parametrize("error", [OSError("disk full"), StateLockBusy("held elsewhere")])
 def test_finished_record_that_cannot_be_written_leaves_the_outcome_standing(
-    rig: Rig, monkeypatch: pytest.MonkeyPatch
+    rig: Rig, monkeypatch: pytest.MonkeyPatch, error: Exception
 ) -> None:
-    real_save = state.save
+    def save_finished(path: Path, record: state.CloudSessionState) -> None:
+        raise error
 
-    def save(path: Path, record: state.CloudSessionState) -> None:
-        if record.finished:
-            raise OSError("disk full")
-        real_save(path, record)
-
-    monkeypatch.setattr(watch.state, "save", save)
+    monkeypatch.setattr(watch.state, "save_finished", save_finished)
 
     assert rig.run(FakeDriver(), lambda: rig.session_reports(BLOCKED)) == watch.EXIT_OK
 

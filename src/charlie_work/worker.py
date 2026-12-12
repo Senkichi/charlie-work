@@ -381,21 +381,22 @@ class WorkerView:
         """Start the release of a claude-cloud worker's session, then return at once.
 
         A watcher reaped before its session finished leaves that session
-        running; the release process stops it. Starting it is best-effort: a
-        failure is logged and swallowed so it can never break the reap.
+        running; the release process stops it. Starting it is best-effort,
+        import included: a failure is logged and swallowed so it can never
+        break the reap.
         """
-        # Lazy: keeps the cloud launcher out of this module's import-time dependencies.
-        from . import cloud_worker
-
-        if self.adapter_kind != cloud_worker.ADAPTER_KIND:
-            return
         try:
+            # Lazy: keeps the cloud launcher out of this module's import-time dependencies.
+            from . import cloud_worker
+
+            if self.adapter_kind != cloud_worker.ADAPTER_KIND:
+                return
             cloud_worker.release_on_reap(
                 sidecar_path, sessions_dir, self.issue_number, state_dir=state_dir
             )
         except Exception:
             logger.warning(
-                "claude-cloud issue %s: starting the session release failed; reap continues",
+                "issue %s: starting the cloud session release failed; reap continues",
                 self.issue_number,
                 exc_info=True,
             )

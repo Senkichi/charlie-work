@@ -137,18 +137,26 @@ The reap never calls it inline: a release is a CLI send and two branch pushes ov
 and the dead-worker sweep must not wait on a worker's network. The launch stores the release
 command in the worker's sidecar (`release_argv`, an argv list with no secret). On a reap whose
 session record is unfinished, `WorkerView.reap_sidecar` starts that command, with
-`--expect-session <id>` of the session it just read, as a detached process
+`--expect-session <id> --expect-attempt <n>` of the session it just read, as a detached process
 (`python -m charlie_work.cloud_session.watch --release-only ...`), emits
 `cloud_session_release_started` and returns. The process runs git and the CLI from the repo root
-and logs to `issue-<n>.cloud-release.log`. It exits 8 when the stop was not delivered, leaving the
-record unfinished for the next attempt.
+and logs to `issue-<n>.cloud-release.log`, which also receives its standard error, so a failure
+before it can log (a stale interpreter, a usage error) leaves a trace. A record with no session
+id gets no release: an empty pin would match a newer record. The process exits 8 when the stop
+was not delivered, leaving the record unfinished for the next attempt.
 
 A reap can be followed at once by a redispatch, whose watcher releases the old session itself and
-then saves a newer record. `release_session` therefore acts only on the session it was told to
-expect (a record holding another one is left alone, and the process exits 0), and re-reads the
-record before it saves the finished state, saving only while the file still holds the session it
-acted on. The re-read and the save are not one atomic step, so a newer record written between them
-can still be overwritten; the window is two file operations wide.
+then saves a newer record. `release_session` therefore acts only on the session and attempt it was
+told to expect (a record holding another one is left alone, and the process exits 0).
+
+The release process, the watcher and the next attempt's watcher all write the record, so every
+write goes through `state.save` or `state.save_finished`, both under `advisory_file_lock` on the
+record. `save_finished` re-reads the record inside the lock and finishes it only while it still
+holds the session being released, unfinished; a newer record, a finished one or none is left as
+it is. The lock is held around reading and writing the file only, never across the stop message
+or the branch removals, so a writer waits at most for another writer's file operations. A writer
+that cannot get the lock in time fails as a value (a logged watcher error, or exit 8 in release
+mode) and leaves the record as it was.
 
 ## Open questions
 

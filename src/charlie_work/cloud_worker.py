@@ -14,16 +14,18 @@ import logging
 import os
 import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 
 from .atomic_write import write_json_atomic
-from .claude_code import ClaudeWorkerRecord, _sidecar_path, launch_claude_worker
+from .claude_code import ClaudeWorkerRecord, launch_claude_worker
 from .cloud_session import state as cloud_state
 from .cloud_session.billing import subscription_env
 from .config import WORKER_OUTCOME_FILENAME, OrchestratorConfig
 from .instrumentation import log_event
 from .layout import state_file_path
+from . import worker_fate
 from .worker_launch import CpuPriority, popen_worker
 
 logger = logging.getLogger(__name__)
@@ -123,7 +125,11 @@ def _record_release_command(
     ``ClaudeWorkerRecord`` has a fixed field set, so the command is added to the
     sidecar's JSON after the launch has written it.
     """
-    path = _sidecar_path(sessions_dir, record.issue_number, ADAPTER_KIND)
+    profile = worker_fate.profile_for(ADAPTER_KIND)
+    if profile is None or profile.sidecar is None:
+        logger.warning("claude-cloud has no sidecar profile; no release command recorded")
+        return
+    path = profile.sidecar.path(sessions_dir, record.issue_number)
     argv = release_command(record.issue_number, sessions_dir, repo_root, config)
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -158,12 +164,15 @@ def release_on_reap(
 
     The release (a stop message and two branch removals over the network) runs
     in its own process, so the dead-worker sweep that calls this never waits
-    on it. The command is pinned to the session recorded now
-    (``--expect-session``), so a newer attempt's session, begun before the
-    release process looks, is left alone. Nothing here raises for a session
-    that cannot be released: the next attempt's watcher releases it again
-    before it starts. ``sidecar`` is the worker's sidecar, which holds the
-    command to run, and must still exist.
+    on it. The command is pinned to the attempt and session recorded now
+    (``--expect-attempt``, ``--expect-session``), so a newer attempt's
+    session, begun before the release process looks, is left alone. A record
+    with no session id gets no release: an empty pin would match a newer
+    record. Nothing here raises for a session that cannot be released: the
+    next attempt's watcher releases it again before it starts. ``sidecar`` is
+    the worker's sidecar, which holds the command to run, and must still
+    exist. The release process's standard error is its log file, so a failure
+    before it can log leaves a trace there.
     """
     recorded = cloud_state.load(cloud_state.state_path(sessions_dir, issue_number))
     if recorded is None or recorded.finished:
@@ -177,16 +186,37 @@ def release_on_reap(
             sidecar.name,
         )
         return
-    try:
-        popen_worker(
-            [*argv, "--expect-session", recorded.session_id],
-            priority=CpuPriority.BELOW_NORMAL,
-            cwd=str(sessions_dir),
-            env=subscription_env(os.environ),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
+    if not recorded.session_id:
+        logger.warning(
+            "claude-cloud issue %s: attempt %s has no session id; no release started",
+            issue_number,
+            recorded.attempt,
         )
+        return
+    pinned = [
+        *argv,
+        "--expect-session",
+        recorded.session_id,
+        "--expect-attempt",
+        str(recorded.attempt),
+    ]
+    try:
+        with ExitStack() as stack:
+            try:
+                stderr: IO[bytes] | int = stack.enter_context(
+                    release_log_path(sessions_dir, issue_number).open("ab")
+                )
+            except OSError:
+                stderr = subprocess.DEVNULL
+            popen_worker(
+                pinned,
+                priority=CpuPriority.BELOW_NORMAL,
+                cwd=str(sessions_dir),
+                env=subscription_env(os.environ),
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=stderr,
+            )
     except OSError as exc:
         logger.warning(
             "claude-cloud issue %s: session %s may still be running; the release did not start: %s",
