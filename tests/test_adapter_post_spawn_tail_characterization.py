@@ -30,6 +30,7 @@ from _devin_shell_fixtures import (
 from _fakes_github import FakeGitHub
 
 from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work.adapter_launch import spawned as spawned_phase
 import charlie_work.process_utils as process_utils
 from charlie_work import (
     atomic_write,
@@ -116,17 +117,14 @@ def _install_tail(
     """
     if site in _CLAUDE_KINDS:
         module = claude_code
-        watcher_name = "start_terminal_status_watcher"
         writer_name = "_write_json_atomic"
         logger_name = "charlie_work.claude_code"
     elif site == "devin-shell":
         module = devin_shell
-        watcher_name = "maybe_start_terminal_status_watcher"
         writer_name = "_write_json"
         logger_name = "charlie_work.devin_shell"
     else:
-        module = devin_review_resume
-        watcher_name = "maybe_start_terminal_status_watcher"
+        module = devin_shell
         writer_name = "_write_json"
         logger_name = "charlie_work.devin_review_resume"
 
@@ -191,10 +189,10 @@ def _install_tail(
     def fake_launch_failed(*args: Any, **kwargs: Any) -> None:
         events.append(("launch_failed", kwargs["error_class"]))
 
-    monkeypatch.setattr(module, "_get_process_start_time", fake_start_time)
+    monkeypatch.setattr(process_utils, "get_process_start_time", fake_start_time)
     if watcher:
-        monkeypatch.setattr(module, watcher_name, fake_watcher)
-    monkeypatch.setattr(module, "write_worktree_marker", fake_marker)
+        monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", fake_watcher)
+    monkeypatch.setattr(spawned_phase, "write_worktree_marker", fake_marker)
     monkeypatch.setattr(module, writer_name, fake_sidecar_write)
     monkeypatch.setattr(process_utils, "kill_process_tree", fake_kill)
     monkeypatch.setattr(launch_events, "emit_launch_failed", fake_launch_failed)

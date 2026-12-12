@@ -23,6 +23,7 @@ from _claude_adapter_fixtures import (
 )
 
 from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work.adapter_launch import spawned as spawned_phase
 from charlie_work import claude_code
 from charlie_work.worktree import WorktreeInfo
 from charlie_work.config import (
@@ -576,14 +577,14 @@ def test_launch_claude_worker_review_writes_terminal_status_record(
     # `-n auto` load: the watcher's own 2s poll interval plus thread and
     # process scheduling delays can exceed it (issue #2238).
     watcher_threads: list[threading.Thread] = []
-    real_start_watcher = claude_code.start_terminal_status_watcher
+    real_start_watcher = spawned_phase.start_terminal_status_watcher
 
     def _capturing_start_watcher(*args, **kwargs):
         thread = real_start_watcher(*args, **kwargs)
         watcher_threads.append(thread)
         return thread
 
-    monkeypatch.setattr(claude_code, "start_terminal_status_watcher", _capturing_start_watcher)
+    monkeypatch.setattr(spawned_phase, "start_terminal_status_watcher", _capturing_start_watcher)
 
     record = launch_claude_worker(
         1354,
