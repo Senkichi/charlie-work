@@ -29,7 +29,7 @@ from types import MappingProxyType
 from typing import Any
 
 from . import role_quota_ledger
-from .role_chain import RoleEntry
+from .role_chain import RoleEntry, ledger_keys
 from .role_selection import RoleSelection, harness_auth_enabled, ledger_for_chain
 from .write_gate import WriteGate, require_write_gate
 
@@ -84,12 +84,15 @@ def select_tier_entry(
     tier: str,
     ledger: Mapping[tuple[str, str], datetime],
     now: datetime,
+    keys: Sequence[tuple[str, str]] = (),
 ) -> tuple[RoleSelection | None, str | None]:
     """The first unrestricted chain entry in ``tier``'s family, or why there is none.
 
     Pure. ``(selection, None)`` on a match; ``(None, NO_ENTRY)`` when no entry
     is in the family; ``(None, RESTRICTED)`` when every one of them is
     restricted at ``now``. A ledger ``until`` at or before ``now`` has expired.
+    ``keys`` are the entries' ledger keys (``RoleSelection.keys``; empty: each
+    entry's own).
     """
     chain_tuple = tuple(chain)
     family = [
@@ -100,9 +103,8 @@ def select_tier_entry(
     if not family:
         return None, NO_ENTRY
     for index, entry in family:
-        until, _harness_wide = role_quota_ledger.effective_restriction(
-            ledger, entry.harness, entry.model, now
-        )
+        harness, model = keys[index] if index < len(keys) else entry.key
+        until, _harness_wide = role_quota_ledger.effective_restriction(ledger, harness, model, now)
         if until is None:
             selection = RoleSelection(
                 chain=chain_tuple,
@@ -110,6 +112,7 @@ def select_tier_entry(
                 index=index,
                 skipped=(),
                 restrictions=MappingProxyType(dict(ledger)),
+                keys=tuple(keys),
             )
             return selection, None
     return None, RESTRICTED
@@ -121,6 +124,7 @@ def select_tier_for_launch(
     now: datetime | None = None,
     *,
     harness_auth: bool = True,
+    keys: Sequence[tuple[str, str]] = (),
 ) -> tuple[RoleSelection | None, str | None]:
     """:func:`select_tier_entry` against the fleet quota ledger. Never raises.
 
@@ -131,14 +135,25 @@ def select_tier_for_launch(
     """
     chain_tuple = tuple(chain)
     ledger = ledger_for_chain(chain_tuple, harness_auth=harness_auth)
-    return select_tier_entry(chain_tuple, tier, ledger, now or datetime.now(UTC))
+    return select_tier_entry(chain_tuple, tier, ledger, now or datetime.now(UTC), keys)
 
 
 def select_for_config(
     chain: Sequence[RoleEntry], tier: str, config: Any, now: datetime | None = None
 ) -> tuple[RoleSelection | None, str | None]:
-    """:func:`select_tier_for_launch` honoring ``config``'s harness-auth kill switch."""
-    return select_tier_for_launch(chain, tier, now, harness_auth=harness_auth_enabled(config))
+    """:func:`select_tier_for_launch` for the repo ``config`` belongs to.
+
+    Honors its harness-auth kill switch and keys each remote entry by the
+    repo's cloud task (:func:`role_chain.ledger_key`), as
+    ``role_selection.select_for_config`` does.
+    """
+    return select_tier_for_launch(
+        chain,
+        tier,
+        now,
+        harness_auth=harness_auth_enabled(config),
+        keys=ledger_keys(chain, config),
+    )
 
 
 def emit_tier_selected(

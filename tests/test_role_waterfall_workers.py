@@ -29,7 +29,7 @@ from charlie_work.config import (
 from charlie_work.host.fakes import FakeWorkerLauncher
 from charlie_work.instrumentation import query_events
 from charlie_work.paths import runtime_paths
-from charlie_work.role_chain import RoleEntry
+from charlie_work.role_chain import RoleEntry, ledger_key
 from charlie_work.state import load_state, save_state, set_throttled_until, state_lock
 from charlie_work.worker import iter_workers
 from charlie_work.worker_launch_gate import (
@@ -529,17 +529,18 @@ def test_an_unavailable_cloud_launch_is_stamped_and_the_next_launch_falls_back(
     assert role_quota_ledger.sidecar_path_for(repo_a._layout.sessions_dir, cloud.harness, 123) == (
         sidecar
     )
+    task_key = ledger_key(cloud, repo_a.config)
     stamp = json.loads(sidecar.read_text(encoding="utf-8"))[role_quota_ledger.SESSION_ROLE_KEY]
     assert stamp == {
         "role": "worker",
-        "harness": cloud.harness,
-        "model": cloud.model,
+        "harness": task_key[0],
+        "model": task_key[1],
         "chain_index": 0,
     }
 
     [(adapter_kind, kind, _until)] = _classify_dead(repo_a)
     assert (adapter_kind, kind) == ("claude-cloud", "cloud_unavailable")
-    assert set(role_quota_ledger.load_restrictions()) == {cloud.key}
+    assert set(role_quota_ledger.load_restrictions()) == {task_key}
 
     calls.clear()
     result = _run(repo_b, FRESH)
