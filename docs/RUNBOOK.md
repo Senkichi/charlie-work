@@ -1663,8 +1663,9 @@ repo, so a public repo needs the operator's approval before it gets a task.
 
    `launch_prefix` puts the token in the watcher's environment alone; the
    daemon's environment never holds it. With an empty `launch_prefix` the token
-   has to be in the daemon's environment, and every local worker the daemon
-   starts inherits it; the doctor warns about that combination. The variable must not be
+   would have to be in the daemon's environment, and every local worker the
+   daemon starts would inherit it, so `claude-cloud` stays disabled (cap 0)
+   until a `launch_prefix` is set; the doctor reports that as an error. The variable must not be
    `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; config refuses both, in any
    case.
 5. Put `claude-cloud` in the repo's worker chain, keeping local harnesses as its
@@ -1679,7 +1680,7 @@ repo, so a public repo needs the operator's approval before it gets a task.
    | `claude cloud billing` | fails when a billing variable (any case) is in the daemon's environment |
    | `claude cloud task` | fails when `cloud.fire_token_env` is empty, or the variable does not reach a process started through `cloud.launch_prefix`; an empty `cloud.trigger_id` is a warning, the valid "not set up" state |
    | `claude cloud repo visibility` | warns when the repo is public, or when `gh repo view` cannot say; checked only when `cloud.trigger_id` is set |
-   | `claude cloud token exposure` | warns when `cloud.fire_token_env` is set and `cloud.launch_prefix` is empty |
+   | `claude cloud token exposure` | fails when `cloud.fire_token_env` is set and `cloud.launch_prefix` is empty: claude-cloud is disabled until a prefix supplies the token |
 
    The task check starts a Python no-op through the prefix and reads only its
    exit code. It never prints, logs or fires the token, because a real fire

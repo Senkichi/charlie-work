@@ -39,7 +39,8 @@ from charlie_work.workflow import OrchestratorApp
 CLOUD = RoleEntry("claude-cloud", "claude-sonnet-5-5")
 LOCAL = RoleEntry("claude-code", "claude-sonnet-5-5")
 TOKEN_ENV = "TOKEN_ENV_PLACEHOLDER"
-WITH_TASK = CloudConfig(trigger_id="task-1", fire_token_env=TOKEN_ENV)
+PREFIX = ("wrapper-placeholder", "run", TOKEN_ENV, "--")
+WITH_TASK = CloudConfig(trigger_id="task-1", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX)
 
 
 def _config(
@@ -126,7 +127,12 @@ def test_local_sessions_do_not_count_against_the_cloud_cap(tmp_path: Path, fake_
         tmp_path,
         _config(
             CLOUD,
-            cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=2),
+            cloud=CloudConfig(
+                trigger_id="t",
+                fire_token_env=TOKEN_ENV,
+                launch_prefix=PREFIX,
+                max_concurrent_sessions=2,
+            ),
         ),
     )
     with _permit(app) as permit:
@@ -164,7 +170,12 @@ def test_cloud_cap_is_enforced(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
         tmp_path,
         fake_host,
-        CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=2),
+        CloudConfig(
+            trigger_id="t",
+            fire_token_env=TOKEN_ENV,
+            launch_prefix=PREFIX,
+            max_concurrent_sessions=2,
+        ),
         live=2,
     )
 
@@ -175,7 +186,12 @@ def test_cloud_cap_leaves_the_free_slots(tmp_path: Path, fake_host) -> None:
         tmp_path,
         _config(
             CLOUD,
-            cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=2),
+            cloud=CloudConfig(
+                trigger_id="t",
+                fire_token_env=TOKEN_ENV,
+                launch_prefix=PREFIX,
+                max_concurrent_sessions=2,
+            ),
         ),
     )
     with _permit(app) as permit:
@@ -188,20 +204,23 @@ def test_cloud_disabled_behaves_as_cap_zero(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
         tmp_path,
         fake_host,
-        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
         live=0,
     )
 
 
 def test_cloud_without_a_trigger_behaves_as_cap_zero(tmp_path: Path, fake_host) -> None:
-    default = CloudConfig(fire_token_env=TOKEN_ENV)
+    default = CloudConfig(fire_token_env=TOKEN_ENV, launch_prefix=PREFIX)
     assert default.trigger_id == ""
     _assert_cloud_is_passed_over(tmp_path, fake_host, default, live=0)
 
 
 def test_a_whitespace_trigger_is_no_trigger(tmp_path: Path, fake_host) -> None:
     _assert_cloud_is_passed_over(
-        tmp_path, fake_host, CloudConfig(trigger_id="  ", fire_token_env=TOKEN_ENV), live=0
+        tmp_path,
+        fake_host,
+        CloudConfig(trigger_id="  ", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
+        live=0,
     )
 
 
@@ -211,6 +230,21 @@ def test_a_trigger_without_a_token_variable_behaves_as_cap_zero(
 ) -> None:
     cloud = CloudConfig(trigger_id="t", fire_token_env=token_env)
     _assert_cloud_is_passed_over(tmp_path, fake_host, cloud, live=0)
+
+
+@pytest.mark.parametrize("prefix", [(), ("",), ("  ", "run")])
+def test_a_token_variable_with_no_launch_wrapper_behaves_as_cap_zero(
+    tmp_path: Path, fake_host, prefix: tuple[str, ...]
+) -> None:
+    cloud = CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=prefix)
+    _assert_cloud_is_passed_over(tmp_path, fake_host, cloud, live=0, caps={"claude-cloud": 3})
+    assert effective_harness_caps(_config(CLOUD, cloud=cloud)) == {"claude-cloud": 0}
+
+
+def test_a_launch_wrapper_makes_the_cloud_usable() -> None:
+    cloud = CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=("wrap", "run"))
+
+    assert effective_harness_caps(_config(CLOUD, cloud=cloud)) == {"claude-cloud": 5}
 
 
 def test_a_missing_token_variable_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -> None:
@@ -223,7 +257,7 @@ def test_disabled_cloud_beats_an_explicit_map_entry(tmp_path: Path, fake_host) -
     _assert_cloud_is_passed_over(
         tmp_path,
         fake_host,
-        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
         live=0,
         caps={"claude-cloud": 3},
     )
@@ -233,7 +267,7 @@ def test_an_empty_trigger_beats_an_explicit_map_entry(tmp_path: Path, fake_host)
     _assert_cloud_is_passed_over(
         tmp_path,
         fake_host,
-        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV),
+        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
         live=0,
         caps={"claude-cloud": 3},
     )
@@ -245,7 +279,12 @@ def test_explicit_per_harness_cap_overrides_the_section_default(tmp_path: Path, 
         CLOUD,
         LOCAL,
         caps={"claude-cloud": 1},
-        cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=5),
+        cloud=CloudConfig(
+            trigger_id="t",
+            fire_token_env=TOKEN_ENV,
+            launch_prefix=PREFIX,
+            max_concurrent_sessions=5,
+        ),
     )
     with _permit(_app(tmp_path, config)) as permit:
         assert permit.role_selection.entry == LOCAL  # one live, explicit cap 1: full
@@ -268,7 +307,12 @@ def test_a_remote_entry_anywhere_in_the_chain_reads_the_section_cap() -> None:
     config = _config(
         LOCAL,
         CLOUD,
-        cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, max_concurrent_sessions=4),
+        cloud=CloudConfig(
+            trigger_id="t",
+            fire_token_env=TOKEN_ENV,
+            launch_prefix=PREFIX,
+            max_concurrent_sessions=4,
+        ),
     )
     assert effective_harness_caps(config) == {"claude-cloud": 4}
 
@@ -276,8 +320,8 @@ def test_a_remote_entry_anywhere_in_the_chain_reads_the_section_cap() -> None:
 @pytest.mark.parametrize(
     "cloud",
     [
-        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
-        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV),
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
+        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
         CloudConfig(trigger_id="t"),
     ],
 )
@@ -288,8 +332,8 @@ def test_a_remote_entry_with_no_usable_task_reads_cap_zero(cloud: CloudConfig) -
 @pytest.mark.parametrize(
     "cloud",
     [
-        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
-        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV),
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
+        CloudConfig(trigger_id="", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
     ],
 )
 def test_an_unusable_cloud_reads_cap_zero_whatever_the_map_says(cloud: CloudConfig) -> None:
@@ -316,8 +360,8 @@ def _refuse_the_lock(_fleet_dir_override: str | None) -> None:
 @pytest.mark.parametrize(
     "cloud",
     [
-        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV),
-        CloudConfig(fire_token_env=TOKEN_ENV),
+        CloudConfig(enabled=False, trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
+        CloudConfig(fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
         CloudConfig(trigger_id="t"),
     ],
     ids=["disabled", "no-trigger", "no-token-variable"],
@@ -365,7 +409,8 @@ def test_remoteness_is_read_from_the_registry_not_from_a_name(
         HarnessCapabilities(worker=True, review=False, adapter_kind="elsewhere", remote=True),
     )
     config = _config(
-        RoleEntry("elsewhere", "m"), cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV)
+        RoleEntry("elsewhere", "m"),
+        cloud=CloudConfig(trigger_id="t", fire_token_env=TOKEN_ENV, launch_prefix=PREFIX),
     )
     assert effective_harness_caps(config) == {"elsewhere": 5}
     assert host_live_count(7, {"elsewhere": 3, "claude-code": 2}) == 4

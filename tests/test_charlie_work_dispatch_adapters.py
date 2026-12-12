@@ -300,7 +300,10 @@ def test_claude_cloud_dispatch_routes_and_labels(tmp_path: Path, monkeypatch) ->
     config = OrchestratorConfig(
         worker=WorkerRoleConfig(harness="claude-cloud"),
         cloud=CloudConfig(
-            trigger_id="trig_01Xyz", fire_token_env="FIRE_TOKEN", worker_env={"CLOUD_X": "1"}
+            trigger_id="trig_01Xyz",
+            fire_token_env="FIRE_TOKEN",
+            launch_prefix=("wrapper-placeholder", "run", "FIRE_TOKEN", "--"),
+            worker_env={"CLOUD_X": "1"},
         ),
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)

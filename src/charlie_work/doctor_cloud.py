@@ -135,27 +135,29 @@ def _check_cloud_task(add: Any, repo_root: Path, config: OrchestratorConfig) -> 
 
 
 def _check_token_exposure(add: Any, config: OrchestratorConfig) -> None:
-    """Warn when the token variable can only come from the daemon's own environment.
+    """Fail when the token variable can only come from the daemon's own environment.
 
     With no ``launch_prefix`` nothing supplies the variable to the watcher, so it
-    has to be in the daemon's environment, and every local worker the daemon starts
-    inherits it. Skipped while the repo has no task or no token variable.
+    would have to be in the daemon's environment, and every local worker the daemon
+    starts would inherit it. The fleet therefore gives claude-cloud a cap of 0
+    (``fleet_harness_caps.effective_harness_caps``) until a prefix supplies it.
+    Skipped while the repo has no task or no token variable.
     """
     cloud = config.cloud
     name = "claude cloud token exposure"
     token_env = cloud.fire_token_env.strip()
     if not (cloud.trigger_id.strip() and token_env):
         return
-    if cloud.launch_prefix:
+    if cloud.has_launch_wrapper:
         add(name, True, "cloud.launch_prefix supplies the token variable to the watcher alone")
         return
     add(
         name,
         False,
-        f"cloud.fire_token_env is {token_env} but cloud.launch_prefix is empty: "
-        "the token must be in the daemon's environment, which every local worker inherits; "
-        "set launch_prefix to a secret-store wrapper that supplies it to the watcher alone",
-        severity="warning",
+        f"cloud.fire_token_env is {token_env} but cloud.launch_prefix is empty, so claude-cloud "
+        "is disabled: the token would have to be in the daemon's environment, which every "
+        "local worker inherits; set launch_prefix to a secret-store wrapper that supplies "
+        "it to the watcher alone",
     )
 
 

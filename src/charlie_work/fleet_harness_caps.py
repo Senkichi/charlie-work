@@ -86,10 +86,12 @@ def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
     is how the repo's own ``cloud.trigger_id`` reaches the fleet-level caps.
 
     A harness whose registry entry is ``remote`` -- one named in the map or in the
-    worker chain -- has cap ``0`` when ``cloud.enabled`` is false or ``cloud.trigger_id``
-    or ``cloud.fire_token_env`` is blank (the kill switch, a repo with no cloud task to
-    fire, and a task with no token to fire it), whatever the map says. When the cloud is
-    enabled and has both, its cap is the map's entry, else
+    worker chain -- has cap ``0`` when ``cloud.enabled`` is false, ``cloud.trigger_id``
+    or ``cloud.fire_token_env`` is blank, or ``cloud.launch_prefix`` names no program
+    (the kill switch, a repo with no cloud task to fire, a task with no token to fire
+    it, and a token with no wrapper to keep it out of the daemon's environment),
+    whatever the map says. When the cloud is enabled and has all of them, its cap is
+    the map's entry, else
     ``cloud.max_concurrent_sessions``. Every other harness has the map's entry or no
     ceiling. A chain with no remote harness and an unset map therefore yields an empty
     mapping; a mapping whose caps are all ``0`` needs no live count to be enforced, so
@@ -99,7 +101,10 @@ def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
     caps = dict(config.fleet.max_concurrent_sessions_by_harness)
     cloud = config.cloud
     cloud_usable = (
-        cloud.enabled and bool(cloud.trigger_id.strip()) and bool(cloud.fire_token_env.strip())
+        cloud.enabled
+        and bool(cloud.trigger_id.strip())
+        and bool(cloud.fire_token_env.strip())
+        and cloud.has_launch_wrapper
     )
     for harness in [*caps, *(entry.harness for entry in config.worker.chain)]:
         capabilities = HARNESS_REGISTRY.get(harness)

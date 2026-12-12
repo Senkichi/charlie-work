@@ -51,10 +51,11 @@ class CloudConfig:
 
     ``launch_prefix``: argv put before the watcher command, so a secret store
     can inject the token variable into the watcher alone (for example
-    ``["secretenv", "run", "<NAME>", "--"]``). Empty means the variable must
-    already be in the daemon's environment, and the daemon hands its
-    environment to every local worker it starts, so the token reaches them
-    all; ``charlie doctor --adapter-probe`` warns about that combination. No
+    ``["<secret-wrapper>", "run", "<NAME>", "--"]``). The token has to reach
+    the watcher through it: an empty prefix would leave the variable in the
+    daemon's environment, which the daemon hands to every local worker it
+    starts, so a ``fire_token_env`` with no prefix behaves as a session cap of
+    0 and ``charlie doctor --adapter-probe`` reports it as an error. No
     placeholder is expanded.
     """
 
@@ -67,6 +68,11 @@ class CloudConfig:
     trigger_id: Annotated[str, Typed] = ""
     fire_token_env: Annotated[str, Typed] = ""
     launch_prefix: Annotated[tuple[str, ...], CommandTemplate(())] = ()
+
+    @property
+    def has_launch_wrapper(self) -> bool:
+        """Whether ``launch_prefix`` names a program to run the watcher through."""
+        return bool(self.launch_prefix) and bool(self.launch_prefix[0].strip())
 
     def __post_init__(self) -> None:
         if is_billing_variable(self.fire_token_env):

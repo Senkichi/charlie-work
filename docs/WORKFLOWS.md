@@ -359,7 +359,7 @@ it. A repo with another task is not restricted. See
 | `worker_env` | `{}` | Merged into the watcher's environment after sanitisation. A key naming a billing variable (`ANTHROPIC_API_KEY`, `ANTHROPIC_AUTH_TOKEN`, in any case) is rejected at config load. |
 | `trigger_id` | `""` | The repo's cloud scheduled task, fired to start each session. Empty behaves as a harness cap of 0, as does an empty `fire_token_env`. Per-repo: set it in the repo's own config layer, never in this repo. |
 | `fire_token_env` | `""` | The name of the environment variable that holds that task's token. The token itself never appears in config. A billing variable's name is rejected at config load. Per-repo. |
-| `launch_prefix` | `[]` | argv put before the watcher command, so a secret store can inject the token variable into the watcher alone. Empty means the variable must already be in the daemon's environment, which hands it to every local worker the daemon starts; the doctor warns about that combination. No placeholder is expanded. Per-repo. |
+| `launch_prefix` | `[]` | argv put before the watcher command, so a secret store can inject the token variable into the watcher alone. Required whenever `fire_token_env` is set: an empty prefix would leave the variable in the daemon's environment, which hands it to every local worker the daemon starts, so the fleet gives `claude-cloud` a cap of 0 and the doctor reports an error. No placeholder is expanded. Per-repo. |
 
 Every `claude` command this feature runs (the watcher, the stop message and the
 release process) is started with `ANTHROPIC_API_KEY` and

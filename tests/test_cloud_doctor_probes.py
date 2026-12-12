@@ -453,7 +453,7 @@ def test_the_visibility_lookup_reads_gh_as_a_bounded_value(
 # --- an empty launch prefix ------------------------------------------------------------
 
 
-def test_a_token_variable_with_no_launch_prefix_is_a_warning(
+def test_a_token_variable_with_no_launch_prefix_is_an_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv(TOKEN_VAR, SENTINEL)
@@ -463,13 +463,14 @@ def test_a_token_variable_with_no_launch_prefix_is_a_warning(
 
     check = by_name["claude cloud token exposure"]
     assert check.ok is False
-    assert check.severity == "warning"
+    assert check.severity == "error"
     assert "launch_prefix" in check.detail
+    assert "disabled" in check.detail
     assert "every local worker" in check.detail
     assert all(SENTINEL not in c.detail for c in by_name.values())
 
 
-def test_a_launch_prefix_clears_the_exposure_warning(tmp_path: Path) -> None:
+def test_a_launch_prefix_clears_the_exposure_error(tmp_path: Path) -> None:
     wrapper = tmp_path / "wrap.py"
     wrapper.write_text(_INJECTING_WRAPPER, encoding="utf-8")
     cloud = CloudConfig(
@@ -495,3 +496,12 @@ def test_a_blank_token_variable_means_no_exposure_to_warn_about(tmp_path: Path) 
     _, by_name = _run(tmp_path, _cloud_config(config))
 
     assert "claude cloud token exposure" not in by_name
+
+
+def test_a_blank_launch_prefix_is_still_an_exposure_error(tmp_path: Path) -> None:
+    cloud = CloudConfig(trigger_id=TRIGGER, fire_token_env=TOKEN_VAR, launch_prefix=(" ",))
+
+    _, by_name = _run(tmp_path, _cloud_config(cloud))
+
+    check = by_name["claude cloud token exposure"]
+    assert (check.ok, check.severity) == (False, "error")
