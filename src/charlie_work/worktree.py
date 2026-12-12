@@ -854,9 +854,9 @@ def _read_origin_head_symref(repo_root: Path) -> str | None:
 def _resolve_default_branch_ref(repo_root: Path) -> str:
     """Resolve the repository's default branch as a remote-tracking ref.
 
-    Returns a string like "origin/main" or "origin/master". Only when the repo
-    has no origin remote at all (pure-local repos, e.g. test fixtures) does it
-    return "HEAD".
+    Returns a string like "origin/main" or "origin/master". Only when git
+    reports that no remote named origin exists (exit 2) -- pure-local repos,
+    e.g. test fixtures -- does it return "HEAD".
 
     Uses git symbolic-ref refs/remotes/origin/HEAD, the standard way to read
     the default branch without the GitHub CLI. That ref is only written at
@@ -864,16 +864,26 @@ def _resolve_default_branch_ref(repo_root: Path) -> str:
     with ``git remote set-head origin --auto`` and retry once.
 
     Raises:
-        RuntimeError: an origin remote exists but the default branch cannot be
-            determined even after the set-head heal. Falling back to local
-            HEAD here is how a stale/dirty operator checkout leaks into fresh
-            worker branches (issue #239: two agent PRs shipped the operator's
-            unpublished docs commit). The adapter boundary converts this raise
-            into a SessionRecord error value, failing the one dispatch loudly.
+        RuntimeError: ``git remote get-url origin`` cannot answer, or an origin
+            remote exists but the default branch cannot be determined even after
+            the set-head heal. Falling back to local HEAD here is how a
+            stale/dirty operator checkout leaks into fresh worker branches
+            (issue #239: two agent PRs shipped the operator's unpublished docs
+            commit). The adapter boundary converts this raise into a
+            SessionRecord error value, failing the one dispatch loudly.
     """
-    if not _has_origin_remote(repo_root):
-        # Pure-local repo: local HEAD is the only meaningful base.
+    get_url_argv = ["git", "remote", "get-url", "origin"]
+    get_url = run_captured(get_url_argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS)
+    if get_url.returncode == 2:
+        # git exits 2 for "No such remote": a pure-local repo, where local HEAD
+        # is the only meaningful base.
         return "HEAD"
+    if not get_url.ok:
+        raise RuntimeError(
+            "Cannot tell whether origin is configured: "
+            f"{command_failure_message(get_url_argv, get_url, 'probe failed')}. "
+            "Refusing to base a fresh worktree on local HEAD (issue 239)."
+        )
 
     resolved = _read_origin_head_symref(repo_root)
     if resolved is not None:
