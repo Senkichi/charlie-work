@@ -37,7 +37,7 @@ from .config import (
     WORKER_OUTCOME_FILENAME,
 )
 from . import git_pull_blockers
-from .git_retry import run_git_with_retry
+from .git_retry import run_remote_read
 from .issue_linking import linked_issue_number
 from .janitor import _calculate_patch_id
 from . import layout
@@ -106,46 +106,22 @@ _DEFAULT_TIMEOUT_SECONDS = 60
 _REMOTE_TIMEOUT_SECONDS = 20
 
 
+def _run_captured_late(*args, **kwargs) -> RunResult:
+    """Resolve module-global run_captured per call so monkeypatching it intercepts remote reads."""
+    return run_captured(*args, **kwargs)
+
+
 def _run_remote_captured(
     command: list[str], cwd: Path, *, extra_env: dict[str, str] | None = None
 ) -> RunResult:
-    """Run a network-touching git command with a short, retryable timeout.
-
-    ``extra_env`` is only forwarded to ``run_captured`` when a caller actually
-    supplies one -- several tests monkeypatch ``worktree.run_captured`` with a
-    narrow ``(command, *, cwd, timeout_seconds)`` stub, and unconditionally
-    passing ``extra_env=None`` through would break every one of those call
-    sites even though they never asked for extra env vars.
-    """
-    kwargs: dict[str, Any] = {"extra_env": extra_env} if extra_env else {}
-
-    def _invoke(cmd: list[str], *, cwd: Path, timeout_seconds: int) -> RunResult:
-        return run_captured(cmd, cwd=cwd, timeout_seconds=timeout_seconds, **kwargs)
-
-    # Issue #1778: every command routed through this chokepoint is a
-    # read-only/idempotent remote call (``git fetch``, ``git ls-remote``), so
-    # ``run_git_with_retry``'s shared transient-network classifier applies --
-    # a TLS/connection blip is retried in place rather than collapsing into
-    # the same failure value as "branch genuinely missing" on the
-    # phantom-reap ``ls-remote`` probes. ``run_command`` is bound explicitly
-    # (never defaulted) so the ``worktree.run_captured`` monkeypatch seam the
-    # existing suite relies on keeps intercepting these calls; the default
-    # would resolve ``subprocess_runner.run_captured`` instead.
-    result = run_git_with_retry(
+    """Run a read-only remote git command through the shared retried reader."""
+    return run_remote_read(
         command,
         cwd=cwd,
         timeout_seconds=_REMOTE_TIMEOUT_SECONDS,
-        run_command=_invoke,
+        run_command=_run_captured_late,
+        extra_env=extra_env,
     )
-    # Retry once on timeout: a transient network stall should not permanently
-    # block reclaim of a pristine worktree. ``run_git_with_retry`` never
-    # retries a bare timeout itself -- "command timed out after Ns" matches
-    # none of the shared allowlist's substrings, and a stalled connection
-    # often produces no classifiable stderr at all -- so this pre-existing
-    # second attempt stays layered on top of it.
-    if result.timed_out:
-        result = _invoke(command, cwd=cwd, timeout_seconds=_REMOTE_TIMEOUT_SECONDS)
-    return result
 
 
 class WorktreeUnsafeError(RuntimeError):
