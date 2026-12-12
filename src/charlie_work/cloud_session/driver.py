@@ -12,10 +12,7 @@ from pathlib import Path
 from typing import Any, Protocol
 
 from ..subprocess_runner import no_console_window_kwargs
-
-# Either variable makes the CLI bill a pay-per-use key instead of the
-# subscription login, so no cloud command ever runs with them set.
-BILLING_ENV = ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
+from .billing import BILLING_ENV, subscription_env  # noqa: F401  (BILLING_ENV re-exported)
 
 FIRE_URL = "https://api.anthropic.com/v1/claude_code/routines/{trigger_id}/fire"
 FIRE_HEADERS = {
@@ -47,11 +44,6 @@ class CloudDriver(Protocol):
     ) -> CloudStart: ...
 
     def send(self, session_id: str, text: str, *, cwd: Path, env: Mapping[str, str]) -> bool: ...
-
-
-def subscription_env(environ: Mapping[str, str]) -> dict[str, str]:
-    """``environ`` without the variables that would switch billing to an API key."""
-    return {key: value for key, value in environ.items() if key not in BILLING_ENV}
 
 
 def post_json(

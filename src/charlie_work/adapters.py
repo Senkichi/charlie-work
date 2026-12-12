@@ -375,6 +375,12 @@ def _instructions(adapter: str) -> list[str]:
             "worktrees. Per-worker sidecar JSON (issue-<n>.opencode.json) and logs live",
             "under the sessions directory.",
         ]
+    if adapter == "claude-cloud":
+        return [
+            "Each request launches a local watcher that starts a Claude cloud session on",
+            "the repo's cloud task and waits for its outcome. Per-worker sidecar JSON",
+            "(issue-<n>.cloud.json) and the watcher's log live under the sessions directory.",
+        ]
     if adapter == "mixed":
         return [
             "This manifest combines sessions launched by more than one worker",

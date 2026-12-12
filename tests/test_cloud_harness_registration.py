@@ -8,15 +8,13 @@ from pathlib import Path
 
 import pytest
 
-from charlie_work import adapter_fate_profile, adapters, harnesses
+from charlie_work import adapter_fate_profile, adapters, harnesses, launch_events
 from charlie_work.claude_code import (
     _ADAPTER_SIDECAR_SUFFIXES,
     CLAUDE_RECORD_KINDS,
     ClaudeWorkerRecord,
     _write_record,
 )
-from charlie_work.cloud_config import CloudConfig
-from charlie_work.cloud_session.driver import BILLING_ENV
 from charlie_work.config import ConfigError, OrchestratorConfig, build_config_from_data
 from charlie_work.worker import iter_workers
 
@@ -111,19 +109,39 @@ def test_cloud_worker_harness_loads_in_a_role_chain() -> None:
     assert [entry.harness for entry in config.worker.fallbacks] == ["claude-cloud"]
 
 
-@pytest.mark.parametrize("name", BILLING_ENV)
-def test_a_billing_variable_cannot_hold_the_fire_token(name: str) -> None:
-    with pytest.raises(ValueError, match=name):
-        CloudConfig(fire_token_env=name)
+def test_the_manifest_instructions_describe_the_cloud_watcher() -> None:
+    text = " ".join(adapters._instructions("claude-cloud"))
+    assert "cloud session" in text
+    assert "Devin" not in text
 
 
-def test_a_billing_variable_is_rejected_at_config_load() -> None:
-    with pytest.raises(ConfigError, match="ANTHROPIC_API_KEY"):
-        build_config_from_data({"cloud": {"fire_token_env": "ANTHROPIC_API_KEY"}})
+def test_dispatching_a_cloud_request_fails_as_a_value(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    events: list[dict[str, object]] = []
+    monkeypatch.setattr(
+        launch_events, "emit_launch_failed", lambda state_path, **kwargs: events.append(kwargs)
+    )
+    sessions_dir = tmp_path / "sessions"
+    sessions_dir.mkdir()
+    request = adapters.SessionRequest(
+        issue_number=51,
+        issue_title="t",
+        prompt_path=tmp_path / "prompt.md",
+        branch_name="agent/issue-51",
+    )
+    settings = adapters.AdapterSettings(
+        adapter="claude-cloud", sessions_dir=sessions_dir, config=OrchestratorConfig()
+    )
 
+    [result] = adapters.dispatch_sessions(
+        tmp_path, tmp_path / "manifest.json", tmp_path / "results.json", settings, [request]
+    )
 
-def test_a_named_fire_token_variable_is_accepted() -> None:
-    assert CloudConfig(fire_token_env="FIRE_TOKEN").fire_token_env == "FIRE_TOKEN"
+    assert result.ok is False
+    assert result.adapter == "claude-cloud"
+    assert result.error
+    assert [(e["harness"], e["error_class"]) for e in events] == [("claude-cloud", "config")]
 
 
 def _cloud_record(tmp_path: Path, issue: int) -> ClaudeWorkerRecord:

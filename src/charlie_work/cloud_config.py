@@ -9,7 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from typing import Annotated
 
-from .cloud_session.driver import BILLING_ENV
+from .cloud_session.billing import is_billing_variable
 from .config_validation import Coerced, CommandTemplate, NonNeg, Typed
 
 
@@ -33,15 +33,18 @@ class CloudConfig:
     session to stop and exits as a failed launch.
 
     ``worker_env``: merged into the watcher's environment after sanitisation.
+    A key naming a billing variable (see ``fire_token_env``) is rejected at
+    construction, so config offers no route that restores one.
 
     ``trigger_id``: the repo's cloud scheduled task, fired to start each
     session. Empty behaves as a session cap of 0. Set it in the repo's own
     config layer, never in this repo.
 
     ``fire_token_env``: the name of the environment variable that holds that
-    task's token. The token itself never appears in config. A name in
-    ``driver.BILLING_ENV`` is rejected at construction: those variables are
-    stripped from the environment of every cloud command.
+    task's token. The token itself never appears in config. A name that
+    ``billing.is_billing_variable`` matches (``billing.BILLING_ENV``, ignoring
+    case and surrounding whitespace) is rejected at construction: those
+    variables are stripped from the environment of every cloud command.
 
     ``launch_prefix``: argv put before the watcher command, so a secret store
     can inject the token variable into the watcher alone (for example
@@ -60,8 +63,14 @@ class CloudConfig:
     launch_prefix: Annotated[tuple[str, ...], CommandTemplate(())] = ()
 
     def __post_init__(self) -> None:
-        if self.fire_token_env in BILLING_ENV:
+        if is_billing_variable(self.fire_token_env):
             raise ValueError(
-                f"cloud.fire_token_env must not be {self.fire_token_env}: "
+                f"cloud.fire_token_env must not be {self.fire_token_env.strip()}: "
                 "that variable is removed so cloud sessions bill the subscription"
             )
+        for key in self.worker_env:
+            if is_billing_variable(key):
+                raise ValueError(
+                    f"cloud.worker_env must not set {key.strip()}: "
+                    "that variable is removed so cloud sessions bill the subscription"
+                )
