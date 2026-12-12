@@ -199,6 +199,40 @@ def test_verified_no_changes_session_is_carried_verbatim_without_moving_the_bran
     assert driver.sent == []
 
 
+def test_verified_no_changes_claim_over_a_pushed_branch_mirrors_the_branch(rig: Rig) -> None:
+    claim = {"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "nothing to change"}
+    pushed: list[str] = []
+
+    def session() -> None:
+        if not pushed:
+            pushed.append(rig.session_commits())
+        rig.session_reports(claim)
+
+    assert rig.run(FakeDriver(), session) == watch.EXIT_OK
+
+    assert _git(rig.worktree, "rev-parse", "HEAD") == pushed[0]
+    assert rig.local_outcome() == claim
+    assert rig.remote_branches() == {"main", BRANCH}
+
+
+def test_verified_no_changes_claim_that_cannot_be_mirrored_fails_like_a_push(rig: Rig) -> None:
+    claim = {"outcome": VERIFIED_NO_CHANGES_OUTCOME, "detail": "nothing to change"}
+    done: list[bool] = []
+
+    def session() -> None:
+        if not done:
+            _git(rig.worktree, "commit", "--quiet", "--allow-empty", "-m", "local divergence")
+            rig.session_commits()
+            done.append(True)
+        rig.session_reports(claim)
+
+    assert rig.run(FakeDriver(), session) == watch.EXIT_BRANCH
+
+    assert any(line.startswith(watch.MARK_OUTCOME_INVALID) for line in rig.log)
+    assert rig.local_outcome() is None
+    assert rig.remote_branches() == {"main", BRANCH}
+
+
 def test_failed_start_reports_unavailable_and_cleans_up(rig: Rig) -> None:
     driver = FakeDriver(CloudStart(ok=False, output="usage limit reached", returncode=1))
 

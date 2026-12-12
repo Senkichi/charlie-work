@@ -133,6 +133,7 @@ def run(
 
     try:
         aux_branch.push_head(repo, cfg.branch)
+        start_head = aux_branch.remote_heads(repo, [cfg.branch]).get(cfg.branch)
         aux_branch.push_file_branch(
             repo,
             prompt_branch,
@@ -174,6 +175,14 @@ def run(
         state.save(path, current.finish())
         return code
 
+    def mirror_branch() -> str | None:
+        """Fast-forward the worktree to the work branch; None, after logging, when it cannot."""
+        try:
+            return aux_branch.fast_forward(repo, cfg.branch)
+        except aux_branch.AuxBranchError as exc:
+            log(f"{MARK_OUTCOME_INVALID}: could not fast-forward the worktree: {exc}")
+            return None
+
     deadline = monotonic() + cfg.max_session_minutes * 60
     unsettled = 0
     while True:
@@ -196,14 +205,14 @@ def run(
                 log(f"cloud: session reported blocked ({outcome.get('reason_kind')})")
                 return finish(EXIT_OK)
             if outcome.get("outcome") == VERIFIED_NO_CHANGES_OUTCOME:
+                if heads.get(cfg.branch) != start_head and mirror_branch() is None:
+                    return finish(EXIT_BRANCH)
                 _write_local_outcome(cfg, outcome)
                 log(f"cloud: session reported {VERIFIED_NO_CHANGES_OUTCOME}")
                 return finish(EXIT_OK)
             if heads.get(cfg.branch) == outcome["head_sha"]:
-                try:
-                    head = aux_branch.fast_forward(repo, cfg.branch)
-                except aux_branch.AuxBranchError as exc:
-                    log(f"{MARK_OUTCOME_INVALID}: could not fast-forward the worktree: {exc}")
+                head = mirror_branch()
+                if head is None:
                     return finish(EXIT_BRANCH)
                 _write_local_outcome(cfg, outcome)
                 log(f"cloud: session completed at {head[:12]}")
