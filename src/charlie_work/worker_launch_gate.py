@@ -59,7 +59,8 @@ shared Devin account) binds only the sessions that draw on it.
 ``cloud`` section when the map does not name it (and has a ceiling of 0 whenever the
 cloud is disabled or lacks a trigger or a token variable, whatever the map says) --
 both read through :func:`fleet_harness_caps.effective_harness_caps`. Sessions of a remote harness are
-left out of the fleet total, so they spend only their own ceiling. The
+left out of the fleet total, and a fresh launch on one is bound by the governor's
+remote limit in place of the host terms, so they spend only their own ceiling. The
 governor measures the fleet-wide live count per harness under the fleet lock
 (step 3); right after it :func:`_apply_harness_caps` bounds the launch by the
 role-chain entry selected above. An entry whose harness is full is passed over
@@ -120,6 +121,7 @@ from charlie_work.atomic_write import write_json_atomic
 from charlie_work.fleet_harness_caps import effective_harness_caps, has_live_cap
 from charlie_work.fleet_lock_holder import fleet_lock_held_extra
 from charlie_work.fleet_registry import try_acquire_fleet_lock
+from charlie_work.harnesses import HARNESS_REGISTRY
 from charlie_work.worker_launch_gates import (
     CLAMPED_BY_HARNESS_MAX,  # noqa: F401  (deliberate re-export)
     REASON_CONCURRENCY_CAP,  # noqa: F401  (deliberate re-export)
@@ -386,6 +388,10 @@ class _LaunchLedger:
     # (``effective_harness_caps``) when the permit was issued, drawn down by tier groups that launch on
     # a harness other than the permit's own (see ``_tier_groups``).
     harness_free: dict[str, int] = field(default_factory=dict)
+    # Launches this host still has room for when the permit's budget is the remote
+    # limit (``ConcurrencyGovernorResult.host_dispatch_limit``); ``None`` on every
+    # other permit, whose ``max_launches`` is already host-bound.
+    host_free: int | None = None
 
 
 @dataclass(frozen=True)
@@ -480,6 +486,7 @@ def issue_worker_launch_permit(
     apply_open_pr_backpressure: bool = False,
     launch_lock: FleetLaunchLock | None = None,
     acquire: FleetLockAcquirer = try_acquire_fleet_lock,
+    remote_budget: bool = False,
 ) -> WorkerLaunchPermit | WorkerLaunchDeferral:
     """Run the pause + throttle pre-checks -> fleet lock -> governor -> throttle gates.
 
@@ -495,6 +502,10 @@ def issue_worker_launch_permit(
     ``_apply_concurrency_governor`` (open-PR backpressure is fresh-dispatch
     only, issue #1129); it is forwarded only when set so the governor is
     called exactly as each lane always called it.
+
+    ``remote_budget`` (fresh dispatch only): a launch that lands on a ``remote``
+    harness is not held back by the host terms (see :func:`_apply_harness_caps`).
+    Lanes that also launch as configured on this host (the rescue tier) leave it off.
     """
     _wf = _workflow()
 
@@ -531,7 +542,7 @@ def issue_worker_launch_permit(
         if apply_open_pr_backpressure:
             governor_kwargs["apply_open_pr_backpressure"] = True
         gov = app._apply_concurrency_governor(requested, **governor_kwargs)
-        selection, gov = _apply_harness_caps(app, selection, gov)
+        selection, gov = _apply_harness_caps(app, selection, gov, remote_budget=remote_budget)
 
         with _wf.state_lock(app.paths.state_file):
             state = _wf.load_state(app.paths.state_file)
@@ -564,13 +575,15 @@ def issue_worker_launch_permit(
         governor=gov,
         _launch_lock=launch_lock,
         _owns_lock=owns_lock,
-        _ledger=_LaunchLedger(harness_free=_harness_free_slots(app, gov)),
+        _ledger=_LaunchLedger(
+            harness_free=_harness_free_slots(app, gov), host_free=gov.host_dispatch_limit
+        ),
         _token=_MINT,
         role_selection=selection,
     )
 
 
-def _refusal_reason(permit: object, count: int) -> str | None:
+def _refusal_reason(permit: object, count: int, settings: AdapterSettings) -> str | None:
     if not isinstance(permit, WorkerLaunchPermit) or permit._token is not _MINT:
         return "no valid worker launch permit (not issued by issue_worker_launch_permit)"
     if not permit._launch_lock.valid:
@@ -580,6 +593,9 @@ def _refusal_reason(permit: object, count: int) -> str | None:
             f"{count} launch(es) requested but the permit allows "
             f"{permit.remaining} of {permit.max_launches}"
         )
+    host_free = permit._ledger.host_free
+    if host_free is not None and settings.role != "worker" and count > host_free:
+        return f"{count} launch(es) as configured on this host, which has room for {host_free}"
     return None
 
 
@@ -588,7 +604,7 @@ def _tier_groups(
     selection: Any,
     settings: AdapterSettings,
     requests: list[SessionRequest],
-    harness_free: dict[str, int] | None = None,
+    ledger: _LaunchLedger | None = None,
 ) -> list[tuple[Any, str | None, list[SessionRequest]]]:
     """Split a worker batch by ``model:<tier>`` label (TIS-CW-6): ``(selection, tier, requests)``.
 
@@ -600,7 +616,7 @@ def _tier_groups(
     launched exactly as before TIS-CW-6; so does an empty batch, so the manifest is
     still written.
 
-    ``harness_free`` (issue #2757, the permit ledger's free slots under each
+    ``ledger.harness_free`` (issue #2757, the permit's free slots under each
     per-harness ceiling from ``effective_harness_caps``) bounds a tier group that
     would land on a capped harness *other than the permit's own*: the permit's
     ``max_launches`` was clamped by the permit's harness only, so a tier entry on
@@ -610,7 +626,12 @@ def _tier_groups(
     draws the slots down so a second tier on the same harness sees what is left.
     A tier group on the permit's own harness needs no check -- the whole batch is
     already within the permit's clamp.
+
+    ``ledger.host_free`` is set when the permit's budget is the remote limit: a tier
+    group on a harness that runs on this host must fit in it the same way (reason
+    ``host_cap``), since the permit's ``max_launches`` was not bounded by the host.
     """
+    harness_free = ledger.harness_free if ledger is not None else None
     prefix = app.config.labels.model_tier_prefix
     if selection is None or settings.role != "worker" or not prefix:
         return [(selection, None, list(requests))]
@@ -643,18 +664,28 @@ def _tier_groups(
             continue
         harness = tier_selection.entry.harness
         own_harness = selection.entry is not None and selection.entry.harness == harness
-        if harness_free is not None and harness in harness_free and not own_harness:
-            free = harness_free[harness]
-            if len(members) > free:
-                model_tier.emit_tier_fallback(
-                    app.write_gate,
-                    tier=tier,
-                    reason=model_tier.HARNESS_CAP,
-                    numbers=[request.issue_number for request in members],
-                )
-                default.extend(members)
-                continue
-            harness_free[harness] = free - len(members)
+        capped = harness_free is not None and harness in harness_free and not own_harness
+        host_free = (
+            None if HARNESS_REGISTRY[harness].remote or ledger is None else ledger.host_free
+        )
+        refused = None
+        if capped and len(members) > harness_free[harness]:
+            refused = model_tier.HARNESS_CAP
+        elif host_free is not None and len(members) > host_free:
+            refused = model_tier.HOST_CAP
+        if refused is not None:
+            model_tier.emit_tier_fallback(
+                app.write_gate,
+                tier=tier,
+                reason=refused,
+                numbers=[request.issue_number for request in members],
+            )
+            default.extend(members)
+            continue
+        if capped:
+            harness_free[harness] -= len(members)
+        if host_free is not None:
+            ledger.host_free = host_free - len(members)
         served.append((tier_selection, tier, members))
     if default or not served:
         return [(selection, None, default), *served]
@@ -675,7 +706,7 @@ def _launch_workers(
     budget: every request comes back as a failed ``SessionDispatchResult``
     and nothing is launched. Successive calls on one permit share its budget.
     """
-    reason = _refusal_reason(permit, len(requests))
+    reason = _refusal_reason(permit, len(requests), settings)
     if reason is not None:
         logger.error("worker launch refused for %d request(s): %s", len(requests), reason)
         return [
@@ -695,9 +726,7 @@ def _launch_workers(
     # refused batch never reaches this mark, so its time stays in selection.
     permit._launch_lock.note_launch_started()
     _wf = _workflow()
-    groups = _tier_groups(
-        app, permit.role_selection, settings, requests, permit._ledger.harness_free
-    )
+    groups = _tier_groups(app, permit.role_selection, settings, requests, permit._ledger)
     results: list[SessionDispatchResult] = []
     adapters: set[str] = set()
     for selection, tier, group in groups:

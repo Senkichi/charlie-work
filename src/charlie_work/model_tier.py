@@ -46,6 +46,9 @@ CONFLICTING = "conflicting_labels"
 # Issue #2757: the tier's entry runs on a harness whose per-harness ceiling
 # (``fleet_harness_caps.effective_harness_caps``) has no room for the group.
 HARNESS_CAP = "harness_cap"
+# The permit's budget is the remote limit and the tier's entry runs on this host,
+# which has no room for the group (``_LaunchLedger.host_free``).
+HOST_CAP = "host_cap"
 
 _TOKEN = re.compile(r"[^a-z0-9]+")
 

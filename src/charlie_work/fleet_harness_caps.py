@@ -21,7 +21,8 @@ A harness whose registry entry is ``remote`` (sessions run off the fleet host, e
 read from the ``cloud`` section unless the map names it (and 0 whenever the cloud is
 disabled or lacks a trigger or a token variable, whatever the map says), and its
 sessions are left out of the total; see :func:`effective_harness_caps`, the one
-function through which a harness's cap is read.
+function through which a harness's cap is read. A fresh launch on such a harness is
+not bound by the total either (``ConcurrencyGovernorResult.remote_limit``).
 
 Where each half lives:
 
@@ -115,6 +116,22 @@ def effective_harness_caps(config: OrchestratorConfig) -> Mapping[str, int]:
         else:
             caps[harness] = 0
     return MappingProxyType(caps)
+
+
+def leading_remote_harnesses(config: OrchestratorConfig) -> tuple[str, ...]:
+    """The ``remote`` harnesses ahead of the worker chain's first entry on this host.
+
+    Role-chain selection moves past an entry only when the entry is unusable or its
+    harness cap is full; a full host is not such a reason. So these are the only
+    harnesses a launch can land on while the host has no room.
+    """
+    leading: dict[str, None] = {}
+    for entry in config.worker.chain:
+        capabilities = HARNESS_REGISTRY.get(entry.harness)
+        if capabilities is None or not capabilities.remote:
+            break
+        leading[entry.harness] = None
+    return tuple(leading)
 
 
 def has_live_cap(caps: Mapping[str, int]) -> bool:

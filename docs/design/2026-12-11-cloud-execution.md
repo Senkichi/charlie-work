@@ -172,6 +172,22 @@ harness (`live_session_count.host_live_count`) from the fleet total before it re
 The census total behind `count_fleet_live_sessions` is unchanged: self-deploy and boot repair
 defer on it because a watcher runs from the same venv.
 
+A full host does not hold back a fresh launch that runs off it. The governor reports two limits:
+`dispatch_limit`, bound by every term, and a remote limit
+(`ConcurrencyGovernorResult.remote_limit`), bound only by the terms that follow a session
+wherever it runs (`dispatch.max_concurrent_sessions`, open-PR backpressure, CI headroom).
+`fleet.global_max_concurrent_sessions` and the host-load term are left out of it. Which one a
+launch gets is decided after role-chain selection, in `worker_launch_gates._apply_harness_caps`:
+a fresh launch whose entry is a `remote` harness starts from the remote limit and is then bound
+by that harness's own cap; an entry on this host keeps `dispatch_limit`. The loop offers the fresh
+lane `fresh_wave_limit`, so a full host with free cloud slots still has a fresh wave. Only the
+`remote` entries ahead of the chain's first entry on this host count toward it
+(`fleet_harness_caps.leading_remote_harnesses`): selection does not move past a host entry
+because the host is full. A permit on
+the remote limit records what the host terms left (`host_dispatch_limit`, also in the dispatch
+event), and a `model:<tier>` group routed to an entry on this host must fit in it, else it
+launches on the permit's own entry (`worker_model_tier_fallback`, reason `host_cap`).
+
 ## When a watcher dies
 
 A watcher that is killed (a stall reap, a daemon stop, a host reboot) leaves its session running.
@@ -211,6 +227,6 @@ mode) and leaves the record as it was.
    (an immediate fallback), or a session that starts and is refused inside (bounded only by
    `cloud.max_session_minutes`). The pilot watches `CLOUD_SESSION_TIMEOUT` events for this.
 2. Whether the fire caps bind at fleet scale.
-3. A saturated host still blocks cloud launches: the host-load clamps run before role
-   selection, so a repo whose chain starts with `claude-cloud` waits behind them although a
-   cloud worker spends no host capacity. A Phase 2 consideration.
+3. A saturated host still blocks cloud rework. The rework lanes keep the host-bound limit
+   because one permit there also covers the rescue tier, which launches on this host as
+   configured. Only fresh launches use the remote limit.

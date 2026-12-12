@@ -7,7 +7,7 @@ A leaf module: stdlib only, so both ``workflow`` (re-export) and
 from __future__ import annotations
 
 from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import MappingProxyType
 from typing import Any
 
@@ -86,6 +86,16 @@ class ConcurrencyGovernorResult:
     # :meth:`harness_available` and sets ``clamped_by="harness_max"`` when it binds.
     harness_caps: Mapping[str, int] = field(default_factory=_empty_mapping)
     harness_live_counts: Mapping[str, int] = field(default_factory=_empty_mapping)
+    # The limit the caller asked for, before any term; ``None`` on a result not built
+    # by the governor. With ``remote_free`` (free slots summed over
+    # ``fleet_harness_caps.leading_remote_harnesses``, the remote harnesses ahead of
+    # the worker chain's first entry on this host) it is what :meth:`remote_limit` and
+    # :attr:`fresh_wave_limit` are derived from.
+    requested_limit: int | None = None
+    remote_free: int = 0
+    # Set by :meth:`on_remote_budget`: the limit the host terms left, kept beside the
+    # wider ``dispatch_limit`` so a launch that does land on this host stays inside it.
+    host_dispatch_limit: int | None = None
 
     @property
     def enabled(self) -> bool:
@@ -108,6 +118,61 @@ class ConcurrencyGovernorResult:
         if cap is None:
             return None
         return max(0, cap - self.harness_live_counts.get(harness, 0))
+
+    def remote_limit(self) -> tuple[int, str | None] | None:
+        """The limit for a session that runs off this host, and the term that bound it.
+
+        The request less the terms that follow a session wherever it runs: the
+        per-repo cap, open-PR backpressure and CI headroom. ``fleet_max`` and the
+        host-load term protect this machine and are left out. ``None`` when the
+        request is unknown.
+        """
+        if self.requested_limit is None:
+            return None
+        limit, term = self.requested_limit, None
+        bounds: list[tuple[str, int | None]] = [
+            ("max_concurrent", self.available_slots if self.enabled else None),
+            (
+                "open_pr_max",
+                max(0, self.open_pr_max - self.open_pr_count) if self.open_pr_enabled else None,
+            ),
+            ("ci_headroom", self.ci_headroom),
+        ]
+        for name, bound in bounds:
+            if bound is not None and bound < limit:
+                limit, term = bound, name
+        return limit, term
+
+    def on_remote_budget(self) -> ConcurrencyGovernorResult:
+        """This result re-based on :meth:`remote_limit`, for a launch on a remote harness.
+
+        Unchanged when the host terms did not bind (the remote limit is no wider).
+        Otherwise ``dispatch_limit``, ``clamped`` and ``clamped_by`` describe the
+        remote limit and ``host_dispatch_limit`` keeps what the host terms left.
+        """
+        remote = self.remote_limit()
+        if remote is None or remote[0] <= self.dispatch_limit:
+            return self
+        limit, term = remote
+        return replace(
+            self,
+            dispatch_limit=limit,
+            clamped=term is not None,
+            clamped_by=term,
+            host_dispatch_limit=self.dispatch_limit,
+        )
+
+    @property
+    def fresh_wave_limit(self) -> int:
+        """The loop's budget for the fresh lane: ``dispatch_limit``, or the free remote slots.
+
+        A host with no room still has a fresh wave when a remote harness does; the
+        lane's own permit decides, per role-chain entry, which limit a launch gets.
+        """
+        remote = self.remote_limit()
+        if remote is None:
+            return self.dispatch_limit
+        return max(self.dispatch_limit, min(remote[0], self.remote_free))
 
     @property
     def open_pr_enabled(self) -> bool:
@@ -178,6 +243,8 @@ class ConcurrencyGovernorResult:
             fields["host_load_max_pytest_trees"] = self.host_load_max_pytest_trees
             fields["host_load_pytest_processes"] = self.host_load_pytest_processes
             fields["host_load_pytest_trees"] = self.host_load_pytest_trees
+        if self.host_dispatch_limit is not None:
+            fields["host_dispatch_limit"] = self.host_dispatch_limit
         if self.clamped_by is not None:
             fields["clamped_by"] = self.clamped_by
         return fields

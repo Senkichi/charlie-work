@@ -32,7 +32,11 @@ from charlie_work import layout
 from charlie_work.ci_absence import CiAbsence, runs_terminally_without_jobs
 from charlie_work.ci_headroom import ci_headroom_available
 from charlie_work.concurrency_governor_result import ConcurrencyGovernorResult
-from charlie_work.fleet_harness_caps import effective_harness_caps, has_live_cap
+from charlie_work.fleet_harness_caps import (
+    effective_harness_caps,
+    has_live_cap,
+    leading_remote_harnesses,
+)
 from charlie_work.fleet_paths import fleet_dir
 from charlie_work.fleet_registry import registered_state_dirs, try_acquire_fleet_lock
 from charlie_work.github import GitHubError, GraphQLBudgetError
@@ -485,6 +489,11 @@ def _apply_concurrency_governor(
         clamped_by=clamped_by,
         harness_caps=harness_caps,
         harness_live_counts=MappingProxyType(harness_live_counts),
+        requested_limit=original_dispatch_limit,
+        remote_free=sum(
+            max(0, harness_caps.get(harness, 0) - harness_live_counts.get(harness, 0))
+            for harness in leading_remote_harnesses(self.config)
+        ),
     )
 
 
