@@ -21,6 +21,7 @@ from typing import Any
 import pytest
 
 import charlie_work
+from _src_ast import parsed
 from _cloud_release_fixtures import (
     ISSUE,
     NEWER_SESSION,
@@ -310,7 +311,7 @@ def test_the_dead_worker_sweep_hands_its_write_gate_to_every_reap_that_names_a_s
     source = Path(charlie_work.__file__).parent / "dead_worker_sweep" / "dead_sessions.py"
     calls = [
         node
-        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        for node in ast.walk(parsed(source))
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "reap_sidecar"
