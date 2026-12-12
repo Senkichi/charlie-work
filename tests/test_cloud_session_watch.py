@@ -273,6 +273,25 @@ def test_a_long_echo_is_cut_to_its_end_and_the_marker_stays_last(rig: Rig) -> No
     assert echoed == echo[-watch.ECHO_TAIL_CHARS :]
 
 
+def test_the_marker_stays_last_when_the_cleanup_after_a_failed_start_fails(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real_delete = aux_branch.delete_branch
+    calls: list[str] = []
+
+    def delete(repo: Path, branch: str) -> bool:
+        calls.append(branch)
+        return real_delete(repo, branch) if len(calls) == 1 else False
+
+    monkeypatch.setattr(watch.aux_branch, "delete_branch", delete)
+    driver = FakeDriver(CloudStart(ok=False, output="usage limit reached", returncode=1))
+
+    assert rig.run(driver) == watch.EXIT_START_FAILED
+
+    assert "could not delete branch" in rig.log[0]
+    assert rig.log[-1].startswith(f"{watch.MARK_UNAVAILABLE}:")
+
+
 def test_an_exception_text_logged_with_the_marker_comes_first_and_is_cut(
     rig: Rig, monkeypatch: pytest.MonkeyPatch
 ) -> None:

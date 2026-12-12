@@ -105,8 +105,9 @@ def _send_stop(driver: CloudDriver, session_id: str, repo: Path, env: Mapping[st
 def _log_unavailable(log: Callable[[str], None], reason: str, detail: str = "") -> None:
     """Log the last ``ECHO_TAIL_CHARS`` of ``detail``, then the unavailable marker line.
 
-    The marker goes last so a long echo cannot push it out of the end of the
-    log, which is all the failure classifier reads.
+    The marker goes last so that neither a long echo nor a later log line can
+    push it out of the end of the log, which is all the failure classifier
+    reads: callers log nothing after it.
     """
     if detail:
         log(detail[-ECHO_TAIL_CHARS:])
@@ -240,10 +241,10 @@ def run(
     except Exception as exc:
         start = CloudStart(ok=False, output=f"{type(exc).__name__}: {exc}")
     if not start.ok:
+        _delete_branches(repo, (prompt_branch,), log)
         _log_unavailable(
             log, f"no cloud session was created (exit {start.returncode})", start.output
         )
-        _delete_branches(repo, (prompt_branch,), log)
         return EXIT_START_FAILED
 
     current = state.CloudSessionState(

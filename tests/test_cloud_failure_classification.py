@@ -1,12 +1,14 @@
 """The watcher's ``CLOUD_UNAVAILABLE`` marker classifies as ``cloud_unavailable``.
 
-Task 5 of the cloud-execution plan: a failed cloud start moves the worker role
-chain to the next harness for a while. Classification keys on the marker line,
-not on the watcher's exit code, and only for harnesses whose profile opts in.
+Classification keys on a log line that begins with the marker, not on the
+watcher's exit code, and only for harnesses whose profile opts in. A provider
+limit in the echoed CLI output wins over the marker; a JSON error body echoed
+from the fire endpoint is not matched and leaves the marker to classify.
 """
 
 from __future__ import annotations
 
+import json
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -17,7 +19,9 @@ from charlie_work.failure_classifier import (
     CLOUD_UNAVAILABLE_COOLDOWN,
     CLOUD_UNAVAILABLE_MARKER,
     classify_failure,
+    log_is_stream_json,
 )
+from charlie_work.harnesses import HARNESS_REGISTRY, WORKER_HARNESSES
 from charlie_work.role_quota_ledger import RESTRICTING_FAILURE_KINDS
 from charlie_work.throttle_signatures import (
     PROVIDER_THROTTLE_FAILURE_KINDS,
@@ -71,6 +75,38 @@ def test_a_limit_inside_a_long_echo_still_wins_over_the_marker(tmp_path: Path) -
     log = _log(tmp_path, _watcher_failed_start_log(echo))
     kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
     assert kind in {"rate_limited", "quota_exhausted"}
+
+
+def test_a_json_error_body_from_the_fire_endpoint_is_not_a_provider_limit(
+    tmp_path: Path,
+) -> None:
+    message = "Rate limit exceeded: usage limit reached for this trigger"
+    body = json.dumps({"type": "error", "error": {"type": "rate_limit_error", "message": message}})
+    log = _log(tmp_path, _watcher_failed_start_log(body))
+    kind, until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+    assert kind == "cloud_unavailable"
+    assert until is not None
+    assert datetime.fromisoformat(until) == NOW + CLOUD_UNAVAILABLE_COOLDOWN
+
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    plain = _log(plain_dir, _watcher_failed_start_log(message))
+    plain_kind, _until = classify_failure(plain, cloud_marker_detection=True, now=NOW)
+    assert plain_kind in {"rate_limited", "quota_exhausted"}
+
+
+def test_a_stream_json_log_cut_inside_a_plain_line_still_sees_the_marker(
+    tmp_path: Path,
+) -> None:
+    body = json.dumps({"type": "error", "error": {"type": "api_error", "message": "z" * 1300}})
+    marker_line = f"{CLOUD_UNAVAILABLE_MARKER}: no cloud session was created (exit 1)\n"
+    text = "a" * 800 + "\n" + body + "\n" + marker_line
+    assert len(text) > TAIL_BYTES
+    assert text[-TAIL_BYTES:].startswith("a")
+    assert log_is_stream_json(text)
+    log = _log(tmp_path, text)
+    kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+    assert kind == "cloud_unavailable"
 
 
 def test_marker_is_ignored_for_harnesses_that_do_not_opt_in(tmp_path: Path) -> None:
@@ -127,9 +163,14 @@ def test_a_tail_cut_inside_a_quoting_line_never_classifies(tmp_path: Path) -> No
 
 
 def test_the_claude_cloud_profile_opts_in_and_no_other_harness_does() -> None:
-    assert profile_for("claude-cloud").cloud_marker_detection is True
-    for other in ("claude-code", "api", "opencode", "devin", "command", "manual"):
-        assert profile_for(other).cloud_marker_detection is False
+    profiles = {
+        harness: profile_for(HARNESS_REGISTRY[harness].adapter_kind)
+        for harness in WORKER_HARNESSES
+    }
+    assert None not in profiles.values()
+    assert {harness for harness, p in profiles.items() if p.cloud_marker_detection} == {
+        "claude-cloud"
+    }
 
 
 @pytest.mark.parametrize(

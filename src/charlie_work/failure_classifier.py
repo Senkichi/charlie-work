@@ -500,21 +500,14 @@ def classify_failure(
     # drops the tail's partial first line so a >2KB event straddling the
     # slice boundary cannot leak its quoted signature through the byte
     # fragment.
-    match_tail = signature_match_text(
-        tail,
-        cut=len(log_text) > len(tail),
-        stream_json=log_is_stream_json(log_text),
-    )
+    tail_is_cut = len(log_text) > len(tail)
+    stream_json = log_is_stream_json(log_text)
+    match_tail = signature_match_text(tail, cut=tail_is_cut, stream_json=stream_json)
     # Round 4: the permission check's mode admits the terminal ``result``
     # event and the assistant text regardless of ``is_error`` — computed only
     # when the check is enabled (the claude-code/api profiles).
     permission_match_tail = (
-        signature_match_text(
-            tail,
-            cut=len(log_text) > len(tail),
-            stream_json=log_is_stream_json(log_text),
-            permission=True,
-        )
+        signature_match_text(tail, cut=tail_is_cut, stream_json=stream_json, permission=True)
         if headless_permission_detection
         else None
     )
@@ -581,8 +574,10 @@ def classify_failure(
 
     # A byte slice that cut the log mid-line starts with a fragment, which can
     # begin with the marker text of a longer line, so it is not scanned.
+    # ``signature_match_text`` already drops it from a stream-json tail but
+    # returns a plain tail whole, so only a plain tail is cut here.
     if cloud_marker_detection and _CLOUD_UNAVAILABLE_LINE.search(
-        match_tail.partition("\n")[2] if len(log_text) > len(tail) else match_tail
+        match_tail.partition("\n")[2] if tail_is_cut and not stream_json else match_tail
     ):
         return "cloud_unavailable", (resolved_now + CLOUD_UNAVAILABLE_COOLDOWN).replace(
             microsecond=0
