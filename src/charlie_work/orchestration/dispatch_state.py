@@ -401,10 +401,11 @@ def _dispatch_impl(
             merged_pr_issue_numbers = merged_pr_bound_issue_numbers | (
                 merged_pr_mention_only_issue_numbers - rearmed_mention_issues
             )
+            operator_claimed = operator_claimed_issues(state)
         candidates = [
             issue
             for issue in issues
-            if self._is_dispatchable(issue)
+            if self._is_dispatchable(issue, operator_claimed)
             and int(issue["number"]) not in live_dispatched
             and int(issue["number"]) not in stalled_issues
             and int(issue["number"]) not in issues_with_open_tracked_prs
