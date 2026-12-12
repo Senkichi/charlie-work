@@ -166,6 +166,30 @@ def _delete_session_branches(
     _delete_branches(repo, branches, log, env)
 
 
+def _withdraw_work_branch(
+    repo: Path,
+    branch: str,
+    pushed_head: str | None,
+    log: Callable[[str], None],
+    env: Mapping[str, str],
+) -> None:
+    """Delete the work branch this run created, unless origin's tip is no longer ``pushed_head``.
+
+    Without a session the branch holds only the base commit, and the fallback
+    worker the launch moves to publishes its own. A branch that already existed
+    before this run is never touched: it may hold an earlier attempt's work.
+    """
+    try:
+        tip = aux_branch.remote_heads(repo, [branch], env=env).get(branch)
+    except aux_branch.AuxBranchError as exc:
+        log(f"cloud: could not check {branch} on origin, left it: {exc}")
+        return
+    if pushed_head is None or tip != pushed_head:
+        log(f"cloud: left {branch} on origin, which is not at the commit this run pushed")
+        return
+    _delete_branches(repo, (branch,), log, env)
+
+
 def _save_state(path: Path, record: state.CloudSessionState, log: Callable[[str], None]) -> bool:
     try:
         state.save(path, record)
@@ -413,6 +437,7 @@ def run(
     path = state.state_path(cfg.sessions_dir, cfg.issue_number)
 
     try:
+        branch_existed = cfg.branch in aux_branch.remote_heads(repo, [cfg.branch], env=env)
         aux_branch.push_head(repo, cfg.branch, env=env)
         start_head = aux_branch.remote_heads(repo, [cfg.branch], env=env).get(cfg.branch)
     except aux_branch.AuxBranchError as exc:
@@ -453,6 +478,8 @@ def run(
         start = CloudStart(ok=False, output=f"{type(exc).__name__}: {exc}")
     if not start.ok:
         _delete_branches(repo, (prompt_branch,), log, env)
+        if not branch_existed:
+            _withdraw_work_branch(repo, cfg.branch, start_head, log, env)
         _log_unavailable(
             log, f"no cloud session was created (exit {start.returncode})", start.output
         )
@@ -650,8 +677,8 @@ def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
     newer attempt owns the issue's session then.
     """
     # The reap's ``_release_env`` already strips the token; this covers a release run
-    # by hand and a sidecar written before ``--fire-token-env`` existed. Drop it before
-    # any child process starts.
+    # by hand and a stored release command without ``--fire-token-env``. Drop it
+    # before any child process starts.
     take_variable(os.environ, args.fire_token_env or "")
     # A release starts no session, so the trigger id and token variable go unused.
     driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))

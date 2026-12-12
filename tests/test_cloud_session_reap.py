@@ -459,7 +459,7 @@ def test_the_release_command_carries_the_configured_cli_verbatim_and_no_secret(
 ) -> None:
     record, _, sessions_dir = launched(
         command=("claude", "{weird}"),
-        launch_prefix=("secretenv", "run", "FIRE_TOKEN", "--"),
+        launch_prefix=("secret-wrapper", "run", "FIRE_TOKEN", "--"),
     )
 
     argv = _sidecar(sessions_dir)[cloud_worker.RELEASE_ARGV_KEY]
@@ -468,7 +468,7 @@ def test_the_release_command_carries_the_configured_cli_verbatim_and_no_secret(
         "claude",
         "{weird}",
     ]
-    for secret_part in ("secretenv", "trig_01Xyz", "--trigger-id"):
+    for secret_part in ("secret-wrapper", "trig_01Xyz", "--trigger-id"):
         assert secret_part not in argv
     # The variable's name is not a secret; it is how the release drops the token.
     assert argv.count("FIRE_TOKEN") == 1

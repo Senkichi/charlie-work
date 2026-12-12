@@ -146,7 +146,7 @@ def test_failed_start_reports_unavailable_and_cleans_up(rig: Rig) -> None:
         f"{watch.MARK_UNAVAILABLE}: no cloud session was created (exit 1)",
     ]
     assert rig.local_outcome() is None
-    assert rig.remote_branches() == {"main", BRANCH}
+    assert rig.remote_branches() == {"main"}
     assert state.load(state.state_path(rig.sessions, 7)) is None
 
 
@@ -349,7 +349,7 @@ def test_start_that_raises_is_a_failed_start(rig: Rig) -> None:
 
     assert rig.log[0] == "RuntimeError: incomplete read"
     assert rig.log[-1].startswith(watch.MARK_UNAVAILABLE)
-    assert rig.remote_branches() == {"main", BRANCH}
+    assert rig.remote_branches() == {"main"}
     assert state.load(state.state_path(rig.sessions, 7)) is None
 
 

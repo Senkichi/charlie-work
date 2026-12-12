@@ -11,7 +11,7 @@
 ## Global Constraints
 
 - **Subscription only.** No code path may use a pay-per-use API key. Every `claude` invocation made by this feature runs with `ANTHROPIC_API_KEY` and `ANTHROPIC_AUTH_TOKEN` removed from its environment (`driver.subscription_env`). The fire token is a per-task token on the operator's subscription: a fire bills the plan. Never add an API-key fallback.
-- **The fire token is a secret.** It never appears in code, tests, docs, config files, logs or command lines. Config names the environment variable that holds it (`cloud.fire_token_env`); the variable reaches the watcher through `cloud.launch_prefix` (on the fleet host, a secret-injection wrapper such as `secretenv run <NAME> --`). The variable must not be named `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. A repo's trigger id and token variable name live in that repo's own config layer, never in this repo.
+- **The fire token is a secret.** It never appears in code, tests, docs, config files, logs or command lines. Config names the environment variable that holds it (`cloud.fire_token_env`); the variable reaches the watcher through `cloud.launch_prefix` (on the fleet host, a secret-injection wrapper such as `<secret-wrapper> run <NAME> --`). The variable must not be named `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`. A repo's trigger id and token variable name live in that repo's own config layer, never in this repo.
 - **No spend or turn caps.** Do not add token, cost or turn limits. Loops are bounded structurally (the watcher's `max_session_minutes` deadline, the existing redispatch limits).
 - **No GitHub-hosted Actions runners.** Nothing in this plan moves CI to paid runners.
 - **Private repos may leave the host; a public destination needs the operator.** Cloud sessions may be started for private repos. Never start one for a repo whose visibility is public without the operator's say-so.
@@ -271,7 +271,7 @@ class CloudConfig:
 
     ``launch_prefix``: argv put before the watcher command, so a secret store
     can inject the token variable into the watcher alone (for example
-    ``["secretenv", "run", "<NAME>", "--"]``). Empty means the variable must
+    ``["<secret-wrapper>", "run", "<NAME>", "--"]``). Empty means the variable must
     already be in the daemon's environment.
     """
 
@@ -398,7 +398,7 @@ def test_launch_materializes_no_venv(...) -> None:
 
 - [ ] **Step 2: Run and see them fail** (`No module named 'charlie_work.cloud_worker'`).
 
-- **Checked during the spike (no step):** with a prefix the tracked pid is the wrapper's. The fleet stops workers with `process_utils.kill_process_tree` (`taskkill /T /F` plus a survivor sweep), and on the host `taskkill /T` on a `secretenv run ... --` wrapper ended the whole chain (wrapper, its child, the venv launcher, the python child). The wrapper is an `.exe` on PATH, so a bare name resolves under `Popen`, and it passed the child's exit code through (6 in, 6 out). If an operator uses a wrapper that is not an `.exe` on PATH, `launch_prefix[0]` must be an absolute path; the doctor's token check (Task 8) runs through the prefix and catches it.
+- **Checked during the spike (no step):** with a prefix the tracked pid is the wrapper's. The fleet stops workers with `process_utils.kill_process_tree` (`taskkill /T /F` plus a survivor sweep), and on the host `taskkill /T` on a `<secret-wrapper> run ... --` wrapper ended the whole chain (wrapper, its child, the venv launcher, the python child). The wrapper is an `.exe` on PATH, so a bare name resolves under `Popen`, and it passed the child's exit code through (6 in, 6 out). If an operator uses a wrapper that is not an `.exe` on PATH, `launch_prefix[0]` must be an absolute path; the doctor's token check (Task 8) runs through the prefix and catches it.
 
 - [ ] **Step 3: Create `cloud_worker.py`.**
 

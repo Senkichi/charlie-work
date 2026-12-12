@@ -81,7 +81,7 @@ def test_cloud_section_loads_from_config_data() -> None:
             "cloud": {
                 "trigger_id": "trig_01Xyz",
                 "fire_token_env": "FIRE_TOKEN",
-                "launch_prefix": ["secretenv", "run", "FIRE_TOKEN", "--"],
+                "launch_prefix": ["secret-wrapper", "run", "FIRE_TOKEN", "--"],
                 "max_concurrent_sessions": 2,
                 "allow_public_repo": True,
             }
@@ -90,7 +90,7 @@ def test_cloud_section_loads_from_config_data() -> None:
     assert config.cloud.allow_public_repo is True
     assert config.cloud.trigger_id == "trig_01Xyz"
     assert config.cloud.fire_token_env == "FIRE_TOKEN"
-    assert config.cloud.launch_prefix == ("secretenv", "run", "FIRE_TOKEN", "--")
+    assert config.cloud.launch_prefix == ("secret-wrapper", "run", "FIRE_TOKEN", "--")
     assert config.cloud.max_concurrent_sessions == 2
 
 

@@ -200,7 +200,7 @@ def test_the_banner_matches_the_one_the_watcher_writes() -> None:
     "text",
     [
         pytest.param("", id="empty"),
-        pytest.param("secretenv: the store is locked\n", id="launch-prefix-failure"),
+        pytest.param("secret-wrapper: the store is locked\n", id="launch-prefix-failure"),
         pytest.param(
             "Traceback (most recent call last):\n"
             '  File "<frozen runpy>", line 198, in _run_module_as_main\n'
@@ -244,7 +244,9 @@ def test_a_banner_far_outside_the_tail_still_counts(tmp_path: Path) -> None:
 
 
 def test_a_banner_after_launch_prefix_output_counts(tmp_path: Path) -> None:
-    log = _log(tmp_path, f"secretenv: loaded 1 variable\n{BANNER}\nCLOUD_SESSION_TIMEOUT: x\n")
+    log = _log(
+        tmp_path, f"secret-wrapper: loaded 1 variable\n{BANNER}\nCLOUD_SESSION_TIMEOUT: x\n"
+    )
 
     assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
 
