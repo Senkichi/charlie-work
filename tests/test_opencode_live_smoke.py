@@ -34,7 +34,8 @@ from typing import Any
 
 import pytest
 
-from charlie_work import claude_code, opencode_worker, subprocess_runner
+from charlie_work.adapter_launch import checkout as launch_checkout
+from charlie_work import opencode_worker, subprocess_runner
 from charlie_work.config import OpenCodeConfig, OrchestratorConfig, WorkerRoleConfig
 from charlie_work.opencode_worker import launch_opencode_worker
 from charlie_work.worktree import WorktreeInfo
@@ -281,7 +282,7 @@ def live_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
         path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=path, branch=branch, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     return tmp_path
 
 
@@ -386,7 +387,7 @@ def test_review_launch_smoke_denies_shell_write_and_project_config(
         checkout.append(path)
         return WorktreeInfo(path=path, branch=head_sha, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_review_checkout", fake_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_review_checkout)
     fake_provider.tool_call = {
         "tool": "shell",
         "args": {"command": "git diff --stat > hacked3.txt"},
@@ -451,7 +452,7 @@ def test_review_launch_smoke_allows_a_read_only_shell_verb(
         checkouts.append(path)
         return WorktreeInfo(path=path, branch=head_sha, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_review_checkout", fake_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_review_checkout)
     fake_provider.tool_call = {"tool": "shell", "args": {"command": "git status"}}
     record, _sessions = _launch(
         live_env,

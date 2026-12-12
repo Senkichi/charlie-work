@@ -41,7 +41,6 @@ from charlie_work.process_utils import (
 from . import launch_events
 from .adapter_launch import (
     CheckoutFailed,
-    CheckoutOps,
     CheckoutPlan,
     ReviewCheckout,
     WorkerCheckout,
@@ -78,11 +77,7 @@ from .attempt_resume import apply_resume_notice
 from .iso_timestamp import parse_iso_timestamp
 from .launch_post_spawn import abort_spawned_worker, start_watcher_best_effort
 from .worktree import (
-    create_review_checkout,
-    create_worktree,
-    remove_review_checkout,
     apply_rework_conflict_notice,
-    remove_worktree,
     write_worktree_marker,
 )
 
@@ -1161,9 +1156,6 @@ def launch_claude_worker(
         )
         command_template = _apply_max_turns_pin(command_template, _review_max_turns)
 
-    checkout_ops = CheckoutOps(
-        create_worktree, create_review_checkout, remove_worktree, remove_review_checkout
-    )
     prepared = prepare_checkout(
         CheckoutPlan(
             repo_root=repo_root,
@@ -1185,7 +1177,6 @@ def launch_claude_worker(
                 else None,
             ),
         ),
-        checkout_ops,
     )
     if isinstance(prepared, CheckoutFailed):
         record = _error_record(
@@ -1223,7 +1214,7 @@ def launch_claude_worker(
     try:
         prompt_path.write_text(prompt_text, encoding="utf-8")
     except OSError as exc:
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
@@ -1246,7 +1237,7 @@ def launch_claude_worker(
             command_template, prompt_path, issue_number=issue_number, branch=branch
         )
     except (KeyError, IndexError, ValueError) as exc:
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
@@ -1311,7 +1302,7 @@ def launch_claude_worker(
     try:
         sanitized_env = sanitize_env(worktree.path, config=config)
     except OSError as exc:
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,
@@ -1342,7 +1333,7 @@ def launch_claude_worker(
 
     def _spawn_failed(error: str, error_class: str) -> ClaudeWorkerRecord:
         # Shared spawn-stage failure path: teardown, error record, Sidecar.
-        teardown_checkout(prepared, checkout_ops)
+        teardown_checkout(prepared)
         record = _error_record(
             issue_number=issue_number,
             branch=branch,

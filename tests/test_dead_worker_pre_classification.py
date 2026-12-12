@@ -165,7 +165,7 @@ def _redispatch_averted(root: Path, sessions_dir: Path, config: OrchestratorConf
         config=config,
     )
     request = SessionRequest(ISSUE, "rate limited worker", prompt, f"agent/issue-{ISSUE}")
-    with patch("charlie_work.devin_shell.create_worktree", side_effect=_live):
+    with patch("charlie_work.adapter_launch.checkout.create_worktree", side_effect=_live):
         [result] = dispatch_sessions(
             root, root / "manifest.json", root / "results.json", settings, [request]
         )

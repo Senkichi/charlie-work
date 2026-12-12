@@ -21,6 +21,7 @@ from _claude_adapter_fixtures import (
     _install_fake_create_worktree,
 )
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code
 from charlie_work.claude_code import launch_claude_worker
 from charlie_work.config import (
@@ -68,7 +69,7 @@ def _no_real_spawn(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
         return WorktreeInfo(path=checkout_path, branch=head_sha, venv_junction=None)
 
     monkeypatch.setattr(claude_code, "popen_worker", fake_popen_worker)
-    monkeypatch.setattr(claude_code, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
     return spawned
 
 

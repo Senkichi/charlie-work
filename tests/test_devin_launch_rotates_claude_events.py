@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from charlie_work import devin_shell
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.claude_code import _events_path
 from charlie_work.devin_shell import launch_devin_session
 
@@ -40,7 +40,7 @@ def test_devin_launch_rotates_previous_claude_events_file(
     def failing_create_worktree(*args: object, **kwargs: object) -> None:
         raise OSError("no worktree in this test")
 
-    monkeypatch.setattr(devin_shell, "create_worktree", failing_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
 
     # review=True without head_sha fails before any checkout; the worker lanes
     # fail at create_worktree. Either way the launch returns an error record,

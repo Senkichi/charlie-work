@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code, devin_shell, launch_events
 from charlie_work.host.fakes import FakeClock
 
@@ -33,10 +34,12 @@ def install_checkout(
     info: Any = None,
     raises: BaseException | None = None,
 ) -> list[tuple]:
-    """Install the four checkout seams on one adapter module.
+    """Install the four checkout seams on the shared checkout phase.
 
-    The returned list records remover calls as ``(name, args, kwargs)`` in
-    call order. Creator calls either return ``info`` or raise ``raises``.
+    ``module`` stays in the signature so the matrix callers keep their shape;
+    one phase patch covers both adapters. The returned list records remover
+    calls as ``(name, args, kwargs)`` in call order. Creator calls either
+    return ``info`` or raise ``raises``.
     """
     removals: list[tuple] = []
 
@@ -53,10 +56,10 @@ def install_checkout(
         removals.append(("remove_review_checkout", args, kwargs))
         return True
 
-    monkeypatch.setattr(module, "create_worktree", create)
-    monkeypatch.setattr(module, "create_review_checkout", create)
-    monkeypatch.setattr(module, "remove_worktree", remove_worktree)
-    monkeypatch.setattr(module, "remove_review_checkout", remove_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_worktree", create)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", create)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", remove_worktree)
+    monkeypatch.setattr(launch_checkout, "remove_review_checkout", remove_review_checkout)
     return removals
 
 

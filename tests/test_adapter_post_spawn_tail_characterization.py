@@ -29,6 +29,7 @@ from _devin_shell_fixtures import (
 )
 from _fakes_github import FakeGitHub
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 import charlie_work.process_utils as process_utils
 from charlie_work import (
     atomic_write,
@@ -218,8 +219,8 @@ def _install_remove_recorders(monkeypatch, module, events) -> None:
         events.append(("remove", "remove_review_checkout"))
         return True
 
-    monkeypatch.setattr(module, "remove_worktree", remove_worktree_recorder)
-    monkeypatch.setattr(module, "remove_review_checkout", remove_review_checkout_recorder)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", remove_worktree_recorder)
+    monkeypatch.setattr(launch_checkout, "remove_review_checkout", remove_review_checkout_recorder)
 
 
 def _install_fake_review_checkout(monkeypatch, module) -> None:
@@ -235,7 +236,7 @@ def _install_fake_review_checkout(monkeypatch, module) -> None:
         checkout.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=checkout, branch=head_sha, venv_junction=None)
 
-    monkeypatch.setattr(module, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
 
 
 def _launch_arrangement(monkeypatch, tmp_path, site, mode, events) -> SimpleNamespace:

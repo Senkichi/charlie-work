@@ -11,6 +11,7 @@ from typing import Any
 
 import pytest
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import devin_shell
 from charlie_work.devin_shell import _REVIEW_EXEC_ALLOWLIST, launch_devin_session
 from charlie_work.verdict_parsing import (
@@ -49,8 +50,8 @@ def _patch_launch(
         popen_calls.append({"argv": list(args), "cwd": kwargs.get("cwd")})
         return SimpleNamespace(pid=4242)
 
-    monkeypatch.setattr(devin_shell, "create_review_checkout", fake_create_review_checkout)
-    monkeypatch.setattr(devin_shell, "create_worktree", fake_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
     monkeypatch.setattr(devin_shell, "popen_worker", fake_popen_worker)
     return popen_calls
 
@@ -103,7 +104,7 @@ def test_review_allowlist_written_before_popen(
         seen.append((Path(kwargs["cwd"]) / ".devin" / "config.local.json").is_file())
         return SimpleNamespace(pid=1)
 
-    monkeypatch.setattr(devin_shell, "create_review_checkout", fake_create)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create)
     monkeypatch.setattr(devin_shell, "popen_worker", fake_popen)
     _launch(tmp_path, review=True)
     assert seen == [True]

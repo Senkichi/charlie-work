@@ -76,25 +76,28 @@ def test_launch_phase_sources_import_no_adapter_module() -> None:
     assert findings == []
 
 
-def _worktree_function_import_lines(tree: ast.AST) -> list[int]:
-    return [
-        node.lineno
+def _worktree_function_imports(tree: ast.AST) -> set[str]:
+    return {
+        alias.name
         for node in ast.walk(tree)
         if isinstance(node, ast.ImportFrom)
-        and any(alias.name in WORKTREE_FUNCTIONS for alias in node.names)
-    ]
+        for alias in node.names
+        if alias.name in WORKTREE_FUNCTIONS
+    }
 
 
 def test_worktree_functions_are_bound_in_one_place() -> None:
-    files = _scan_files()
-    findings: list[str] = []
-    for path in files:
-        for line in _worktree_function_import_lines(parsed(path)):
-            findings.append(f"{path.relative_to(SRC)}:{line}")
-    assert findings == []
-    assert _worktree_function_import_lines(
-        ast.parse("from ..worktree import create_worktree\n")
-    ) == [1]
+    imports_by_file = {
+        path.relative_to(SRC).as_posix(): _worktree_function_imports(parsed(path))
+        for path in _scan_files()
+    }
+    assert set(imports_by_file["adapter_launch/checkout.py"]) == WORKTREE_FUNCTIONS
+    for rel, imported in imports_by_file.items():
+        if rel != "adapter_launch/checkout.py":
+            assert imported == set(), f"{rel} imports {sorted(imported)}"
+    assert _worktree_function_imports(ast.parse("from ..worktree import create_worktree")) == {
+        "create_worktree"
+    }
     for module in (claude_code, devin_shell):
         for name in WORKTREE_FUNCTIONS:
-            assert callable(getattr(module, name))
+            assert not hasattr(module, name)

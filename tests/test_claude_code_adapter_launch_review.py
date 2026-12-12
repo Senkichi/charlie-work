@@ -22,6 +22,7 @@ from _claude_adapter_fixtures import (
     _repo_head_sha,
 )
 
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import claude_code
 from charlie_work.worktree import WorktreeInfo
 from charlie_work.config import (
@@ -74,7 +75,7 @@ def test_launch_claude_worker_review_uses_isolated_checkout_not_worker_worktree(
             "create_review_checkout instead"
         )
 
-    monkeypatch.setattr(claude_code, "create_worktree", _forbid_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", _forbid_create_worktree)
 
     record = launch_claude_worker(
         500,
@@ -332,7 +333,7 @@ def test_launch_claude_worker_review_falls_back_to_claude_code_effort_when_unset
         checkout_path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=checkout_path, branch=head_sha, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
     monkeypatch.setattr(
         claude_code, "popen_worker", lambda *args, **kwargs: SimpleNamespace(pid=4242)
     )
@@ -450,7 +451,7 @@ def test_launch_claude_worker_review_uses_resolved_review_effort_passthrough(
         checkout_path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=checkout_path, branch=head_sha, venv_junction=None)
 
-    monkeypatch.setattr(claude_code, "create_review_checkout", fake_create_review_checkout)
+    monkeypatch.setattr(launch_checkout, "create_review_checkout", fake_create_review_checkout)
     monkeypatch.setattr(
         claude_code, "popen_worker", lambda *args, **kwargs: SimpleNamespace(pid=4242)
     )

@@ -27,7 +27,7 @@ from _devin_shell_fixtures import (
 )
 from _worktree_fixtures import _clone_repo, _git, _init_repo
 
-from charlie_work import devin_shell
+from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work.devin_shell import launch_devin_session
 from charlie_work.worktree import WorktreeForeignWriterError
 
@@ -182,7 +182,7 @@ def test_launch_worktree_creation_failure_yields_error_record(
     def failing_create_worktree(*args, **kwargs):
         raise RuntimeError("git worktree add failed: branch already exists")
 
-    monkeypatch.setattr(devin_shell, "create_worktree", failing_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
 
     record = launch_devin_session(
         8,
@@ -227,7 +227,7 @@ def test_launch_worktree_foreign_writer_error_serializes_path_and_writes_clean_s
             session_id="abc",
         )
 
-    monkeypatch.setattr(devin_shell, "create_worktree", foreign_writer_create_worktree)
+    monkeypatch.setattr(launch_checkout, "create_worktree", foreign_writer_create_worktree)
 
     # Must not raise: the whole point of the shim is to convert this
     # exception into a durable error record.
@@ -338,11 +338,11 @@ def test_launch_render_error_returns_error_record_and_tears_down_worktree(
         worktree_removed.append(worktree_path)
 
     monkeypatch.setattr(
-        devin_shell,
+        launch_checkout,
         "create_worktree",
         lambda *args, **kwargs: _fake_worktree(tmp_path, "agent/issue-1"),
     )
-    monkeypatch.setattr(devin_shell, "remove_worktree", tracking_remove_worktree)
+    monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
     # Template with an unknown placeholder that bypasses load validation
     record = launch_devin_session(
