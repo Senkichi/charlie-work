@@ -32,6 +32,7 @@ from charlie_work import layout
 from charlie_work.ci_absence import CiAbsence, runs_terminally_without_jobs
 from charlie_work.ci_headroom import ci_headroom_available
 from charlie_work.concurrency_governor_result import ConcurrencyGovernorResult
+from charlie_work.fleet_harness_caps import effective_harness_caps, has_live_cap
 from charlie_work.fleet_paths import fleet_dir
 from charlie_work.fleet_registry import registered_state_dirs, try_acquire_fleet_lock
 from charlie_work.github import GitHubError, GraphQLBudgetError
@@ -39,6 +40,7 @@ from charlie_work.harnesses import HARNESS_REGISTRY
 from charlie_work.host_load import measure_host_load
 from charlie_work.instrumentation import log_event
 from charlie_work.janitor import JanitorVerdict
+from charlie_work.live_session_count import host_live_count
 from charlie_work.safe_ref import require_valid_sha
 from charlie_work.state import StateLockBusy
 from charlie_work.worker_launch_gate import acquire_fleet_launch_lock
@@ -237,12 +239,14 @@ def _apply_concurrency_governor(
             clamped = True
             clamped_by = "max_concurrent"
 
-    # Issue #2757: per-harness live counts for ``fleet.max_concurrent_sessions_by_harness``.
+    # Issue #2757: per-harness live counts for ``effective_harness_caps`` (the fleet map
+    # plus the cloud section's cap for a remote harness in the worker chain).
     # Measured here -- under the fleet launch lock -- but NOT enforced: which
     # harness a launch lands on is decided by the role-chain selection in
     # ``worker_launch_gate.issue_worker_launch_permit``, which reads these back
-    # off the result. Skipped entirely (no registry walk, empty fields, an
-    # unchanged report) when the map is unset AND the fleet total cap is off.
+    # off the result. The registry walk is skipped (the counts stay empty, so a
+    # capped harness reads as having none live) when no harness has a cap above zero
+    # AND the fleet total cap is off: a cap of 0 blocks its harness whatever the count.
     #
     # Issue #2764: one registry walk for both numbers. The fleet total and the
     # per-``adapter_kind`` breakdown used to be two separate walks over every
@@ -251,13 +255,18 @@ def _apply_concurrency_governor(
     # observed ``fleet_lock_held`` deferrals of 15-111s when several repos
     # launch together. The combined walker supplies both from one walk; the
     # transient ``live_by_kind`` below is empty unless that call happened.
-    harness_caps = self.config.fleet.max_concurrent_sessions_by_harness
+    #
+    # The fleet total feeds ``fleet_max``, a host cap, so it is the walk's total less the
+    # sessions of remote harnesses (they run off the host and have caps of their own,
+    # which the per-kind counts below serve).
+    harness_caps = effective_harness_caps(self.config)
     harness_live_counts: dict[str, int] = {}
     live_by_kind: dict[str, int] = {}
-    if fleet_max > 0 or harness_caps:
-        fleet_live_count, live_by_kind, _skipped_repos = (
+    if fleet_max > 0 or has_live_cap(harness_caps):
+        fleet_total, live_by_kind, _skipped_repos = (
             self.host.sessions.fleet_live_workers_with_adapter_kinds(self.fleet_dir_override)
         )
+        fleet_live_count = host_live_count(fleet_total, live_by_kind)
 
     if fleet_max > 0:
         fleet_available = max(0, fleet_max - fleet_live_count)

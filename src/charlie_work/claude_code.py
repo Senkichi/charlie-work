@@ -257,6 +257,7 @@ _ADAPTER_SIDECAR_SUFFIXES: dict[str, str] = {
     "claude-code": "claude",
     "api": "api",
     "opencode": "opencode",
+    "claude-cloud": "cloud",
 }
 
 # Adapter kinds whose sessions are ``ClaudeWorkerRecord`` sidecars written by
@@ -974,6 +975,7 @@ def launch_claude_worker(
     model_override: str | None = None,
     max_turns_override: int | None = None,
     cli_pins: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None,
+    env_filter: Callable[[dict[str, str]], dict[str, str]] | None = None,
 ) -> ClaudeWorkerRecord:
     """Create an isolated worktree/checkout and launch a headless Claude Code
     worker (or reviewer) in it.
@@ -1047,6 +1049,10 @@ def launch_claude_worker(
     ``cli_pins`` replaces the Claude ``--model``/``--effort`` pins with the
     caller's own (``opencode_worker`` pins ``--model provider/model``); the
     caller then owns the never-empty-model guarantee for its CLI.
+
+    ``env_filter`` rewrites the finished child environment, after the sanitized
+    base, harness defaults and ``env`` are merged, so it also removes variables
+    inherited from the orchestrator's own environment.
 
     ``max_turns_override``, when provided on a ``review=True`` launch, is
     pinned as the ``--max-turns`` value instead of
@@ -1327,6 +1333,8 @@ def launch_claude_worker(
     worker_env = build_worker_env(
         sanitized_env, {**ledger_env("worker", issue_number), **(env or {})}
     )
+    if env_filter is not None:
+        worker_env = env_filter(worker_env)
     # Issue #646: resolve what sanitize_env()+worker_env actually settled on,
     # purely for the launch-time diagnostic log below (does not affect
     # worker_env itself, which already carries the real values).

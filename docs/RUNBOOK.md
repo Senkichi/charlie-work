@@ -1518,6 +1518,192 @@ refused — recovering an issue already escalated under
 `provider-auth: <issues>` and `budget-exceeded: <issues>` fragments to the
 session-record summary when any dead sidecar carries those kinds.
 
+## Cloud workers (`claude-cloud`)
+
+`claude-cloud` runs a worker as a Claude Code cloud session on the operator's
+subscription, so the fleet host carries only a waiting process for it. For the
+design and its measurements see
+[design/2026-12-11-cloud-execution.md](design/2026-12-11-cloud-execution.md);
+for the flow and the `cloud:` config section see
+[WORKFLOWS.md](WORKFLOWS.md#e-claude-cloud-worker-harness).
+
+The process the fleet launches is a **watcher**
+(`python -m charlie_work.cloud_session.watch`), not the worker. It publishes the
+prompt on a prompt branch, fires the repo's cloud task with that branch's name,
+polls for the work branch and an outcome branch, fast-forwards the local
+worktree, writes `.worker-outcome.json`, removes both branches and exits. To
+the rest of the fleet it is an ordinary worker with a pid, a log, a worktree and
+an outcome file, so the stall sweep, PR creation, rework and the role chain
+apply unchanged.
+
+### Files and where to find a session
+
+All of these live in the launched-session directory
+(`<state dir>/dispatches/sessions/`, unless `devin.sessions_dir` overrides it):
+
+| File | Holds |
+|---|---|
+| `issue-<n>.claude.log` | the watcher's log (`issue-<n>-rework.claude.log` for a rework run) |
+| `issue-<n>.cloud.json` | the worker sidecar, plus `release_argv`, the command that stops the session if the watcher dies |
+| `issue-<n>.cloud-state.json` | the session's id and URL, its attempt number, its two branch names and whether it is `finished` |
+| `issue-<n>.cloud-release.log` | the log of the detached release process (see "A dead watcher" below) |
+
+The session URL is `url` in `issue-<n>.cloud-state.json` and is also in the
+first lines of the watcher log: `cloud: session <id> started <url>`. Open it to
+read the session's transcript.
+
+### Log markers and exit codes
+
+A failed run ends with a non-zero exit code and, as a rule, one marker line.
+Exit `0` means the outcome was delivered to the worktree. Two cases break the
+rule: argparse exits `2` on a usage error with no marker, and when the session
+record cannot be written at the end of a run, `CLOUD_WATCHER_ERROR` is logged
+beside the outcome's own exit code (`0`, `4`, `5` or `6`) instead of replacing
+it. A started watcher's first line is `CLOUD_WATCHER_START`, which is not a
+failure marker; release mode does not log it.
+
+| Marker | Exit | Meaning |
+|---|---|---|
+| `CLOUD_UNAVAILABLE: <reason>` | 3 or 5 | The cloud side could not be reached or prepared: the fire was refused or returned no session id (3; the fire response is echoed in the lines before the marker), or the earlier attempt's session could not be stopped and may still be running, or the repo is public (or its visibility unreadable) and `cloud.allow_public_repo` is off (3; nothing is published or started), or the worker's branch or the prompt branch could not be published because origin was unreachable or the push could not run, or a stale outcome branch was not cleared (5). It is always the last line of the log. |
+| `CLOUD_BRANCH_REJECTED: could not publish <branch>` | 5 | origin refused the push of the worker's branch (a non-fast-forward, or branch protection). Not an outage: no fallback is selected for it. An unreachable origin at that step is `CLOUD_UNAVAILABLE` instead. |
+| `CLOUD_OUTCOME_INVALID: <problem>` | 4 or 5 | The outcome branch held no usable `worker-outcome.json`, or its `head_sha` never matched the work branch, or the worktree's fast-forward never landed on that head, within the settle window (4); or the worktree could not be fast-forwarded to the work branch (5). |
+| `CLOUD_SESSION_TIMEOUT: no outcome after <n> minutes` | 6 | `cloud.max_session_minutes` passed with no outcome. The watcher sent the stop message; `stop delivered=` says whether it arrived. When it did not, the record stays unfinished and only the prompt branch is removed: a later release removes the outcome branch after it delivers the stop. |
+| `CLOUD_WATCHER_ERROR: <detail>` | 7, or 0, 4, 5 or 6 | Exit 7 is the watcher's own unexpected error on the host: an unreadable prompt, an unwritable outcome file, or any other exception (a traceback follows it). When a session was already running unrecorded, the line says whether its stop was delivered. The marker also appears beside the outcome's own exit code (0, 4, 5 or 6) when only the finished-record write failed. |
+| `CLOUD_STOP_UNDELIVERED: session <id> may still be running` | 8 | Release mode only: the stop message did not arrive, so the record stays unfinished and the next attempt's watcher tries again before it starts. A watcher that cannot stop its predecessor logs the same marker and, while that session is younger than `cloud.max_session_minutes` plus one poll interval, refuses to start (`CLOUD_UNAVAILABLE`, exit 3, the record untouched); past that it logs the session as abandoned, removes its branches and starts. |
+
+### When the cloud is unavailable
+
+A failed start logs `CLOUD_UNAVAILABLE` last in the log, and a log with no
+`CLOUD_WATCHER_START` line (a launch prefix that failed, a watcher that could not
+import) counts the same. The failure classifier (claude-cloud logs only; the
+marker is line-anchored, the banner is looked for in the whole log) maps either
+to `cloud_unavailable`, unless the end of the log also names a provider limit,
+which wins. That kind is in the quota ledger's restricting set and in the
+provider-throttle set, so it consumes no redispatch or rework cap: the next entry
+of the worker's role chain is used (`role_fallback_selected` records it), and a
+repo whose chain is only `claude-cloud` waits and retries.
+
+The restriction belongs to the cloud task (`cloud.trigger_id`), not to the
+harness: a repo with another task keeps launching on `claude-cloud`, and repos
+that share a task share the restriction. It lasts 30 minutes, then doubles for
+each consecutive failure after it expires, up to 4 hours, and resets after two
+quiet hours.
+
+### Stopping a session by hand
+
+Prefer ending the watcher: the fleet reaps a dead watcher and starts the release
+below, which stops the session and removes both branches. When the watcher is
+already gone and no release ran, send the stop message yourself, with neither
+`ANTHROPIC_API_KEY` nor `ANTHROPIC_AUTH_TOKEN` set so the CLI uses the
+subscription login:
+
+```
+claude -p "FLEET-STOP: stop working now and push nothing further." --cloud <session id> --output-format json
+```
+
+The text is `bootstrap.STOP_TEXT`, which the protocol tells a session to obey.
+Then delete any `fleet-prompt/issue-<n>-a<k>` and `fleet-outcome/issue-<n>-a<k>`
+branch left on origin.
+
+### A dead watcher
+
+A watcher that is killed (a stall reap, a daemon stop, a host reboot) leaves its
+session running. When the fleet reaps it and the session record is unfinished,
+it starts a detached `watch --release-only` process from the sidecar's
+`release_argv`, pinned with `--expect-session` and `--expect-attempt`, logs to
+`issue-<n>.cloud-release.log` and emits `cloud_session_release_started`. The
+process sends the stop message, removes both branches (only the prompt branch
+while the stop is undelivered) and marks the record finished. The command names the fire token's variable (`--fire-token-env`, never
+its value), and neither the environment the reap gives the process nor the
+process's own children hold that variable. If a newer attempt already replaced the session it leaves it alone and
+exits `0`; if it could not deliver the stop it exits `8` and the record stays
+open. The next attempt's watcher repeats the release before it starts, and does
+not start while the stop is still undelivered and the session is younger than
+`cloud.max_session_minutes` plus one poll interval.
+
+### Kill switch and caps
+
+- **Kill switch:** `cloud.enabled: false`. For a remote harness this is a cap of
+  `0`, so launches move to the next role-chain entry; it also holds when
+  `fleet.max_concurrent_sessions_by_harness` names the harness. It does not end
+  a watcher that is already running.
+- **No task, no cloud:** an empty `cloud.trigger_id`, or an empty
+  `cloud.fire_token_env`, is the same cap of `0`. The harness ships on, so a repo
+  that has not set up a task and its token variable simply never launches on it.
+- **Cap:** the harness's entry in `fleet.max_concurrent_sessions_by_harness`,
+  else `cloud.max_concurrent_sessions`. Cloud sessions do not count against the
+  host-wide session cap; a repo's own `dispatch.max_concurrent_sessions` still
+  counts them.
+- **Fire caps (documented by the vendor, not tested here):** 30 fires an hour
+  per task, shared with manual runs, and 100 API fires an hour per account. The
+  endpoint is labelled experimental.
+
+### Setting up a repo
+
+Once per repo, by the operator. Cloud workers are for private repos: the prompt
+branch puts the worker prompt on `origin`, where anyone can read it in a public
+repo, so a public repo needs the operator's approval before it gets a task. The
+approval is `cloud.allow_public_repo: true`: without it the watcher reads the
+repo's visibility before it publishes anything and refuses a public repo, or one
+whose visibility it cannot read, with `CLOUD_UNAVAILABLE`.
+
+1. On claude.ai, create a cloud scheduled task for the repo. Give it no
+   schedule (it only ever fires through the API; disabled or not, it still
+   fires), a Sonnet model (a cloud worker never runs an Opus model), and
+   **clear its connectors**: a new task gets the account's attached.
+2. Set its stored prompt to `bootstrap.TASK_PROMPT`, verbatim.
+3. Generate the task's API token. It is shown once, and **generating a new one
+   revokes the old one**, as does deleting the task. Put it in the host's secret
+   store under a name such as `CLOUD_FIRE_TOKEN_<REPO>`; never in config, a log
+   or a command line.
+4. In that repo's own config layer (not this repo's), set the three per-repo
+   fields:
+
+   ```yaml
+   cloud:
+     trigger_id: trig_XXXX
+     fire_token_env: CLOUD_FIRE_TOKEN_<REPO>
+     launch_prefix: ["<secret store>", "run", "CLOUD_FIRE_TOKEN_<REPO>", "--"]
+   ```
+
+   `launch_prefix` puts the token in the watcher's environment alone; the
+   daemon's environment never holds it. With an empty `launch_prefix` the token
+   would have to be in the daemon's environment, and every local worker the
+   daemon starts would inherit it, so `claude-cloud` stays disabled (cap 0)
+   until a `launch_prefix` is set; the doctor reports that as an error. The variable must not be
+   `ANTHROPIC_API_KEY` or `ANTHROPIC_AUTH_TOKEN`; config refuses both, in any
+   case.
+5. Put `claude-cloud` in the repo's worker chain, keeping local harnesses as its
+   fallbacks.
+6. Run `charlie doctor --adapter-probe`. The cloud checks run only under that
+   flag, and only when `claude-cloud` is in `worker.harness` or a
+   `worker.fallbacks` entry:
+
+   | Check | Reports |
+   |---|---|
+   | `claude cloud CLI probe` | fails when `claude --version` (the `cloud.command` form, run without the billing variables) does not run |
+   | `claude cloud billing` | fails when a billing variable (any case) is in the daemon's environment |
+   | `claude cloud task` | fails when `cloud.fire_token_env` is empty, or the variable does not reach a process started through `cloud.launch_prefix`; an empty `cloud.trigger_id` is a warning, the valid "not set up" state |
+   | `claude cloud repo visibility` | fails when the repo is public and `cloud.allow_public_repo` is off; warns when `gh repo view` cannot say; checked only when `cloud.trigger_id` is set |
+   | `claude cloud token exposure` | fails when `cloud.fire_token_env` is set and `cloud.launch_prefix` is empty: claude-cloud is disabled until a prefix supplies the token |
+
+   The task check starts a Python no-op through the prefix and reads only its
+   exit code. It never prints, logs or fires the token, because a real fire
+   would start a session.
+
+### Signals to act on
+
+The doctor's cloud checks run only under `charlie doctor --adapter-probe`.
+
+| Signal | Meaning | Action |
+|---|---|---|
+| `CLOUD_UNAVAILABLE` on every launch | the token was regenerated or the task deleted (401/404), the fire cap was hit (429), or the endpoint changed (it is labelled experimental) | run `charlie doctor --adapter-probe`; read the fire response in the watcher log; regenerate and re-store the token, or recreate the task and update `cloud.trigger_id` |
+| `CLOUD_OUTCOME_INVALID` more than once in ten sessions | sessions are not following the protocol | read one session's transcript at its URL; tighten `bootstrap._PROTOCOL` |
+| `fleet-prompt/*` or `fleet-outcome/*` branches older than a day | a watcher died without being reaped | `charlie doctor --adapter-probe`; delete the branches; check the reap path |
+
+Also watch `CLOUD_SESSION_TIMEOUT`: a cluster of them can mean a usage limit hit
+inside the session, which holds a cloud slot for `cloud.max_session_minutes`.
+
 ## Needs-attention notification and detection latency
 
 charlie-work has no daemon — detection is strictly invocation-cadence-bound. A stalled session found on pass N is invisible until pass N+1 runs, and nothing runs it automatically unless you schedule it. The pluggable `notify` layer (configured under `notify:` in `orchestrator.config.yaml`) turns health transitions (STALLED / RUNAWAY / DEAD / escalated-to-human) into outbound signals an operator actually sees — webhook, desktop toast, shell command, or file.
