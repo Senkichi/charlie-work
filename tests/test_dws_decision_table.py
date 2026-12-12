@@ -239,32 +239,38 @@ def test_pr_create_failure_emits_once_per_fingerprint() -> None:
 
 
 @pytest.mark.parametrize(
-    ("max_redispatch", "escalated"),
-    [(1, True), (10, False)],
-    ids=["over-cap", "under-cap"],
+    ("max_redispatch", "escalated", "probe_failed"),
+    [(1, True, False), (10, False, False), (10, False, True)],
+    ids=["over-cap", "under-cap", "failed-probe-keeps-history"],
 )
-def test_redispatch_cap(max_redispatch: int, escalated: bool) -> None:
+def test_redispatch_cap(max_redispatch: int, escalated: bool, probe_failed: bool) -> None:
     from charlie_work.dead_worker_sweep.decide_common import orphan_head_fingerprint
 
-    fingerprint = orphan_head_fingerprint(None, None)
-    entry = dispatched(
-        orphan_redispatch_head_sha=fingerprint,
-        orphan_redispatch_at=["2026-09-30T11:50:00Z", "2026-09-30T11:55:00Z"],
-        orphan_redispatch_counted_dispatch="older-dispatch",
-    )
-    answers = _answers({FetchOpenIssues: IssuesResult({7: BARE_ISSUE})})
+    remote, local = "a" * 40, "b" * 40
+    fp = f"{remote}:{local}" if probe_failed else orphan_head_fingerprint(None, None)
+    history = ["2026-09-30T11:50:00Z", "2026-09-30T11:55:00Z"]
+    entry = dispatched(orphan_redispatch_head_sha=fp, orphan_redispatch_at=history)
+    extra = {FetchOpenIssues: IssuesResult({7: BARE_ISSUE})}
+    if probe_failed:
+        extra[SalvagePush] = SalvagePushResult(pushed=False)
+        extra[ProbeRemoteBranch] = RemoteProbe(None, None, None, head_probe_failed=True)
+        extra[ProbeWorktreeHead] = local
     facts = make_facts(
-        state_with({7: entry}), config=sweep_config(max_auto_redispatch=max_redispatch)
+        state_with({7: entry}),
+        config=sweep_config(max_auto_redispatch=max_redispatch),
+        repo=RepoFacts(True, True, True) if probe_failed else None,
     )
-    _pre, lock, post = drive_all_phases(facts, answers)
+    _pre, lock, post = drive_all_phases(facts, _answers(extra))
     reasons = [c.reason for c in lock.commits_of(Escalate)]
-    if escalated:
-        assert reasons == ["orphan_sweep_redispatch_cap_exceeded"]
-        assert "orphan_sweep_redispatch_escalated" in lock.emitted()
-        assert post.commits_of(TransitionLabel) == [TransitionLabel(7, "escalated")]
-    else:
-        assert reasons == []
-        assert not post.commits_of(TransitionLabel)
+    assert reasons == (["orphan_sweep_redispatch_cap_exceeded"] if escalated else [])
+    assert ("orphan_sweep_redispatch_escalated" in lock.emitted()) is escalated
+    expected = [TransitionLabel(7, "escalated")] if escalated else []
+    assert post.commits_of(TransitionLabel) == expected
+    if not probe_failed:
+        return
+    (update,) = lock.commits_of(UpdateIssue)
+    assert update.set_fields.get("orphan_redispatch_head_sha", fp) == f"{remote}:{local}"
+    assert update.set_fields["orphan_redispatch_at"] == history + [STAMP]
 
 
 # ------------------------------------------------------------------ with an open PR
