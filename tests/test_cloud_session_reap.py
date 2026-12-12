@@ -482,7 +482,8 @@ def test_the_recorded_release_command_runs_as_a_real_process(
 def test_the_release_command_survives_the_sidecar_writes_before_the_reap(
     launched: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _, _, sessions_dir = launched()
+    record, _, sessions_dir = launched()
+    Path(record.log_path).write_text(f"{watch.WATCHER_BANNER}\n", encoding="utf-8")
     stored = _sidecar(sessions_dir)[cloud_worker.RELEASE_ARGV_KEY]
     state.save(state.state_path(sessions_dir, ISSUE), session_record())
     view = _view(sessions_dir)

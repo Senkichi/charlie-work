@@ -13,6 +13,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
+from charlie_work import failure_classifier
 from charlie_work.adapter_fate_profile import classify_for, profile_for
 from charlie_work.cloud_session import watch
 from charlie_work.failure_classifier import (
@@ -30,6 +31,7 @@ from charlie_work.throttle_signatures import (
 
 NOW = datetime(2026, 12, 11, 12, 0, tzinfo=UTC)
 TAIL_BYTES = 2048
+BANNER = "CLOUD_WATCHER_START"
 
 
 def _log(tmp_path: Path, text: str) -> Path:
@@ -57,7 +59,7 @@ def test_a_provider_limit_in_the_echoed_output_wins_over_the_marker(tmp_path: Pa
 
 def _watcher_failed_start_log(echo: str) -> str:
     """What the watcher writes for a failed start whose CLI printed ``echo``."""
-    lines = ["cloud: starting"]
+    lines = [BANNER, "cloud: starting"]
     watch._log_unavailable(lines.append, "no cloud session was created (exit 1)", echo)
     return "\n".join(lines) + "\n"
 
@@ -115,7 +117,7 @@ def test_marker_is_ignored_for_harnesses_that_do_not_opt_in(tmp_path: Path) -> N
 
 
 def test_a_timeout_or_bad_outcome_is_not_unavailability(tmp_path: Path) -> None:
-    log = _log(tmp_path, "CLOUD_SESSION_TIMEOUT: no outcome after 120 minutes\n")
+    log = _log(tmp_path, f"{BANNER}\nCLOUD_SESSION_TIMEOUT: no outcome after 120 minutes\n")
     assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
 
 
@@ -133,12 +135,12 @@ def test_the_marker_matches_the_one_the_watcher_writes() -> None:
 
 
 def test_a_marker_quoted_mid_line_never_classifies(tmp_path: Path) -> None:
-    log = _log(tmp_path, "tool output: CLOUD_UNAVAILABLE: quoted mid-line\nmore output\n")
+    log = _log(tmp_path, f"{BANNER}\ntool output: CLOUD_UNAVAILABLE: quoted mid-line\nmore\n")
     assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
 
 
 def test_the_marker_needs_its_colon(tmp_path: Path) -> None:
-    log = _log(tmp_path, "CLOUD_UNAVAILABLE_BUT_NOT_THE_MARKER\n")
+    log = _log(tmp_path, f"{BANNER}\nCLOUD_UNAVAILABLE_BUT_NOT_THE_MARKER\n")
     assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
 
 
@@ -156,7 +158,8 @@ def test_a_marker_in_a_long_log_still_classifies(tmp_path: Path) -> None:
 
 def test_a_tail_cut_inside_a_quoting_line_never_classifies(tmp_path: Path) -> None:
     quoted = "CLOUD_UNAVAILABLE: quoted mid-line\n"
-    text = "a" * 5000 + "see " + quoted + "b" * (TAIL_BYTES - len(quoted) - 1) + "\n"
+    filler = "b" * (TAIL_BYTES - len(quoted) - 1)
+    text = f"{BANNER}\n" + "a" * 5000 + "see " + quoted + filler + "\n"
     assert text[-TAIL_BYTES:].startswith(CLOUD_UNAVAILABLE_MARKER)
     log = _log(tmp_path, text)
     assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
@@ -183,3 +186,91 @@ def test_classify_for_passes_the_profile_flag(
     log = _log(tmp_path, "CLOUD_UNAVAILABLE: no cloud session was created (exit 1)\n")
     kind, _until = classify_for(adapter_kind, log, now=NOW)
     assert kind == expected
+
+
+# --- a log with no watcher banner -----------------------------------------------------
+
+
+def test_the_banner_matches_the_one_the_watcher_writes() -> None:
+    assert failure_classifier.CLOUD_WATCHER_BANNER == watch.WATCHER_BANNER == BANNER
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        pytest.param("", id="empty"),
+        pytest.param("secretenv: the store is locked\n", id="launch-prefix-failure"),
+        pytest.param(
+            "Traceback (most recent call last):\n"
+            '  File "<frozen runpy>", line 198, in _run_module_as_main\n'
+            "ModuleNotFoundError: No module named 'charlie_work'\n",
+            id="import-error",
+        ),
+        pytest.param("x" * 5000 + "\nthe wrapper died\n", id="long-wrapper-output"),
+    ],
+)
+def test_a_log_with_no_banner_means_the_watcher_never_ran(tmp_path: Path, text: str) -> None:
+    kind, until = classify_failure(_log(tmp_path, text), cloud_marker_detection=True, now=NOW)
+
+    assert kind == "cloud_unavailable"
+    assert until is not None
+    assert datetime.fromisoformat(until) == NOW + CLOUD_UNAVAILABLE_COOLDOWN
+
+
+def test_a_log_with_no_banner_is_not_unavailable_for_a_harness_that_does_not_opt_in(
+    tmp_path: Path,
+) -> None:
+    assert classify_failure(_log(tmp_path, "boom\n"), now=NOW) == (None, None)
+
+
+def test_a_provider_limit_in_the_tail_wins_over_a_missing_banner(tmp_path: Path) -> None:
+    log = _log(tmp_path, "usage limit reached\n")
+
+    kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+
+    assert kind in {"rate_limited", "quota_exhausted"}
+
+
+def test_a_banner_far_outside_the_tail_still_counts(tmp_path: Path) -> None:
+    waiting = "".join(f"cloud: waiting, agent/issue-7 at {n:012d}\n" for n in range(400))
+    text = f"{BANNER}\ncloud: session cse_1 started https://x/cse_1\n{waiting}"
+    assert len(text) > 4 * TAIL_BYTES
+    assert BANNER not in text[-TAIL_BYTES:]
+
+    kind, _until = classify_failure(_log(tmp_path, text), cloud_marker_detection=True, now=NOW)
+
+    assert kind is None
+
+
+def test_a_banner_after_launch_prefix_output_counts(tmp_path: Path) -> None:
+    log = _log(tmp_path, f"secretenv: loaded 1 variable\n{BANNER}\nCLOUD_SESSION_TIMEOUT: x\n")
+
+    assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
+
+
+def test_a_banner_quoted_mid_line_does_not_count(tmp_path: Path) -> None:
+    log = _log(tmp_path, f"tool output: {BANNER} quoted\nboom\n")
+
+    kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+
+    assert kind == "cloud_unavailable"
+
+
+def test_main_writes_the_banner_as_its_first_line(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    argv = [
+        "--issue", "7",
+        "--branch", "agent/issue-7-x",
+        "--prompt-path", str(tmp_path / "missing.md"),
+        "--sessions-dir", str(tmp_path / "sessions"),
+        "--trigger-id", "trigger-placeholder",
+        "--fire-token-env", "TOKEN_ENV_PLACEHOLDER",
+    ]  # fmt: skip
+
+    assert watch.main(argv) == watch.EXIT_WATCHER_ERROR
+
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[0] == watch.WATCHER_BANNER
+    assert lines[1].startswith(watch.MARK_WATCHER_ERROR)

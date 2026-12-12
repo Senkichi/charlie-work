@@ -85,7 +85,8 @@ class AdapterFateProfile:
     # that writes no Sidecar (command, manual) -- the caller has nothing to
     # read, rewrite or reap.
     sidecar: SidecarAccess | None = None
-    # The watcher's CLOUD_UNAVAILABLE marker means "use another harness for a while".
+    # The watcher's CLOUD_UNAVAILABLE marker, or a log with no watcher banner (the
+    # watcher never ran), means "use another harness for a while".
     cloud_marker_detection: bool = False
 
 

@@ -60,6 +60,12 @@ EXIT_TIMEOUT = 6
 EXIT_WATCHER_ERROR = 7
 EXIT_STOP_UNDELIVERED = 8
 
+# The first line a starting watcher logs. The failure classifier reads a
+# claude-cloud log with no such line as a watcher that never ran (a launch
+# prefix that failed, an import error) and moves the role chain off the cloud
+# harness, as it does for MARK_UNAVAILABLE.
+WATCHER_BANNER = "CLOUD_WATCHER_START"
+
 # Log markers. The failure classifier keys on MARK_UNAVAILABLE to move the
 # role chain off the cloud harness for a while, so only a failure to reach
 # or prepare the cloud side (clearing and publishing the aux branches, the
@@ -533,7 +539,10 @@ def main(argv: list[str] | None = None) -> int:
 
     log = _file_log(args.log_file) if args.log_file is not None else stdout_log
     try:
-        return _release_only(args, log) if args.release_only else _watch(args, log)
+        if args.release_only:
+            return _release_only(args, log)
+        log(WATCHER_BANNER)
+        return _watch(args, log)
     except Exception as exc:
         log(f"{MARK_WATCHER_ERROR}: {type(exc).__name__}: {exc}")
         log(traceback.format_exc().rstrip())

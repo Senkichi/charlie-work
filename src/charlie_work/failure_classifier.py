@@ -58,6 +58,11 @@ CLOUD_UNAVAILABLE_MARKER = "CLOUD_UNAVAILABLE"
 # Line-anchored: the watcher starts its own marker lines with it, whereas a
 # marker quoted inside echoed tool output never begins a line.
 _CLOUD_UNAVAILABLE_LINE = re.compile(rf"^{CLOUD_UNAVAILABLE_MARKER}:", re.MULTILINE)
+# ``cloud_session.watch.WATCHER_BANNER``, restated for the same reason;
+# ``tests/test_cloud_failure_classification.py`` pins the two equal. The watcher
+# logs it as its first line, so a log without it is a watcher that never ran.
+CLOUD_WATCHER_BANNER = "CLOUD_WATCHER_START"
+_CLOUD_WATCHER_BANNER_LINE = re.compile(rf"^{CLOUD_WATCHER_BANNER}\s*$", re.MULTILINE)
 
 # Provider authentication failures (issue #484). Matched against the log tail
 # of account-error-detecting (api) sessions only.
@@ -441,11 +446,13 @@ def classify_failure(
     ``cloud_marker_detection`` (claude-cloud) enables the ``cloud_unavailable``
     check: a line of the log that begins with the cloud watcher's
     ``CLOUD_UNAVAILABLE:`` marker means the cloud side could not be reached
-    or prepared, so the role chain moves on for
-    ``CLOUD_UNAVAILABLE_COOLDOWN``. It runs after the provider-limit
-    matching, so the CLI's own limit text, echoed into the same log, wins.
-    The other watcher markers (timeout, invalid outcome, ...) are not
-    unavailability and never classify.
+    or prepared, and a log with no line of the watcher's banner (searched in
+    the whole log, not the tail, and true of an empty log) means the watcher
+    never ran; the role chain moves on for ``CLOUD_UNAVAILABLE_COOLDOWN``
+    either way. It runs after the provider-limit matching, so a limit named
+    in the same log (the fire endpoint's response body, echoed after the
+    marker) wins. The other watcher markers (timeout, invalid outcome, ...)
+    are not unavailability and never classify.
 
     All signature matching (throttle, quota, auth, suspension) runs over
     ``signature_match_text(tail)`` (issue #2814 rework): in a stream-json
@@ -576,8 +583,11 @@ def classify_failure(
     # begin with the marker text of a longer line, so it is not scanned.
     # ``signature_match_text`` already drops it from a stream-json tail but
     # returns a plain tail whole, so only a plain tail is cut here.
-    if cloud_marker_detection and _CLOUD_UNAVAILABLE_LINE.search(
-        match_tail.partition("\n")[2] if tail_is_cut and not stream_json else match_tail
+    if cloud_marker_detection and (
+        _CLOUD_UNAVAILABLE_LINE.search(
+            match_tail.partition("\n")[2] if tail_is_cut and not stream_json else match_tail
+        )
+        or not _CLOUD_WATCHER_BANNER_LINE.search(log_text)
     ):
         return "cloud_unavailable", (resolved_now + CLOUD_UNAVAILABLE_COOLDOWN).replace(
             microsecond=0
