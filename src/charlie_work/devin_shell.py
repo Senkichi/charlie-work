@@ -185,7 +185,7 @@ def _read_sidecar_inconclusive_count(sessions_dir: Path, issue_number: int) -> i
     try:
         with sidecar_path.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return 0
     if not isinstance(payload, dict):
         return 0
