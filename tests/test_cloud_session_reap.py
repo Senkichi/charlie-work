@@ -8,6 +8,7 @@ launcher records the command the reap starts; the process itself is covered in
 
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import os
@@ -34,6 +35,7 @@ from charlie_work.cloud_session import state, watch
 from charlie_work.cloud_session.billing import is_billing_variable
 from charlie_work.config import OrchestratorConfig
 from charlie_work.worker import WorkerView
+from charlie_work.write_gate import WriteGate
 from charlie_work.worktree import WorktreeInfo
 
 EVENT_KIND = "cloud_session_release_started"
@@ -101,6 +103,10 @@ def _view(sessions_dir: Path, adapter_kind: str = "claude-cloud") -> WorkerView:
     )
 
 
+def _gate(state_dir: Path, *, dry_run: bool = False) -> WriteGate:
+    return WriteGate(dry_run=dry_run, state_path=state_dir / "state.json", repo="repo-placeholder")
+
+
 def _events(state_dir: Path) -> list[dict[str, Any]]:
     log = instrumentation.read_event_log(state_dir / "state.json")
     return [event for event in log if event["kind"] == EVENT_KIND]
@@ -150,7 +156,7 @@ def test_reap_of_an_unfinished_session_starts_the_release_and_returns(
     sidecar = _write_sidecar(sessions_dir, "cloud", release_argv=RELEASE_ARGV)
     state.save(state.state_path(sessions_dir, ISSUE), session_record())
 
-    _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
+    _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir))
 
     [(argv, kwargs)] = spawns.calls
     assert argv == PINNED_ARGV
@@ -224,7 +230,7 @@ def test_an_unfinished_record_with_no_session_id_starts_no_release(
     state.save(state.state_path(sessions_dir, ISSUE), replace(session_record(), session_id=""))
 
     with caplog.at_level(logging.WARNING):
-        _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
+        _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir))
 
     assert spawns.calls == []
     assert _events(state_dir) == []
@@ -268,12 +274,60 @@ def test_reap_without_a_state_dir_still_starts_the_release(
     assert not (tmp_path / "state").exists()
 
 
+def test_a_dry_run_gate_starts_the_release_but_emits_no_event(
+    tmp_path: Path, spawns: SpawnRecorder
+) -> None:
+    sessions_dir, state_dir = tmp_path / "sessions", tmp_path / "state"
+    _write_sidecar(sessions_dir, "cloud", release_argv=RELEASE_ARGV)
+    state.save(state.state_path(sessions_dir, ISSUE), session_record())
+
+    _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir, dry_run=True))
+
+    assert [argv for argv, _ in spawns.calls] == [PINNED_ARGV]
+    assert _events(state_dir) == []
+
+
+def test_a_write_gate_that_is_not_one_is_refused_before_anything_starts(
+    tmp_path: Path, spawns: SpawnRecorder
+) -> None:
+    sessions_dir = tmp_path / "sessions"
+    sidecar = _write_sidecar(sessions_dir, "cloud", release_argv=RELEASE_ARGV)
+    state.save(state.state_path(sessions_dir, ISSUE), session_record())
+
+    with pytest.raises(TypeError, match="write_gate"):
+        cloud_worker.release_on_reap(
+            sidecar,
+            sessions_dir,
+            ISSUE,
+            write_gate=object(),  # type: ignore[arg-type]
+        )
+
+    assert spawns.calls == []
+
+
+def test_the_dead_worker_sweep_hands_its_write_gate_to_every_reap_that_names_a_state_dir() -> None:
+    """The sweep's two reap sites are the only ones that name a state dir, so they carry the event."""
+    source = Path(charlie_work.__file__).parent / "dead_worker_sweep" / "dead_sessions.py"
+    calls = [
+        node
+        for node in ast.walk(ast.parse(source.read_text(encoding="utf-8")))
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "reap_sidecar"
+    ]
+
+    assert len(calls) == 2
+    for call in calls:
+        keywords = {keyword.arg for keyword in call.keywords}
+        assert {"state_dir", "write_gate"} <= keywords
+
+
 def test_a_finished_session_starts_no_release(tmp_path: Path, spawns: SpawnRecorder) -> None:
     sessions_dir, state_dir = tmp_path / "sessions", tmp_path / "state"
     sidecar = _write_sidecar(sessions_dir, "cloud", release_argv=RELEASE_ARGV)
     state.save(state.state_path(sessions_dir, ISSUE), session_record(finished=True))
 
-    _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
+    _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir))
 
     assert spawns.calls == []
     assert _events(state_dir) == []
@@ -286,7 +340,7 @@ def test_an_issue_without_a_session_record_starts_no_release(
     sessions_dir, state_dir = tmp_path / "sessions", tmp_path / "state"
     sidecar = _write_sidecar(sessions_dir, "cloud", release_argv=RELEASE_ARGV)
 
-    _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
+    _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir))
 
     assert spawns.calls == []
     assert _events(state_dir) == []
@@ -302,7 +356,9 @@ def test_a_worker_of_another_adapter_never_touches_the_cloud_state(
     loads: list[Path] = []
     monkeypatch.setattr(state, "load", lambda path: loads.append(path))
 
-    _view(sessions_dir, adapter_kind="claude-code").reap_sidecar(sessions_dir, state_dir=state_dir)
+    _view(sessions_dir, adapter_kind="claude-code").reap_sidecar(
+        sessions_dir, write_gate=_gate(state_dir)
+    )
 
     assert loads == []
     assert spawns.calls == []
@@ -331,7 +387,7 @@ def test_a_sidecar_without_a_usable_release_argv_warns_and_still_reaps(
     state.save(state.state_path(sessions_dir, ISSUE), session_record())
 
     with caplog.at_level(logging.WARNING):
-        _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
+        _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir))
 
     assert spawns.calls == []
     assert _events(state_dir) == []
@@ -367,7 +423,7 @@ def test_a_release_that_cannot_be_started_warns_and_still_reaps(
     state.save(state.state_path(sessions_dir, ISSUE), session_record())
 
     with caplog.at_level(logging.WARNING):
-        _view(sessions_dir).reap_sidecar(sessions_dir, state_dir=state_dir)
+        _view(sessions_dir).reap_sidecar(sessions_dir, write_gate=_gate(state_dir))
 
     assert len(recorder.calls) == 1
     assert _events(state_dir) == []

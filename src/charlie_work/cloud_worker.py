@@ -31,10 +31,9 @@ from .dispatch_results import (
     _record_result,
     _result,
 )
-from .instrumentation import log_event
-from .layout import state_file_path
 from . import launch_events, worker_fate
 from .worker_launch import CpuPriority, popen_worker
+from .write_gate import WriteGate, require_write_gate
 
 if TYPE_CHECKING:
     from .adapters import AdapterSettings, SessionRequest
@@ -187,7 +186,7 @@ def _release_env(argv: list[str]) -> dict[str, str]:
 
 
 def release_on_reap(
-    sidecar: Path, sessions_dir: Path, issue_number: int, *, state_dir: Path | str | None
+    sidecar: Path, sessions_dir: Path, issue_number: int, *, write_gate: WriteGate | None
 ) -> None:
     """Hand the issue's session to a detached release process, unless it already finished.
 
@@ -204,7 +203,13 @@ def release_on_reap(
     the worker's sidecar, which holds the command to run, and must still
     exist. The release process's standard error is its log file, so a failure
     before it can log leaves a trace there.
+
+    ``write_gate`` carries the ``cloud_session_release_started`` event; with
+    None the release starts and no event is written. Raises ``TypeError`` for a
+    ``write_gate`` that is neither None nor a ``WriteGate``, before anything starts.
     """
+    if write_gate is not None:
+        write_gate = require_write_gate(write_gate)
     recorded = cloud_state.load(cloud_state.state_path(sessions_dir, issue_number))
     if recorded is None or recorded.finished:
         return
@@ -256,15 +261,14 @@ def release_on_reap(
             exc,
         )
         return
-    if state_dir is None:
+    if write_gate is None:
         logger.info(
             "claude-cloud issue %s: release of session %s started",
             issue_number,
             recorded.session_id,
         )
         return
-    log_event(  # event-consumer: audit-only -- the release process records its own outcome in the session record and its log; this marks only that the reap handed the session over.
-        state_file_path(Path(state_dir)),
+    write_gate.log_event(  # event-consumer: audit-only -- the release process records its own outcome in the session record and its log; this marks only that the reap handed the session over.
         "cloud_session_release_started",
         {"issue_number": issue_number, "session_id": recorded.session_id},
     )

@@ -14,7 +14,7 @@ from enum import Enum
 from json import JSONDecodeError
 from os import stat_result
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from .claude_code import (
     ClaudeWorkerRecord,
@@ -32,6 +32,9 @@ from . import host as _host
 
 logger = logging.getLogger(__name__)
 
+
+if TYPE_CHECKING:
+    from .write_gate import WriteGate
 
 # Shim marker that indicates successful infra materialization (issue #221)
 # Workers that hang at this line are detected as launch_stalled
@@ -328,6 +331,7 @@ class WorkerView:
         *,
         api_config: Any = None,
         state_dir: Path | str | None = None,
+        write_gate: "WriteGate | None" = None,
     ) -> None:
         """Delete the sidecar file for this worker to prevent phantom sessions.
 
@@ -347,6 +351,11 @@ class WorkerView:
         any failure is logged and swallowed so it can never break the reap.
         Callers without api context (legacy callers, tests, review-lane reaps)
         omit the kwargs and skip settlement — the unlink still happens.
+
+        For ``adapter_kind == "claude-cloud"`` the reap also starts the release of
+        a session that never finished. ``write_gate``, when given, carries the
+        ``cloud_session_release_started`` event; without it the release starts and
+        no event is written.
         """
         # Lazy: ``worker_fate`` imports this module at module level (see is_alive).
         from . import worker_fate
@@ -360,7 +369,7 @@ class WorkerView:
         if self.adapter_kind == "api" and api_config is not None and state_dir is not None:
             self._settle_api_budget(sidecar_path, api_config, state_dir)
         # The sidecar holds the release command, so it is read before the unlink below.
-        self._release_cloud_session(sidecar_path, sessions_dir, state_dir)
+        self._release_cloud_session(sidecar_path, sessions_dir, write_gate)
 
         try:
             sidecar_path.unlink(missing_ok=True)
@@ -376,7 +385,7 @@ class WorkerView:
         self._remove_writer_marker()
 
     def _release_cloud_session(
-        self, sidecar_path: Path, sessions_dir: Path, state_dir: Path | str | None
+        self, sidecar_path: Path, sessions_dir: Path, write_gate: "WriteGate | None"
     ) -> None:
         """Start the release of a claude-cloud worker's session, then return at once.
 
@@ -392,7 +401,7 @@ class WorkerView:
             if self.adapter_kind != cloud_worker.ADAPTER_KIND:
                 return
             cloud_worker.release_on_reap(
-                sidecar_path, sessions_dir, self.issue_number, state_dir=state_dir
+                sidecar_path, sessions_dir, self.issue_number, write_gate=write_gate
             )
         except Exception:
             logger.warning(
