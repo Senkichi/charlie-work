@@ -45,8 +45,30 @@ def test_marker_classifies_as_cloud_unavailable_with_a_cooldown(tmp_path: Path) 
 def test_a_provider_limit_in_the_echoed_output_wins_over_the_marker(tmp_path: Path) -> None:
     log = _log(
         tmp_path,
-        "CLOUD_UNAVAILABLE: no cloud session was created (exit 1)\nusage limit reached\n",
+        "usage limit reached\nCLOUD_UNAVAILABLE: no cloud session was created (exit 1)\n",
     )
+    kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+    assert kind in {"rate_limited", "quota_exhausted"}
+
+
+def _watcher_failed_start_log(echo: str) -> str:
+    """What the watcher writes for a failed start whose CLI printed ``echo``."""
+    lines = ["cloud: starting"]
+    watch._log_unavailable(lines.append, "no cloud session was created (exit 1)", echo)
+    return "\n".join(lines) + "\n"
+
+
+def test_a_failed_start_with_a_long_echo_still_classifies(tmp_path: Path) -> None:
+    echo = "".join(f"line {n:04d} of the cloud CLI output\n" for n in range(400))
+    assert len(echo) > 10_000
+    log = _log(tmp_path, _watcher_failed_start_log(echo))
+    kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
+    assert kind == "cloud_unavailable"
+
+
+def test_a_limit_inside_a_long_echo_still_wins_over_the_marker(tmp_path: Path) -> None:
+    echo = "x" * 8000 + "\nusage limit reached\n" + "y" * 100
+    log = _log(tmp_path, _watcher_failed_start_log(echo))
     kind, _until = classify_failure(log, cloud_marker_detection=True, now=NOW)
     assert kind in {"rate_limited", "quota_exhausted"}
 

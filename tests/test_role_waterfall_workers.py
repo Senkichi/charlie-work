@@ -72,7 +72,7 @@ def _app(root: Path, lane: str, worker: WorkerRoleConfig = CHAINED) -> Orchestra
     return app
 
 
-def _spy(fake_host) -> list[tuple[AdapterSettings, SessionRequest]]:
+def _spy(fake_host, log_text: str = QUOTA_LOG) -> list[tuple[AdapterSettings, SessionRequest]]:
     """Fake ``dispatch_sessions`` that writes the sidecar a real launch would."""
     calls: list[tuple[AdapterSettings, SessionRequest]] = []
 
@@ -85,7 +85,7 @@ def _spy(fake_host) -> list[tuple[AdapterSettings, SessionRequest]]:
             )
             sidecar.parent.mkdir(parents=True, exist_ok=True)
             log_path = sidecar.with_name(f"issue-{request.issue_number}.test.log")
-            log_path.write_text(QUOTA_LOG, encoding="utf-8")
+            log_path.write_text(log_text, encoding="utf-8")
             sidecar.write_text(
                 json.dumps(
                     {
@@ -94,6 +94,13 @@ def _spy(fake_host) -> list[tuple[AdapterSettings, SessionRequest]]:
                         "log_path": str(log_path),
                         "branch": request.branch_name,
                         "started_at": "2026-09-30T00:00:00Z",
+                        # A cloud launch records its own adapter kind; the reader
+                        # defaults a record without one to claude-code.
+                        **(
+                            {"adapter_kind": settings.adapter}
+                            if settings.adapter == "claude-cloud"
+                            else {}
+                        ),
                     }
                 ),
                 encoding="utf-8",
@@ -495,3 +502,38 @@ def test_under_lock_throttle_read_applies_the_stamped_entry_attribution(
     assert isinstance(outcome, WorkerLaunchPermit), outcome
     assert outcome.role_selection.entry == PRIMARY
     outcome.release()
+
+
+def test_an_unavailable_cloud_launch_is_stamped_and_the_next_launch_falls_back(
+    tmp_path: Path, fake_host
+) -> None:
+    cloud = RoleEntry("claude-cloud", "claude-sonnet-5-5")
+    local = RoleEntry("claude-code", "claude-sonnet-5-5")
+    chain = WorkerRoleConfig(harness=cloud.harness, model=cloud.model, fallbacks=(local,))
+    calls = _spy(fake_host, "CLOUD_UNAVAILABLE: no cloud session was created (exit 1)\n")
+    repo_a = _app(tmp_path / "a", FRESH, chain)
+    repo_b = _app(tmp_path / "b", FRESH, chain)
+
+    _run(repo_a, FRESH)
+    assert [settings.adapter for settings, _ in calls] == [cloud.harness]
+    sidecar = repo_a._layout.sessions_dir / "issue-123.cloud.json"
+    assert role_quota_ledger.sidecar_path_for(repo_a._layout.sessions_dir, cloud.harness, 123) == (
+        sidecar
+    )
+    stamp = json.loads(sidecar.read_text(encoding="utf-8"))[role_quota_ledger.SESSION_ROLE_KEY]
+    assert stamp == {
+        "role": "worker",
+        "harness": cloud.harness,
+        "model": cloud.model,
+        "chain_index": 0,
+    }
+
+    [(adapter_kind, kind, _until)] = _classify_dead(repo_a)
+    assert (adapter_kind, kind) == ("claude-cloud", "cloud_unavailable")
+    assert set(role_quota_ledger.load_restrictions()) == {cloud.key}
+
+    calls.clear()
+    result = _run(repo_b, FRESH)
+    assert [settings.adapter for settings, _ in calls] == [local.harness], result.message
+    [event] = query_events(repo_b.paths.state_file, kind="role_fallback_selected")
+    assert (event["payload"]["harness"], event["payload"]["model"]) == local.key

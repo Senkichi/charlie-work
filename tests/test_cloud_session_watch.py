@@ -248,11 +248,45 @@ def test_failed_start_reports_unavailable_and_cleans_up(rig: Rig) -> None:
 
     assert rig.run(driver) == watch.EXIT_START_FAILED
 
-    assert rig.log[0].startswith(watch.MARK_UNAVAILABLE)
-    assert "usage limit reached" in rig.log
+    assert rig.log == [
+        "usage limit reached",
+        f"{watch.MARK_UNAVAILABLE}: no cloud session was created (exit 1)",
+    ]
     assert rig.local_outcome() is None
     assert rig.remote_branches() == {"main", BRANCH}
     assert state.load(state.state_path(rig.sessions, 7)) is None
+
+
+def test_a_long_echo_is_cut_to_its_end_and_the_marker_stays_last(rig: Rig) -> None:
+    echo = (
+        "".join(f"line {n:04d} of the cloud CLI output\n" for n in range(300)) + "usage limit hit"
+    )
+    assert len(echo) > 10_000
+    driver = FakeDriver(CloudStart(ok=False, output=echo, returncode=1))
+
+    assert rig.run(driver) == watch.EXIT_START_FAILED
+
+    non_empty = [line for line in rig.log if line.strip()]
+    assert non_empty[-1].startswith(f"{watch.MARK_UNAVAILABLE}:")
+    [echoed] = [line for line in rig.log if "usage limit hit" in line]
+    assert len(echoed) <= watch.ECHO_TAIL_CHARS
+    assert echoed == echo[-watch.ECHO_TAIL_CHARS :]
+
+
+def test_an_exception_text_logged_with_the_marker_comes_first_and_is_cut(
+    rig: Rig, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    detail = "x" * 5000 + "remote: the push was refused"
+
+    def refuse(*args: object, **kwargs: object) -> str:
+        raise aux_branch.AuxBranchError(detail)
+
+    monkeypatch.setattr(watch.aux_branch, "push_file_branch", refuse)
+
+    assert rig.run(FakeDriver()) == watch.EXIT_BRANCH
+
+    assert rig.log[-1] == f"{watch.MARK_UNAVAILABLE}: could not publish the prompt branch"
+    assert rig.log[-2] == detail[-watch.ECHO_TAIL_CHARS :]
 
 
 def test_unusable_outcome_is_rejected(rig: Rig) -> None:
@@ -403,8 +437,8 @@ def test_local_outcome_that_cannot_be_written_is_a_watcher_error(
 def test_start_that_raises_is_a_failed_start(rig: Rig) -> None:
     assert rig.run(RaisingStartDriver()) == watch.EXIT_START_FAILED
 
-    assert rig.log[0].startswith(watch.MARK_UNAVAILABLE)
-    assert "RuntimeError: incomplete read" in rig.log
+    assert rig.log[0] == "RuntimeError: incomplete read"
+    assert rig.log[-1].startswith(watch.MARK_UNAVAILABLE)
     assert rig.remote_branches() == {"main", BRANCH}
     assert state.load(state.state_path(rig.sessions, 7)) is None
 

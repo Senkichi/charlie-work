@@ -52,7 +52,8 @@ EXIT_WATCHER_ERROR = 7
 # Log markers. The failure classifier keys on MARK_UNAVAILABLE to move the
 # role chain off the cloud harness for a while, so only a failure to reach
 # or prepare the cloud side (clearing and publishing the aux branches, the
-# session start) carries it.
+# session start) carries it. The classifier reads only the end of the log, so
+# ``_log_unavailable`` writes the marker line after any detail it echoes.
 MARK_UNAVAILABLE = "CLOUD_UNAVAILABLE"
 MARK_BRANCH_REJECTED = "CLOUD_BRANCH_REJECTED"
 MARK_OUTCOME_INVALID = "CLOUD_OUTCOME_INVALID"
@@ -68,6 +69,10 @@ _NO_PUSH_OUTCOMES = ("blocked", VERIFIED_NO_CHANGES_OUTCOME)
 # for the outcome branch to become readable. The session pushes its work
 # first, so one extra poll covers replication lag.
 HEAD_SETTLE_POLLS = 2
+
+# How much of a failed start's echoed output reaches the log. The end is kept:
+# a CLI's limit or error text is usually last.
+ECHO_TAIL_CHARS = 1500
 
 
 @dataclass(frozen=True)
@@ -95,6 +100,17 @@ def _send_stop(driver: CloudDriver, session_id: str, repo: Path, env: Mapping[st
         return driver.send(session_id, bootstrap.STOP_TEXT, cwd=repo, env=env)
     except Exception:
         return False
+
+
+def _log_unavailable(log: Callable[[str], None], reason: str, detail: str = "") -> None:
+    """Log the last ``ECHO_TAIL_CHARS`` of ``detail``, then the unavailable marker line.
+
+    The marker goes last so a long echo cannot push it out of the end of the
+    log, which is all the failure classifier reads.
+    """
+    if detail:
+        log(detail[-ECHO_TAIL_CHARS:])
+    log(f"{MARK_UNAVAILABLE}: {reason}")
 
 
 def _delete_branches(repo: Path, branches: Sequence[str], log: Callable[[str], None]) -> None:
@@ -198,7 +214,7 @@ def run(
     # session's result. The prompt branch is published with force=True, so a
     # stale one cannot reject the push.
     if not aux_branch.delete_branch(repo, outcome_branch):
-        log(f"{MARK_UNAVAILABLE}: could not clear {outcome_branch} before starting")
+        _log_unavailable(log, f"could not clear {outcome_branch} before starting")
         return EXIT_BRANCH
     try:
         aux_branch.push_file_branch(
@@ -211,7 +227,7 @@ def run(
             force=True,
         )
     except aux_branch.AuxBranchError as exc:
-        log(f"{MARK_UNAVAILABLE}: could not publish the prompt branch: {exc}")
+        _log_unavailable(log, "could not publish the prompt branch", str(exc))
         return EXIT_BRANCH
 
     try:
@@ -224,8 +240,9 @@ def run(
     except Exception as exc:
         start = CloudStart(ok=False, output=f"{type(exc).__name__}: {exc}")
     if not start.ok:
-        log(f"{MARK_UNAVAILABLE}: no cloud session was created (exit {start.returncode})")
-        log(start.output)
+        _log_unavailable(
+            log, f"no cloud session was created (exit {start.returncode})", start.output
+        )
         _delete_branches(repo, (prompt_branch,), log)
         return EXIT_START_FAILED
 
