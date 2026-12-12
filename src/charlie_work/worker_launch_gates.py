@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from charlie_work import role_selection
 from charlie_work.fleet_harness_caps import effective_harness_caps
 from charlie_work.fleet_pause import FLEET_PAUSED, launch_pause_fields
+from charlie_work.harnesses import HARNESS_REGISTRY
 from charlie_work.state import is_throttled, read_state_snapshot
 
 if TYPE_CHECKING:
@@ -140,7 +141,11 @@ def _harness_free_slots(app: OrchestratorApp, gov: Any) -> dict[str, int]:
 
 
 def _apply_harness_caps(
-    app: OrchestratorApp, selection: role_selection.RoleSelection, gov: Any
+    app: OrchestratorApp,
+    selection: role_selection.RoleSelection,
+    gov: Any,
+    *,
+    remote_budget: bool = False,
 ) -> tuple[role_selection.RoleSelection, Any]:
     """Bound the launch by the selected entry's harness ceiling (issue #2757).
 
@@ -162,6 +167,12 @@ def _apply_harness_caps(
     * No such entry (a length-1 chain, or every entry restricted / full): the
       launch is clamped to zero with ``clamped_by="harness_max"`` -- a deferral,
       not a provider throttle, so no repo-wide throttle window is implied.
+
+    ``remote_budget``: when the entry the launch lands on is a ``remote`` harness,
+    start from the governor's remote limit (``ConcurrencyGovernorResult.on_remote_budget``)
+    instead of the host-bound one, so a full host does not hold back a session that
+    runs off it. The harness's own ceiling then bounds it as above. An entry on this
+    host keeps the host-bound limit.
     """
     # Gated on config, the source of truth, not on ``gov``: the governor only
     # populates the harness fields when the same caps are set.
@@ -172,6 +183,8 @@ def _apply_harness_caps(
         if gov.dispatch_limit > 0:
             gov = replace(gov, dispatch_limit=0, clamped=True, clamped_by=CLAMPED_BY_HARNESS_MAX)
         return selection, gov
+    if remote_budget and HARNESS_REGISTRY[reselected.entry.harness].remote:
+        gov = gov.on_remote_budget()
     free = gov.harness_available(reselected.entry.harness)
     if free is not None and free < gov.dispatch_limit:
         gov = replace(gov, dispatch_limit=free, clamped=True, clamped_by=CLAMPED_BY_HARNESS_MAX)

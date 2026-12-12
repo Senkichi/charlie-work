@@ -247,6 +247,7 @@ def _dispatch_impl(
         dispatch_limit,
         apply_open_pr_backpressure=True,
         launch_lock=launch_lock,
+        remote_budget=True,
     )
 
     # Compute the merged PR list (if already fetched) for the tripwire so

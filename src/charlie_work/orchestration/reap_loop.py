@@ -198,7 +198,7 @@ def _loop_body(
         ),
     )
     rework_count = dispatch_rework.data.get("selected_count", 0)
-    fresh_limit = max(0, effective_limit - rework_count)
+    fresh_limit = max(0, gov.fresh_wave_limit - rework_count)
     dispatch = deadline.phase(
         "dispatch",
         lambda: self.dispatch(fresh_limit, stalled_entries=loop_stalled_entries),

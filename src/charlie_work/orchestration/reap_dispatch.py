@@ -485,6 +485,12 @@ def _apply_concurrency_governor(
         clamped_by=clamped_by,
         harness_caps=harness_caps,
         harness_live_counts=MappingProxyType(harness_live_counts),
+        requested_limit=original_dispatch_limit,
+        remote_free=sum(
+            max(0, cap - harness_live_counts.get(harness, 0))
+            for harness, cap in harness_caps.items()
+            if HARNESS_REGISTRY[harness].remote
+        ),
     )
 
 

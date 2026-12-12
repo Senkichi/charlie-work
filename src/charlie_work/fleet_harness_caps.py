@@ -21,7 +21,8 @@ A harness whose registry entry is ``remote`` (sessions run off the fleet host, e
 read from the ``cloud`` section unless the map names it (and 0 whenever the cloud is
 disabled or lacks a trigger or a token variable, whatever the map says), and its
 sessions are left out of the total; see :func:`effective_harness_caps`, the one
-function through which a harness's cap is read.
+function through which a harness's cap is read. A fresh launch on such a harness is
+not bound by the total either (``ConcurrencyGovernorResult.remote_limit``).
 
 Where each half lives:
 
