@@ -143,7 +143,8 @@ def _check_token_exposure(add: Any, config: OrchestratorConfig) -> None:
     """
     cloud = config.cloud
     name = "claude cloud token exposure"
-    if not (cloud.trigger_id.strip() and cloud.fire_token_env):
+    token_env = cloud.fire_token_env.strip()
+    if not (cloud.trigger_id.strip() and token_env):
         return
     if cloud.launch_prefix:
         add(name, True, "cloud.launch_prefix supplies the token variable to the watcher alone")
@@ -151,7 +152,7 @@ def _check_token_exposure(add: Any, config: OrchestratorConfig) -> None:
     add(
         name,
         False,
-        f"cloud.fire_token_env is {cloud.fire_token_env} but cloud.launch_prefix is empty: "
+        f"cloud.fire_token_env is {token_env} but cloud.launch_prefix is empty: "
         "the token must be in the daemon's environment, which every local worker inherits; "
         "set launch_prefix to a secret-store wrapper that supplies it to the watcher alone",
         severity="warning",

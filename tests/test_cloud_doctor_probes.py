@@ -487,3 +487,11 @@ def test_no_token_variable_means_no_exposure_to_warn_about(tmp_path: Path) -> No
     _, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id=TRIGGER)))
 
     assert "claude cloud token exposure" not in by_name
+
+
+def test_a_blank_token_variable_means_no_exposure_to_warn_about(tmp_path: Path) -> None:
+    config = CloudConfig(trigger_id=TRIGGER, fire_token_env="  ")
+
+    _, by_name = _run(tmp_path, _cloud_config(config))
+
+    assert "claude cloud token exposure" not in by_name

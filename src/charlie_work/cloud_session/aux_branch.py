@@ -24,7 +24,9 @@ GIT_TIMEOUT_SECONDS = 300
 
 
 # What git prints for a ref the remote refused (a non-fast-forward, a protected
-# branch, a declining hook). An unreachable remote prints neither.
+# branch, a hook that declines on the remote, which prints ``[remote rejected]``).
+# An unreachable remote prints neither, and neither does a local pre-push hook that
+# fails: that push is tagged CLOUD_UNAVAILABLE.
 _PUSH_REJECTED = re.compile(r"\[(?:remote )?rejected\]")
 
 

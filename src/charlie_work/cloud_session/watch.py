@@ -504,8 +504,9 @@ def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
     attempt other than ``--expect-session`` and ``--expect-attempt`` name: a
     newer attempt owns the issue's session then.
     """
-    # The reap's environment may still hold the fire token (an empty launch prefix
-    # keeps it in the daemon's): drop it before any child process starts.
+    # The reap's ``_release_env`` already strips the token; this covers a release run
+    # by hand and a sidecar written before ``--fire-token-env`` existed. Drop it before
+    # any child process starts.
     take_variable(os.environ, args.fire_token_env or "")
     # A release starts no session, so the trigger id and token variable go unused.
     driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))
@@ -559,7 +560,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.release_only:
             return _release_only(args, log)
-        log(WATCHER_BANNER)
+        # The leading newline keeps the banner on a line of its own when a launch
+        # prefix left the log mid-line; the classifier only accepts a whole line.
+        log("\n" + WATCHER_BANNER)
         return _watch(args, log)
     except Exception as exc:
         log(f"{MARK_WATCHER_ERROR}: {type(exc).__name__}: {exc}")

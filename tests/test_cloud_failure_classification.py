@@ -257,7 +257,33 @@ def test_a_banner_quoted_mid_line_does_not_count(tmp_path: Path) -> None:
     assert kind == "cloud_unavailable"
 
 
-def test_main_writes_the_banner_as_its_first_line(
+def test_a_banner_written_after_prefix_output_with_no_newline_still_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A launch prefix can leave the log mid-line; the banner must still start its own line."""
+    monkeypatch.setattr(watch, "_watch", lambda args, log_line: watch.EXIT_OK)
+    argv = [
+        "--issue", "7",
+        "--branch", "agent/issue-7-x",
+        "--prompt-path", str(tmp_path / "p.md"),
+        "--sessions-dir", str(tmp_path / "sessions"),
+        "--trigger-id", "trigger-placeholder",
+        "--fire-token-env", "TOKEN_ENV_PLACEHOLDER",
+    ]  # fmt: skip
+    log = _log(tmp_path, "prefix output with no newline")
+
+    with log.open("a", encoding="utf-8") as stream:
+        monkeypatch.setattr(sys, "stdout", stream)
+        assert watch.main(argv) == watch.EXIT_OK
+
+    assert log.read_text(encoding="utf-8").splitlines() == [
+        "prefix output with no newline",
+        BANNER,
+    ]
+    assert classify_failure(log, cloud_marker_detection=True, now=NOW) == (None, None)
+
+
+def test_main_writes_the_banner_before_anything_else(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.chdir(tmp_path)
@@ -273,8 +299,8 @@ def test_main_writes_the_banner_as_its_first_line(
     assert watch.main(argv) == watch.EXIT_WATCHER_ERROR
 
     lines = capsys.readouterr().out.splitlines()
-    assert lines[0] == watch.WATCHER_BANNER
-    assert lines[1].startswith(watch.MARK_WATCHER_ERROR)
+    assert lines[:2] == ["", watch.WATCHER_BANNER]
+    assert lines[2].startswith(watch.MARK_WATCHER_ERROR)
 
 
 def test_the_banner_reaches_a_block_buffered_log_before_the_watcher_runs(
@@ -302,4 +328,4 @@ def test_the_banner_reaches_a_block_buffered_log_before_the_watcher_runs(
         monkeypatch.setattr(sys, "stdout", stream)
         assert watch.main(argv) == watch.EXIT_OK
 
-    assert seen == [[watch.WATCHER_BANNER]]
+    assert seen == [["", watch.WATCHER_BANNER]]
