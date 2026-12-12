@@ -38,7 +38,12 @@ from typing import Any, ClassVar
 from .config import DispatchConfig, OrchestratorConfig
 from .github import GitHubError, GitHubLike, GitHubRunResult
 from .github_capabilities.pull_requests import MergedPRSearchResult
-from .local_no_remote import NO_REMOTE as _NO_REMOTE, no_remote_result, refuse_no_remote
+from .local_no_remote import (
+    NO_REMOTE as _NO_REMOTE,
+    NoRemoteCiFleet,
+    no_remote_result,
+    refuse_no_remote,
+)
 from .outbound_body_guard import (
     OutboundBodyGuardError,
     check_outbound_write,
@@ -146,7 +151,7 @@ _UNLIMITED_REMAINING = 5000
 
 
 @dataclass(frozen=True)
-class LocalFileGitHub:
+class LocalFileGitHub(NoRemoteCiFleet):
     """``GitHubLike`` over a directory of markdown issue files."""
 
     # Capability flag, probed with ``getattr(gh, "publishes_pull_requests",
