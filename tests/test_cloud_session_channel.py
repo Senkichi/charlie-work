@@ -184,6 +184,54 @@ def test_verified_no_changes_outcome_accepted_as_written() -> None:
 )
 def test_unusable_outcome_rejected(text: str) -> None:
     assert outcome.parse_outcome(text) is None
+    assert outcome.outcome_problem(text) is not None
+
+
+# The shape the rework brief asks for: no title, and a body only when it replaces one.
+_REWORK = {"push_succeeded": True, "pr_created": False, "head_sha": _HEAD}
+
+
+@pytest.mark.parametrize(
+    "extra", [{}, {"pr_comment": "re-ran the suite"}, {"pr_body": "Fixes #7", "pr_comment": "c"}]
+)
+def test_rework_push_outcome_needs_no_title_or_body(extra: dict[str, str]) -> None:
+    shape = {**_REWORK, **extra}
+    assert outcome.parse_outcome(json.dumps(shape), rework=True) == shape
+    assert outcome.outcome_problem(json.dumps(shape), rework=True) is None
+
+
+def test_rework_push_shape_is_rejected_for_a_branch_with_no_pull_request() -> None:
+    text = json.dumps(_REWORK)
+    assert outcome.parse_outcome(text) is None
+    assert outcome.outcome_problem(text) == "a push outcome needs pr_title and pr_body"
+
+
+@pytest.mark.parametrize(
+    ("shape", "reason"),
+    [
+        ({**_REWORK, "push_succeeded": False}, "push_succeeded is not true"),
+        ({**_REWORK, "head_sha": "abc123"}, "head_sha is not a 40-character commit id"),
+        ({"outcome": "blocked"}, "a blocked outcome needs a reason_kind"),
+    ],
+)
+def test_rework_outcome_still_needs_a_verified_push(shape: dict[str, object], reason: str) -> None:
+    assert outcome.parse_outcome(json.dumps(shape), rework=True) is None
+    assert outcome.outcome_problem(json.dumps(shape), rework=True) == reason
+
+
+def test_the_reason_an_outcome_is_unusable_quotes_none_of_it() -> None:
+    marker = "value-that-must-not-be-logged"
+    shapes = [
+        {"push_succeeded": marker, "head_sha": marker, "pr_title": marker, "pr_body": marker},
+        {**_PUSH, "head_sha": marker},
+        {**_PUSH, "pr_title": "", "pr_body": marker},
+        {"outcome": "blocked", "reason_kind": 3, "detail": marker},
+    ]
+    for shape in shapes:
+        reason = outcome.outcome_problem(json.dumps(shape))
+        assert reason is not None and marker not in reason
+    assert outcome.outcome_problem(marker) == "it is not JSON"
+    assert outcome.outcome_problem(json.dumps([marker])) == "it is not a JSON object"
 
 
 class _Recorder:
