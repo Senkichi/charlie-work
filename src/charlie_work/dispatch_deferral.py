@@ -1,23 +1,28 @@
 """Visibility for silent dispatch deferrals (issue #1986).
 
-``OrchestratorApp.dispatch`` / ``dispatch_rework`` defer -- return
-``ok=True`` with ``data["deferred_reason"]`` and launch nothing -- when the
-fleet lock is held, the state lock is busy, the GraphQL budget is low, or
-GitHub errors. None of those wrote an event or a log line, so a repo that
-deferred every pass looked exactly like a repo with nothing to do (swole,
-2026-09-29: 2h+ without a dispatch, ``loop_completed ok: true`` throughout).
+``OrchestratorApp.dispatch`` / ``dispatch_rework`` defer -- return with
+``data["deferred_reason"]`` and launch nothing -- when the fleet lock is held,
+the state lock is busy, the GraphQL budget is low, GitHub errors, or the
+worker role chain is provider-throttled. The ``ok=True`` forms wrote no event
+or log line, so a repo that deferred every pass looked exactly like a repo
+with nothing to do (swole, 2026-09-29: 2h+ without a dispatch,
+``loop_completed ok: true`` throughout).
 
 This module is the single enforcement point: :func:`records_deferral`
 decorates the two entry points, so every ``return`` path -- present and
 future -- is covered without per-site calls. It emits a ``dispatch_deferred``
-event + log line per deferral, and keeps a per-lane consecutive-deferral
-streak in a sidecar (not ``state.json``: one reason *is* the state lock
-being busy). At :data:`DEFAULT_STARVATION_THRESHOLD` consecutive deferrals
-it emits one error-level ``dispatch_starved`` event.
+event + log line per deferral, whether the lane reports it as ``ok=True``
+(a policy wait such as ``fleet_lock_held``) or ``ok=False`` (provider
+throttle). The ``not ok:`` WARNING in ``fleet_dispatch`` is not relied on:
+``loop_outcome`` names PR errors before lane messages, so a pass with any PR
+error drops the dispatch message from that warning.
 
-Only ``ok=True`` deferrals are recorded: an ``ok=False`` deferral (provider
-throttle) already surfaces as a ``not ok:`` WARNING in ``fleet_dispatch``,
-and is neither a reset nor a streak increment.
+The per-lane consecutive-deferral streak lives in a sidecar (not
+``state.json``: one reason *is* the state lock being busy). At
+:data:`DEFAULT_STARVATION_THRESHOLD` consecutive deferrals it emits one
+error-level ``dispatch_starved`` event. Only ``ok=True`` deferrals increment
+that streak, and only an ``ok=True`` non-deferral resets it; an ``ok=False``
+deferral is recorded but is otherwise transparent to the streak.
 """
 
 from __future__ import annotations
@@ -42,9 +47,7 @@ DEFAULT_STARVATION_THRESHOLD = 3
 
 
 def deferral_reason(result: Any) -> str | None:
-    """Return the silent-deferral reason carried by ``result``, else ``None``."""
-    if not getattr(result, "ok", False):
-        return None
+    """Return the deferral reason carried by ``result``, else ``None``."""
     reason = (getattr(result, "data", None) or {}).get("deferred_reason")
     return reason if isinstance(reason, str) and reason else None
 
@@ -92,6 +95,12 @@ def _advance_streak(state_file: Path, lane: str, deferred: bool) -> int:
         return count
 
 
+def _current_streak(state_file: Path, lane: str) -> int:
+    """Read ``lane``'s streak without advancing, clearing, or creating it."""
+    path = layout.dispatch_deferral_streak_path(state_file.parent)
+    return _read_streaks(path).get(lane, 0)
+
+
 def record_lane_result(app: Any, lane: str, result: Any) -> None:
     """Emit/track the deferral outcome of one ``dispatch``-family call.
 
@@ -101,13 +110,16 @@ def record_lane_result(app: Any, lane: str, result: Any) -> None:
         return
     try:
         reason = deferral_reason(result)
-        if reason is None and not result.ok:
-            return  # ok=False deferral (throttle): already logged, streak untouched
         state_file = app.paths.state_file
-        try:
-            streak = _advance_streak(state_file, lane, reason is not None)
-        except StateLockBusy:
-            streak = -1  # counter lock contended this instant; the event still fires
+        if result.ok:
+            try:
+                streak = _advance_streak(state_file, lane, reason is not None)
+            except StateLockBusy:
+                streak = -1  # counter lock contended this instant; the event still fires
+        elif reason is not None:
+            streak = _current_streak(state_file, lane)
+        else:
+            return  # a not-ok failure without a deferral reason is outside this module's remit
         if reason is None:
             return
         repo = app.repo_root.name
