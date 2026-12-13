@@ -187,6 +187,16 @@ _Avoid_: Merge lane
 The review-and-merge flow for a repo that has no remote and no PRs. Its successful end state is Review ready.
 _Avoid_: Local lane
 
+**Local merge gate**:
+The asynchronous full-suite check on the Local path between an approved Verdict and the base advance. It launches the suite as a detached process, reads its result on a later Repo pass, and advances the base only for a head and base the suite passed; a red suite goes to Rework, and an anomaly it cannot resolve goes to the Operator queue as an Escalation. The relaunch counters (resync, orphan and infra) count how often the gate relaunched the suite because the base or head moved, because the runner died without a result, or because of a timeout or killed run, each capped per Gate episode. A green pairing is the head and base a passing suite tested, kept while a deferred base advance is retried so the suite does not run again.
+_Avoid_: full-suite gate, merge-gate suite
+
+**Gate claim**:
+The in-flight record of one Local merge gate suite run, kept on the PR record in the State cache: the runner's pid and start-time fingerprint, start time, log, head, base and suite argv. It is cleared when the run resolves or is aborted, while the relaunch counters survive the clear. It is not `charlie claim`, the Operator command that records or releases an Operator claim on an issue.
+
+**Gate episode**:
+One approved PR record's run through the Local merge gate, from its first suite launch to a terminal resolution: merge, Rework or Escalation. A gate abort (the record leaves approved, its head moves or its branch no longer resolves) does not end it. The relaunch caps count per episode, and `charlie unescalate` also resets the counters.
+
 **Merge queue handoff**:
 Passing an approved PR to the external merge queue instead of merging it directly. A handed-off PR is not yet merged.
 _Avoid_: Auto-merge
