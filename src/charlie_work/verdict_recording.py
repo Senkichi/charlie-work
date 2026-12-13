@@ -40,6 +40,7 @@ from typing import Any
 
 from charlie_work import review_interdiff
 from charlie_work.command_result import CommandResult
+from charlie_work.github import defang_closing_keywords
 from charlie_work.review_decision import reclassify_human_call_verdict, record_decision
 from charlie_work.unescalate_reset_fields import UNESCALATE_RELEASED_HEAD_KEY
 
@@ -467,7 +468,11 @@ def post_verdict_comment(
     """Build the verdict comment and post it; returns the error text on failure."""
     body_parts = [f"## Fleet review - round {round_number} - {decision}"]
     if summary_text:
-        body_parts.append(summary_text)
+        # The summary and findings are reviewer prose posted under the
+        # orchestrator's marker. Keep the issue #781 outbound defang on them
+        # so a quoted closing keyword does not survive into an
+        # orchestrator-posted surface in live form.
+        body_parts.append(defang_closing_keywords(summary_text))
     # Issue #1485: the provenance caveat goes before the required-changes section so an
     # operator knows to re-verify factual claims before acting.
     if provenance_caveat is not None:
@@ -476,7 +481,8 @@ def post_verdict_comment(
     # summary twice, so both paths skip it.
     if required_changes and findings_channel != "derived":
         body_parts.append(
-            "### Required changes\n" + "\n".join(f"- {rc}" for rc in required_changes)
+            "### Required changes\n"
+            + "\n".join(f"- {defang_closing_keywords(str(rc))}" for rc in required_changes)
         )
     return subject.post_comment("\n\n".join(body_parts))
 
