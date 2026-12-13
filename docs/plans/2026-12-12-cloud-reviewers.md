@@ -84,7 +84,7 @@ Modified: `cloud_session/aux_branch.py` (multi-file branch), `cloud_session/outc
 **Files:**
 - Modify: `docs/design/2026-12-11-cloud-execution.md`
 
-- [ ] **Step 1: Check the entry condition from the record, not from memory.** Read the design doc's pilot record that Phase 1's Task 9 steps 3 to 5 write. Expected: all five thresholds recorded as met, and the global worker chain either widened or held by an issue the record names. If any is unmet or unrecorded, stop and report "entry condition not met: <threshold>"; do not start Task 1.
+- [ ] **Step 1: Check the entry condition from the record, not from memory.** Read the design doc's pilot record that Phase 1's Task 9 steps 3 to 5 write. Expected: all five thresholds recorded as met, and the global worker chain either widened or held by an issue the record names. (Changed on 2026-12-13 by the session that ran the Phase 1 pilot, not by the operator; first written: "all five thresholds recorded as met and the global worker chain widened".) If any is unmet or unrecorded, stop and report "entry condition not met: <threshold>"; do not start Task 1.
 - [ ] **Step 2: Add a "Phase 2: cloud reviewers" section** to the design doc recording the table of decisions and the eight deviations above (copy, then shorten; the plan stays the long form). Also correct the "Phases" bullet's hand-off clause to: "the watcher validates the decision and prints it as the fenced verdict block, and the daemon's `record_review` writes the verdict file through `record_decision`". Leave the entry condition and acceptance sentences as they are. Write no private name, host, trigger id or person.
 - [ ] **Step 3: Commit:** `docs(design): record phase 2 cloud reviewer decisions`.
 
