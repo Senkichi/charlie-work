@@ -29,6 +29,7 @@ from .paths import prompt_override_dirs
 from .prompt_skills import active_prompt_variants
 from .prompt_test_command import prompt_test_command_values
 from .prompts import assert_rework_prompt_contracts, render_prompt
+from .rework_closing_reference import append_required_closing_reference
 from .selection_wrapper import worker_selection
 from .review_decision import _round_history_entries  # noqa: F401  (re-exported)
 from .review_decision import resolve_decision_payload
@@ -819,6 +820,9 @@ def _render_rework_prompt(
             f"{caveat}\n\n{required_changes_section}" if required_changes_section else caveat
         )
     search_dirs = _rework_prompt_search_dirs(config, repo_root=repo_root)
+    required_changes_section = append_required_closing_reference(
+        required_changes_section, issue_number, pr
+    )
     return render_prompt(
         config.dispatch.rework_template,
         {
