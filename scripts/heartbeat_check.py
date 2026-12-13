@@ -30,6 +30,7 @@ import sqlite3
 import stat
 import subprocess
 import sys
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -621,10 +622,25 @@ def state_file() -> Path:
     return fleet_dir() / "heartbeat-state.json"
 
 
-def _repo_retired(repo_config: dict[str, Any]) -> bool:
-    """``fleet.retired`` from the repo's own layer only (issue #2754)."""
+def _repo_retired(
+    entry: Mapping[str, Any],
+    config_path: Path,
+    repo_config: dict[str, Any],
+    config_err: str | None,
+) -> bool:
+    """Mirror ``charlie_work.repo_retirement.entry_is_retired``.
+
+    Reimplemented locally because scripts must not import ``charlie_work``.
+    """
+    recorded = bool(entry.get("retired", False))
+    if config_err is not None or not config_path.exists():
+        return recorded
     fleet = repo_config.get("fleet")
-    return isinstance(fleet, dict) and fleet.get("retired") is True
+    if fleet is None:
+        return False
+    if not isinstance(fleet, dict):
+        return recorded
+    return bool(fleet.get("retired", False))
 
 
 def load_repos() -> tuple[list[RepoInfo], str | None]:
@@ -667,7 +683,7 @@ def load_repos() -> tuple[list[RepoInfo], str | None]:
         config_path = Path(str(raw) if raw else "orchestrator.config.yaml")
         if not config_path.is_absolute():
             config_path = Path(root) / config_path
-        repo_config, _config_err = load_orchestrator_config(config_path)
+        repo_config, config_err = load_orchestrator_config(config_path)
         repos.append(
             RepoInfo(
                 slug=slug,
@@ -675,7 +691,7 @@ def load_repos() -> tuple[list[RepoInfo], str | None]:
                 state_dir=Path(state_dir),
                 config_path=config_path,
                 local_issues_enabled=_local_issues_enabled(repo_config, fleet_config),
-                retired=_repo_retired(repo_config),
+                retired=_repo_retired(entry, config_path, repo_config, config_err),
             )
         )
     return repos, None

@@ -3,9 +3,10 @@
 The derivations are deliberately separate: the raw-YAML readers preserve a
 recorded flag when the repo's own file gives no usable answer, the typed
 config loader either validates the value or raises, the live-count walker
-inherits that loaded answer, and the heartbeat applies its own literal-true
-rule. This module pins the answer each one gives over one fixture table so a
-later edit that makes one drift fails here.
+inherits that loaded answer, and the heartbeat reimplements the raw
+``entry_is_retired`` rule because scripts cannot import ``charlie_work``.
+This module pins the answer each one gives over one fixture table so a later
+edit that makes one drift fails here.
 """
 
 from __future__ import annotations
@@ -43,10 +44,14 @@ class RetirementRow:
     entry_recorded_true: bool
     loaded: bool | str
     walker: str
-    heartbeat: bool
+    heartbeat_recorded_false: bool
+    heartbeat_recorded_true: bool
 
     def entry_expected(self, recorded: bool) -> bool:
         return self.entry_recorded_true if recorded else self.entry_recorded_false
+
+    def heartbeat_expected(self, recorded: bool) -> bool:
+        return self.heartbeat_recorded_true if recorded else self.heartbeat_recorded_false
 
 
 ROWS = (
@@ -57,7 +62,8 @@ ROWS = (
         entry_recorded_true=True,
         loaded=True,
         walker="excluded",
-        heartbeat=True,
+        heartbeat_recorded_false=True,
+        heartbeat_recorded_true=True,
     ),
     RetirementRow(
         row_id="retired_false",
@@ -66,7 +72,8 @@ ROWS = (
         entry_recorded_true=False,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=False,
     ),
     RetirementRow(
         row_id="retired_absent",
@@ -75,7 +82,8 @@ ROWS = (
         entry_recorded_true=False,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=False,
     ),
     RetirementRow(
         row_id="no_fleet_section",
@@ -84,7 +92,8 @@ ROWS = (
         entry_recorded_true=False,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=False,
     ),
     RetirementRow(
         row_id="empty_file",
@@ -93,7 +102,8 @@ ROWS = (
         entry_recorded_true=False,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=False,
     ),
     # Kept difference: the raw derivation coerces the scalar with bool(...);
     # the typed config rejects it, so the load gives no answer and the walker
@@ -105,7 +115,8 @@ ROWS = (
         entry_recorded_true=True,
         loaded=RAISES,
         walker="skipped",
-        heartbeat=False,
+        heartbeat_recorded_false=True,
+        heartbeat_recorded_true=True,
     ),
     # Kept difference: the raw derivation coerces the scalar with bool(...);
     # the typed config rejects it, so the load gives no answer and the walker
@@ -117,7 +128,8 @@ ROWS = (
         entry_recorded_true=True,
         loaded=RAISES,
         walker="skipped",
-        heartbeat=False,
+        heartbeat_recorded_false=True,
+        heartbeat_recorded_true=True,
     ),
     # Kept difference with the recorded flag on: the raw derivation preserves
     # that flag when the fleet section is not a mapping; the loaded config
@@ -129,7 +141,8 @@ ROWS = (
         entry_recorded_true=True,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=True,
     ),
     # Kept difference with the recorded flag on: the raw derivation preserves
     # that flag when the document is not a mapping; the loaded config reads
@@ -141,7 +154,8 @@ ROWS = (
         entry_recorded_true=True,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=True,
     ),
     # Kept difference: the raw derivation preserves the recorded flag when
     # the YAML cannot parse; the typed load raises, so it gives no answer and
@@ -153,7 +167,8 @@ ROWS = (
         entry_recorded_true=True,
         loaded=RAISES,
         walker="skipped",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=True,
     ),
     # Kept difference with the recorded flag on: the raw derivation preserves
     # that flag when no readable file exists; the loaded config reads defaults
@@ -165,25 +180,9 @@ ROWS = (
         entry_recorded_true=True,
         loaded=False,
         walker="yielded",
-        heartbeat=False,
+        heartbeat_recorded_false=False,
+        heartbeat_recorded_true=True,
     ),
-)
-
-# These rows flip to agreement when the heartbeat's retired check follows
-# entry_is_retired's rule: the heartbeat accepts only a literal true, and it
-# reads a config it cannot use as not retired where entry_is_retired keeps the
-# recorded flag.
-KNOWN_HEARTBEAT_DIVERGENCE = frozenset(
-    {
-        "retired_string-recorded_false",
-        "retired_string-recorded_true",
-        "retired_one-recorded_false",
-        "retired_one-recorded_true",
-        "fleet_not_mapping-recorded_true",
-        "top_level_list-recorded_true",
-        "invalid_yaml-recorded_true",
-        "missing_file-recorded_true",
-    }
 )
 
 
@@ -306,9 +305,8 @@ def test_heartbeat_load_repos_retired_against_entry_is_retired(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Absolute shape only: the heartbeat resolves a relative config_path
-    # against the process working directory until a separate change anchors it
-    # at repo_root, and that change carries its own tests.
+    # Absolute shape only: config_path anchoring has its own shape tests, and
+    # this parity table needs only one shape per row.
     _repo, _fleet_dir, entry = _build_case(
         tmp_path, monkeypatch, row, recorded=recorded, shape="absolute"
     )
@@ -319,8 +317,5 @@ def test_heartbeat_load_repos_retired_against_entry_is_retired(
     heartbeat_reading = repos[0].retired
     entry_reading = entry_is_retired(entry)
 
-    assert heartbeat_reading is row.heartbeat
-    if _case_id(row, recorded) in KNOWN_HEARTBEAT_DIVERGENCE:
-        assert heartbeat_reading != entry_reading
-    else:
-        assert heartbeat_reading == entry_reading
+    assert heartbeat_reading == entry_reading
+    assert heartbeat_reading is row.heartbeat_expected(recorded)
