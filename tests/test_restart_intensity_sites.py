@@ -1,6 +1,6 @@
 """Characterize every Restart-intensity cap comparison as ``main`` reads it.
 
-Measured at ``acfb24eeb``. The pinned sites are:
+The pinned sites are:
 
 * Rework blocked-environment, no-op, and death-loop pre-checks, plus the
   successful-launch comparison in ``orchestration/state_dispatch_rework.py``'s
@@ -9,7 +9,7 @@ Measured at ``acfb24eeb``. The pinned sites are:
   ``dead_worker_sweep/effects_rework.py``;
 * the blocked-environment and generic-failure launch recorder branches in
   ``worker_launch_outcome.py``;
-* fresh-dispatch ``dispatch_failed`` exclusion in ``orchestration/dispatch_state.py``;
+* fresh-dispatch ``dispatch_failed`` exclusion in ``dispatch_exclusions.py``;
 * the no-open-PR reclaim in ``dead_worker_sweep/decide_dead_sessions.py``'s
   ``redispatch_verdict``;
 * orphan no-PR redispatch in ``dead_worker_sweep/decide_redispatch.py``'s
