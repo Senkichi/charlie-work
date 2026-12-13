@@ -49,7 +49,7 @@ from ..verified_no_changes import VERIFIED_NO_CHANGES_OUTCOME
 from . import aux_branch, bootstrap, state
 from .billing import subscription_env
 from .driver import ClaudeCloudRoutine, CloudDriver, CloudStart
-from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, parse_outcome
+from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME, outcome_problem, parse_outcome
 from .secret_env import take_variable
 from .visibility import PUBLIC, VISIBILITIES, repo_visibility
 
@@ -109,6 +109,8 @@ class WatchConfig:
     # Read by the launcher, whose environment has the ``gh`` login this process's
     # sanitised worker environment lacks; ``None`` leaves the lookup to this process.
     repo_visibility: str | None = None
+    # The branch already has a pull request, so the outcome carries no title.
+    rework: bool = False
 
 
 def _lookup_visibility(repo: Path, env: Mapping[str, str]) -> str | None:
@@ -462,7 +464,10 @@ def run(
             prompt_branch,
             PROMPT_FILENAME,
             bootstrap.build_prompt_file(
-                cfg.prompt_text, branch=cfg.branch, outcome_branch=outcome_branch
+                cfg.prompt_text,
+                branch=cfg.branch,
+                outcome_branch=outcome_branch,
+                rework=cfg.rework,
             ),
             force=True,
             env=env,
@@ -540,9 +545,13 @@ def run(
         if text is None:
             problem = f"could not read {OUTCOME_FILENAME} from {outcome_branch}"
         else:
-            outcome = parse_outcome(text)
+            outcome = parse_outcome(text, rework=cfg.rework)
             if outcome is None:
-                log(f"{MARK_OUTCOME_INVALID}: {outcome_branch} holds no usable {OUTCOME_FILENAME}")
+                why = outcome_problem(text, rework=cfg.rework)
+                log(
+                    f"{MARK_OUTCOME_INVALID}: {outcome_branch} holds no usable "
+                    f"{OUTCOME_FILENAME}: {why}"
+                )
                 return finish(EXIT_OUTCOME_INVALID)
             kind = outcome.get("outcome")
             if kind in _NO_PUSH_OUTCOMES:
@@ -622,6 +631,7 @@ def build_parser() -> argparse.ArgumentParser:
     start.add_argument("--max-session-minutes", type=float, default=120.0)
     start.add_argument("--session-label", default="fleet")
     start.add_argument("--allow-public-repo", action="store_true")
+    start.add_argument("--rework", action="store_true", help="the branch has a pull request")
     start.add_argument(
         "--repo-visibility",
         choices=VISIBILITIES,
@@ -724,6 +734,7 @@ def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
         session_label=args.session_label,
         allow_public_repo=args.allow_public_repo,
         repo_visibility=args.repo_visibility,
+        rework=args.rework,
     )
     driver = ClaudeCloudRoutine(
         args.trigger_id, args.fire_token_env, tuple(args.claude_command), token=token

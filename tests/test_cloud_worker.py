@@ -240,6 +240,30 @@ def test_the_visibility_the_launcher_read_reaches_the_watch_run(
     assert cfg.issue_number == 7
 
 
+@pytest.mark.parametrize("rework", [False, True])
+def test_a_rework_launch_reaches_the_watch_run_as_one(
+    tmp_path: Path, spawned: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch, rework: bool
+) -> None:
+    record, _, _ = _launch(tmp_path, _cloud_config(), rework=rework)
+    assert record.error is None
+    [call] = spawned
+    module_at = call["args"].index("charlie_work.cloud_session.watch")
+    seen: list[watch.WatchConfig] = []
+
+    def run(cfg: watch.WatchConfig, driver: object, **kwargs: Any) -> int:
+        seen.append(cfg)
+        return watch.EXIT_OK
+
+    monkeypatch.setattr(watch, "run", run)
+    monkeypatch.setenv("FIRE_TOKEN", "placeholder")
+    monkeypatch.chdir(tmp_path)
+
+    assert watch.main(list(call["args"][module_at + 1 :])) == watch.EXIT_OK
+
+    [cfg] = seen
+    assert cfg.rework is rework
+
+
 def test_a_launcher_that_cannot_read_the_visibility_says_so(
     tmp_path: Path, spawned: list[dict[str, Any]], caplog: pytest.LogCaptureFixture
 ) -> None:

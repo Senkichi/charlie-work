@@ -56,6 +56,7 @@ def watcher_command(
     config: OrchestratorConfig,
     *,
     visibility: str | None = None,
+    rework: bool = False,
 ) -> tuple[str, ...]:
     """The watcher command template; the launcher expands the three placeholders.
 
@@ -64,6 +65,8 @@ def watcher_command(
     braces in a configured value, a path or the interpreter reach the process
     as written. ``visibility`` is the repo's visibility as the launcher read it
     (:func:`_launcher_visibility`); the watcher looks it up itself without one.
+    ``rework`` tells the watcher the branch already has a pull request, which
+    changes the outcome it accepts and the protocol it gives the session.
     """
     cloud = config.cloud
     return (
@@ -95,6 +98,7 @@ def watcher_command(
         "--fire-token-env",
         _literal(cloud.fire_token_env),
         *(("--allow-public-repo",) if cloud.allow_public_repo else ()),
+        *(("--rework",) if rework else ()),
         *(("--repo-visibility", visibility) if visibility in VISIBILITIES else ()),
         # Last: it takes the rest of the argv.
         "--claude-command",
@@ -335,6 +339,7 @@ def launch_cloud_worker(
             repo_root,
             resolved,
             visibility=_launcher_visibility(repo_root, resolved),
+            rework=rework,
         ),
         env=worker_env,
         rework=rework,
