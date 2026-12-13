@@ -8,11 +8,13 @@ request the shell does not serve. This drives the real ``decide_stalled``, the r
 ``_serve`` and ``_apply``, and an opencode sidecar on disk, one pass at a time, with
 each pass's ``WorkerView`` re-read from that sidecar as ``run_stalled_sweep`` does.
 
-Only ``release_pipe_holders`` is patched (killing an orphan is covered against real
-processes in ``test_pipe_holder_release.py``). The worker is a real sleeping process,
-so "left running" and "reaped" are observed on the process, not inferred from a call.
-(Named ``test_dws_*`` so the dormant-module guard does not read this as a
-one-module-one-test file.)
+Only the host process-table seams are patched: ``release_pipe_holders`` (killing
+an orphan is covered against real processes in ``test_pipe_holder_release.py``)
+and ``sweep_orphan_processes`` (the CommandLine-match parsing and refusal shapes
+are covered in ``test_process_utils_sweep_orphan_processes.py``). The worker is a
+real sleeping process, so "left running" and "reaped" are observed on the process,
+not inferred from a call. (Named ``test_dws_*`` so the dormant-module guard does
+not read this as a one-module-one-test file.)
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ import pytest
 from charlie_work import worker
 from charlie_work.claude_code import _sidecar_path as claude_sidecar_path
 from charlie_work.config import OrchestratorConfig
-from charlie_work.dead_worker_sweep import apply_stalled
+from charlie_work.dead_worker_sweep import apply_stalled, effects_sessions
 from charlie_work.dead_worker_sweep.decide_stalled import RELEASE_RESUME_GRACE
 from charlie_work.process_utils import get_process_start_time
 from charlie_work.state import load_state
@@ -131,6 +133,26 @@ class _ReleaseSpy:
         return self.result
 
 
+@pytest.fixture
+def orphan_sweep_calls(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Record the lane's orphan sweep without paying its host-wide PowerShell query.
+
+    No process these tests start carries the worktree path in its command line
+    (the sleeper's cwd is the worktree, but cwd is not part of CommandLine), so the
+    real sweep's answer is always ``[]`` after a cold ``Get-CimInstance`` spawn whose
+    cost is set by the CI host, not by the lane under test. Recording the calls pins
+    that the lane still reaches the seam.
+    """
+    calls: list[str] = []
+
+    def _sweep(worktree_path: str) -> list[dict[str, Any]]:
+        calls.append(worktree_path)
+        return []
+
+    monkeypatch.setattr(effects_sessions, "sweep_orphan_processes", _sweep)
+    return calls
+
+
 def _pass(s: Stalled, now: datetime, *, dry_run: bool = False) -> dict[str, int] | None:
     """One lane pass over the dispatch: the view is re-read from the sidecar on disk."""
     (view,) = worker.iter_workers(s.sessions_dir)
@@ -149,7 +171,7 @@ def _event_kinds(s: Stalled) -> list[str]:
 
 
 def test_release_then_grace_then_the_ordinary_reap(
-    stalled: Stalled, monkeypatch: pytest.MonkeyPatch
+    stalled: Stalled, monkeypatch: pytest.MonkeyPatch, orphan_sweep_calls: list[str]
 ) -> None:
     spy = _ReleaseSpy(RELEASED)
     monkeypatch.setattr(apply_stalled, "release_pipe_holders", spy)
@@ -178,11 +200,12 @@ def test_release_then_grace_then_the_ordinary_reap(
     assert entry == {"issue": ISSUE, "pid": pid}
     assert len(spy.calls) == 1
     assert s.proc.wait(timeout=15) is not None, "pass 3 must reap the worker"
+    assert orphan_sweep_calls == [str(s.worktree)]
     assert _event_kinds(s) == ["session_tool_released", "session_stalled"]
 
 
 def test_nothing_to_release_is_reaped_at_once_and_leaves_no_release_stamp(
-    stalled: Stalled, monkeypatch: pytest.MonkeyPatch
+    stalled: Stalled, monkeypatch: pytest.MonkeyPatch, orphan_sweep_calls: list[str]
 ) -> None:
     spy = _ReleaseSpy(())
     monkeypatch.setattr(apply_stalled, "release_pipe_holders", spy)
@@ -193,11 +216,12 @@ def test_nothing_to_release_is_reaped_at_once_and_leaves_no_release_stamp(
     assert len(spy.calls) == 1
     assert stalled.sidecar_field("tool_released_at") is None
     assert stalled.proc.wait(timeout=15) is not None
+    assert orphan_sweep_calls == [str(stalled.worktree)]
     assert _event_kinds(stalled) == ["session_stalled"]
 
 
 def test_dry_run_kills_nothing_stamps_nothing_and_never_reaches_the_release(
-    stalled: Stalled, monkeypatch: pytest.MonkeyPatch
+    stalled: Stalled, monkeypatch: pytest.MonkeyPatch, orphan_sweep_calls: list[str]
 ) -> None:
     """The outcome production actually reaches under dry-run: a reap preview, no release."""
     spy = _ReleaseSpy(RELEASED)
