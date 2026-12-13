@@ -300,7 +300,7 @@ class LocalFileGitHub(NoRemoteCiFleet):
         # gh lists newest first.
         return [self._to_dict(i) for i in sorted(selected, key=lambda i: i.number, reverse=True)]
 
-    def issue_view(self, number: int) -> dict[str, Any]:
+    def issue_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]:
         issue = self._scan().by_number().get(number)
         return self._to_dict(issue) if issue is not None else {}
 
@@ -557,6 +557,12 @@ class LocalFileGitHub(NoRemoteCiFleet):
         # Issue #2434: queue the appended comment so the pass-end commit
         # covers it (same enforcement point as the frontmatter writes).
         queue_issue_write(self.repo_root, self.issues_dir, issue.path, "comment")
+
+    def edit_issue_comment(self, comment_id: str, body: str) -> bool:
+        # Local issue-file comments have no stable comment ids; the footer
+        # strip lane never runs on this backend (it publishes no PRs), so the
+        # unsupported edit is a value rather than an exception.
+        return False
 
     def pr_comment(self, number: int, body_file: Path) -> None:
         raise GitHubError(_NO_REMOTE)

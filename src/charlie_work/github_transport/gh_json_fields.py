@@ -253,6 +253,7 @@ _COMMON: dict[str, FieldSpec] = {
     "updatedAt": _scalar("updatedAt"),
     "closedAt": _scalar("closedAt"),
     "author": _AUTHOR,
+    "viewerDidAuthor": _scalar("viewerDidAuthor"),
     "labels": _LABELS,
 }
 
@@ -272,6 +273,7 @@ _REGISTRY: dict[str, dict[str, FieldSpec]] = {
         "mergeable": _scalar("mergeable"),
         "mergeStateStatus": _scalar("mergeStateStatus"),
         "mergedAt": _scalar("mergedAt"),
+        "comments": _COMMENTS,
         "additions": _scalar("additions"),
         "deletions": _scalar("deletions"),
         "reviewDecision": _string("reviewDecision"),

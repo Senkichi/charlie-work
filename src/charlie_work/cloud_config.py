@@ -58,6 +58,9 @@ class CloudConfig:
     0 and ``charlie doctor --adapter-probe`` reports it as an error. No
     placeholder is expanded.
 
+    ``strip_session_footer``: whether the daemon removes the footer a cloud
+    session leaves on issue/PR bodies and conversation comments it authored.
+
     ``allow_public_repo``: the watcher publishes the worker prompt on a branch of
     ``origin``, which anyone can read when the repo is public. It checks the
     repo's visibility before it publishes and refuses a public repo (or one it
@@ -74,6 +77,7 @@ class CloudConfig:
     trigger_id: Annotated[str, Typed] = ""
     fire_token_env: Annotated[str, Typed] = ""
     launch_prefix: Annotated[tuple[str, ...], CommandTemplate(())] = ()
+    strip_session_footer: Annotated[bool, Typed] = True
     allow_public_repo: Annotated[bool, Typed] = False
 
     @property
