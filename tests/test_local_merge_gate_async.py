@@ -13,10 +13,10 @@ fleet lane. The gate is now a two-phase state machine:
   moved, and relaunch (bounded) when the runner died without reporting.
 
 At most one gate is in flight per repository; other approved records get
-``local_merge_deferred``. Every test below drives a real git repo, a real
-``LocalFileGitHub`` backend, and real runner processes (``python -c`` suites),
-matching the existing ``test_local_lane.py`` / ``test_local_issues_merge_gate``
-fixture style.
+``local_merge_deferred``. Every test below drives a real git repo and a real
+``LocalFileGitHub`` backend. The process-behavior tests also spawn real runner
+processes (``python -c`` suites); the bounded-relaunch tests seed gate artifacts
+and use the shared scrubbing fake launch instead.
 """
 
 from __future__ import annotations
@@ -30,6 +30,8 @@ from pathlib import Path
 import pytest
 
 from charlie_work import local_suite_runner, quiesce
+from charlie_work.atomic_write import write_json_atomic
+from charlie_work.host.fakes import FakeProcessProbe
 from charlie_work.host_load import pytest_tree_load
 from charlie_work.local_lane import (
     SUITE_TIMEOUT_SECONDS,
@@ -43,7 +45,6 @@ from charlie_work.workflow import OrchestratorApp
 from _local_gate_async_fixtures import (  # noqa: E402
     FAIL_SUITE,
     SLEEP_SUITE,
-    UNALLOCATABLE_PID,
     _adopt_and_approve,
     _approved_sleep_gate,  # noqa: F401 -- registers the scaffold fixture (#2642)
     _commit_file,
@@ -61,6 +62,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     _wait_for_result,
     _wait_pid_dead,
 )
+from _local_gate_journal import install_fake_launch
 
 # The gate delegate does ``import charlie_work.workflow as _wf`` at module
 # level, so it may only be imported *after* ``charlie_work.workflow`` has been
@@ -489,93 +491,77 @@ def test_timeout_kills_tree_and_relaunches_without_rework(lane_repo: Path) -> No
 
 
 def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
-    lane_repo: Path,
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
     """A runner that died without writing a result is never green: the gate
     relaunches (bounded), then escalates the infrastructure anomaly."""
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
-    config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
-    app = _lane_app(lane_repo, issues_dir, config=config)
+    app = _lane_app(lane_repo, issues_dir)
     _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
 
-    app._local_merge_approved()
-    launched = {_gate_identity(app, 7)}
+    assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
+    assert len(fake.calls) == 1
 
-    try:
-        for orphan in range(1, LOCAL_SUITE_GATE_MAX_ORPHANS + 1):
-            _kill_claimed_gate(app, 7)
-            # The kill is not atomic: the runner wrapper can write a rc!=0 result in
-            # the window between its child and itself dying. That is an infra
-            # outcome (#2127), not the orphan this test exercises -- drop it.
-            _gate_paths(app, 7).result.unlink(missing_ok=True)
-            results = app._local_merge_approved()
-            assert results[0]["outcome"] == "suite_launched", f"orphan {orphan}"
-            state = load_state_locked(app.paths.state_file)
-            # Launch identity, not bare pid: the OS may reuse a dead wrapper's pid.
-            identity = _gate_identity(app, 7)
-            assert identity not in launched
-            launched.add(identity)
-            assert state["prs"]["7"]["local_suite_orphan_count"] == orphan
-            # Never green on a missing result.
-            assert state["prs"]["7"]["status"] == "approved"
+    _seed_dead_claim(app, lane_repo, 7, head, orphan_count=LOCAL_SUITE_GATE_MAX_ORPHANS - 1)
 
-        _kill_claimed_gate(app, 7)
-        _gate_paths(app, 7).result.unlink(missing_ok=True)  # kill-window result, see above
-        results = app._local_merge_approved()
+    results = app._local_merge_approved()
+    assert results[0]["outcome"] == "suite_launched"
+    assert results[0]["reason"] == "orphaned_gate"
+    record = load_state_locked(app.paths.state_file)["prs"]["7"]
+    assert record["local_suite_orphan_count"] == LOCAL_SUITE_GATE_MAX_ORPHANS
+    # Never green on a missing result.
+    assert record["status"] == "approved"
+    assert len(fake.calls) == 2
 
-        assert results[0]["outcome"] == "error"
-        state = load_state_locked(app.paths.state_file)
-        assert state["prs"]["7"]["status"] == "escalated"
-        assert state["prs"]["7"]["escalation_reason"] == "local_merge_error"
-        assert "local_merge_failed" in _event_kinds(app)
-    finally:
-        # A failing assert must not leak the live time.sleep(600) wrapper.
-        _kill_claimed_gate(app, 7)
+    results = app._local_merge_approved()
+
+    assert results[0]["outcome"] == "error"
+    record = load_state_locked(app.paths.state_file)["prs"]["7"]
+    assert record["status"] == "escalated"
+    assert record["escalation_reason"] == "local_merge_error"
+    assert "local_merge_failed" in _event_kinds(app)
+    assert len(fake.calls) == 2
 
 
-def test_malformed_result_file_is_never_green(lane_repo: Path) -> None:
+def test_malformed_result_file_is_never_green(
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
     """A result file the gate cannot parse is not a green suite -- the record
     stays approved and the gate relaunches rather than merging unverified."""
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
-    # SLEEP_SUITE keeps the relaunched wrapper alive until ``finally`` (#2252).
-    config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
-    app = _lane_app(lane_repo, issues_dir, config=config)
+    app = _lane_app(lane_repo, issues_dir)
     _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
     paths = _gate_paths(app, 7)
     paths.gate_dir.mkdir(parents=True, exist_ok=True)
     paths.result.write_text("{not json", encoding="utf-8")
-    # A recycled just-exited pid could read live (or be reused by the
-    # relaunch itself), so the stale claim uses an unallocatable pid (#2207).
-    stale_pid = UNALLOCATABLE_PID
     _seed_dead_claim(app, lane_repo, 7, head)
 
     results = app._local_merge_approved()
 
-    try:
-        assert results[0]["outcome"] == "suite_launched"
-        state = load_state_locked(app.paths.state_file)
-        record = state["prs"]["7"]
-        assert record["status"] == "approved"
-        assert record["local_suite_orphan_count"] == 1
-        assert not is_ancestor(lane_repo, head, branch_head_sha(lane_repo, "main"))
-        # A fresh (pid, start-time) claim replaced the stale one (#2207) and
-        # the launch scrubbed the malformed file before the spawn.
-        new_pid, new_start = _gate_identity(app, 7)
-        assert new_pid != stale_pid
-        assert new_start
-        assert not paths.result.exists()
-        assert is_pid_alive(new_pid, new_start)
-    finally:
-        _kill_claimed_gate(app, 7)
+    assert results[0]["outcome"] == "suite_launched"
+    record = load_state_locked(app.paths.state_file)["prs"]["7"]
+    assert record["status"] == "approved"
+    assert record["local_suite_orphan_count"] == 1
+    assert not is_ancestor(lane_repo, head, branch_head_sha(lane_repo, "main"))
+    assert not paths.result.exists()
+    assert len(fake.calls) == 1
 
 
-def test_result_for_wrong_head_is_not_accepted(lane_repo: Path) -> None:
+def test_result_for_wrong_head_is_not_accepted(
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
     """A result file from an earlier gate epoch (different head under test)
     must not resolve the current claim -- missing-result safety."""
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -592,40 +578,57 @@ def test_result_for_wrong_head_is_not_accepted(lane_repo: Path) -> None:
 
     results = app._local_merge_approved()
 
-    try:
-        assert results[0]["outcome"] == "suite_launched"
-        assert not is_ancestor(lane_repo, head, branch_head_sha(lane_repo, "main"))
-    finally:
-        _kill_claimed_gate(app, 7)
+    assert results[0]["outcome"] == "suite_launched"
+    assert results[0]["reason"] == "orphaned_gate"
+    assert not is_ancestor(lane_repo, head, branch_head_sha(lane_repo, "main"))
+    assert len(fake.calls) == 1
 
 
-def test_resync_bound_escalates_when_base_never_settles(lane_repo: Path) -> None:
+def test_resync_bound_escalates_when_base_never_settles(
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
     """A base that keeps moving during the suite is bounded: after
     ``LOCAL_SUITE_GATE_MAX_RESYNCS`` relaunches the gate escalates instead of
     spinning forever."""
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
     _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
 
-    app._local_merge_approved()
-    for resync in range(1, LOCAL_SUITE_GATE_MAX_RESYNCS + 1):
-        _wait_for_result(app, 7)
+    assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
+    assert len(fake.calls) == 1
+    _seed_dead_claim(app, lane_repo, 7, head, resync_count=LOCAL_SUITE_GATE_MAX_RESYNCS - 1)
+
+    for resync in range(LOCAL_SUITE_GATE_MAX_RESYNCS, LOCAL_SUITE_GATE_MAX_RESYNCS + 2):
+        record = load_state_locked(app.paths.state_file)["prs"]["7"]
+        write_json_atomic(
+            _gate_paths(app, 7).result,
+            {
+                "ok": True,
+                "returncode": 0,
+                "head_sha": record["local_suite_head"],
+                "base_sha": record["local_suite_base_sha"],
+                "ended_at": datetime.now(UTC).isoformat(),
+            },
+        )
         _commit_file(lane_repo, f"move{resync}.py", "m = 1\n", f"base move {resync}")
         results = app._local_merge_approved()
-        assert results[0]["outcome"] == "suite_launched", f"resync {resync}"
+        if resync > LOCAL_SUITE_GATE_MAX_RESYNCS:
+            break
+        assert results[0]["outcome"] == "suite_launched"
+        assert results[0]["reason"] == "resync"
         record = load_state_locked(app.paths.state_file)["prs"]["7"]
-        assert record["local_suite_resync_count"] == resync
-
-    _wait_for_result(app, 7)
-    _commit_file(lane_repo, "move_final.py", "m = 2\n", "base move final")
-    results = app._local_merge_approved()
+        assert record["local_suite_resync_count"] == LOCAL_SUITE_GATE_MAX_RESYNCS
+        assert len(fake.calls) == 2
 
     assert results[0]["outcome"] == "error"
-    state = load_state_locked(app.paths.state_file)
-    assert state["prs"]["7"]["status"] == "escalated"
-    assert state["prs"]["7"]["escalation_reason"] == "local_merge_error"
+    record = load_state_locked(app.paths.state_file)["prs"]["7"]
+    assert record["status"] == "escalated"
+    assert record["escalation_reason"] == "local_merge_error"
+    assert len(fake.calls) == 2
 
 
 def test_gate_aborted_when_record_leaves_approved(lane_repo: Path) -> None:
