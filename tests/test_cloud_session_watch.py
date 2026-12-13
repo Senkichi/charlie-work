@@ -253,7 +253,7 @@ def test_rework_session_reporting_no_title_or_body_completes(rig: Rig) -> None:
     assert "the outcome's `pr_comment`" in seen["prompt"]
     assert "none exists yet" not in seen["prompt"]
     assert "pr_title" not in seen["prompt"]
-    assert "{" not in seen["prompt"]
+    assert "say so in `pr_comment`" in seen["prompt"]
 
 
 def test_rework_shaped_outcome_on_a_first_dispatch_is_rejected(rig: Rig) -> None:

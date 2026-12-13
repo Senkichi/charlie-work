@@ -324,8 +324,10 @@ works as it does for a local worker.
    and URL, which are saved in `issue-<n>.cloud-state.json` and logged.
 4. **Work.** The session checks out the worker's branch, does the issue, pushes
    its commits there and, last, pushes the outcome branch
-   `fleet-outcome/issue-<n>-a<k>` holding `worker-outcome.json` (including
-   `pr_title`, `pr_body` and a `tests` object). It does not open the PR.
+   `fleet-outcome/issue-<n>-a<k>` holding `worker-outcome.json` (including a
+   `tests` object, and on a first dispatch the `pr_title` and `pr_body` the
+   fleet opens the PR with; a rework carries neither, only an optional
+   replacement `pr_body` and a `pr_comment`). It does not open the PR.
 5. **Collect.** Every `cloud.poll_seconds` the watcher lists the two branches.
    Once the outcome branch holds a usable outcome, it fast-forwards the worktree,
    writes `.worker-outcome.json` (the file a local worker writes), deletes both
