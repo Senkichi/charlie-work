@@ -705,11 +705,12 @@ No operator gate: each step proceeds on the signal named.
 - [ ] **Step 3: Watch the first ten cloud dispatches.** Pre-set thresholds, all read from the event log and the PR list:
   - at least 8 of 10 end in an opened PR without a human touching them;
   - no `CLOUD_OUTCOME_INVALID`;
-  - every start failure is followed by a `role_fallback_selected` event and a local launch for the same issue;
+  - every start failure restricts the cloud entry and returns its issue to ready, and every local launch made while the entry is restricted writes a `role_fallback_selected` event (reworded by the operator on 2026-12-13 after round 1; as first written it asked for a `role_fallback_selected` event and a local launch for the same issue);
   - the first host CI run on cloud-authored PRs passes at a rate no more than 10 points below the last 20 locally authored PRs in the same repo;
   - no `fleet-prompt/*` or `fleet-outcome/*` branch outlives its watcher by more than one daemon pass.
   - Watched, not a threshold: `CLOUD_SESSION_TIMEOUT` events. A cluster of them points at a usage limit hit inside the session (the open unknown), which holds a cloud slot for `max_session_minutes`; record it in the design doc if seen.
 - [ ] **Step 4: Decide by the numbers.** All five met → add `claude-cloud` first in the global worker chain (inert in a repo until it has a task: trigger ids are per repo, so widening to a repo needs the operator to make that repo's task and token, once per repo; list the repos that would benefit in the final report and ask once, batched), raise `cloud.max_concurrent_sessions` only as far as the subscription's limit windows allow (watch `rate_limited` deaths on the cloud entry: more than one per hour means lower it), and write Phase 2's plan. Any missed → remove the entry from the pilot chain (the kill switch), record which threshold failed and the evidence in the design doc, fix, and repeat step 3. After three failed rounds on the same threshold, stop and report to the operator with the evidence.
+  - As of 2026-12-13 the global chain is not widened, because the entry is not yet inert in a repo without a task (#3805); see the design doc's pilot record, "Decision".
 - [ ] **Step 5: Record the host effect.** Compare, over a comparable window before and after: test processes started by workers on the host, and antivirus CPU time. Put the numbers in the design doc. They are the input to Phase 3's priority.
 
 ---
