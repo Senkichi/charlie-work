@@ -81,8 +81,8 @@ def _local_gate_attach_failed(
     """A gate launch could not attach the branch worktree; nothing is in flight.
 
     A first launch (``reason="new"``) retries on the next pass. A relaunch has
-    already cleared its claim, so a retry would come back as a ``"new"`` launch
-    that restarts the episode's relaunch counters at 0: escalate instead.
+    already cleared its claim, so a retry would hide the attach failure in an
+    ordinary ``"new"`` launch: escalate instead.
     """
     entry["outcome"] = "error"
     entry["detail"] = f"could not attach a worktree for {branch!r}"

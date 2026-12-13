@@ -261,6 +261,7 @@ def _spy_gate_updates(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[s
 def test_stale_green_pairing_relaunch_counters(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
 ) -> None:
+    """A stale deferred-green pairing relaunches as a bounded resync."""
     app, _head = _approved_lane(lane_repo)
     _set_record_fields(
         app,
@@ -272,27 +273,33 @@ def test_stale_green_pairing_relaunch_counters(
         local_suite_infra_relaunch_count=1,
     )
     journal, _probe = _install_journal(monkeypatch, fake_host)
+    updates = _spy_gate_updates(monkeypatch)
 
     results = app._local_merge_approved()
 
     assert results[0]["outcome"] == "suite_launched"
-    assert results[0]["reason"] == "new"
-    first_save = journal.saves()[0]
-    assert first_save.changed == {
+    assert results[0]["reason"] == "resync"
+    first_write = updates[0][1]
+    assert first_write == {
         "local_suite_passed_head": None,
         "local_suite_passed_base": None,
+        "local_suite_resync_count": 3,
+        "local_suite_orphan_count": 1,
+        "local_suite_infra_relaunch_count": 1,
     }
     launched = _events_of_kind(app, "local_suite_launched")
-    assert launched[-1]["payload"]["reason"] == "new"
-    claim_save = journal.saves()[-1]
-    assert claim_save.changed["local_suite_resync_count"] == 0
-    assert claim_save.changed["local_suite_orphan_count"] == 0
-    assert claim_save.changed["local_suite_infra_relaunch_count"] == 0
+    assert launched[-1]["payload"]["reason"] == "resync"
+    claim_update = updates[-1][1]
+    assert claim_update["local_suite_resync_count"] == 3
+    assert claim_update["local_suite_orphan_count"] == 1
+    assert claim_update["local_suite_infra_relaunch_count"] == 1
+    assert journal.launch.calls
 
 
 def test_crash_between_claim_clear_and_relaunch_claim_write(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
 ) -> None:
+    """A crash inside a relaunch does not restart the episode counters."""
     app, head = _approved_lane(lane_repo)
     _seed_dead_claim(
         app, lane_repo, 7, head, resync_count=1, orphan_count=1, infra_relaunch_count=0
@@ -312,10 +319,10 @@ def test_crash_between_claim_clear_and_relaunch_claim_write(
 
     assert results[0]["outcome"] == "suite_launched"
     assert results[0]["reason"] == "new"
-    assert _counters(_record(app)) == (0, 0, 0)
+    assert _counters(_record(app)) == (1, 1, 0)
     claim_update = updates[-1][1]
-    assert claim_update["local_suite_resync_count"] == 0
-    assert claim_update["local_suite_orphan_count"] == 0
+    assert claim_update["local_suite_resync_count"] == 1
+    assert claim_update["local_suite_orphan_count"] == 1
     assert claim_update["local_suite_infra_relaunch_count"] == 0
 
 
