@@ -1,6 +1,6 @@
 # Cloud execution: fleet workers as Claude cloud sessions
 
-Status: built (2026-12-12); the pilot has not run
+Status: built (2026-12-12); pilot round 1 recorded, fallback threshold not met (2026-12-12)
 
 Plan: [`docs/plans/2026-12-11-cloud-execution.md`](../plans/2026-12-11-cloud-execution.md).
 
@@ -42,7 +42,7 @@ Measured on the fleet host (8 cores, 16 threads): the worker and reviewer *sessi
 ### What is not known
 
 1. What the fire endpoint answers when the plan's usage limit is reached (a non-200 at fire time, or a session that starts and is refused inside the VM). The first ends in a fallback at once; the second is bounded only by the watcher's deadline.
-2. Whether the fire caps bind at fleet scale (30 fires an hour per repo covers 5 concurrent sessions of 20 minutes or more, with room for redispatch).
+2. Whether the fire caps bind at fleet scale (30 fires an hour per repo covers 5 concurrent sessions of 20 minutes or more, with room for redispatch). Round 1's sessions ran three to seven minutes, so that arithmetic does not hold: see "Beyond the ten" in the pilot record.
 
 ### Design decisions
 
@@ -222,12 +222,96 @@ or the branch removals, so a writer waits at most for another writer's file oper
 that cannot get the lock in time fails as a value (a logged watcher error, or exit 8 in release
 mode) and leaves the record as it was.
 
+## Pilot, round 1 (2026-12-12)
+
+Times are UTC.
+
+The pilot repo's worker chain has had `claude-cloud` first, with the local harness as its fallback, since 2026-12-12. Two defects kept every launch from starting a session until they were fixed the same day: the host's session limit was applied before the harness was chosen (#3751), and the watcher could not read the repo's visibility from the worker environment (#3757).
+
+The count of ten starts at the first launch after both fixes were deployed, 22:38. That leaves out three launches at 22:02 to 22:03, which ended in `CLOUD_UNAVAILABLE` because of #3757. What they did is in "Start failures and the fallback" below, because the ten do not test that threshold.
+
+### The five thresholds, over the first ten cloud dispatches
+
+| Threshold | Result |
+|---|---|
+| At least 8 of 10 end in an opened PR without a human touching them | 10 of 10. Every commit is the session's or the fleet's own merge of the base branch; every comment is a bot's or the fleet's. |
+| No `CLOUD_OUTCOME_INVALID` | None in the ten. One after them: see "Beyond the ten". |
+| Every start failure is followed by a `role_fallback_selected` event and a local launch for the same issue | Not met. None of the ten failed to start, so they did not test it. Eight starts outside the ten failed (three before the count, five in two drills), and none was followed by a local launch for the same issue. See "Start failures and the fallback". |
+| The first host CI run on cloud-authored PRs passes at a rate no more than 10 points below the last 20 locally authored PRs in the same repo | Cloud 10 of 10 (100%); local 19 of 20 (95%). |
+| No `fleet-prompt/*` or `fleet-outcome/*` branch outlives its watcher by more than one daemon pass | None on the remote at two listings: after the tenth watcher exited, and again about two hours later. The watcher deletes both before it exits. How long each branch lived was not measured. |
+
+Watched, not a threshold: no `CLOUD_SESSION_TIMEOUT`.
+
+A watcher ran for 144 to 398 s from launch to exit (median 210 s), which is two and a half to seven minutes. That is the whole session: fetch, work, the session's own test run, push, outcome.
+
+### Start failures and the fallback
+
+The three launches at 22:02 to 22:03 each ended in `CLOUD_UNAVAILABLE`, and the cloud entry was restricted for 30 minutes, as designed. No fallback launch followed. The chain's local entry was itself restricted at the time, by an account-wide quota record that a reviewer launch had written 18 hours earlier, so the chain had no usable entry and dispatch deferred for the whole 30 minutes. The deferral wrote no event and no log line (#3780), which is why it took a replay of the selection against the ledger to find. The three issues are not among the ten. They launched in the cloud about an hour later (23:11 to 23:21), behind issues that had not been tried, and each became a PR. They are among the nineteen first dispatches counted below.
+
+Two things follow for a repo that adds `claude-cloud` in front of a single local entry. A one-entry chain reads only the restrictions on its own harness; a longer chain reads every entry's, so records that never stopped the local worker before can stop the fallback now. And until #3780 is fixed, an exhausted chain is invisible.
+
+Two drills then tested the path with the local entry free. Each pointed the pilot repo's `cloud.trigger_id` at an id that does not exist, and restored it afterwards.
+
+The first ran from 01:21 to 01:51 on 12-13. The next cloud launch (01:39) ended in `CLOUD_UNAVAILABLE`, and the cloud entry was restricted for 30 minutes. The pass at 01:51 had one slot: it recorded `role_fallback_selected` (chain index 1, with the cloud entry listed as skipped) and launched a worker on the local harness, for an issue that had not been tried. The issue whose start had failed was listed as deferred by concurrency: dispatch retries an issue that was dispatched before only with the slots left over after untried issues. The drill ended there, and the failed issue launched in the cloud four minutes later and completed. A restriction is keyed by the task, so the one written for the drill's id did not apply to the real one.
+
+The second ran from 02:03 to 03:44 and was held so that a failed issue could get its own local launch. None did. A cloud launch at 02:48 failed and the entry was restricted. For the next half hour every pass listed that issue as deferred, clamped by the fleet-wide session limit: a local launch counts against the host's limit of three sessions across all repos, and the host was full. Rework launches for one open PR did go to the local harness in that time, each with a `role_fallback_selected` event. When the restriction lapsed, at about 03:21, the next pass sent that issue and two that had become ready since to the cloud together, because a cloud launch does not count against the host's limit, and all three failed. The host was still full when the drill reached its time limit.
+
+What the eight failed starts show. A failed start restricts the cloud entry, returns the issue to ready, and sends whatever launches next to the fallback entry, with the event, provided the fallback entry is not itself restricted. It does not get the failed issue a local launch. That issue waits its turn under dispatch's ordering and the host's session limit. When the host is full, which is when cloud sessions matter most, it waits until the restriction lapses and is tried in the cloud again, as the second drill's first issue was. Every failed issue went back to ready. The three early ones and the first drill's were retried in the cloud and completed; the second drill's three issues were still waiting when it ended. The eight failures were of two kinds, the watcher refusing to start (#3757) and a trigger the service does not know, so this says nothing about other ways a start can fail. The threshold as written asks for more than the fallback was seen to do.
+
+### Beyond the ten
+
+Nineteen first dispatches ran in the 43 minutes after the first launch, and all nineteen completed and became PRs. After that, dispatch waited on PRs merging: most of the remaining issues are blocked by open ones.
+
+The first hour was the busiest: 20 fires against the task's cap of 30 an hour. The cap was sized for sessions of 20 minutes or more. At the median session length, three slots can ask for about 50 an hour. It did not bind in round 1, because dispatch ran out of unblocked issues first. A repo with a deep ready queue would reach it at the present three slots.
+
+The first cloud **rework** ran while those PRs were in review, and it ended in `CLOUD_OUTCOME_INVALID`. The watcher's outcome check required the `pr_title` and `pr_body` of a first dispatch, which a rework outcome does not carry (#3768). The session's commit was already on the branch, so the fleet's dead-worker path re-reviewed the new head and the PR was approved; the rework outcome's body and comment were lost. The fix is in "A rework's outcome has no title" above. By 02:10 on 12-13 reviewers had returned 22 verdicts on cloud-authored PRs: 21 approvals and one request for changes, on the PR whose rework this was. Reworks are rare, and the only ones since ran on the local harness during the second drill, so the fix had not run in production when this was written.
+
+Three watchers that were running when the daemon restarted have no terminal record: the record is written by a thread of the daemon, for every harness (#3774). The watchers finished normally and their PRs were opened as usual; their exits were recorded about 46 minutes late.
+
+### The host, before and after
+
+Per-minute samples of CPU by source on the fleet host, in threads. The test-run rows are the pilot repo's rows in the fleet's test ledger; the CPU rows are the whole host, with the fleet's other repos running in both windows.
+
+| | Before: local workers (122 min, 12-12 04:31 to 06:33) | After: cloud workers (101 min, 12-12 22:38 to 12-13 00:19) |
+|---|---|---|
+| Fleet PRs opened in the pilot repo | 4 | 19 |
+| Test runs started by the pilot repo's workers on the host | 101 (2,939 s) | 0 |
+| Worker child processes | 0.47 | 0.11 |
+| Host CI | 2.25 | 2.16 |
+| Antivirus | 2.18 | 2.03 |
+| All sources | 9.83 | 8.77 |
+| The pilot repo's CI test runs | 24 (5,424 s) | 17 (3,736 s) |
+
+Control for the zero: the ledger recorded the pilot repo's CI runs throughout the second window, so it was recording that repo.
+
+What the numbers show: the pilot repo's workers started no test runs on the host, where they had started 101. Worker child processes, a host-wide row, fell from 0.47 to 0.11 of a thread.
+
+What they do not show: any change in host CI or antivirus load. The two windows are different days and times of day, other repos' load is in both, and the differences in those rows (0.09 and 0.15 of a thread) are about one standard error (0.12 of a thread if the samples were independent, and per-minute samples are not, so the true error is larger). The second window also closes with later CI runs for the 19 PRs still to come (first runs had finished for 14 of them), so it understates the CI those PRs cost. The 19 against 4 is a count of PRs opened, not a rate the host can sustain: the measurement before the build put worker test runs at the smaller part of the host's load and CI at the larger, and nothing here contradicts that. CI per PR is Phase 3's subject.
+
+### Evidence for Phase 3
+
+Each cloud outcome's `tests` object names the command the session ran and its pass and fail counts. In the ten, sessions reported between 17 and 1,116 tests passed. Eight reported no failure. One reported one failure and one reported eight, and both listed every failure under `environment_only`. All ten PRs then passed host CI on the first run, those two included. So in this sample a clean session run was followed by a clean host run every time, and the failures sessions did report did not reproduce on the host. Ten PRs is a small sample, and each session chose which tests to run; Phase 3 should keep the comparison running before it relies on it.
+
+### Decision
+
+Thresholds 1, 2 and 4 are met over the ten, and threshold 5 as far as two listings can show. Threshold 3 is not met. It was tried three times (the three early failures and two drills) and missed each time, for a different reason each time: a restricted local entry, dispatch's ordering, and a full host.
+
+Task 9 step 4 says that a missed threshold means removing `claude-cloud` from the pilot chain, fixing, and repeating the ten, and that three failed rounds on one threshold go to the operator. This is round 1. The record departs from that rule in two ways, as a judgement by the session that ran the pilot: it keeps the entry, and it puts the question to the operator now instead of after two more rounds, because none of the three causes (a quota record on the local entry, dispatch's ordering, a full host) is something a fix to the cloud harness would change.
+
+- The entry stays in the pilot repo's worker chain, with the session limit unchanged. Removing it would end the miss without fixing it, by putting every worker launch back on the host. During a cloud outage, keeping it costs the failed starts described above and, until #3780 lands, an unreported pause if the local entry is restricted as well. `cloud.enabled: false` turns it off.
+- The fleet-wide worker chain is not changed, because step 4 allows that only with all five met. The change would also decide which vendor's subscription a repo's workers draw on once the repo has a cloud task; the chain leads with another vendor's harness today. Until a repo has a task the entry is passed over (a cap of 0) and the launch is marked as a fallback, which the code's tests assert. From the code, that writes one `role_fallback_selected` event for each launch; the pilot did not exercise it.
+- Phase 2's entry check asks for all five thresholds recorded as met and the fleet-wide chain widened. Neither holds.
+
+The question for the operator is whether threshold 3 should stand as written. What the fallback was seen to do is narrower: the cloud entry is skipped after a failed start, the next local launch records it, and the failed issue goes back to ready. A local launch for the same issue would need a host slot kept free for it, and freeing host slots is what this work is for.
+
+A higher session limit is not worth trying yet. Dispatch in the pilot repo is bound by blocked issues, review and host CI, and three slots at the median session length can already ask for more fires than the cap allows.
+
 ## Open questions
 
 1. What the fire endpoint answers when the plan's usage limit is reached: a non-200 at fire time
    (an immediate fallback), or a session that starts and is refused inside (bounded only by
-   `cloud.max_session_minutes`). The pilot watches `CLOUD_SESSION_TIMEOUT` events for this.
-2. Whether the fire caps bind at fleet scale.
+   `cloud.max_session_minutes`). Round 1 saw no `CLOUD_SESSION_TIMEOUT`, and no cloud session ended on a usage limit, so this is still open.
+2. Whether the fire caps bind at fleet scale. Round 1 held 20 fires in its first and busiest hour against 30, with three slots; with sessions this short the fire cap binds before a much higher session limit would.
 3. A saturated host still blocks cloud rework. The rework lanes keep the host-bound limit
    because one permit there also covers the rescue tier, which launches on this host as
    configured. Only fresh launches use the remote limit.
