@@ -43,8 +43,8 @@ class FooterGitHub:
         self.calls.append(("pr_list", None))
         return [dict(row) for row in self.pr_rows]
 
-    def issue_view(self, number: int) -> dict[str, Any]:
-        self.calls.append(("issue_view", number))
+    def issue_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]:
+        self.calls.append(("issue_view", number, fields))
         return dict(self.issue_views[number])
 
     def pr_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]:
@@ -297,15 +297,18 @@ def test_config_switch_off_makes_no_scan_reads_and_no_edits(tmp_path: Path) -> N
 
 
 def test_issue_and_pr_views_request_viewer_authorship_and_pr_comments() -> None:
-    from charlie_work.github_capabilities.issues import ISSUE_VIEW_FIELDS
-    from charlie_work.cloud_session_footer_scan import PR_FOOTER_VIEW_FIELDS
+    from charlie_work.cloud_session_footer_scan import (
+        ISSUE_FOOTER_VIEW_FIELDS,
+        PR_FOOTER_VIEW_FIELDS,
+    )
     from charlie_work.github_transport import gh_json_fields as fields
 
-    issue_document = fields.document_for("issue", ISSUE_VIEW_FIELDS, "view")
+    issue_document = fields.document_for("issue", ISSUE_FOOTER_VIEW_FIELDS, "view")
     pr_document = fields.document_for("pr", PR_FOOTER_VIEW_FIELDS, "view")
 
     assert "viewerDidAuthor" in issue_document
     assert "viewerDidAuthor" in pr_document
+    assert "comments(first:100" in issue_document
     assert "comments(first:100" in pr_document
 
 

@@ -96,7 +96,9 @@ logger = logging.getLogger(__name__)
 # the same re-export pattern already used for
 # ``PR_LIST_FIELDS``/``LABEL_LIST_FIELDS``.
 ISSUE_LIST_FIELDS = "number,title,url,body,labels,author,createdAt,updatedAt,state"
-ISSUE_VIEW_FIELDS = "number,title,url,body,labels,assignees,author,viewerDidAuthor,comments,createdAt,updatedAt,state"
+ISSUE_VIEW_FIELDS = (
+    "number,title,url,body,labels,assignees,author,comments,createdAt,updatedAt,state"
+)
 
 # Fan-out width for the per-issue ``issue_view`` fallback in
 # ``are_issues_open`` (issue #870). Moved verbatim from ``github.py`` alongside
@@ -257,7 +259,7 @@ class IssuesLike(Protocol):
 
     def close_issue(self, number: int) -> bool: ...
 
-    def issue_view(self, number: int) -> dict[str, Any]: ...
+    def issue_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]: ...
 
     def issue_list(self, labels: Any = None, state: Any = None) -> list[dict[str, Any]]: ...
 
@@ -401,8 +403,10 @@ class Issues(CapabilityCollaborator):
         self._list_cache[cache_key] = result
         return result
 
-    def issue_view(self, number: int) -> dict[str, Any]:
-        result = read_json(self, JsonRead("issue", "view", ISSUE_VIEW_FIELDS, number=number))
+    def issue_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]:
+        result = read_json(
+            self, JsonRead("issue", "view", fields or ISSUE_VIEW_FIELDS, number=number)
+        )
         return result if isinstance(result, dict) else {}
 
     def close_issue(self, number: int) -> bool:

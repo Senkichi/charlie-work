@@ -19,12 +19,13 @@ from typing import Any
 
 from .atomic_write import write_text_atomic
 from .cloud_session_footer_text import strip_cloud_session_footer
-from .state import load_state, save_state, state_lock
+from .state import load_state, state_lock
 
 logger = logging.getLogger(__name__)
 
 EVENT_KIND = "cloud_session_footer_stripped"
 _STATE_KEY = "cloud_session_footer_strip"
+ISSUE_FOOTER_VIEW_FIELDS = "number,body,viewerDidAuthor,comments,state"
 PR_FOOTER_VIEW_FIELDS = "number,body,viewerDidAuthor,comments,state"
 
 
@@ -103,11 +104,10 @@ def _edit_pr_body(gh: Any, state_file: Path, number: int, body: str) -> bool:
 
 def _scan_item(gh: Any, state_file: Path, candidate: _Candidate) -> _ItemResult:
     try:
-        view = (
-            gh.issue_view(candidate.number)
-            if candidate.kind == "issue"
-            else gh.pr_view(candidate.number, fields=PR_FOOTER_VIEW_FIELDS)
-        )
+        if candidate.kind == "issue":
+            view = gh.issue_view(candidate.number, fields=ISSUE_FOOTER_VIEW_FIELDS)
+        else:
+            view = gh.pr_view(candidate.number, fields=PR_FOOTER_VIEW_FIELDS)
     except Exception as exc:  # noqa: BLE001 - read failures are retried next pass
         logger.warning(
             "cloud_session_footer: %s #%d view read failed: %s",
@@ -228,5 +228,10 @@ def scan_cloud_session_footers(app: Any, *, state_file: Path) -> None:
             }
             if removal.comment_id is not None:
                 payload["comment_id"] = removal.comment_id
-            state = app._record_event(state, EVENT_KIND, payload)
-        save_state(state_file, state)
+            state = app._record_event(
+                state,
+                # event-consumer: audit-only -- the edit is the remedy; this is the audit record
+                EVENT_KIND,
+                payload,
+            )
+        app.write_gate.save_state(state)

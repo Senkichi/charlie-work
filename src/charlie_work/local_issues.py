@@ -300,7 +300,7 @@ class LocalFileGitHub(NoRemoteCiFleet):
         # gh lists newest first.
         return [self._to_dict(i) for i in sorted(selected, key=lambda i: i.number, reverse=True)]
 
-    def issue_view(self, number: int) -> dict[str, Any]:
+    def issue_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]:
         issue = self._scan().by_number().get(number)
         return self._to_dict(issue) if issue is not None else {}
 
