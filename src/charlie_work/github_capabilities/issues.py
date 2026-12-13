@@ -96,9 +96,7 @@ logger = logging.getLogger(__name__)
 # the same re-export pattern already used for
 # ``PR_LIST_FIELDS``/``LABEL_LIST_FIELDS``.
 ISSUE_LIST_FIELDS = "number,title,url,body,labels,author,createdAt,updatedAt,state"
-ISSUE_VIEW_FIELDS = (
-    "number,title,url,body,labels,assignees,author,comments,createdAt,updatedAt,state"
-)
+ISSUE_VIEW_FIELDS = "number,title,url,body,labels,assignees,author,viewerDidAuthor,comments,createdAt,updatedAt,state"
 
 # Fan-out width for the per-issue ``issue_view`` fallback in
 # ``are_issues_open`` (issue #870). Moved verbatim from ``github.py`` alongside

@@ -558,6 +558,12 @@ class LocalFileGitHub(NoRemoteCiFleet):
         # covers it (same enforcement point as the frontmatter writes).
         queue_issue_write(self.repo_root, self.issues_dir, issue.path, "comment")
 
+    def edit_issue_comment(self, comment_id: str, body: str) -> bool:
+        # Local issue-file comments have no stable comment ids; the footer
+        # strip lane never runs on this backend (it publishes no PRs), so the
+        # unsupported edit is a value rather than an exception.
+        return False
+
     def pr_comment(self, number: int, body_file: Path) -> None:
         raise GitHubError(_NO_REMOTE)
 

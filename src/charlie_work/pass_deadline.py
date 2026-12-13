@@ -447,6 +447,15 @@ def run_deadline_guarded_maintenance(
         lane="post_merge_attribution",
     )
 
+    # Issue #3609: remove the cloud-session footer from GitHub text authored
+    # by the daemon's own account. Steady-state cost is the pass's cached open
+    # issue/PR lists only; changed items are read one view at a time.
+    deadline.call(
+        lambda: app._maybe_strip_cloud_session_footers(),
+        None,
+        lane="cloud_session_footer",
+    )
+
     # Issue #783: periodic re-evaluation of `mechanical` escalations --
     # the only automated re-entry from `agent:human-needed` for pure
     # process failures (a dead rework worker, a redispatch cap, a

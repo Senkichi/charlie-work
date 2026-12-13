@@ -69,6 +69,7 @@ LANE_TIERS: Mapping[str, Tier] = MappingProxyType(
         # -- FLOOR, the catch-all for optional gated work. It retries the
         # next pass, so a drained hour simply delays convergence.
         "post_merge_attribution": Tier.FLOOR,
+        "cloud_session_footer": Tier.FLOOR,
         "local_lane": Tier.EXEMPT,
         "merge": Tier.ESSENTIAL,
         "label_write": Tier.ESSENTIAL,
