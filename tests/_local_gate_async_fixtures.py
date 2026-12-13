@@ -84,10 +84,37 @@ def _commit_file(repo_root: Path, relpath: str, content: str, message: str) -> s
 
 
 def _make_branch(repo_root: Path, branch: str, relpath: str, content: str) -> str:
-    _git(repo_root, "checkout", "-b", branch)
-    head = _commit_file(repo_root, relpath, content, f"feat: {relpath}")
-    _git(repo_root, "checkout", "main")
-    return head
+    """Make ``branch`` one commit ahead of ``main`` without touching the checkout.
+
+    One fast-import spawn plus the rev-parse read replaces the checkout / add /
+    commit / rev-parse / checkout sequence (five spawns on the Windows CI host).
+    The working tree and index stay on ``main``, exactly where the porcelain
+    sequence left them.
+    """
+    message = f"feat: {relpath}\n".encode()
+    content_bytes = content.encode()
+    quoted_path = '"' + relpath.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    stream = b"".join(
+        [
+            f"commit refs/heads/{branch}\n".encode(),
+            f"committer Test User <test@example.test> {int(time.time())} +0000\n".encode(),
+            f"data {len(message)}\n".encode(),
+            message,
+            f"from refs/heads/main\nM 100644 inline {quoted_path}\n".encode(),
+            f"data {len(content_bytes)}\n".encode(),
+            content_bytes,
+            b"\n",
+        ]
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"],
+        cwd=repo_root,
+        input=stream,
+        check=True,
+        capture_output=True,
+        env=scrubbed_git_env(),
+    )
+    return _git(repo_root, "rev-parse", f"refs/heads/{branch}").stdout.strip()
 
 
 PASS_SUITE = 'python -c "pass"'
@@ -138,15 +165,21 @@ def _seed_approved(
     branch: str,
     head: str,
 ) -> None:
-    """Seed the post-review approved arrangement without driving adoption and review.
+    """Seed the gate-consumed subset of the post-review approved arrangement.
 
     Merge-gate tests exercise the gate, not packet construction or verdict
     recording. Driving those two lanes for every row costs several git
-    subprocesses on the Windows CI host; this writes the same durable shape
-    those lanes leave behind.
+    subprocesses on the Windows CI host. This writes the parts the gate
+    consumes: the issue labels, the ``prs``/``issues`` record fields below,
+    ``pr.json``, ``review-decision.json``, ``diff.patch`` and
+    ``review-prompt.md``. Fields the real lanes also write -- ``janitor_ok``,
+    ``consecutive_failed_merge_attempts``, the issue's ``merge_alert``, the
+    ``rounds/`` archive and ``verdict-comment.md`` -- are intentionally absent:
+    where the gate reads those state fields at all it uses defaulting accessors,
+    and it never reads the omitted files.
     """
     labels = app.config.labels
-    _write_issue(issues_dir, issue_number, labels=(labels.ready, labels.in_progress))
+    _write_issue(issues_dir, issue_number, labels=(labels.ready, labels.pr_open))
     base_ref = "main"
     diff = branch_diff(app.repo_root, base_ref, branch)
     assert diff is not None

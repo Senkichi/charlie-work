@@ -181,18 +181,20 @@ def test_repeated_stale_pairing_escalates_at_resync_bound(
     assert first["reason"] == "new"
 
     # The per-resync increment is pinned by the below-bound row above; seed
-    # the episode one short of the bound instead of replaying every cycle's
-    # git arrange on the Windows CI host.
-    _seed_counters(app, resync=LOCAL_SUITE_GATE_MAX_RESYNCS - 1, orphan=0, infra=0)
-    _defer_green_pairing(app, lane_repo)
-    _move_base(lane_repo, 1)
-    entry = app._local_merge_approved()[0]
-    assert entry["outcome"] == "suite_launched"
-    assert entry["reason"] == "resync"
-    assert _counters(_record(app))[0] == LOCAL_SUITE_GATE_MAX_RESYNCS
+    # the early part of the episode, then let the counter climb through the
+    # final two real resync cycles instead of replaying every cycle's git
+    # arrange on the Windows CI host.
+    _seed_counters(app, resync=LOCAL_SUITE_GATE_MAX_RESYNCS - 2, orphan=0, infra=0)
+    for cycle in (1, 2):
+        _defer_green_pairing(app, lane_repo)
+        _move_base(lane_repo, cycle)
+        entry = app._local_merge_approved()[0]
+        assert entry["outcome"] == "suite_launched"
+        assert entry["reason"] == "resync"
+        assert _counters(_record(app))[0] == LOCAL_SUITE_GATE_MAX_RESYNCS - 2 + cycle
 
     _defer_green_pairing(app, lane_repo)
-    _move_base(lane_repo, 2)
+    _move_base(lane_repo, 3)
     entry = app._local_merge_approved()[0]
 
     assert entry["outcome"] == "error"
@@ -201,7 +203,7 @@ def test_repeated_stale_pairing_escalates_at_resync_bound(
         f"({LOCAL_SUITE_GATE_MAX_RESYNCS}) is spent for pr-7; "
         "cannot converge on a tested pairing"
     )
-    assert len(fake_launch.calls) == 2
+    assert len(fake_launch.calls) == 3
     assert _record(app)["escalation_reason"] == "local_merge_error"
 
 
