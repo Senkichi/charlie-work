@@ -88,3 +88,10 @@ def test_a_graphql_error_renders_as_the_api_message(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "Could not resolve to a PullRequest" in result.error
+
+
+def test_make_github_default_failure_retries_do_not_wait_on_the_real_clock(tmp_path: Path) -> None:
+    gh, _http, _ = make_github(tmp_path)
+
+    assert gh.runtime is not None
+    assert gh.runtime.gh_retry_base_seconds == 0.0
