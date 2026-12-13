@@ -6,7 +6,7 @@ Accepted 2026-10-06; records the decision left open by wave D (#2222), review fi
 
 Two consequences of the broad catch, both deliberate:
 
-- The exception text lands in `record.error`, so it runs through the same `match_throttle_tail` / `match_quota_tail` check a returned error record gets. A raised exception carrying provider-throttle or quota text still rolls the claim back and arms the reviewer-quota backoff instead of wedging the PR as `review_dispatch_failed`.
+- The exception text lands in `record.error`, so it runs through the same `match_throttle_tail` / `match_quota_tail` check a returned error record gets. A raised exception carrying provider-throttle or quota text still rolls the claim back and arms the reviewer-quota backoff instead of wedging the PR as `review_dispatch_failed`. On the Local path (`_local_dispatch_reviewers`) the rollback half still holds (the claim is released and the attempt refunded), but the reviewer-quota backoff is not armed: the hit only records a Quota ledger restriction (source `local_launch_quota_hit`), and only `dispatch_reviews` arms the backoff.
 - Any other raised exception becomes a per-PR `review_dispatch_failed` with a `launch_failed` event (`error_class` internal): the failure is bounded to one PR, retried on later passes, and escalated by the review-dispatch attempt cap — the same path as any launch failure.
 
 ## Considered Options
