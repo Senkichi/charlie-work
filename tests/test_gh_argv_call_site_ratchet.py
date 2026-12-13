@@ -3,7 +3,8 @@
 Census rule:
 
 - Walk every ``*.py`` file under ``src/charlie_work`` (using ``source_files``
-  and ``parsed`` from ``tests/_src_ast.py``).
+  from ``tests/_src_ast.py``), skipping the parse for files whose text cannot
+  contain a ``.run`` attribute reference.
 - Count each ``ast.Call`` whose ``func`` is an ``ast.Attribute`` with
   ``attr == "run"`` and whose receiver, rendered with
   ``ast.unparse(func.value)``, is ``gh``, ``self.gh`` or ``repo_gh``; or is
@@ -22,15 +23,21 @@ entry reaching zero is deleted. An entry is never added or raised.
 from __future__ import annotations
 
 import ast
+import re
+from collections.abc import Iterable
 from pathlib import Path
 
 import pytest
 
-from _src_ast import parsed, parsed_source, source_files
+from _src_ast import parsed, parsed_source, source_files, source_text
 
 _SRC = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 _COUNTED_RECEIVERS = frozenset({"gh", "self.gh", "repo_gh"})
 _COUNTED_CLASS_NAMES = frozenset({"GitHub", "LocalFileGitHub"})
+
+# Inside brackets, whitespace and comments may separate the dot from the
+# attribute name: ``(obj.  # note\nrun())`` is valid Python.
+_RUN_ATTRIBUTE_PREFILTER = re.compile(r"\.\s*(?:#[^\n]*\n\s*)*run\b")
 
 EXPECTED_RUN_CALL_SITES: dict[str, int] = {
     "aggregate_job_heal.py": 2,
@@ -94,17 +101,36 @@ def _count_client_run_calls(tree: ast.AST) -> int:
     return census.count
 
 
-def _live_census() -> dict[str, int]:
-    counts: dict[str, int] = {}
-    for path in source_files(_SRC):
+def _may_contain_run_attribute(text: str) -> bool:
+    return _RUN_ATTRIBUTE_PREFILTER.search(text) is not None
+
+
+def _run_call_counts_by_path(paths: Iterable[Path]) -> dict[Path, int]:
+    counts: dict[Path, int] = {}
+    for path in paths:
+        if not _may_contain_run_attribute(source_text(path)):
+            continue
         count = _count_client_run_calls(parsed(path))
         if count:
-            counts[path.relative_to(_SRC).as_posix()] = count
+            counts[path] = count
     return counts
 
 
-def test_gh_client_run_call_sites_only_shrink() -> None:
-    live = _live_census()
+def _live_census() -> dict[str, int]:
+    return {
+        path.relative_to(_SRC).as_posix(): count
+        for path, count in _run_call_counts_by_path(source_files(_SRC)).items()
+    }
+
+
+@pytest.fixture(scope="module")
+def live_run_census() -> dict[str, int]:
+    """The package census, charged to setup rather than the ledger-timed call phase."""
+    return _live_census()
+
+
+def test_gh_client_run_call_sites_only_shrink(live_run_census: dict[str, int]) -> None:
+    live = live_run_census
     if live == EXPECTED_RUN_CALL_SITES:
         return
     differences = []
@@ -147,3 +173,27 @@ self.gh.ci_fleet_client().run(["api", "x"])
     )
 
     assert _count_client_run_calls(tree) == 5
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "gh.run([])",
+        "(gh . run([]))",
+        "(gh.\nrun([]))",
+        "(gh. # why\nrun([]))",
+        "(gh # before\n . # after\n run([]))",
+    ],
+)
+def test_run_attribute_prefilter_accepts_counted_spellings(source: str) -> None:
+    assert _count_client_run_calls(parsed_source(source)) == 1
+    assert _may_contain_run_attribute(source)
+
+
+def test_census_scan_does_not_parse_files_without_run_attribute(tmp_path: Path) -> None:
+    without_run = tmp_path / "a_without_run.py"
+    without_run.write_text("def (:\n", encoding="utf-8")
+    with_run = tmp_path / "b_with_run.py"
+    with_run.write_text("gh.run([])\n", encoding="utf-8")
+
+    assert _run_call_counts_by_path((without_run, with_run)) == {with_run: 1}
