@@ -444,8 +444,9 @@ def apply_rework_worker_outcome(
     """Apply a rework worker's outcome-file PR edits after head verification.
 
     Called from ``_route_rework_candidate_to_review`` — the seam where a PR
-    head that advanced past the last verdict is routed back to review — so
-    the edits land before the review packet is regenerated, and still land
+    whose rework output is already live is routed back to review, whether
+    the output advanced the head or only edited the body — so the edits
+    land before the review packet is regenerated, and still land
     when the packet itself is blocked (a rerouted-but-blocked review must
     not drop the worker's body/comment updates). The dead-worker sweep reaches
     it through ``apply_collected_rework_outcomes`` on every with-PR route that
