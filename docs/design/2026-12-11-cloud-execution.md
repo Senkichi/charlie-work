@@ -1,6 +1,6 @@
 # Cloud execution: fleet workers as Claude cloud sessions
 
-Status: built (2026-12-12); the pilot has not run
+Status: built (2026-12-12); pilot round 1 met its five thresholds (2026-12-12)
 
 Plan: [`docs/plans/2026-12-11-cloud-execution.md`](../plans/2026-12-11-cloud-execution.md).
 
@@ -221,6 +221,58 @@ it is. The lock is held around reading and writing the file only, never across t
 or the branch removals, so a writer waits at most for another writer's file operations. A writer
 that cannot get the lock in time fails as a value (a logged watcher error, or exit 8 in release
 mode) and leaves the record as it was.
+
+## Pilot, round 1 (2026-12-12)
+
+The pilot repo's worker chain has had `claude-cloud` first, with the local harness as its fallback, since 2026-12-12. Two defects kept every launch from starting a session until they were fixed the same day: the host's session limit was applied before the harness was chosen (#3751), and the watcher could not read the repo's visibility from the worker environment (#3757). The count below starts at the first launch after both fixes were deployed, 22:38Z.
+
+### The five thresholds, over the first ten cloud dispatches
+
+| Threshold | Result |
+|---|---|
+| At least 8 of 10 end in an opened PR without a human touching them | 10 of 10. Every commit is the session's or the fleet's own merge of the base branch; every comment is a bot's or the fleet's. |
+| No `CLOUD_OUTCOME_INVALID` | None in the ten. |
+| Every start failure is followed by `role_fallback_selected` and a local launch | No start failure in the ten. |
+| First host CI run on cloud PRs passes within 10 points of the last 20 local PRs | Cloud 10 of 10 (100%); local 19 of 20 (95%). |
+| No prompt or outcome branch outlives its watcher by more than one daemon pass | None on the remote at the first check after the tenth watcher exited. |
+
+Watched, not a threshold: no `CLOUD_SESSION_TIMEOUT`.
+
+A watcher ran for 144 to 398 s from launch to exit (median about 210 s). That is the whole session: fetch, work, the session's own test run, push, outcome.
+
+### Beyond the ten
+
+Nineteen first dispatches ran in the 43 minutes after the first launch, and all nineteen completed and became PRs. Dispatch then paused on the open-PR limit until PRs merged: review and host CI, not sessions, set the pace from there.
+
+The first cloud **rework** ran while those PRs were in review, and it ended in `CLOUD_OUTCOME_INVALID`. The watcher's outcome check required the `pr_title` and `pr_body` of a first dispatch, which a rework outcome does not carry (#3768). The session's commit was already on the branch, so the fleet's dead-worker path re-reviewed the new head and the PR was approved; the rework outcome's body and comment were lost. The fix is in "A rework's outcome has no title" above.
+
+Three watchers that were running when the daemon restarted have no terminal record: the record is written by a thread of the daemon, for every harness (#3774). Their PRs were opened as usual; their exits were recorded about 46 minutes late.
+
+### The host, before and after
+
+Per-minute samples of CPU by source on the fleet host, in threads, with the fleet's other repos running in both windows.
+
+| | Before: local workers (122 min, 2026-12-11 evening) | After: cloud workers (101 min from the first launch) |
+|---|---|---|
+| Fleet PRs opened in the pilot repo | 4 | 19 |
+| Test runs started by workers on the host | 101 (2,939 s) | 0 |
+| Worker child processes | 0.47 | 0.11 |
+| Host CI | 2.25 | 2.16 |
+| Antivirus | 2.18 | 2.03 |
+| All sources | 9.83 | 8.77 |
+| CI test runs in the pilot repo | 24 (5,424 s) | 17 (3,736 s) |
+
+Control for the zero: the test ledger recorded the pilot repo's CI runs throughout the second window, so it was recording.
+
+Reading: the workers' own test runs left the host, and that was the smaller part of the load, as measured before the build. Host CI and antivirus did not move, because host CI drives both and the host ran about as much of it in each window. The change is in what the same host load buys: 19 PRs opened against 4. The next limit is host CI per PR, which is Phase 3's subject.
+
+### Evidence for Phase 3
+
+Each cloud outcome's `tests` object names the command the session ran and its pass and fail counts. In the ten, sessions reported between 17 and 1,116 tests passed. Eight reported no failure. One reported one failure and one reported eight, and both listed every failure under `environment_only`. All ten PRs then passed host CI on the first run, those two included. So in this sample a clean session run was followed by a clean host run every time, and the failures sessions did report did not reproduce on the host. Ten PRs is a small sample; Phase 3 should keep the comparison running before it relies on it.
+
+### Decision
+
+All five thresholds are met for first dispatches. `claude-cloud` stays first in the pilot repo's worker chain, with the session limit unchanged. The numbers support the same chain in the fleet's other repos; each needs its own cloud task and fire token first, which only the operator can create, so the fleet-wide default chain is unchanged until they exist.
 
 ## Open questions
 
