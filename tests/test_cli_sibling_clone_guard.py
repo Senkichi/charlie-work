@@ -20,7 +20,7 @@ from charlie_work.config import (
     ConfigError,
     OrchestratorConfig,
 )
-from charlie_work.paths import runtime_paths
+from charlie_work.paths import RuntimePaths, runtime_paths
 
 
 # --------------------------------------------------------------------------
@@ -651,8 +651,56 @@ def test_touch_repo_allows_repoint_when_old_root_no_longer_a_git_repo(
     assert entry["state_dir"] == str(new_paths.root)
 
 
+class _CanonicalNameGitHub(_FakeGitHub):
+    def name_with_owner(self) -> str:
+        return "test/canonical"
+
+
+@dataclass(frozen=True)
+class _TouchRepoSteadyStateScenario:
+    """An already-registered canonical root, arranged but not yet re-touched."""
+
+    canonical: Path
+    canonical_paths: RuntimePaths
+    fleet_dir: Path
+    gh: _CanonicalNameGitHub
+    first_seen: str
+    first_last_seen: str
+
+
+@pytest.fixture
+def _touch_repo_steady_state_scenario(tmp_path: Path) -> _TouchRepoSteadyStateScenario:
+    """Register a canonical root once so the measured ``call`` phase holds only
+    the steady-state touch and its assertions.
+
+    The root is deliberately a plain directory: the steady-state branch must
+    never resolve it as a git worktree, and the sentinel in the test fails
+    before product code could need one. The sibling-clone integration tests
+    above use real repositories for the paths that do resolve them."""
+    from charlie_work.fleet_registry import touch_repo
+
+    canonical = tmp_path / "canonical"
+    canonical.mkdir()
+    canonical_paths = runtime_paths(canonical, ".var/charlie-work")
+    fleet_dir = tmp_path / "fleet"
+    gh = _CanonicalNameGitHub()
+
+    touch_repo(str(fleet_dir), canonical, canonical_paths, gh)
+    fleet_json = fleet_dir / "fleet.json"
+    registry = json.loads(fleet_json.read_text(encoding="utf-8"))
+    entry = registry["repos"]["test/canonical"]
+    return _TouchRepoSteadyStateScenario(
+        canonical=canonical,
+        canonical_paths=canonical_paths,
+        fleet_dir=fleet_dir,
+        gh=gh,
+        first_seen=entry["first_seen"],
+        first_last_seen=entry["last_seen"],
+    )
+
+
 def test_touch_repo_steady_state_skips_canonical_resolution(
-    tmp_path: Path,
+    _touch_repo_steady_state_scenario: _TouchRepoSteadyStateScenario,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Issue #1376 round-2 review: the sibling-clone repoint guard must NOT
@@ -672,25 +720,8 @@ def test_touch_repo_steady_state_skips_canonical_resolution(
     """
     import charlie_work.fleet_registry as fr
     from charlie_work.fleet_registry import touch_repo
-    from charlie_work.github import GitHub
 
-    class _NWOGitHub(GitHub):
-        def name_with_owner(self) -> str:
-            return "test/canonical"
-
-    remote_url = "https://github.com/test/canonical.git"
-    canonical = _init_git_repo_with_origin(tmp_path / "canonical", remote_url)
-
-    fleet_dir = tmp_path / "fleet"
-    canonical_paths = runtime_paths(canonical, ".var/charlie-work")
-
-    # First touch registers the entry (no existing entry -> short-circuit
-    # branch is skipped because existing_root_str is None).
-    touch_repo(str(fleet_dir), canonical, canonical_paths, _NWOGitHub(repo_root=canonical))
-    fleet_json = fleet_dir / "fleet.json"
-    registry = json.loads(fleet_json.read_text(encoding="utf-8"))
-    first_seen = registry["repos"]["test/canonical"]["first_seen"]
-    first_last_seen = registry["repos"]["test/canonical"]["last_seen"]
+    scenario = _touch_repo_steady_state_scenario
 
     # Sentinel: _resolved_canonical_root must NOT be called on a steady-state
     # touch (same repo_root string as the registered entry).
@@ -706,10 +737,11 @@ def test_touch_repo_steady_state_skips_canonical_resolution(
     # Second touch from the SAME canonical root with the SAME string --
     # the steady-state path.  Must not raise (short-circuit took effect)
     # and must still bump last_seen.
-    touch_repo(str(fleet_dir), canonical, canonical_paths, _NWOGitHub(repo_root=canonical))
+    touch_repo(str(scenario.fleet_dir), scenario.canonical, scenario.canonical_paths, scenario.gh)
 
+    fleet_json = scenario.fleet_dir / "fleet.json"
     registry = json.loads(fleet_json.read_text(encoding="utf-8"))
     entry = registry["repos"]["test/canonical"]
-    assert entry["repo_root"] == str(canonical)
-    assert entry["first_seen"] == first_seen
-    assert entry["last_seen"] >= first_last_seen
+    assert entry["repo_root"] == str(scenario.canonical)
+    assert entry["first_seen"] == scenario.first_seen
+    assert entry["last_seen"] >= scenario.first_last_seen
