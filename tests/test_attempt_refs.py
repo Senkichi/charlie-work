@@ -205,34 +205,94 @@ def _seed_branch_commit(repo_root: Path, branch: str, name: str, content: str) -
     return marks_path.read_text(encoding="utf-8").split()[1]  # ":1 <sha>"
 
 
+def _cat_file_batch(repo_root: Path, *specs: str) -> dict[str, tuple[str, str, bytes]]:
+    """Resolve ``specs`` through one ``git cat-file --batch`` child process.
+
+    Returns ``spec -> (sha, kind, content)``. Bytes throughout: object contents
+    are byte strings, and batch output is framed by byte counts, not lines.
+    """
+    proc = subprocess.run(
+        ["git", "cat-file", "--batch"],
+        cwd=repo_root,
+        input=("\n".join(specs) + "\n").encode(),
+        check=True,
+        capture_output=True,
+    )
+    output = proc.stdout
+    objects: dict[str, tuple[str, str, bytes]] = {}
+    pos = 0
+    for spec in specs:
+        header_end = output.index(b"\n", pos)
+        header = output[pos:header_end].decode("ascii")
+        fields = header.split()
+        assert len(fields) == 3, f"unexpected cat-file header for {spec}: {header}"
+        sha, kind, size_text = fields
+        start = header_end + 1
+        end = start + int(size_text)
+        assert output[end : end + 1] == b"\n", f"unterminated cat-file object for {spec}"
+        objects[spec] = (sha, kind, output[start:end])
+        pos = end + 1
+    assert pos == len(output), "trailing bytes after the final cat-file object"
+    return objects
+
+
+def _checkout_state(repo_root: Path) -> tuple[bytes, bytes, dict[str, bytes]]:
+    """The HEAD, index, and worktree-file bytes the branch seed may not touch."""
+    worktree_files = {
+        path.relative_to(repo_root).as_posix(): path.read_bytes()
+        for root in repo_root.iterdir()
+        if root.name != ".git"
+        for path in (root.rglob("*") if root.is_dir() else (root,))
+        if path.is_file()
+    }
+    return (
+        (repo_root / ".git" / "HEAD").read_bytes(),
+        (repo_root / ".git" / "index").read_bytes(),
+        worktree_files,
+    )
+
+
 def test_seed_branch_commit_is_one_spawn_one_commit_ahead_of_main(tmp_path: Path) -> None:
     """Issue #2936 regression pin: the preserves-tip fixture must build its branch
     in a single child process, as a real commit whose only parent is ``main``.
 
-    The ledger flagged ``test_snapshot_attempt_ref_preserves_tip`` at 2.3x
-    baseline (0.583 s -> 1.313 s median on CI) with no change to this code path:
-    the first slow SHA touches only ``aggregate_job_heal``/``infra_rerun_refusal``.
-    The repo's documented mechanism for that shape is a loaded runner inflating
-    per-spawn and per-file cost (#2577, #2605), so the fix is fewer call-phase
-    spawns -- nine became six. Counting ``Popen`` (which ``subprocess.run``
-    goes through) catches a regression back to ``_git``/``run_captured`` calls
-    as well as a second ``fast-import``.
+    The verification resolves the branch, its commit, and its blob in one
+    ``cat-file --batch`` spawn and byte-compares the checkout state instead of
+    spending one child process per git query. The test ledger measures this
+    test's ``call`` phase on a host whose per-spawn cost drifts (#3621), so the
+    pin keeps only the two spawns it cannot honestly remove: the fast-import
+    under test and the one batch verification. Counting ``Popen`` (which
+    ``subprocess.run`` goes through) catches a regression back to
+    ``_git``/``run_captured`` calls as well as a second ``fast-import``.
     """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
-    main_tip = _git(repo_root, "rev-parse", "main").stdout.strip()
+    checkout_before = _checkout_state(repo_root)
 
     with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
         tip = _seed_branch_commit(repo_root, "agent/issue-1", "work.txt", "some work\n")
 
     assert popen.call_count == 1
-    assert _git(repo_root, "rev-parse", "agent/issue-1").stdout.strip() == tip
-    # `--parents -n1` prints "<commit> <parent>..."; a single parent that is main's tip.
-    assert _git(repo_root, "rev-list", "--parents", "-n1", tip).stdout.split() == [tip, main_tip]
-    assert _git(repo_root, "show", f"{tip}:work.txt").stdout == "some work\n"
-    # The seed must not move HEAD or dirty the tree the other tests in this module rely on.
-    assert _git(repo_root, "symbolic-ref", "--short", "HEAD").stdout.strip() == "main"
-    assert _git(repo_root, "status", "--porcelain").stdout == ""
+
+    objects = _cat_file_batch(repo_root, "main", "agent/issue-1", "agent/issue-1:work.txt")
+    main_sha, main_kind, _main_commit = objects["main"]
+    branch_sha, branch_kind, commit_bytes = objects["agent/issue-1"]
+    _blob_sha, blob_kind, blob_bytes = objects["agent/issue-1:work.txt"]
+    assert main_kind == "commit"
+    assert branch_kind == "commit"
+    assert blob_kind == "blob"
+    assert branch_sha == tip
+    parents = [
+        line.removeprefix(b"parent ").decode("ascii")
+        for line in commit_bytes.splitlines()
+        if line.startswith(b"parent ")
+    ]
+    assert parents == [main_sha]
+    assert blob_bytes == b"some work\n"
+
+    head, index, worktree_files = _checkout_state(repo_root)
+    assert head == b"ref: refs/heads/main\n"
+    assert (head, index, worktree_files) == checkout_before
 
 
 def test_snapshot_attempt_ref_preserves_tip(tmp_path: Path) -> None:
