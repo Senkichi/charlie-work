@@ -26,6 +26,7 @@ from __future__ import annotations
 from typing import Any
 
 import charlie_work.workflow as _wf
+from charlie_work.local_gate.model import GateCounters, counter_updates
 from charlie_work.local_lane import local_pr_dict
 
 # Issue #1972: the local merge gate's per-failure-kind rework budgets. The
@@ -128,6 +129,7 @@ def _local_route_merge_rework(
         extra_state={
             counter_key: attempts,
             "local_merge_rework_reason": reason,
+            **counter_updates(GateCounters()),
         },
     )
     if label_error:

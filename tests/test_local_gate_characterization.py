@@ -331,14 +331,16 @@ def _reuse_result_save() -> dict[str, Any]:
     )
 
 
-def _terminal_save(*, include_infra_reset: bool = False) -> dict[str, Any]:
+def _terminal_save(*, include_relaunch_resets: bool = False) -> dict[str, Any]:
     changed: dict[str, Any] = {
         "local_gate_abort_streak": 0,
         "local_suite_failed_rework_attempts": 0,
         "local_suite_passed_head": None,
         "local_suite_passed_base": None,
     }
-    if include_infra_reset:
+    if include_relaunch_resets:
+        changed["local_suite_resync_count"] = 0
+        changed["local_suite_orphan_count"] = 0
         changed["local_suite_infra_relaunch_count"] = 0
     return _save(7, changed, "merged", ("merge_succeeded",))
 
@@ -591,7 +593,7 @@ ROWS: dict[str, dict[str, Any]] = {
             _event_save("local_merge_gate_result_reused"),
             _reuse_result_save(),
             _event_save("local_suite_ok"),
-            _terminal_save(include_infra_reset=True),
+            _terminal_save(include_relaunch_resets=True),
         ),
         "entry": {"outcome": "merged", "reused_result": True},
         "final_status": "merged",

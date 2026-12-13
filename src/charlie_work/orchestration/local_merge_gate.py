@@ -248,6 +248,7 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                 results.append(entry)
                 continue
 
+        stale_pairing_counters: GateCounters | None = None
         if record.get("local_suite_passed_head") and not claimed:
             if self._local_gate_passed_pairing_current(record):
                 if self._local_gate_finalize_merge(
@@ -265,7 +266,24 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                 results.append(entry)
                 continue
             # Head or base moved since the green run: the pairing is stale.
-            self._local_gate_update(pr_key, {field: None for field in LOCAL_SUITE_PASSED_FIELDS})
+            nxt = decode_gate(record).counters.bumped(RelaunchReason.RESYNC)
+            passed_clear = {field: None for field in LOCAL_SUITE_PASSED_FIELDS}
+            if nxt.resync > LOCAL_SUITE_GATE_MAX_RESYNCS:
+                self._local_gate_update(pr_key, passed_clear)
+                detail = (
+                    f"base or head moved after a green merge-gate run and the resync bound "
+                    f"({LOCAL_SUITE_GATE_MAX_RESYNCS}) is spent for pr-{pr_number}; "
+                    "cannot converge on a tested pairing"
+                )
+                entry["outcome"] = "error"
+                entry["detail"] = detail
+                self._local_merge_error_escalate(pr_number, issue_number, branch, detail)
+                results.append(entry)
+                continue
+            updates = {**passed_clear, **counter_updates(nxt)}
+            self._local_gate_update(pr_key, updates)
+            record = {**record, **updates}
+            stale_pairing_counters = nxt
 
         if claimed:
             if self._local_gate_poll(
@@ -307,8 +325,12 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
             branch=branch,
             base_ref=base_ref,
             decision=decision,
-            reason="new",
-            counters=GateCounters(),
+            reason="resync" if stale_pairing_counters is not None else "new",
+            counters=(
+                stale_pairing_counters
+                if stale_pairing_counters is not None
+                else decode_gate(record).counters
+            ),
         )
         results.append(entry)
     return results
@@ -454,6 +476,9 @@ def _local_gate_adopt(
         return False
     pid = meta["pid"]
     suite_argv = meta.get("suite_argv")
+    # The claim rebuilds from the record's counters; when a crash falls
+    # between a relaunch's spawn and its claim write those are the pre-bump
+    # values, so one increment is lost in that window.
     self._local_gate_update(
         pr_key,
         claim_updates(

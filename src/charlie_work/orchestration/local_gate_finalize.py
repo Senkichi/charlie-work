@@ -179,12 +179,15 @@ def _local_gate_finalize_merge(
             "merged_sha": merged_sha,
             "merge_method": "ff" if outcome.fast_forward else "no-ff",
             # Issue #1972: the merge-gate rework episode is resolved --
-            # both per-kind attempt counters restart from zero. They
-            # deliberately survive packet re-mints and rework routing;
-            # this write plus the unescalate/de-escalation reset maps
-            # are the only resets.
+            # both per-kind attempt counters restart from zero. The three
+            # relaunch counters are per gate episode and restart here; the
+            # rework edge and operator unescalate are their other resets.
+            # The relaunch counters deliberately survive packet re-mints and
+            # gate aborts.
             "local_merge_conflict_rework_attempts": 0,
             "local_suite_failed_rework_attempts": 0,
+            "local_suite_resync_count": 0,
+            "local_suite_orphan_count": 0,
             "local_suite_infra_relaunch_count": 0,
             "local_merge_rework_reason": None,
             # Issue #2739: the abort streak is per-episode -- a terminal
