@@ -407,6 +407,11 @@ class PullRequests(CapabilityCollaborator):
                 "PATCH", f"repos/{{owner}}/{{repo}}/pulls/{number}", body={"body": body}
             ),
         )
+        if not self.dry_run:
+            # PR list rows carry the body; a successful edit makes every cached
+            # PR snapshot stale for the rest of this pass.
+            for cache_key in (("pr_list",), ("pr_list_with_checks",), ("merged_pr_list",)):
+                self._list_cache.pop(cache_key, None)
 
     def pr_list(self) -> list[dict[str, Any]]:
         cache_key = ("pr_list",)

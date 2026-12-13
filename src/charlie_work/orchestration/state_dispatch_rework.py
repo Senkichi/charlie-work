@@ -19,6 +19,7 @@ from charlie_work.adapters import (
 )
 import charlie_work.fleet_provider_throttle as fleet_provider_throttle
 from charlie_work.github import GitHubError
+from charlie_work.no_op_rework_body import _request_changes_body_drifted
 from charlie_work.state import StateLockBusy
 import charlie_work.worker_launch_outcome as worker_launch_outcome
 from charlie_work.worker_fate import persisted_failure
@@ -285,6 +286,12 @@ def _dispatch_rework_impl(
                 dry_head_indeterminate.append(issue_number)
                 continue
             if live_head_sha == reviewed_head_sha:
+                if _request_changes_body_drifted(self._review_decision(pr_number), pr_data):
+                    if self._rework_candidate_conflict_blocked(pr_data, pr_number):
+                        dry_filtered_candidates.append(issue)
+                    else:
+                        dry_routed_to_review.append(issue_number)
+                    continue
                 issue_entry = dry_head_check_state.get("issues", {}).get(str(issue_number), {})
                 if (
                     isinstance(issue_entry, dict)
@@ -573,6 +580,17 @@ def _dispatch_rework_impl(
             head_indeterminate.append(issue_number)
             continue
         if live_head_sha == reviewed_head_sha:
+            # A body-only rework leaves the head unchanged too, but the
+            # edited description is already live work product: route it to
+            # review rather than treating the unchanged head as a no-op.
+            # The conflict probe can incur a fresh pr_view, so run it only
+            # when drift would otherwise route the candidate to review.
+            if _request_changes_body_drifted(self._review_decision(pr_number), pr_data):
+                if self._rework_candidate_conflict_blocked(pr_data, pr_number):
+                    filtered_candidates.append(issue)
+                else:
+                    routed_to_review.append(issue_number)
+                continue
             # Head hasn't moved since request_changes. Check if previous
             # rework attempts for this head already exhausted the
             # redispatch cap — if so, escalate immediately instead of

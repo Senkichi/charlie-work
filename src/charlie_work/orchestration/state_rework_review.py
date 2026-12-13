@@ -21,10 +21,11 @@ def _route_rework_candidate_to_review(
     reviewed_head_sha_before: str | None,
 ) -> tuple[bool, CommandResult]:
     """Route a rework_requested issue back to the review lane instead of
-    relaunching a worker onto a PR whose rework was already pushed
-    (issue #339): the PR head moved past the last request_changes verdict,
-    so the previous worker's output is already live and a relaunch would
-    find nothing to do, idle, and get watchdog-reaped.
+    relaunching a worker onto a PR whose rework output is already live
+    (issue #339): either the PR head moved past the last request_changes
+    verdict or a body-only rework changed the description without moving
+    the head, so a relaunch would find nothing to do, idle, and get
+    watchdog-reaped.
 
     Reuses ``review()`` — the review lane's own packet-regeneration entry
     point — instead of duplicating its janitor/test-adequacy gating and
@@ -59,8 +60,8 @@ def _route_rework_candidate_to_review(
     """
     # Issue #1853: a credential-free rework worker cannot run ``gh`` itself,
     # so any PR body/comment update it wants is drafted in
-    # ``.worker-outcome.json``. Apply it here -- after the head-advance
-    # checks upstream already proved the worker pushed, and before review()
+    # ``.worker-outcome.json``. Apply it here -- after the upstream routing
+    # checks already proved the worker's output is live, and before review()
     # regenerates the packet -- so the packet sees the post-edit PR state
     # and a janitor-blocked (retried) route still lands the edits. The
     # helper verifies the reported head against the live remote head and
