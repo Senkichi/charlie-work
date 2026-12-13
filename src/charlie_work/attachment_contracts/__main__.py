@@ -186,6 +186,60 @@ def _git_show(root: Path, spec: str) -> str | None:
     return result.stdout if result.returncode == 0 else None
 
 
+def _git_cat_file_batch(root: Path, object_ids: list[str]) -> dict[str, str] | None:
+    """Read blob objects through one ``git cat-file --batch`` child process.
+
+    The base-ref baseline can carry many per-entry files; spawning a
+    ``git`` process per member would make the CI guard's cost depend on the
+    host's process spawn speed. Returns None on any malformed or incomplete
+    response so the caller keeps its fail-closed "nothing to diff against"
+    posture.
+    """
+    if not object_ids:
+        return {}
+    try:
+        result = subprocess.run(
+            ["git", "cat-file", "--batch"],
+            cwd=str(root),
+            input=("\n".join(object_ids) + "\n").encode("ascii"),
+            capture_output=True,
+            **no_console_window_kwargs(),
+        )
+    except OSError:
+        return None
+    if result.returncode != 0:
+        return None
+
+    output = result.stdout
+    objects: dict[str, str] = {}
+    pos = 0
+    for object_id in object_ids:
+        header_end = output.find(b"\n", pos)
+        if header_end < 0:
+            return None
+        fields = output[pos:header_end].split()
+        if len(fields) != 3 or fields[0] != object_id.encode("ascii"):
+            return None
+        if fields[1] != b"blob":
+            return None
+        try:
+            size = int(fields[2])
+        except ValueError:
+            return None
+        start = header_end + 1
+        end = start + size
+        if end + 1 > len(output) or output[end : end + 1] != b"\n":
+            return None
+        try:
+            objects[object_id] = output[start:end].decode("utf-8")
+        except UnicodeDecodeError:
+            return None
+        pos = end + 1
+    if pos != len(output):
+        return None
+    return objects
+
+
 def _load_previous_baseline_document(root: Path, base_ref: str) -> dict[str, object] | None:
     """Fetch the committed baseline as it read at `base_ref`, for the G4
     diff-based ratchet-tamper guard (finding #1). Returns None -- meaning
@@ -197,7 +251,7 @@ def _load_previous_baseline_document(root: Path, base_ref: str) -> dict[str, obj
     `check-tree` to run at all.
 
     Issue #1839: tries the per-entry ``.attachment-budgets/`` directory at
-    the ref first (``git ls-tree`` + one ``git show`` per member), then
+    the ref first (``git ls-tree`` + one batched ``git cat-file`` read), then
     falls back to the legacy ``.attachment-budgets.json`` file so the guard
     still diffs across the layout migration commit itself.
     """
@@ -207,7 +261,6 @@ def _load_previous_baseline_document(root: Path, base_ref: str) -> dict[str, obj
                 "git",
                 "ls-tree",
                 "-r",
-                "--name-only",
                 "--full-tree",
                 "-z",
                 base_ref,
@@ -216,24 +269,39 @@ def _load_previous_baseline_document(root: Path, base_ref: str) -> dict[str, obj
             ],
             cwd=str(root),
             capture_output=True,
-            text=True,
             **no_console_window_kwargs(),
         )
     except OSError:
         listing = None
     if listing is not None and listing.returncode == 0 and listing.stdout.strip():
-        files: dict[str, str] = {}
+        entries: list[tuple[str, str]] = []
         prefix = BASELINE_DIRNAME + "/"
-        for repo_path in listing.stdout.split("\0"):
-            if not repo_path.startswith(prefix):
+        for record in listing.stdout.split(b"\0"):
+            if not record:
                 continue
-            text = _git_show(root, f"{base_ref}:{repo_path}")
-            if text is None:
-                # A listed path that won't read back is a corrupt snapshot;
-                # the same fail-closed stance as a TamperError below.
+            try:
+                object_meta, path_bytes = record.split(b"\t", 1)
+                fields = object_meta.split()
+                if len(fields) != 3:
+                    raise ValueError(f"malformed ls-tree record: {record!r}")
+                object_id = fields[2].decode("ascii")
+            except (UnicodeDecodeError, ValueError):
                 return None
-            files[repo_path[len(prefix) :]] = text
-        if files:
+            repo_path = path_bytes.decode("utf-8", errors="surrogateescape")
+            if repo_path.startswith(prefix):
+                entries.append((repo_path, object_id))
+        if entries:
+            objects = _git_cat_file_batch(root, [object_id for _path, object_id in entries])
+            if objects is None:
+                return None
+            files: dict[str, str] = {}
+            for repo_path, object_id in entries:
+                text = objects.get(object_id)
+                if text is None:
+                    # A listed object that won't read back is a corrupt snapshot;
+                    # the same fail-closed stance as a TamperError below.
+                    return None
+                files[repo_path[len(prefix) :]] = text
             try:
                 return baseline_dir.load_files(files)
             except TamperError:
