@@ -15,6 +15,8 @@ from pathlib import Path
 
 import pytest
 
+from charlie_work.atomic_write import write_json_atomic
+from charlie_work.host.fakes import FakeProcessProbe
 from charlie_work.local_gate_infra import (
     SuiteOutcome,
     classify_suite_outcome,
@@ -32,6 +34,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     FAIL_SUITE,
     KILLED_SUITE,
     SLEEP_SUITE,
+    UNALLOCATABLE_PID,
     _adopt_and_approve,
     _event_kinds,
     _events_of_kind,
@@ -43,6 +46,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     _make_branch,
     _wait_for_result,
 )
+from _local_gate_journal import install_fake_launch
 
 # ---------------------------------------------------------------------------
 # classify_suite_outcome
@@ -147,7 +151,7 @@ def test_reader_skips_truncated_files_and_reads_real_results(tmp_path: Path) -> 
 
 
 # ---------------------------------------------------------------------------
-# Gate integration (real git repo + real runner processes)
+# Gate integration (real git repo; real or scrubbing-fake runner processes)
 # ---------------------------------------------------------------------------
 
 
@@ -238,57 +242,92 @@ def test_summary_ful_failure_still_routes_to_rework(lane_repo: Path) -> None:
     assert "local_suite_infra_relaunched" not in _event_kinds(app)
 
 
-def test_in_flight_timeout_relaunches_and_records_effective_timeout(lane_repo: Path) -> None:
+def test_in_flight_timeout_relaunches_and_records_effective_timeout(
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({UNALLOCATABLE_PID: None}))
     app = _setup(lane_repo, SLEEP_SUITE)
-    app._local_merge_approved()
+    assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
+    assert len(fake.calls) == 1
     _age_claim(app, 3700)
 
-    try:
-        results = app._local_merge_approved()
+    results = app._local_merge_approved()
 
-        assert results[0]["outcome"] == "suite_launched"
-        assert _pr(app)["status"] == "approved"
-        assert not _pr(app).get("local_suite_failed_rework_attempts")
-        timed_out = [
-            e for e in _events_of_kind(app, "local_suite_result") if e["payload"].get("timed_out")
-        ]
-        assert timed_out[0]["payload"]["timeout_seconds"] == 3600
-        relaunch = _events_of_kind(app, "local_suite_infra_relaunched")[0]["payload"]
-        assert relaunch["outcome"] == "suite_timed_out"
-    finally:
-        _kill_claimed_gate(app, 7)
+    assert results[0]["outcome"] == "suite_launched"
+    assert _pr(app)["status"] == "approved"
+    assert not _pr(app).get("local_suite_failed_rework_attempts")
+    timed_out = [
+        e for e in _events_of_kind(app, "local_suite_result") if e["payload"].get("timed_out")
+    ]
+    assert timed_out[0]["payload"]["timeout_seconds"] == 3600
+    relaunch = _events_of_kind(app, "local_suite_infra_relaunched")[0]["payload"]
+    assert relaunch["outcome"] == "suite_timed_out"
+    assert len(fake.calls) == 2
 
 
-def test_derived_timeout_spares_a_run_within_the_longer_limit(lane_repo: Path) -> None:
+def test_derived_timeout_spares_a_run_within_the_longer_limit(
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
     """Three 1650s ok results derive a 6600s limit: a 3700s-old suite is NOT killed."""
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({UNALLOCATABLE_PID: None}))
     app = _setup(lane_repo, SLEEP_SUITE)
     for pr in (101, 102, 103):
         paths = _gate_paths(app, pr)
         paths.gate_dir.mkdir(parents=True)
-        paths.result.write_text(json.dumps(_ok(1650, f"2026-01-01T00:00:0{pr - 100}Z")))
-    app._local_merge_approved()
+        ended = (datetime.now(UTC) - timedelta(seconds=pr)).isoformat()
+        paths.result.write_text(json.dumps(_ok(1650, ended)))
+    assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
+    assert len(fake.calls) == 1
     _age_claim(app, 3700)
 
-    try:
-        results = app._local_merge_approved()
+    results = app._local_merge_approved()
 
-        assert results[0]["outcome"] == "suite_running"
-        assert not _events_of_kind(app, "local_suite_infra_relaunched")
-    finally:
-        _kill_claimed_gate(app, 7)
+    assert results[0]["outcome"] == "suite_running"
+    assert not _events_of_kind(app, "local_suite_infra_relaunched")
+    assert len(fake.calls) == 1
 
 
-def test_infra_relaunch_bound_exhausted_escalates_with_infra_reason(lane_repo: Path) -> None:
+def test_infra_relaunch_bound_exhausted_escalates_with_infra_reason(
+    lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
+) -> None:
+    fake = install_fake_launch(monkeypatch)
+    fake_host(probe=FakeProcessProbe({}))
     app = _setup(lane_repo, KILLED_SUITE)
-    app._local_merge_approved()
+    assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
+    assert len(fake.calls) == 1
     for relaunch in range(1, LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES + 1):
-        _wait_for_result(app, 7)
+        record = _pr(app)
+        paths = _gate_paths(app, 7)
+        write_json_atomic(
+            paths.result,
+            {
+                "ok": False,
+                "returncode": 1,
+                "head_sha": record["local_suite_head"],
+                "base_sha": record["local_suite_base_sha"],
+                "ended_at": datetime.now(UTC).isoformat(),
+            },
+        )
+        paths.log.write_text("....... [ 12%]", encoding="utf-8")
         assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
         assert _pr(app)["local_suite_infra_relaunch_count"] == relaunch
-        # Drop the previous result so the next wait observes the NEW run's.
-        _gate_paths(app, 7).result.unlink(missing_ok=True)
+        assert len(fake.calls) == relaunch + 1
 
-    _wait_for_result(app, 7)
+    record = _pr(app)
+    paths = _gate_paths(app, 7)
+    write_json_atomic(
+        paths.result,
+        {
+            "ok": False,
+            "returncode": 1,
+            "head_sha": record["local_suite_head"],
+            "base_sha": record["local_suite_base_sha"],
+            "ended_at": datetime.now(UTC).isoformat(),
+        },
+    )
+    paths.log.write_text("....... [ 12%]", encoding="utf-8")
     results = app._local_merge_approved()
 
     assert results[0]["outcome"] == "error"
@@ -302,6 +341,7 @@ def test_infra_relaunch_bound_exhausted_escalates_with_infra_reason(lane_repo: P
     assert len(_events_of_kind(app, "local_suite_infra_relaunched")) == (
         LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES
     )
+    assert len(fake.calls) == LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES + 1
 
 
 def test_unescalate_reset_map_clears_the_infra_counter() -> None:
