@@ -20,7 +20,7 @@ from charlie_work.write_gate import WriteGate
 
 from _local_gate_async_fixtures import (
     UNALLOCATABLE_PID,
-    _adopt_and_approve,
+    _seed_approved,
     _events_of_kind,
     _gate_paths,
     _init_repo,
@@ -114,7 +114,7 @@ def _approve(
     relpath: str,
 ) -> str:
     head = _make_branch(app.repo_root, branch, relpath, f"{relpath} = 1\n")
-    _adopt_and_approve(app, issues_dir, number, branch, head)
+    _seed_approved(app, issues_dir, number, branch, head)
     return head
 
 

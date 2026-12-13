@@ -18,10 +18,11 @@ import pytest
 
 from _git_leak_guard import scrubbed_git_env
 from _worktree_fixtures import _init_repo as _init_repo_templated
-from charlie_work import local_suite_runner
+from charlie_work import local_suite_runner, verdict_recording
+from charlie_work.atomic_write import write_json_atomic
 from charlie_work.config import OrchestratorConfig, build_config_from_data
 from charlie_work.labels import transition
-from charlie_work.local_lane import branch_head_sha
+from charlie_work.local_lane import branch_diff, branch_head_sha
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.paths import runtime_paths
 from charlie_work.process_utils import is_pid_alive, kill_process_tree
@@ -83,10 +84,37 @@ def _commit_file(repo_root: Path, relpath: str, content: str, message: str) -> s
 
 
 def _make_branch(repo_root: Path, branch: str, relpath: str, content: str) -> str:
-    _git(repo_root, "checkout", "-b", branch)
-    head = _commit_file(repo_root, relpath, content, f"feat: {relpath}")
-    _git(repo_root, "checkout", "main")
-    return head
+    """Make ``branch`` one commit ahead of ``main`` without touching the checkout.
+
+    One fast-import spawn plus the rev-parse read replaces the checkout / add /
+    commit / rev-parse / checkout sequence (five spawns on the Windows CI host).
+    The working tree and index stay on ``main``, exactly where the porcelain
+    sequence left them.
+    """
+    message = f"feat: {relpath}\n".encode()
+    content_bytes = content.encode()
+    quoted_path = '"' + relpath.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    stream = b"".join(
+        [
+            f"commit refs/heads/{branch}\n".encode(),
+            f"committer Test User <test@example.test> {int(time.time())} +0000\n".encode(),
+            f"data {len(message)}\n".encode(),
+            message,
+            f"from refs/heads/main\nM 100644 inline {quoted_path}\n".encode(),
+            f"data {len(content_bytes)}\n".encode(),
+            content_bytes,
+            b"\n",
+        ]
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"],
+        cwd=repo_root,
+        input=stream,
+        check=True,
+        capture_output=True,
+        env=scrubbed_git_env(),
+    )
+    return _git(repo_root, "rev-parse", f"refs/heads/{branch}").stdout.strip()
 
 
 PASS_SUITE = 'python -c "pass"'
@@ -128,6 +156,108 @@ def _lane_app(
     gh = LocalFileGitHub(repo_root=repo_root, issues_dir=issues_dir)
     paths = runtime_paths(repo_root, cfg.runtime.state_dir)
     return OrchestratorApp(repo_root, paths, cfg, gh)
+
+
+def _seed_approved(
+    app: OrchestratorApp,
+    issues_dir: Path,
+    issue_number: int,
+    branch: str,
+    head: str,
+) -> None:
+    """Seed the gate-consumed subset of the post-review approved arrangement.
+
+    Merge-gate tests exercise the gate, not packet construction or verdict
+    recording. Driving those two lanes for every row costs several git
+    subprocesses on the Windows CI host. This writes the parts the gate
+    consumes: the issue labels, the ``prs``/``issues`` record fields below,
+    ``pr.json``, ``review-decision.json``, ``diff.patch`` and
+    ``review-prompt.md``. Fields the real lanes also write -- ``janitor_ok``,
+    ``consecutive_failed_merge_attempts``, the issue's ``merge_alert``, the
+    ``rounds/`` archive and ``verdict-comment.md`` -- are intentionally absent:
+    where the gate reads those state fields at all it uses defaulting accessors,
+    and it never reads the omitted files.
+    """
+    labels = app.config.labels
+    _write_issue(issues_dir, issue_number, labels=(labels.ready, labels.pr_open))
+    base_ref = "main"
+    diff = branch_diff(app.repo_root, base_ref, branch)
+    assert diff is not None
+    content = verdict_recording.reviewed_content(diff)
+    pr_dir = app.paths.prs / f"pr-{issue_number}"
+    pr_dir.mkdir(parents=True, exist_ok=True)
+    (pr_dir / "diff.patch").write_text(diff, encoding="utf-8")
+    (pr_dir / "review-prompt.md").write_text("seeded approved packet\n", encoding="utf-8")
+    write_json_atomic(pr_dir / "checks.json", [])
+    write_json_atomic(
+        pr_dir / "pr.json",
+        {
+            "number": issue_number,
+            "local": True,
+            "title": "Test issue",
+            "url": "",
+            "state": "OPEN",
+            "headRefName": branch,
+            "headRefOid": head,
+            "baseRefName": base_ref,
+            "isCrossRepository": False,
+            "issue_number": issue_number,
+            "labels": [],
+        },
+    )
+    reviewed_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    write_json_atomic(
+        pr_dir / "review-decision.json",
+        {
+            "carried_forward_from": [],
+            "decision": "approved",
+            "escalated": False,
+            "issue_number": issue_number,
+            "local": True,
+            "pr_number": issue_number,
+            "required_changes": [],
+            "reviewed_at": reviewed_at,
+            "reviewed_changed_files": list(content.signature.changed_files),
+            "reviewed_changed_lines": list(content.signature.changed_lines),
+            "reviewed_has_binary": content.signature.has_binary,
+            "reviewed_head_sha": head,
+            "reviewed_head_source": "packet",
+            "reviewed_patch_id": content.patch_id,
+            "summary": "",
+            "verdict_provenance": "fresh_llm_review",
+        },
+    )
+    with state_lock(app.paths.state_file):
+        state = load_state(app.paths.state_file)
+        state.setdefault("issues", {})[str(issue_number)] = {
+            "number": issue_number,
+            "title": "Test issue",
+            "status": "approved",
+            "branch_name": branch,
+        }
+        state.setdefault("prs", {})[str(issue_number)] = {
+            "number": issue_number,
+            "local": True,
+            "issue_number": issue_number,
+            "branch": branch,
+            "headRefName": branch,
+            "headRefOid": head,
+            "baseRefName": base_ref,
+            "title": "Test issue",
+            "status": "approved",
+            "decision": "approved",
+            "decision_path": str(pr_dir / "review-decision.json"),
+            "prompt_path": str(pr_dir / "review-prompt.md"),
+            "reviewed_head_sha": head,
+            "reviewed_patch_id": content.patch_id,
+            "review_dispatch_status": "review_dispatch_completed",
+            "review_dispatch_attempt_count": 0,
+            "review_dispatch_attempt_last_head": head,
+            "request_changes_count": 0,
+            "review_round_kind": "first",
+            "carried_forward_from": [],
+        }
+        save_state(app.paths.state_file, state)
 
 
 def _adopt_and_approve(

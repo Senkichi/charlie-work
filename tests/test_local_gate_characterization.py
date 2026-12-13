@@ -26,7 +26,7 @@ from charlie_work.workflow import OrchestratorApp
 
 from _local_gate_async_fixtures import (
     UNALLOCATABLE_PID,
-    _adopt_and_approve,
+    _seed_approved,
     _commit_file,
     _gate_paths,
     _git,
@@ -687,7 +687,7 @@ def test_local_merge_gate_characterization(
     issues_dir = lane_repo / "docs" / "issues"
     branch_head = _make_branch(lane_repo, BRANCH, "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, BRANCH, branch_head)
+    _seed_approved(app, issues_dir, 7, BRANCH, branch_head)
     journal = install_gate_journal(monkeypatch, fake_host)
 
     if spec["first_launch"]:

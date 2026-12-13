@@ -15,7 +15,7 @@ from charlie_work.state import load_state, load_state_locked, save_state, state_
 from charlie_work.workflow import OrchestratorApp
 
 from _local_gate_async_fixtures import (
-    _adopt_and_approve,
+    _seed_approved,
     _commit_file,
     _events_of_kind,
     _gate_paths,
@@ -47,7 +47,7 @@ def _approved_lane(lane_repo: Path) -> tuple[OrchestratorApp, str]:
     issues_dir = lane_repo / "docs" / "issues"
     app = _lane_app(lane_repo, issues_dir)
     head = _make_branch(lane_repo, BRANCH, "a.py", "a = 1\n")
-    _adopt_and_approve(app, issues_dir, 7, BRANCH, head)
+    _seed_approved(app, issues_dir, 7, BRANCH, head)
     return app, head
 
 
@@ -180,16 +180,21 @@ def test_repeated_stale_pairing_escalates_at_resync_bound(
     assert first["outcome"] == "suite_launched"
     assert first["reason"] == "new"
 
-    for expected_resyncs in range(1, LOCAL_SUITE_GATE_MAX_RESYNCS + 1):
+    # The per-resync increment is pinned by the below-bound row above; seed
+    # the early part of the episode, then let the counter climb through the
+    # final two real resync cycles instead of replaying every cycle's git
+    # arrange on the Windows CI host.
+    _seed_counters(app, resync=LOCAL_SUITE_GATE_MAX_RESYNCS - 2, orphan=0, infra=0)
+    for cycle in (1, 2):
         _defer_green_pairing(app, lane_repo)
-        _move_base(lane_repo, expected_resyncs)
+        _move_base(lane_repo, cycle)
         entry = app._local_merge_approved()[0]
         assert entry["outcome"] == "suite_launched"
         assert entry["reason"] == "resync"
-        assert _counters(_record(app))[0] == expected_resyncs
+        assert _counters(_record(app))[0] == LOCAL_SUITE_GATE_MAX_RESYNCS - 2 + cycle
 
     _defer_green_pairing(app, lane_repo)
-    _move_base(lane_repo, LOCAL_SUITE_GATE_MAX_RESYNCS + 1)
+    _move_base(lane_repo, 3)
     entry = app._local_merge_approved()[0]
 
     assert entry["outcome"] == "error"
@@ -198,7 +203,7 @@ def test_repeated_stale_pairing_escalates_at_resync_bound(
         f"({LOCAL_SUITE_GATE_MAX_RESYNCS}) is spent for pr-7; "
         "cannot converge on a tested pairing"
     )
-    assert len(fake_launch.calls) == LOCAL_SUITE_GATE_MAX_RESYNCS + 1
+    assert len(fake_launch.calls) == 3
     assert _record(app)["escalation_reason"] == "local_merge_error"
 
 

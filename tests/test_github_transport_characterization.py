@@ -11,6 +11,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from _fake_transport import FakeAdapter, check_run, checks_reply, graphql_failure, make_github, ok
+from charlie_work import github as github_module
 from charlie_work.workflow import _is_rerun_already_running_error
 
 
@@ -88,3 +89,21 @@ def test_a_graphql_error_renders_as_the_api_message(tmp_path: Path) -> None:
 
     assert result.ok is False
     assert "Could not resolve to a PullRequest" in result.error
+
+
+def test_make_github_default_failure_retries_do_not_wait_on_the_real_clock(
+    monkeypatch, tmp_path: Path
+) -> None:
+    http = FakeAdapter(
+        "http",
+        [ok("", status=503), ok("", status=502), ok([{"number": 1}])],
+    )
+    gh, _http, _ = make_github(tmp_path, http=http)
+    sleeps: list[float] = []
+    monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
+
+    result = gh.run(["api", "repos/{owner}/{repo}/issues"], json_output=True)
+
+    assert result == [{"number": 1}]
+    assert len(http.api_requests) == 3
+    assert sleeps == [0.0, 0.0]

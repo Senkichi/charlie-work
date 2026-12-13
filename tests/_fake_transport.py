@@ -252,8 +252,11 @@ def make_github(
     """A real ``GitHub`` whose adapters are scripted fakes (no network, no gh).
 
     The owner/repo slug is pre-seeded, so ``{owner}/{repo}`` placeholders
-    resolve without a git remote. Sleep is not injected here: tests that
-    retry patch ``charlie_work.github.time.sleep`` as they always have.
+    resolve without a git remote. The default runtime uses a zero retry base:
+    retry-count behavior is unchanged, but a scripted transient failure does
+    not wait seven real seconds for backoff on every test. Sleep is not
+    injected here; tests measuring backoff pass their own runtime or patch
+    ``charlie_work.github.time.sleep`` as they always have.
     """
     from charlie_work.config import RuntimeConfig
     from charlie_work.github import GitHub
@@ -263,7 +266,7 @@ def make_github(
     github = GitHub(
         repo_root,
         dry_run=dry_run,
-        runtime=runtime if runtime is not None else RuntimeConfig(),  # type: ignore[arg-type]
+        runtime=runtime if runtime is not None else RuntimeConfig(gh_retry_base_seconds=0.0),  # type: ignore[arg-type]
         adapters=Adapters(http=http, gh=gh),
     )
     github._list_cache[("_repo_owner_name",)] = ("octo", "hello")

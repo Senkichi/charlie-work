@@ -35,7 +35,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     KILLED_SUITE,
     SLEEP_SUITE,
     UNALLOCATABLE_PID,
-    _adopt_and_approve,
+    _seed_approved,
     _event_kinds,
     _events_of_kind,
     _gate_paths,
@@ -184,7 +184,7 @@ def _setup(lane_repo: Path, suite: str) -> OrchestratorApp:
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": suite})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
     return app
 
 

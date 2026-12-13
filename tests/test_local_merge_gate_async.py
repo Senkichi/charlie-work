@@ -45,7 +45,7 @@ from charlie_work.workflow import OrchestratorApp
 from _local_gate_async_fixtures import (  # noqa: E402
     FAIL_SUITE,
     SLEEP_SUITE,
-    _adopt_and_approve,
+    _seed_approved,
     _approved_sleep_gate,  # noqa: F401 -- registers the scaffold fixture (#2642)
     _commit_file,
     _event_kinds,
@@ -194,7 +194,7 @@ def test_gate_suite_runs_with_the_reserved_slot_env(lane_repo: Path) -> None:
     )
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": suite})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
     app._local_merge_approved()
     try:
         _wait_for_pid_file(app, 7)
@@ -212,7 +212,7 @@ def test_green_result_advances_base_on_next_pass(lane_repo: Path) -> None:
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     results = app._local_merge_approved()
     assert results[0]["outcome"] == "suite_launched"
@@ -243,7 +243,7 @@ def test_red_result_routes_to_rework(lane_repo: Path) -> None:
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": FAIL_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     results = app._local_merge_approved()
     assert results[0]["outcome"] == "suite_launched"
@@ -273,8 +273,8 @@ def test_second_approved_record_deferred_while_gate_in_flight(lane_repo: Path) -
     head8 = _make_branch(lane_repo, "agent/issue-8-y", "b.py", "b = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head7)
-    _adopt_and_approve(app, issues_dir, 8, "agent/issue-8-y", head8)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head7)
+    _seed_approved(app, issues_dir, 8, "agent/issue-8-y", head8)
 
     results = app._local_merge_approved()
 
@@ -307,11 +307,11 @@ def test_unclaimed_lower_record_defers_while_higher_gate_claimed(lane_repo: Path
     app = _lane_app(lane_repo, issues_dir, config=config)
     # Only the higher-numbered record is approved for the first pass, so it
     # owns the in-flight gate; the lower-numbered record is approved after.
-    _adopt_and_approve(app, issues_dir, 9, "agent/issue-9-z", head9)
+    _seed_approved(app, issues_dir, 9, "agent/issue-9-z", head9)
     first = app._local_merge_approved()
     assert first[0]["outcome"] == "suite_launched"
     pid9 = int(load_state_locked(app.paths.state_file)["prs"]["9"]["local_suite_pid"])
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head7)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head7)
 
     results = app._local_merge_approved()
 
@@ -346,12 +346,12 @@ def test_unclaimed_lower_record_defers_while_higher_runner_adopted(lane_repo: Pa
     head9 = _make_branch(lane_repo, "agent/issue-9-z", "c.py", "c = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 9, "agent/issue-9-z", head9)
+    _seed_approved(app, issues_dir, 9, "agent/issue-9-z", head9)
     app._local_merge_approved()
     meta = _wait_for_pid_file(app, 9)
     pid9 = int(meta["pid"])
     _strip_claim_fields(app, 9)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head7)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head7)
 
     results = app._local_merge_approved()
 
@@ -378,7 +378,7 @@ def test_restart_mid_suite_resumes_no_double_launch(lane_repo: Path) -> None:
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     pid = int(load_state_locked(app.paths.state_file)["prs"]["7"]["local_suite_pid"])
@@ -407,7 +407,7 @@ def test_lost_claim_adopts_live_runner_via_pid_file(lane_repo: Path) -> None:
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     meta = _wait_for_pid_file(app, 7)
@@ -434,7 +434,7 @@ def test_base_moved_during_suite_resyncs_and_relaunches(lane_repo: Path) -> None
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     first = _wait_for_result(app, 7)
@@ -468,7 +468,7 @@ def test_timeout_kills_tree_and_relaunches_without_rework(lane_repo: Path) -> No
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     identity = _gate_identity(app, 7)
@@ -501,7 +501,7 @@ def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
     assert len(fake.calls) == 1
@@ -538,7 +538,7 @@ def test_malformed_result_file_is_never_green(
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
     paths = _gate_paths(app, 7)
     paths.gate_dir.mkdir(parents=True, exist_ok=True)
     paths.result.write_text("{not json", encoding="utf-8")
@@ -566,7 +566,7 @@ def test_result_for_wrong_head_is_not_accepted(
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
     paths = _gate_paths(app, 7)
     paths.gate_dir.mkdir(parents=True, exist_ok=True)
     # Stale green result stamped for a different head.
@@ -596,7 +596,7 @@ def test_resync_bound_escalates_when_base_never_settles(
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
     assert len(fake.calls) == 1
@@ -640,7 +640,7 @@ def test_gate_aborted_when_record_leaves_approved(lane_repo: Path) -> None:
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     pid = int(load_state_locked(app.paths.state_file)["prs"]["7"]["local_suite_pid"])
@@ -703,7 +703,7 @@ def test_suite_log_captures_output_under_dispatch_dir(lane_repo: Path) -> None:
         dispatch={"test_command": "python -c \"print('marker-stdout')\""},
     )
     app = _lane_app(lane_repo, issues_dir, config=config)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     _wait_for_result(app, 7)
@@ -723,7 +723,7 @@ def test_ff_deferral_keeps_green_pairing_and_retries_merge_only(lane_repo: Path)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     assert _wait_for_result(app, 7)["ok"] is True
@@ -762,7 +762,7 @@ def test_ff_deferral_then_base_moves_relaunches_suite(lane_repo: Path) -> None:
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _lane_app(lane_repo, issues_dir)
-    _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
+    _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
 
     app._local_merge_approved()
     assert _wait_for_result(app, 7)["ok"] is True
