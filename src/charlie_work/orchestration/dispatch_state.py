@@ -59,6 +59,7 @@ from charlie_work.dispatch_empty_pass import (
     _dispatch_staleness_bookkeeping,
     nothing_to_dispatch,
 )
+from charlie_work.dispatch_exclusions import scan_state_cache_exclusions
 from charlie_work.worker_launch_gate import (
     FleetLaunchLock,
     WorkerLaunchDeferral,
@@ -345,45 +346,20 @@ def _dispatch_impl(
             state = _wf.load_state(self.paths.state_file)
             # Same dispatchability logic as the real dispatch, but read-only
             # Issue #5: also check worker liveness for "dispatched" status
-            live_dispatched = set()
-            dispatch_blocked: set[int] = set()
             now = self.host.clock.now()
-            for number, entry in state.get("issues", {}).items():
-                if not isinstance(entry, dict):
-                    continue
-                status = entry.get("status")
-                if status == "dispatch_pending" and not _wf.is_claim_stale(
-                    entry.get("dispatch_pending_at")
-                ):
-                    live_dispatched.add(int(number))
-                elif status == "dispatched":
-                    # Issue #5: only exclude if the worker is alive OR there's an open PR.
-                    # A dead worker with no open PR is recoverable (crashed before PR opened).
-                    # A dead worker with an open PR is mid-review and must not be re-dispatched.
-                    # Issue #207: also check state.json worker_pid for liveness when session files are orphaned
-                    issue_number = int(number)
-                    worker_alive = _ghost_pid_alive(entry, WORKER_LANE)
-                    if (
-                        issue_number in live_worker_issues
-                        or worker_alive
-                        or issue_number in pr_by_issue
-                    ):
-                        live_dispatched.add(issue_number)
-                elif status in ("dispatch_failed", "escalated"):
-                    # Issue #461: bound dispatch_failed retries using the same
-                    # redispatch-window cap that rework uses. A status already
-                    # marked ``escalated`` should also drop out of dispatch.
-                    issue_number = int(number)
-                    if status == "escalated":
-                        dispatch_blocked.add(issue_number)
-                    else:
-                        recent = _wf._recent_dispatch_failed_attempts(
-                            entry,
-                            now,
-                            self.config.watchdog.redispatch_window_minutes,
-                        )
-                        if len(recent) > self.config.watchdog.max_auto_redispatch:
-                            dispatch_blocked.add(issue_number)
+            exclusions = scan_state_cache_exclusions(
+                state.get("issues", {}),
+                open_pr_issues=pr_by_issue.keys(),
+                live_worker_issues=live_worker_issues,
+                worker_alive=lambda entry: _ghost_pid_alive(entry, WORKER_LANE),
+                claim_stale=_wf.is_claim_stale,
+                recent_failed_attempts=lambda entry: _wf._recent_dispatch_failed_attempts(
+                    entry, now, self.config.watchdog.redispatch_window_minutes
+                ),
+                max_auto_redispatch=self.config.watchdog.max_auto_redispatch,
+            )
+            live_dispatched = exclusions.live_dispatched
+            dispatch_blocked = exclusions.dispatch_blocked
             issues_with_open_tracked_prs = set(pr_by_issue.keys())
             # Issue #1336: lift the mention-only exclusion for re-armed
             # issues (read-only detection for dry-run parity with the
@@ -869,45 +845,20 @@ def _dispatch_impl(
         # Stale claims (crashed phase-2) are excluded to allow re-dispatch.
         # Issue #5: also check worker liveness for "dispatched" status to recover
         # from crashed workers before PR opens.
-        live_dispatched = set()
-        dispatch_blocked = set()
         now = self.host.clock.now()
-        for number, entry in state.get("issues", {}).items():
-            if not isinstance(entry, dict):
-                continue
-            status = entry.get("status")
-            if status == "dispatch_pending" and not _wf.is_claim_stale(
-                entry.get("dispatch_pending_at")
-            ):
-                live_dispatched.add(int(number))
-            elif status == "dispatched":
-                # Issue #5: only exclude if the worker is alive OR there's an open PR.
-                # A dead worker with no open PR is recoverable (crashed before PR opened).
-                # A dead worker with an open PR is mid-review and must not be re-dispatched.
-                # Issue #207: also check state.json worker_pid for liveness when session files are orphaned
-                issue_number = int(number)
-                worker_alive = _ghost_pid_alive(entry, WORKER_LANE)
-                if (
-                    issue_number in live_worker_issues
-                    or worker_alive
-                    or issue_number in pr_by_issue
-                ):
-                    live_dispatched.add(issue_number)
-            elif status in ("dispatch_failed", "escalated"):
-                # Issue #461: bound dispatch_failed retries using the same
-                # redispatch-window cap that rework uses. A status already
-                # marked ``escalated`` should also drop out of dispatch.
-                issue_number = int(number)
-                if status == "escalated":
-                    dispatch_blocked.add(issue_number)
-                else:
-                    recent = _wf._recent_dispatch_failed_attempts(
-                        entry,
-                        now,
-                        self.config.watchdog.redispatch_window_minutes,
-                    )
-                    if len(recent) > self.config.watchdog.max_auto_redispatch:
-                        dispatch_blocked.add(issue_number)
+        exclusions = scan_state_cache_exclusions(
+            state.get("issues", {}),
+            open_pr_issues=pr_by_issue.keys(),
+            live_worker_issues=live_worker_issues,
+            worker_alive=lambda entry: _ghost_pid_alive(entry, WORKER_LANE),
+            claim_stale=_wf.is_claim_stale,
+            recent_failed_attempts=lambda entry: _wf._recent_dispatch_failed_attempts(
+                entry, now, self.config.watchdog.redispatch_window_minutes
+            ),
+            max_auto_redispatch=self.config.watchdog.max_auto_redispatch,
+        )
+        live_dispatched = exclusions.live_dispatched
+        dispatch_blocked = exclusions.dispatch_blocked
         operator_claimed = operator_claimed_issues(state)
         ready_issue_numbers = {int(issue["number"]) for issue in issues}
         operator_claimed_ready = sorted(operator_claimed & ready_issue_numbers)
