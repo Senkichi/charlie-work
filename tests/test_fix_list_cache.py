@@ -83,6 +83,24 @@ def test_pr_and_merged_pr_lists_refetch_after_invalidate(tmp_path: Path) -> None
     assert counter["api"] > api_calls_after_first
 
 
+def test_pr_edit_invalidates_pr_list_cache(tmp_path: Path) -> None:
+    """A body edit mutates exactly the snapshot ``pr_list()`` caches; keeping
+    the pre-edit row makes same-pass consumers compare against a body GitHub
+    no longer has."""
+    counter: dict[str, int] = {}
+    gh = _counting_github(tmp_path, counter)
+
+    gh.pr_list()
+    assert counter["pr"] == 1
+    body_file = tmp_path / "body.md"
+    body_file.write_text("replacement body", encoding="utf-8")
+
+    gh.pr_edit(456, body_file)
+    gh.pr_list()
+
+    assert counter["pr"] == 2
+
+
 def test_loop_invalidates_list_cache_every_pass(tmp_path: Path) -> None:
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)

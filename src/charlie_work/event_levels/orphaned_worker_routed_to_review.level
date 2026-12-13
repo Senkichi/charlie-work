@@ -1,1 +1,2 @@
-error
+info
+# Recovery routing after a completed worker outcome is progress, not an operator-facing failure.

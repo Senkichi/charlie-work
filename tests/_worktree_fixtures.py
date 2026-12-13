@@ -234,7 +234,9 @@ EOT
     return _TRACKED_VENV_BRANCH
 
 
-def _seed_diverged_branch(repo_root: Path, branch: str, filename: str = "work.txt") -> str:
+def _seed_diverged_branch(
+    repo_root: Path, branch: str, filename: str = "work.txt", content: str = "local work"
+) -> str:
     """Make ``branch`` one commit ahead of ``main`` with no worktree; return its tip.
 
     The state an abandoned worker leaves behind once its worktree is removed: a
@@ -264,7 +266,7 @@ MSG
 from refs/heads/main
 M 100644 inline {filename}
 data <<EOT
-local work
+{content}
 EOT
 """.encode(),
         check=True,

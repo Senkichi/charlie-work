@@ -6,11 +6,12 @@ file-size-ratchet mark: ``_body_content_sha256`` and
 signal, distinct from the diff/head comparisons that stay in
 ``janitor.py``'s ``_check_no_op_rework`` as the pre-existing checks they
 already were. ``_request_changes_body_drifted`` (issue #1983) applies the
-same baseline contract at the review-queue boundary: a ``request_changes``
+same baseline contract at the review-handoff boundaries: a ``request_changes``
 verdict whose recorded body hash no longer matches the live body must not
 carry forward or reroute to rework -- it queues a fresh review instead.
 ``janitor.py`` imports ``_body_rework_escape_warning`` back,
-``orchestration/github_ops_review_queue.py`` imports
+``orchestration/github_ops_review_queue.py`` and
+``orchestration/state_dispatch_rework.py`` import
 ``_request_changes_body_drifted``, and ``workflow.py`` re-exports
 ``_body_content_sha256`` through its facade block (reached via ``_wf.`` by
 ``orchestration/state_record_review.py``); nothing here imports back, so

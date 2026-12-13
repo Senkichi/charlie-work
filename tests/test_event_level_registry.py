@@ -75,6 +75,12 @@ def test_local_merge_gate_result_reused_is_registered_at_info(
     assert "Unknown event kind" not in caplog.text
 
 
+def test_orphaned_worker_routed_to_review_is_not_error_level() -> None:
+    """A completed worker outcome routed into review is recovery progress,
+    not an operator-facing error."""
+    assert _LEVEL_BY_KIND.get("orphaned_worker_routed_to_review") == "info"
+
+
 def test_parse_level_entry_accepts_level_then_comments() -> None:
     text = "warning\n# Issue #1234: rationale line one\n# rationale line two\n\n"
     assert _parse_level_entry(text, name="foo.level") == "warning"

@@ -24,7 +24,12 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from _worktree_fixtures import _clone_repo, _git, _init_bare_remote_and_clone
+from _worktree_fixtures import (
+    _clone_repo,
+    _git,
+    _init_bare_remote_and_clone,
+    _seed_diverged_branch,
+)
 
 from charlie_work.config import OrchestratorConfig, PostMortemConfig
 from charlie_work.paths import runtime_paths
@@ -54,6 +59,7 @@ from charlie_work.worktree import (
     WorktreeUnsafeError,
     create_worktree,
     salvage_push_stranded_commits,
+    worktree_path_for_branch,
 )
 
 ISSUE = 2847
@@ -81,11 +87,11 @@ def _state_file(repo: Path, config: OrchestratorConfig) -> Path:
 def _stranded_bed(tmp_path: Path) -> tuple[Path, Path, WorktreeInfo]:
     """Bare origin + clone + a worktree holding one committed, never-pushed commit."""
     remote, repo = _init_bare_remote_and_clone(tmp_path)
-    info = create_worktree(repo, BRANCH, base_ref="origin/main", issue_number=ISSUE)
-    (info.path / "work.txt").write_text("stranded work\n", encoding="utf-8")
-    _git(info.path, "add", "work.txt")
-    _git(info.path, "commit", "-m", "worker commit before death")
-    return remote, repo, info
+    _seed_diverged_branch(repo, BRANCH, content="stranded work")
+    worktree_path = worktree_path_for_branch(repo, BRANCH)
+    worktree_path.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", str(worktree_path), BRANCH)
+    return remote, repo, WorktreeInfo(path=worktree_path, branch=BRANCH, venv_junction=None)
 
 
 def _record_salvage_failure(state_file: Path, error: str) -> None:
@@ -174,6 +180,35 @@ def refusal_path(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda *args, **kwargs: RescueCapture(
             ref_name=None, commit_sha=None, error="forced capture failure for refusal test"
         ),
+    )
+
+
+def test_stranded_bed_seeds_the_worktree_without_create_worktree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The arrangement is seeded, not built through the machinery under test.
+
+    Every real-git test in this module starts from the same committed branch
+    and worktree. Building that arrangement through ``create_worktree`` paid
+    the production guard's probes once per test even though the redispatch
+    below is the call under test; the ledger read the repeated arrange cost as
+    shard time (issue #3603). The bed must therefore be a direct git seed that
+    still leaves the exact stranded shape.
+    """
+
+    def forbidden_create_worktree(*args: Any, **kwargs: Any) -> WorktreeInfo:
+        raise AssertionError("the stranded bed must not use create_worktree")
+
+    monkeypatch.setitem(globals(), "create_worktree", forbidden_create_worktree)
+
+    _remote, repo, info = _stranded_bed(tmp_path)
+
+    assert info.branch == BRANCH
+    assert (info.path / "work.txt").read_text(encoding="utf-8") == "stranded work\n"
+    assert _git(info.path, "status", "--porcelain").stdout == ""
+    assert (
+        _git(info.path, "rev-parse", "HEAD").stdout.strip()
+        == _git(repo, "rev-parse", f"refs/heads/{BRANCH}").stdout.strip()
     )
 
 
