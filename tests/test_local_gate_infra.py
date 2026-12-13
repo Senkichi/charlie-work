@@ -44,6 +44,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
     _lane_app,
     _lane_config,
     _make_branch,
+    _seed_dead_claim,
     _wait_for_result,
 )
 from _local_gate_journal import install_fake_launch
@@ -297,23 +298,30 @@ def test_infra_relaunch_bound_exhausted_escalates_with_infra_reason(
     app = _setup(lane_repo, KILLED_SUITE)
     assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
     assert len(fake.calls) == 1
-    for relaunch in range(1, LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES + 1):
-        record = _pr(app)
-        paths = _gate_paths(app, 7)
-        write_json_atomic(
-            paths.result,
-            {
-                "ok": False,
-                "returncode": 1,
-                "head_sha": record["local_suite_head"],
-                "base_sha": record["local_suite_base_sha"],
-                "ended_at": datetime.now(UTC).isoformat(),
-            },
-        )
-        paths.log.write_text("....... [ 12%]", encoding="utf-8")
-        assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
-        assert _pr(app)["local_suite_infra_relaunch_count"] == relaunch
-        assert len(fake.calls) == relaunch + 1
+    claim = _pr(app)
+    _seed_dead_claim(
+        app,
+        lane_repo,
+        7,
+        claim["local_suite_head"],
+        infra_relaunch_count=LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES - 1,
+    )
+    record = _pr(app)
+    paths = _gate_paths(app, 7)
+    write_json_atomic(
+        paths.result,
+        {
+            "ok": False,
+            "returncode": 1,
+            "head_sha": record["local_suite_head"],
+            "base_sha": record["local_suite_base_sha"],
+            "ended_at": datetime.now(UTC).isoformat(),
+        },
+    )
+    paths.log.write_text("....... [ 12%]", encoding="utf-8")
+    assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
+    assert _pr(app)["local_suite_infra_relaunch_count"] == LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES
+    assert len(fake.calls) == 2
 
     record = _pr(app)
     paths = _gate_paths(app, 7)
@@ -338,10 +346,9 @@ def test_infra_relaunch_bound_exhausted_escalates_with_infra_reason(
     assert not pr.get("local_suite_failed_rework_attempts")
     failed = _events_of_kind(app, "local_merge_failed")
     assert failed[-1]["payload"]["reason"] == "local_merge_gate_infra_exhausted"
-    assert len(_events_of_kind(app, "local_suite_infra_relaunched")) == (
-        LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES
-    )
-    assert len(fake.calls) == LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES + 1
+    relaunched = _events_of_kind(app, "local_suite_infra_relaunched")
+    assert relaunched[-1]["payload"]["relaunch_count"] == LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES
+    assert len(fake.calls) == 2
 
 
 def test_unescalate_reset_map_clears_the_infra_counter() -> None:

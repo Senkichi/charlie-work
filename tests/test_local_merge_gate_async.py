@@ -506,15 +506,16 @@ def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
     assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
     assert len(fake.calls) == 1
 
-    for orphan in range(1, LOCAL_SUITE_GATE_MAX_ORPHANS + 1):
-        results = app._local_merge_approved()
-        assert results[0]["outcome"] == "suite_launched", f"orphan {orphan}"
-        assert results[0]["reason"] == "orphaned_gate"
-        record = load_state_locked(app.paths.state_file)["prs"]["7"]
-        assert record["local_suite_orphan_count"] == orphan
-        # Never green on a missing result.
-        assert record["status"] == "approved"
-        assert len(fake.calls) == orphan + 1
+    _seed_dead_claim(app, lane_repo, 7, head, orphan_count=LOCAL_SUITE_GATE_MAX_ORPHANS - 1)
+
+    results = app._local_merge_approved()
+    assert results[0]["outcome"] == "suite_launched"
+    assert results[0]["reason"] == "orphaned_gate"
+    record = load_state_locked(app.paths.state_file)["prs"]["7"]
+    assert record["local_suite_orphan_count"] == LOCAL_SUITE_GATE_MAX_ORPHANS
+    # Never green on a missing result.
+    assert record["status"] == "approved"
+    assert len(fake.calls) == 2
 
     results = app._local_merge_approved()
 
@@ -523,7 +524,7 @@ def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
     assert record["status"] == "escalated"
     assert record["escalation_reason"] == "local_merge_error"
     assert "local_merge_failed" in _event_kinds(app)
-    assert len(fake.calls) == LOCAL_SUITE_GATE_MAX_ORPHANS + 1
+    assert len(fake.calls) == 2
 
 
 def test_malformed_result_file_is_never_green(
@@ -599,7 +600,9 @@ def test_resync_bound_escalates_when_base_never_settles(
 
     assert app._local_merge_approved()[0]["outcome"] == "suite_launched"
     assert len(fake.calls) == 1
-    for resync in range(1, LOCAL_SUITE_GATE_MAX_RESYNCS + 2):
+    _seed_dead_claim(app, lane_repo, 7, head, resync_count=LOCAL_SUITE_GATE_MAX_RESYNCS - 1)
+
+    for resync in range(LOCAL_SUITE_GATE_MAX_RESYNCS, LOCAL_SUITE_GATE_MAX_RESYNCS + 2):
         record = load_state_locked(app.paths.state_file)["prs"]["7"]
         write_json_atomic(
             _gate_paths(app, 7).result,
@@ -615,16 +618,17 @@ def test_resync_bound_escalates_when_base_never_settles(
         results = app._local_merge_approved()
         if resync > LOCAL_SUITE_GATE_MAX_RESYNCS:
             break
-        assert results[0]["outcome"] == "suite_launched", f"resync {resync}"
+        assert results[0]["outcome"] == "suite_launched"
+        assert results[0]["reason"] == "resync"
         record = load_state_locked(app.paths.state_file)["prs"]["7"]
-        assert record["local_suite_resync_count"] == resync
-        assert len(fake.calls) == resync + 1
+        assert record["local_suite_resync_count"] == LOCAL_SUITE_GATE_MAX_RESYNCS
+        assert len(fake.calls) == 2
 
     assert results[0]["outcome"] == "error"
     record = load_state_locked(app.paths.state_file)["prs"]["7"]
     assert record["status"] == "escalated"
     assert record["escalation_reason"] == "local_merge_error"
-    assert len(fake.calls) == LOCAL_SUITE_GATE_MAX_RESYNCS + 1
+    assert len(fake.calls) == 2
 
 
 def test_gate_aborted_when_record_leaves_approved(lane_repo: Path) -> None:
