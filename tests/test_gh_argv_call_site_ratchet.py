@@ -123,8 +123,14 @@ def _live_census() -> dict[str, int]:
     }
 
 
-def test_gh_client_run_call_sites_only_shrink() -> None:
-    live = _live_census()
+@pytest.fixture(scope="module")
+def live_run_census() -> dict[str, int]:
+    """The package census, charged to setup rather than the ledger-timed call phase."""
+    return _live_census()
+
+
+def test_gh_client_run_call_sites_only_shrink(live_run_census: dict[str, int]) -> None:
+    live = live_run_census
     if live == EXPECTED_RUN_CALL_SITES:
         return
     differences = []
