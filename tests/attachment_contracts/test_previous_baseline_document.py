@@ -6,8 +6,8 @@ The round-3 review found this function -- the SOLE source of
 ``previous_document`` for the diff-based ratchet-tamper guard (the
 raise-to-match laundering check) -- had zero test coverage despite being
 rewritten for #1839 to walk a per-entry ``.attachment-budgets/`` directory
-at an arbitrary git ref (``git ls-tree`` + one ``git show`` per member)
-before falling back to the legacy single-file ``.attachment-budgets.json``.
+at an arbitrary git ref (``git ls-tree`` + one batched ``git cat-file``
+read) before falling back to the legacy single-file ``.attachment-budgets.json``.
 A silent regression here (a broken ``-z`` split, wrong prefix-stripping, or
 a ``git ls-tree`` pathspec edge case) would degrade the guard to "nothing to
 diff against" with nothing to catch it.
@@ -19,8 +19,10 @@ regression would actually be observed, mirroring the existing
 
 from __future__ import annotations
 
+import json
 import subprocess
 from pathlib import Path
+from unittest import mock
 
 import pytest
 
@@ -190,7 +192,7 @@ def test_corrupt_meta_json_at_base_ref_fails_closed(git_repo: Path) -> None:
 
 
 def test_renamed_entry_between_base_and_head_reads_base_ref_content(git_repo: Path) -> None:
-    """``git ls-tree`` + ``git show`` must read the BASE commit's tree,
+    """``git ls-tree`` + ``git cat-file`` must read the BASE commit's tree,
     unaffected by a rename made in a LATER commit -- exactly the scenario
     the ratchet-tamper guard exists to diff (a PR that moves/renames an
     attachment point between base and head)."""
@@ -222,26 +224,52 @@ def test_renamed_entry_between_base_and_head_reads_base_ref_content(git_repo: Pa
 # ---------------------------------------------------------------------------
 
 
+@pytest.fixture
+def tampered_directory_baseline_repo(git_repo: Path) -> tuple[Path, str]:
+    """A committed directory baseline, then an uncommitted member-count raise.
+
+    The git writes are resource acquisition rather than the property under
+    test, so they belong to setup: the ledger times only the ``call`` phase,
+    and each child process there pays the shared Windows runner's spawn cost
+    (issue #3719). The uncommitted raise makes the test prove the base-ref
+    document was really reconstructed: only the diff-based ratchet-tamper
+    guard can emit the finding.
+    """
+    committed = _doc([_entry_dict("A", "src/pkg/a.py", member_count=10, boundary=4.0)])
+    baseline_dir.dump(committed, git_repo / BASELINE_DIRNAME)
+    base_sha = _commit_all(git_repo, "base: baseline with A")
+    tampered = _doc([_entry_dict("A", "src/pkg/a.py", member_count=11, boundary=4.0)])
+    baseline_dir.dump(tampered, git_repo / BASELINE_DIRNAME)
+    return git_repo, base_sha
+
+
 def test_check_tree_base_ref_cli_drives_directory_reconstruction(
-    git_repo: Path, capsys: pytest.CaptureFixture[str]
+    tampered_directory_baseline_repo: tuple[Path, str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     """``check-tree --base-ref`` must actually invoke the directory-layout
     reconstruction end-to-end through the real CLI, not silently no-op."""
-    document = _doc([_entry_dict("A", "src/pkg/a.py", member_count=999, boundary=4.0)])
-    baseline_dir.dump(document, git_repo / BASELINE_DIRNAME)
-    base_sha = _commit_all(git_repo, "base: baseline with A")
+    git_repo, base_sha = tampered_directory_baseline_repo
 
-    rc = main(
-        [
-            "check-tree",
-            "--root",
-            str(git_repo),
-            "--base-ref",
-            base_sha,
-            "--report-only",
-        ]
-    )
+    with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+        rc = main(
+            [
+                "check-tree",
+                "--root",
+                str(git_repo),
+                "--base-ref",
+                base_sha,
+                "--report-only",
+            ]
+        )
 
-    # --report-only always exits 0 regardless of findings; this proves the
-    # base-ref reconstruction path executes end-to-end without raising.
+    # --report-only always exits 0 regardless of findings. The finding itself
+    # proves the base-ref reconstruction fed the ratchet-tamper guard.
     assert rc == 0
+    findings = json.loads(capsys.readouterr().out)
+    assert any(
+        "baseline member_count" in finding["message"] and "10 -> 11" in finding["message"]
+        for finding in findings
+    )
+    # One ls-tree plus one batched object read: child-process count, not
+    # bytes read, is the cost this pin controls on the shared Windows runners.
+    assert popen.call_count <= 2

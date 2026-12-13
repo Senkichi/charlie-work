@@ -98,6 +98,8 @@ class FakeGitHub(NamedOpsFake):
         # Issue #1853: record orchestrator-applied PR edits/comments so the
         # rework-outcome lane's tests can assert exactly-once application.
         self.pr_edits: list[tuple[int, str]] = []
+        self.issue_body_edits: list[tuple[int, str]] = []
+        self.comment_edits: list[tuple[str, str]] = []
         self.pr_comments_posted: list[tuple[int, str]] = []
         # Actions job-log responses keyed by job id (issue #1686): the review
         # packet's collect-gate exemption section reads the gate job's log
@@ -691,6 +693,18 @@ class FakeGitHub(NamedOpsFake):
             if pr["number"] == number:
                 pr["body"] = body
                 break
+
+    def edit_issue_body(self, number: int, body: str) -> bool:
+        self.issue_body_edits.append((number, body))
+        for issue in self.issues:
+            if issue["number"] == number:
+                issue["body"] = body
+                break
+        return True
+
+    def edit_issue_comment(self, comment_id: str, body: str) -> bool:
+        self.comment_edits.append((comment_id, body))
+        return True
 
     def remove_pr_label(self, number: int, label: str) -> bool:
         return True
