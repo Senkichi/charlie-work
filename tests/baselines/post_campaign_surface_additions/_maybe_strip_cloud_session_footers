@@ -1,0 +1,6 @@
+issue #3609: cloud-session footer stripping -- a per-pass maintenance lane
+that removes the Claude cloud-session attribution tail from open issue/PR
+bodies and conversation comments authored by the daemon's own account. The
+scan lives in ``cloud_session_footer_scan`` (a plain module, not a delegate
+module), so this is the only net-new OrchestratorApp member. Installed from
+``orchestration/cloud_session_footer.py``.

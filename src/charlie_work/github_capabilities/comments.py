@@ -1,11 +1,12 @@
-"""Comments capability: issue/PR comment posting (Track 2, issue #1585).
+"""Comments capability: issue/PR comment posting/editing (Track 2, issue #1585).
 
 Cluster A of the design doc's capability segmentation (Section 3.1):
-``issue_comment``, ``pr_comment``.
+``issue_comment``, ``pr_comment``, ``edit_issue_comment``.
 """
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Protocol, runtime_checkable
 
@@ -14,14 +15,22 @@ from typing import Protocol, runtime_checkable
 # refusal below lands in the exception type every caller already catches.
 from ci_fleet.github import GitHubError
 
-from ..github_transport.request import RestRequest
+from ..github_transport.request import GraphQLRequest, RestRequest
 from ..outbound_body_guard import (
     OutboundBodyGuardError,
     check_outbound_write,
     refusal_summary,
 )
 from ._base import CapabilityCollaborator
-from ._send import send_text
+from ._outcome import failure_text, is_success
+from ._send import send, send_text
+
+logger = logging.getLogger(__name__)
+
+_UPDATE_COMMENT_MUTATION = (
+    "mutation($id: ID!, $body: String!) {"
+    " updateIssueComment(input: {id: $id, body: $body}) { issueComment { id } } }"
+)
 
 
 @runtime_checkable
@@ -31,6 +40,8 @@ class CommentsLike(Protocol):
     def issue_comment(self, number: int, body_file: Path) -> None: ...
 
     def pr_comment(self, number: int, body_file: Path) -> None: ...
+
+    def edit_issue_comment(self, comment_id: str, body: str) -> bool: ...
 
 
 class Comments(CapabilityCollaborator):
@@ -94,3 +105,41 @@ class Comments(CapabilityCollaborator):
 
     def pr_comment(self, number: int, body_file: Path) -> None:
         self._post_comment(number, self._guard_comment_body("pr_comment", number, body_file))
+
+    def edit_issue_comment(self, comment_id: str, body: str) -> bool:
+        """Replace one issue/PR conversation comment. Returns True on success.
+
+        ``comment_id`` is the comment's GraphQL node id. Pull-request
+        conversation comments are issue comments on GitHub, so one mutation
+        covers both kinds. ``False`` on a transport failure, a secret-guard
+        refusal, or in dry-run -- the failure vocabulary ``edit_issue_body``
+        already uses.
+        """
+        if self.dry_run:
+            return False
+        try:
+            matches = check_outbound_write(
+                surface="edit_issue_comment",
+                parts=(("body", body),),
+                repo_root=self.repo_root,
+                state_dir=getattr(self.runtime, "state_dir", None),
+            )
+        except OutboundBodyGuardError as exc:
+            logger.warning("gh comment edit refused: %s", exc)
+            return False
+        if matches:
+            logger.warning(
+                "gh comment edit refused: %d credential-pattern match(es) in outbound text",
+                len(matches),
+            )
+            return False
+        outcome = send(
+            self,
+            GraphQLRequest.of(_UPDATE_COMMENT_MUTATION, {"id": comment_id, "body": body}),
+        )
+        if not is_success(outcome):
+            logger.warning(
+                "comment edit failed: %s", failure_text(outcome).strip()[:500] or "(no detail)"
+            )
+            return False
+        return True
