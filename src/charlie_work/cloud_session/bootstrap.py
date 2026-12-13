@@ -23,7 +23,7 @@ assumes the fleet host.
    `git fetch origin {branch} && git checkout -B {branch} FETCH_HEAD`.
    Commit there and push with `git push origin HEAD:refs/heads/{branch}`.
    Push to no other branch except the outcome branch in step 3.
-2. Do not open a pull request. The fleet opens it from the outcome you report.
+2. Do not open a pull request. {pull_request_rule}
 3. Where the task tells you to write `.worker-outcome.json`, write that JSON
    object to `/tmp/{outcome_filename}` instead and, after your final push of
    `{branch}`, deliver it as the only file on branch `{outcome_branch}`:
@@ -33,7 +33,7 @@ assumes the fleet host.
        commit=$(git commit-tree "$tree" -m outcome)
        git push origin "$commit:refs/heads/{outcome_branch}"
 
-   A push outcome must carry `"push_succeeded": true`, `"pr_title"`, `"pr_body"`
+   A push outcome must carry `"push_succeeded": true`{new_pr_fields}
    and `"head_sha"` (the output of `git rev-parse HEAD` after your final push).
    A blocked outcome must carry `"outcome": "blocked"`, `"reason_kind"` and
    `"detail"`. Every outcome shape is delivered this way, including
@@ -58,21 +58,45 @@ assumes the fleet host.
    schema or a module re-export.
 9. A task step that runs the fleet's own tooling (for example
    `python -m charlie_work.attachment_contracts`) applies only if that command
-   runs here; if it does not, skip it and say so in `pr_body`. Post no comment on
-   a pull request: none exists yet. Put what it would say in `pr_body`.
+   runs here; if it does not, skip it and say so in `{say_so_field}`. Post no comment on
+   a pull request{comment_rule}
 
 ---
 
 """
 
 
-def build_prompt_file(prompt_text: str, *, branch: str, outcome_branch: str) -> str:
-    """The prompt-branch file: the cloud protocol, then the worker prompt unchanged."""
+# The parts of the protocol that depend on whether the pull request exists yet.
+_NEW_PR_WORDING = {
+    "pull_request_rule": "The fleet opens it from the outcome you report.",
+    "new_pr_fields": ', `"pr_title"`, `"pr_body"`',
+    "say_so_field": "pr_body",
+    "comment_rule": ": none exists yet. Put what it would say in `pr_body`.",
+}
+_REWORK_WORDING = {
+    "pull_request_rule": "This branch already has one; the fleet applies your outcome to it.",
+    "new_pr_fields": "",
+    "say_so_field": "pr_comment",
+    "comment_rule": (
+        " yourself: put what it would say in the outcome's `pr_comment`, and the\n"
+        "   fleet posts it."
+    ),
+}
+
+
+def build_prompt_file(
+    prompt_text: str, *, branch: str, outcome_branch: str, rework: bool = False
+) -> str:
+    """The prompt-branch file: the cloud protocol, then the worker prompt unchanged.
+
+    ``rework`` words the protocol for a branch whose pull request already exists.
+    """
     header = _PROTOCOL.format(
         branch=branch,
         outcome_branch=outcome_branch,
         outcome_filename=OUTCOME_FILENAME,
         stop_text=STOP_TEXT,
+        **(_REWORK_WORDING if rework else _NEW_PR_WORDING),
     )
     return header + prompt_text
 

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
@@ -204,7 +205,65 @@ def test_an_exception_text_logged_with_the_marker_comes_first_and_is_cut(
 def test_unusable_outcome_is_rejected(rig: Rig) -> None:
     code = rig.run(FakeDriver(), lambda: rig.session_reports({"push_succeeded": True}))
     assert code == watch.EXIT_OUTCOME_INVALID
-    assert any(line.startswith(watch.MARK_OUTCOME_INVALID) for line in rig.log)
+    assert rig.log[-1] == (
+        f"{watch.MARK_OUTCOME_INVALID}: fleet-outcome/issue-7-a1 holds no usable "
+        "worker-outcome.json: head_sha is not a 40-character commit id"
+    )
+    assert rig.local_outcome() is None
+
+
+def _rework_session(rig: Rig, seen: dict[str, str]) -> Callable[[], None]:
+    """A session that pushes a commit and reports it the way the rework brief asks."""
+
+    def session() -> None:
+        if seen:
+            return
+        seen["prompt"] = (
+            aux_branch.read_file_branch(
+                rig.worktree, "fleet-prompt/issue-7-a1", "worker-prompt.md"
+            )
+            or ""
+        )
+        seen["head"] = rig.session_commits()
+        rig.session_reports(
+            {
+                "push_succeeded": True,
+                "pr_created": False,
+                "head_sha": seen["head"],
+                "pr_comment": "re-ran the suite",
+            }
+        )
+
+    return session
+
+
+def test_rework_session_reporting_no_title_or_body_completes(rig: Rig) -> None:
+    seen: dict[str, str] = {}
+
+    assert rig.run(FakeDriver(), _rework_session(rig, seen), rework=True) == watch.EXIT_OK
+
+    assert rig.local_outcome() == {
+        "push_succeeded": True,
+        "pr_created": False,
+        "head_sha": seen["head"],
+        "pr_comment": "re-ran the suite",
+    }
+    assert _git(rig.worktree, "rev-parse", "HEAD") == seen["head"]
+    assert "This branch already has one" in seen["prompt"]
+    assert "the outcome's `pr_comment`" in seen["prompt"]
+    assert "none exists yet" not in seen["prompt"]
+    assert "pr_title" not in seen["prompt"]
+    assert "{" not in seen["prompt"]
+
+
+def test_rework_shaped_outcome_on_a_first_dispatch_is_rejected(rig: Rig) -> None:
+    seen: dict[str, str] = {}
+
+    assert rig.run(FakeDriver(), _rework_session(rig, seen)) == watch.EXIT_OUTCOME_INVALID
+
+    assert rig.log[-1].endswith("a push outcome needs pr_title and pr_body")
+    assert "none exists yet" in seen["prompt"]
+    assert '`"pr_title"`, `"pr_body"`' in seen["prompt"]
     assert rig.local_outcome() is None
 
 
