@@ -8,6 +8,40 @@ import sys
 from pathlib import Path
 
 SRC = Path(__file__).resolve().parent.parent / "src"
+_STARTUP_HOOK_ENV_VARS = frozenset({"COVERAGE_PROCESS_START", "COVERAGE_PROCESS_CONFIG"})
+
+
+def _probe_env() -> dict[str, str]:
+    """The environment minus the test runner's child-process startup hooks.
+
+    The nightly's map mode sets ``CI_FLEET_MAP_NODEID`` and
+    ``COVERAGE_PROCESS_START`` around every test. Both are acted on by `.pth`
+    files at interpreter startup -- before this probe can measure anything:
+    the ci-fleet hook imports ``ci_fleet``, and coverage imports ``sqlite3``.
+    Import isolation is a property of ``charlie_work.local_gate``, so those
+    runner hooks do not belong in its measurement child.
+    """
+    return {
+        key: value
+        for key, value in os.environ.items()
+        if not key.startswith("CI_FLEET_MAP") and key not in _STARTUP_HOOK_ENV_VARS
+    }
+
+
+def test_probe_env_drops_runner_startup_hooks(monkeypatch) -> None:
+    monkeypatch.setenv("CI_FLEET_MAP", "1")
+    monkeypatch.setenv("CI_FLEET_MAP_NODEID", "tests/test_local_gate_outcome.py::probe")
+    monkeypatch.setenv("COVERAGE_PROCESS_START", "child.coveragerc")
+    monkeypatch.setenv("COVERAGE_PROCESS_CONFIG", "serialized-config")
+    monkeypatch.setenv("UNRELATED", "kept")
+
+    env = _probe_env()
+
+    assert "CI_FLEET_MAP" not in env
+    assert "CI_FLEET_MAP_NODEID" not in env
+    assert "COVERAGE_PROCESS_START" not in env
+    assert "COVERAGE_PROCESS_CONFIG" not in env
+    assert env["UNRELATED"] == "kept"
 
 
 def test_local_gate_import_loads_no_process_or_sqlite_code() -> None:
@@ -17,7 +51,7 @@ def test_local_gate_import_loads_no_process_or_sqlite_code() -> None:
         "for name in ('charlie_work.instrumentation', 'charlie_work.local_suite_runner', 'sqlite3'):\n"
         "    print(f'{name}={name in sys.modules}')\n"
     )
-    env = dict(os.environ)
+    env = _probe_env()
     existing = env.get("PYTHONPATH", "")
     env["PYTHONPATH"] = str(SRC) + (os.pathsep + existing if existing else "")
 
