@@ -12,11 +12,14 @@ from __future__ import annotations
 
 import dataclasses
 from pathlib import Path
+from typing import Any
 from _fakes_github import FakeGitHub
 from _rework_dispatch_fixtures import (
     _dispatch_rework_config,
 )
+from _review_fixtures import _fake_claude_worker_record
 from charlie_work.config import ReviewDispatchConfig
+from charlie_work.instrumentation import query_events
 from charlie_work.paths import runtime_paths
 from charlie_work.state import (
     load_state,
@@ -179,6 +182,156 @@ def test_dispatch_rework_launches_when_head_matches_reviewed_sha(tmp_path: Path)
     assert result.data["routed_to_review"] == []
     assert result.data["sessions"][0]["issue_number"] == 123
     assert (123, "agent:in-progress") in fake_gh.labels_added
+
+
+def test_dispatch_rework_routes_to_review_when_only_pr_body_changed(tmp_path: Path) -> None:
+    """A body-only rework leaves the head unchanged, so the no-op head check
+    alone would relaunch a worker for work that already landed. When the live
+    body hash differs from the verdict baseline, dispatch_rework must route
+    the candidate to review instead of dispatching a redundant worker."""
+    config = dataclasses.replace(
+        _dispatch_rework_config(), review_dispatch=ReviewDispatchConfig(enabled=True)
+    )
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    pr_dir = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456"
+    pr_dir.mkdir(parents=True, exist_ok=True)
+    fake_gh.diffs[456] = (
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new"
+    )
+    app.record_review(
+        456, "request_changes", summary="fix A", verdict_provenance="fresh_llm_review"
+    )
+
+    fake_gh.prs[0]["body"] = "Closes #123\n\nTests: corrected description after rework."
+    (pr_dir / "rework-prompt.md").write_text("Fix the issues", encoding="utf-8")
+    fake_gh.labels_added.clear()
+    fake_gh.labels_removed.clear()
+
+    result = app.dispatch_rework()
+
+    assert result.ok is True
+    assert result.data["selected_count"] == 0
+    assert result.data["routed_to_review"] == [123]
+    assert (123, "agent:in-progress") not in fake_gh.labels_added
+    state = load_state(paths.state_file)
+    assert state["issues"]["123"]["status"] == "reviewing"
+    assert any(e["kind"] == "rework_already_pushed" for e in state["events"])
+
+
+def test_dispatch_rework_dry_run_reports_body_drift_review_route(tmp_path: Path) -> None:
+    """The read-only planning path must classify a body-only rework the same
+    way the live path does, without mutating the issue out of rework."""
+    config = dataclasses.replace(
+        _dispatch_rework_config(), review_dispatch=ReviewDispatchConfig(enabled=True)
+    )
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    setup_app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    pr_dir = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456"
+    pr_dir.mkdir(parents=True, exist_ok=True)
+    fake_gh.diffs[456] = (
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new"
+    )
+    setup_app.record_review(
+        456, "request_changes", summary="fix A", verdict_provenance="fresh_llm_review"
+    )
+    fake_gh.prs[0]["body"] = "Closes #123\n\nTests: corrected description after rework."
+    (pr_dir / "rework-prompt.md").write_text("Fix the issues", encoding="utf-8")
+
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=True)
+    result = app.dispatch_rework()
+
+    assert result.ok is True
+    assert result.data["selected_count"] == 0
+    assert result.data["routed_to_review"] == [123]
+    state = load_state(paths.state_file)
+    assert state["issues"]["123"]["status"] == "rework_requested"
+
+
+def test_dispatch_rework_body_drift_does_not_skip_conflict_rework(tmp_path: Path) -> None:
+    """A body edit does not resolve a merge conflict. The body-drift review
+    routing must yield to the existing conflict-rework invariant instead of
+    deadlocking review() against the janitor gate."""
+    config = _dispatch_rework_config()
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    fake_gh.prs[0]["mergeable"] = "CONFLICTING"
+    fake_gh.prs[0]["mergeStateStatus"] = "DIRTY"
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    pr_dir = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456"
+    pr_dir.mkdir(parents=True, exist_ok=True)
+    fake_gh.diffs[456] = (
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new"
+    )
+    app.record_review(
+        456, "request_changes", summary="fix A", verdict_provenance="fresh_llm_review"
+    )
+    fake_gh.prs[0]["body"] = "Closes #123\n\nTests: corrected description after rework."
+    (pr_dir / "rework-prompt.md").write_text("Fix the issues", encoding="utf-8")
+
+    result = app.dispatch_rework()
+
+    assert result.ok is True
+    assert result.data["selected_count"] == 1
+    assert result.data["routed_to_review"] == []
+    assert result.data["sessions"][0]["issue_number"] == 123
+
+
+def test_loop_description_only_rework_requeues_review_without_redundant_dispatch(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """Issue #3598 ordering regression: starting one loop pass with the
+    description-only rework already live and the issue still marked
+    ``rework_requested``, the rework phase must hand the PR to review before
+    the review phase runs. The same pass then requeues review on body drift;
+    no stranded-verdict reroute and no second rework worker may fire."""
+    config = dataclasses.replace(
+        _dispatch_rework_config(), review_dispatch=ReviewDispatchConfig(enabled=True)
+    )
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+
+    pr_dir = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456"
+    pr_dir.mkdir(parents=True, exist_ok=True)
+    fake_gh.diffs[456] = (
+        "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new"
+    )
+    app.record_review(
+        456, "request_changes", summary="fix A", verdict_provenance="fresh_llm_review"
+    )
+    fake_gh.prs[0]["body"] = "Closes #123\n\nTests: corrected description after rework."
+    (pr_dir / "rework-prompt.md").write_text("Fix the issues", encoding="utf-8")
+    fake_gh.labels_added.clear()
+    fake_gh.labels_removed.clear()
+
+    def fake_launch(*args: Any, **kwargs: Any):
+        return _fake_claude_worker_record(
+            kwargs.get("issue_number") or args[0],
+            kwargs.get("branch") or args[1],
+        )
+
+    monkeypatch.setattr("charlie_work.workflow.launch_claude_worker", fake_launch)
+
+    result = app.loop(limit=1)
+
+    assert result.ok is True
+    assert (123, "agent:in-progress") not in fake_gh.labels_added
+    assert all(
+        123 not in event["payload"].get("issue_numbers", [])
+        for event in query_events(paths.state_file, kind="dispatch_rework")
+    )
+    assert query_events(paths.state_file, kind="stranded_request_changes_rework_requested") == []
+    requeued = query_events(paths.state_file, kind="request_changes_body_changed_requeued")
+    assert len(requeued) == 1
+    assert requeued[0]["payload"]["pr_number"] == 456
+    state = load_state(paths.state_file)
+    assert state["issues"]["123"]["status"] == "reviewing"
 
 
 def test_dispatch_rework_skips_without_stranding_when_head_indeterminate(
