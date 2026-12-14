@@ -42,10 +42,10 @@ def test_the_watcher_defines_six_markers() -> None:
     assert len(_MARKERS) == 6
 
 
-@pytest.mark.parametrize("marker", _MARKERS)
-def test_the_runbook_documents_every_watcher_marker(marker: str) -> None:
+def test_the_runbook_documents_every_watcher_marker() -> None:
     section = _section(_read("docs/RUNBOOK.md"), "Cloud workers (`claude-cloud`)")
-    assert f"`{marker}" in section
+    missing = [marker for marker in _MARKERS if f"`{marker}" not in section]
+    assert not missing, f"watcher markers missing from the runbook: {missing}"
 
 
 def test_the_runbook_gives_the_stop_text_and_the_stored_prompt() -> None:
@@ -66,16 +66,24 @@ def test_the_runbook_names_every_nonzero_exit_code() -> None:
     assert codes <= documented
 
 
-@pytest.mark.parametrize("field", [f.name for f in dataclasses.fields(CloudConfig)])
-def test_workflows_documents_every_cloud_config_field(field: str) -> None:
+def test_workflows_documents_every_cloud_config_field() -> None:
     section = _section(_read("docs/WORKFLOWS.md"), "(e) claude-cloud worker harness")
-    assert re.search(rf"^\| `{field}` \|", section, re.M)
+    missing = [
+        field.name
+        for field in dataclasses.fields(CloudConfig)
+        if not re.search(rf"^\| `{field.name}` \|", section, re.M)
+    ]
+    assert not missing, f"cloud config fields missing from WORKFLOWS.md: {missing}"
 
 
-@pytest.mark.parametrize("harness", sorted(HARNESS_REGISTRY))
-def test_architecture_lists_every_registered_harness(harness: str) -> None:
+def test_architecture_lists_every_registered_harness() -> None:
     section = _section(_read("docs/ARCHITECTURE.md"), "Adapter boundary")
-    assert re.search(rf"^- `{re.escape(harness)}` ", section, re.M)
+    missing = [
+        harness
+        for harness in sorted(HARNESS_REGISTRY)
+        if not re.search(rf"^- `{re.escape(harness)}` ", section, re.M)
+    ]
+    assert not missing, f"registered harnesses missing from ARCHITECTURE.md: {missing}"
 
 
 @pytest.mark.parametrize("term", ["Watcher", "Prompt branch", "Outcome branch"])
