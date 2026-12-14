@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+import charlie_work.orchestration.local_lanes as local_lanes
 import charlie_work.selection_wrapper as selection_wrapper
 from _verdict_parity_driver import (
     ISSUE,
@@ -71,21 +72,26 @@ class Side:
     is_local: bool = False
 
 
+def _local_side(scenario: Scenario, repo: Any) -> Side:
+    local_app = _local_app(scenario, repo)
+    _pin_worker_selection(repo.root)
+    _seed(local_app, scenario, repo, local=True)
+    _write_packet(local_app, scenario, repo)
+    local = Side(local_app, local_app.gh, repo.root, repo)
+    local.is_local = True
+    return local
+
+
 def sides(scenario: Scenario, *, mutate_state=None):
     repo = _fresh_repo()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(selection_wrapper, "ci_fleet_executable", lambda: Path("ci-fleet"))
-        local_app = _local_app(scenario, repo)
-        _pin_worker_selection(repo.root)
-        _seed(local_app, scenario, repo, local=True)
-        _write_packet(local_app, scenario, repo)
+        local = _local_side(scenario, repo)
         root = Path(tempfile.mkdtemp(prefix="cw-verdict-pr-"))
         remote_app, gh = _remote_app(scenario, repo, root)
         _pin_worker_selection(root)
         _seed(remote_app, scenario, repo, local=False)
         _write_packet(remote_app, scenario, repo)
-    local = Side(local_app, local_app.gh, repo.root, repo)
-    local.is_local = True
     remote = Side(remote_app, gh, root, repo)
     return remote, local
 
@@ -346,21 +352,28 @@ def test_local_comment_is_written_to_verdict_comment_md_and_catches_oserror(
     scenario = Scenario(
         "rework", "request_changes", required_changes=("Add a test.",), summary="Needs work."
     )
-    _, local = sides(scenario)
-    assert local.call(scenario).ok is True
-    body = (local.pr_dir / "verdict-comment.md").read_text("utf-8")
-    assert body == (
-        "## Fleet review - round 1 - request_changes\n\nNeeds work.\n\n"
-        "### Required changes\n- Add a test."
-    )
-    _, local = sides(scenario)
+    repo = _fresh_repo()
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(selection_wrapper, "ci_fleet_executable", lambda: Path("ci-fleet"))
+        local = _local_side(scenario, repo)
 
     def disk_full(*args: Any, **kwargs: Any) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(type(local.gh), "issue_comment", disk_full)
+    # The exact leaf values matter here only as consistent identifiers; pinning them
+    # keeps two unrelated git process spawns out of a comment-file/error-path test.
+    monkeypatch.setattr(local_lanes, "branch_head_sha", lambda _root, _branch: repo.head)
+    monkeypatch.setattr(workflow, "_calculate_patch_id", lambda _diff: "0" * 40)
     result = local.call(scenario)
     assert result.ok is True
+    # The file write precedes the post, so this one recording covers both the exact
+    # body and the OSError path.
+    body = (local.pr_dir / "verdict-comment.md").read_text("utf-8")
+    assert body == (
+        "## Fleet review - round 1 - request_changes\n\nNeeds work.\n\n"
+        "### Required changes\n- Add a test."
+    )
     assert result.data["label_error"] == {"comment_error": "disk full"}
 
 
