@@ -9,6 +9,7 @@ from types import ModuleType
 
 import pytest
 
+import _git_templates
 import charlie_work.local_lane as local_lane
 import charlie_work.main_ci_reclaim as main_ci_reclaim
 import charlie_work.main_sync_git as main_sync_git
@@ -58,6 +59,67 @@ _ANCESTRY_ARRANGEMENTS = [
     "non_repository",
     "timeout",
 ]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_bare_clone_git_templates(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> _git_templates.EnvKey | None:
+    """Build the bare/clone template pair at module setup, not in a test row.
+
+    The clone-backed probe arrangements materialize a bare remote and its clone.
+    The first materialization in an xdist worker otherwise runs the multi-spawn
+    template build inside that row's call phase. Module fixtures run before the
+    function-scoped git isolation fixture, so apply its ``GIT_CONFIG_*`` values
+    here; otherwise the template is keyed under an environment the call phase
+    never looks up.
+    """
+    if not _git_templates.reuse_enabled():
+        return None
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in _git_templates.GIT_CONFIG_ENV.items():
+            mp.setenv(key, value)
+        root = tmp_path_factory.mktemp("bare-clone-template-warmup")
+        remote = root / "remote.git"
+        _init_repo(remote, bare=True)
+        _clone_repo(remote, root / "repo")
+        if _git_templates._REGISTRY.lookup("bare") is None:
+            return None
+        if _git_templates._REGISTRY.lookup("clone-of-bare") is None:
+            return None
+        return _git_templates.env_fingerprint()
+
+
+@pytest.mark.skipif(
+    not _git_templates.reuse_enabled(),
+    reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
+)
+def test_bare_clone_templates_stay_warm_in_probe_arrangement(
+    _warm_bare_clone_git_templates: _git_templates.EnvKey | None, tmp_path: Path
+) -> None:
+    """The probe arrangement copies the bare and clone templates instead of rebuilding them."""
+    warmed_env = _warm_bare_clone_git_templates
+    assert warmed_env is not None, (
+        "module setup did not leave the bare/clone templates registered "
+        "(warm-up missing or its build fell back to the fresh path)"
+    )
+    assert warmed_env == _git_templates.env_fingerprint(), (
+        "module warm-up ran under a different env fingerprint than the call "
+        "phase; its templates can never be looked up"
+    )
+    registry = _git_templates._REGISTRY
+    keys_before = set(registry._templates)
+    bare_before = registry.materialized["bare"]
+    clone_before = registry.materialized["clone-of-bare"]
+
+    remote = tmp_path / "remote.git"
+    _init_repo(remote, bare=True)
+    repo = tmp_path / "repo"
+    _clone_repo(remote, repo)
+
+    assert registry.materialized["bare"] == bare_before + 1
+    assert registry.materialized["clone-of-bare"] == clone_before + 1
+    assert set(registry._templates) == keys_before
 
 
 def _clone_with_diverged_tip(root: Path) -> tuple[Path, str, str]:
