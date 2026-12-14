@@ -42,7 +42,7 @@ def test_the_watcher_defines_six_markers() -> None:
     assert len(_MARKERS) == 6
 
 
-# Issue #3811 ci-fleet dedupe: the report scored the five non-kept rows
+# Issue #3811 ci-fleet dedupe: the report scored the five flagged rows
 # "equal" to [CLOUD_BRANCH_REJECTED] because every generated row executes the
 # same membership predicate against the same runbook section. Coverage-equal
 # is not assertion-equal: each row asserts that the runbook names its own
@@ -80,7 +80,7 @@ def test_the_runbook_names_every_nonzero_exit_code() -> None:
     assert codes <= documented
 
 
-# Issue #3811 ci-fleet dedupe: the report scored the ten non-kept rows
+# Issue #3811 ci-fleet dedupe: the report scored the ten flagged rows
 # "equal" to [allow_public_repo] because every generated row executes the same
 # table-row regex against the same WORKFLOWS section. Coverage-equal is not
 # assertion-equal: each row asserts that the table documents its own field,
@@ -105,7 +105,7 @@ def test_workflows_documents_every_cloud_config_field(field: str) -> None:
     assert re.search(rf"^\| `{field}` \|", section, re.M)
 
 
-# Issue #3811 ci-fleet dedupe: the report scored the six non-kept rows
+# Issue #3811 ci-fleet dedupe: the report scored the six flagged rows
 # "equal" to [api] because every generated row executes the same bullet regex
 # against the same ARCHITECTURE section. Coverage-equal is not
 # assertion-equal: each row asserts that the adapter boundary names its own
