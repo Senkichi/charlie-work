@@ -105,15 +105,16 @@ def test_edge_client_matches_the_plain_client_rendering(tmp_path: Path) -> None:
         # Unlike --field: a valueless long method flag occupies the endpoint position,
         # pinning rejection of that option spelling too.
         pytest.param(["api", "--method"], id="--method-valueless"),
-        # Unlike --field: the separated raw-field shorthand still makes gh default to POST.
+        # Unlike --field: the separated -f/--raw-field raw-string shorthand makes gh
+        # default to POST.
         pytest.param(["api", "repos/o/r/issues", "-f", "title=x"], id="-f-separated"),
         # Kept leaf: the attached long typed-field spelling makes gh default to POST.
         pytest.param(["api", "repos/o/r/issues", "--field=labels[]=bug"], id="--field"),
-        # Unlike --field: the concatenated raw-field shorthand spelling.
+        # Unlike --field: the concatenated -f/--raw-field raw-string shorthand spelling.
         pytest.param(["api", "repos/o/r/issues", "-ftitle=x"], id="-f-attached"),
-        # Unlike --field: the concatenated typed-field shorthand spelling.
+        # Unlike --field: the concatenated -F/--field typed-parameter shorthand spelling.
         pytest.param(["api", "repos/o/r/issues", "-Flabels[]=bug"], id="-F-attached"),
-        # Unlike --field: a valueless typed-field shorthand is malformed input that
+        # Unlike --field: a valueless -F/--field typed-parameter shorthand is malformed input that
         # must still be rejected before either transport.
         pytest.param(["api", "repos/o/r/issues", "-F"], id="-F-valueless"),
         # Unlike --field: the separated long raw-field spelling makes gh default to POST.
