@@ -17,9 +17,9 @@ def _spellings(name: str) -> list[str]:
 BILLING_SPELLINGS = [spelling for name in BILLING_ENV for spelling in _spellings(name)]
 
 
-@pytest.mark.parametrize("name", BILLING_SPELLINGS)
-def test_a_billing_variable_is_recognised_in_any_spelling(name: str) -> None:
-    assert is_billing_variable(name) is True
+def test_a_billing_variable_is_recognised_in_any_spelling() -> None:
+    for name in BILLING_SPELLINGS:
+        assert is_billing_variable(name) is True
 
 
 @pytest.mark.parametrize("name", ["FIRE_TOKEN", "ANTHROPIC_BASE_URL", "ANTHROPIC_API_KEY_2", ""])
@@ -43,16 +43,16 @@ def test_the_driver_exports_the_same_billing_names() -> None:
     assert driver.subscription_env is subscription_env
 
 
-@pytest.mark.parametrize("name", BILLING_SPELLINGS)
-def test_a_billing_variable_cannot_hold_the_fire_token(name: str) -> None:
-    with pytest.raises(ValueError, match="(?i)fire_token_env must not be anthropic_"):
-        CloudConfig(fire_token_env=name)
+def test_a_billing_variable_cannot_hold_the_fire_token() -> None:
+    for name in BILLING_SPELLINGS:
+        with pytest.raises(ValueError, match="(?i)fire_token_env must not be anthropic_"):
+            CloudConfig(fire_token_env=name)
 
 
-@pytest.mark.parametrize("name", BILLING_SPELLINGS)
-def test_a_billing_variable_cannot_be_set_through_worker_env(name: str) -> None:
-    with pytest.raises(ValueError, match="worker_env must not set"):
-        CloudConfig(worker_env={"PATH": "p", name: "k"})
+def test_a_billing_variable_cannot_be_set_through_worker_env() -> None:
+    for name in BILLING_SPELLINGS:
+        with pytest.raises(ValueError, match="worker_env must not set"):
+            CloudConfig(worker_env={"PATH": "p", name: "k"})
 
 
 @pytest.mark.parametrize(
