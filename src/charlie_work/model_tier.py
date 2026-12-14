@@ -10,8 +10,8 @@ lives here.
 
 When the chain cannot serve a tier (no entry of the family, every such entry
 restricted, two tiers on one issue, or -- issue #2757 -- the entry's harness is
-at its per-harness ceiling, ``fleet_harness_caps.effective_harness_caps``) the issue launches on the
-normal chain,
+at its per-harness ceiling, ``fleet_harness_caps.effective_harness_caps``)
+the issue launches on the normal chain,
 exactly as an unlabelled one would, and ``worker_model_tier_fallback`` records
 why. An unlabelled issue never reaches this module's selection: it launches on
 the permit's selection, the fleet's default tier.
@@ -24,14 +24,20 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from types import MappingProxyType
 from typing import Any
 
 from . import role_quota_ledger
 from .role_chain import RoleEntry, ledger_keys
-from .role_selection import RoleSelection, harness_auth_enabled, ledger_for_chain
+from .fleet_harness_caps import effective_harness_caps
+from .role_selection import (
+    CappedEntry,
+    RoleSelection,
+    harness_auth_enabled,
+    ledger_for_chain,
+)
 from .write_gate import WriteGate, require_write_gate
 
 logger = logging.getLogger(__name__)
@@ -89,6 +95,7 @@ def select_tier_entry(
     ledger: Mapping[tuple[str, str], datetime],
     now: datetime,
     keys: Sequence[tuple[str, str]] = (),
+    free_slots: Callable[[str], int | None] | None = None,
 ) -> tuple[RoleSelection | None, str | None]:
     """The first unrestricted chain entry in ``tier``'s family, or why there is none.
 
@@ -96,7 +103,11 @@ def select_tier_entry(
     is in the family; ``(None, RESTRICTED)`` when every one of them is
     restricted at ``now``. A ledger ``until`` at or before ``now`` has expired.
     ``keys`` are the entries' ledger keys (``RoleSelection.keys``; empty: each
-    entry's own).
+    entry's own). ``free_slots`` is the same ceiling reading
+    ``role_selection.reselect_within_harness_caps`` takes, restricted by the
+    caller to ceilings enforceable without a live count: an entry whose harness
+    reads exactly 0 free slots is passed over within its family rather than
+    selected and refused downstream.
     """
     chain_tuple = tuple(chain)
     family = [
@@ -106,20 +117,28 @@ def select_tier_entry(
     ]
     if not family:
         return None, NO_ENTRY
+    capped: list[CappedEntry] = []
+    restricted = False
     for index, entry in family:
         harness, model = keys[index] if index < len(keys) else entry.key
         until, _harness_wide = role_quota_ledger.effective_restriction(ledger, harness, model, now)
-        if until is None:
-            selection = RoleSelection(
-                chain=chain_tuple,
-                entry=entry,
-                index=index,
-                skipped=(),
-                restrictions=MappingProxyType(dict(ledger)),
-                keys=tuple(keys),
-            )
-            return selection, None
-    return None, RESTRICTED
+        if until is not None:
+            restricted = True
+            continue
+        if free_slots is not None and free_slots(entry.harness) == 0:
+            capped.append(CappedEntry(index=index, entry=entry))
+            continue
+        selection = RoleSelection(
+            chain=chain_tuple,
+            entry=entry,
+            index=index,
+            skipped=(),
+            restrictions=MappingProxyType(dict(ledger)),
+            capped=tuple(capped),
+            keys=tuple(keys),
+        )
+        return selection, None
+    return None, RESTRICTED if restricted or not capped else HARNESS_CAP
 
 
 def select_tier_for_launch(
@@ -149,14 +168,25 @@ def select_for_config(
 
     Honors its harness-auth kill switch and keys each remote entry by the
     repo's cloud task (:func:`role_chain.ledger_key`), as
-    ``role_selection.select_for_config`` does.
+    ``role_selection.select_for_config`` does. Entries on a harness whose
+    effective ceiling is exactly 0 are passed over inside the family: that
+    ceiling needs no live count, and selecting them here would hand every
+    ``model:<tier>`` pass straight to the positive-cap fallback path.
     """
-    return select_tier_for_launch(
-        chain,
+    chain_tuple = tuple(chain)
+    caps = effective_harness_caps(config)
+
+    def zero_cap_free_slots(harness: str) -> int | None:
+        return 0 if caps.get(harness) == 0 else None
+
+    ledger = ledger_for_chain(chain_tuple, harness_auth=harness_auth_enabled(config))
+    return select_tier_entry(
+        chain_tuple,
         tier,
-        now,
-        harness_auth=harness_auth_enabled(config),
-        keys=ledger_keys(chain, config),
+        ledger,
+        now or datetime.now(UTC),
+        ledger_keys(chain_tuple, config),
+        free_slots=zero_cap_free_slots,
     )
 
 

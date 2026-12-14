@@ -11,11 +11,13 @@ from pathlib import Path
 from charlie_work.config import (
     AutoMergeConfig,
     DevinConfig,
+    CloudConfig,
     ReviewerRoleConfig,
     WorkerRoleConfig,
 )
 from charlie_work.doctor import run_doctor
 from charlie_work.paths import runtime_paths
+from charlie_work.role_chain import RoleEntry
 from _doctor_fixtures import (
     FakeDoctorGitHub,
     _config,
@@ -264,3 +266,52 @@ def test_doctor_tool_scope_warns_when_worker_tools_empty_despite_command_pin(
     assert "worker_tools is empty" in check.detail
     assert "--tools (CLI default)" in check.detail
     assert "Artifact,Workflow" not in check.detail
+
+
+def test_claude_worker_permission_checks_run_when_claude_is_a_chain_fallback(
+    tmp_path: Path,
+) -> None:
+    worker = WorkerRoleConfig(
+        harness="claude-cloud",
+        model="claude-sonnet-5-5",
+        fallbacks=(RoleEntry("claude-code", "claude-sonnet-5-5"),),
+    )
+    from charlie_work.config import ClaudeCodeConfig
+
+    venv = tmp_path / "shared-venv"
+    venv.mkdir()
+    config = _config(
+        auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
+        worker=worker,
+        cloud=CloudConfig(),
+        claude_code=ClaudeCodeConfig(venv_source=str(venv)),
+    )
+
+    by_name = _doctor_checks_for(tmp_path, config)
+
+    assert "claude-code worker permissions" in by_name
+    assert "claude-code worker tool scope" in by_name
+    assert by_name["claude-code venv source"].ok is True
+
+
+def test_worker_model_rows_describe_chain_entries_past_a_cap0_first_entry(
+    tmp_path: Path,
+) -> None:
+    worker = WorkerRoleConfig(
+        harness="claude-cloud",
+        model="claude-sonnet-5-5",
+        fallbacks=(RoleEntry("devin-shell", "swe-2"),),
+    )
+    config = _config(
+        auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
+        worker=worker,
+        cloud=CloudConfig(),
+    )
+
+    by_name = _doctor_checks_for(tmp_path, config)
+
+    assert "devin-shell worker model" in by_name
+    assert "config-driven: swe-2" in by_name["devin-shell worker model"].detail
+    role_detail = by_name["role config"].detail
+    assert "harness=claude-cloud model=claude-sonnet-5-5" in role_detail
+    assert "harness=devin-shell model=swe-2" in role_detail

@@ -180,16 +180,11 @@ def _check_name_match_kind(required: str, job_names: set[str]) -> str | None:
     return None
 
 
-def _probe_adapter(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
-    """Execute the configured adapter's CLI probe (runs an external binary,
-    so only behind --adapter-probe).
-
-    The binary is derived from the configured command template so that a
-    custom wrapper set in ``devin.shell_command`` / ``claude_code.command`` is
-    exercised — not the hardcoded default name.
-    """
-    adapter = config.worker.harness
-    if adapter == "devin-shell":
+def _probe_worker_harness(
+    add: Any, repo_root: Path, config: OrchestratorConfig, harness: str
+) -> None:
+    """Probe one worker-chain harness through the same branch its launches use."""
+    if harness == "devin-shell":
         from .devin_shell import DEFAULT_COMMAND_TEMPLATE, probe_devin
 
         # Use the operator-configured template; fall back to the package default
@@ -202,11 +197,11 @@ def _probe_adapter(add: Any, repo_root: Path, config: OrchestratorConfig) -> Non
             probe.ok,
             (probe.stdout.strip() or "ok") if probe.ok else (probe.error or probe.stderr.strip()),
         )
-    elif adapter == "opencode":
+    elif harness == "opencode":
         _probe_opencode(add, repo_root, config)
-    elif adapter == CLOUD_HARNESS:
+    elif harness == CLOUD_HARNESS:
         _probe_cloud(add, repo_root, config)
-    elif adapter == "claude-code":
+    elif harness == "claude-code":
         from .claude_code import probe_claude
 
         # Use the operator-configured command; fall back to the package default
@@ -224,19 +219,32 @@ def _probe_adapter(add: Any, repo_root: Path, config: OrchestratorConfig) -> Non
         add(
             "adapter probe",
             True,
-            f"adapter `{adapter}` launches nothing itself — no CLI probe applies",
+            f"adapter `{harness}` launches nothing itself — no CLI probe applies",
             severity="warning",
         )
-    # A fallback harness is only exercised on failover -- probe it now so a
-    # missing binary surfaces here rather than as a launch failure mid-wave.
+
+
+def _probe_adapter(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
+    """Execute each distinct worker-chain harness's CLI probe (external binaries,
+    so only behind --adapter-probe).
+
+    The binary is derived from the configured command template so that a
+    custom wrapper set in ``devin.shell_command`` / ``claude_code.command`` is
+    exercised — not the hardcoded default name. A first entry whose harness is
+    unusable in this repo must not hide the entries a launch can fall through
+    to, so the walk is over the chain rather than only ``worker.harness``.
+    """
+    probed: set[str] = set()
+    for entry in config.worker.chain:
+        if entry.harness in probed:
+            continue
+        probed.add(entry.harness)
+        _probe_worker_harness(add, repo_root, config, entry.harness)
     # Reviewer chain too: an opencode review fallback launches the same CLI.
-    if adapter != "opencode" and any(
-        e.harness == "opencode" for e in (*config.worker.chain, *config.reviewer.chain)
-    ):
+    # When opencode is already in the worker chain its probe above includes
+    # this visibility check; do not emit the rows twice.
+    if "opencode" not in probed and any(e.harness == "opencode" for e in config.reviewer.chain):
         _probe_opencode(add, repo_root, config)
-    # Worker-only harness: a cloud fallback launches the watcher and the CLI.
-    if adapter != CLOUD_HARNESS and any(e.harness == CLOUD_HARNESS for e in config.worker.chain):
-        _probe_cloud(add, repo_root, config)
 
 
 def _probe_opencode(add: Any, repo_root: Path, config: OrchestratorConfig) -> None:
@@ -1768,13 +1776,16 @@ def run_doctor(
         add("dispatch adapter", True, config.worker.harness)
 
     # Report the effective devin-shell worker model so the operator can see
-    # what dispatch will actually launch.
-    if config.worker.harness == "devin-shell":
-        if config.worker.model:
+    # what dispatch will actually launch. Read the first devin-shell entry in
+    # the chain, not necessarily the primary: a capped first entry can put the
+    # fallback on the launch path.
+    devin_entry = next((e for e in config.worker.chain if e.harness == "devin-shell"), None)
+    if devin_entry is not None:
+        if devin_entry.model:
             add(
                 "devin-shell worker model",
                 True,
-                f"config-driven: {config.worker.model}",
+                f"config-driven: {devin_entry.model}",
             )
         else:
             add(
@@ -1786,7 +1797,10 @@ def run_doctor(
 
     # claude-code worktrees junction a shared venv in; surface a missing
     # venv_source at preflight rather than deferring it to the first dispatch.
-    if config.worker.harness == "claude-code" and config.claude_code.venv_source:
+    if (
+        any(e.harness == "claude-code" for e in config.worker.chain)
+        and config.claude_code.venv_source
+    ):
         venv = Path(config.claude_code.venv_source)
         if not venv.is_absolute():
             venv = repo_root / venv
@@ -1805,10 +1819,14 @@ def run_doctor(
     # roles in one place, without cross-referencing devin/claude_code/
     # review_dispatch/rescue by hand.
     cross_family_status = "yes" if config.worker.model != config.reviewer.model else "no"
+    worker_chain = " -> ".join(
+        f"harness={entry.harness} model={entry.model or '(CLI default)'}"
+        for entry in config.worker.chain
+    )
     add(
         "role config",
         True,
-        f"worker: harness={config.worker.harness} model={config.worker.model or '(CLI default)'} | "
+        f"worker: {worker_chain} | "
         f"reviewer: harness={config.reviewer.harness} model={config.reviewer.model or '(CLI default)'} | "
         f"cross-family: {cross_family_status}",
     )
