@@ -105,12 +105,25 @@ def lock_free_launch_gates(
     # ledger first. Every entry restricted is the chained form of "provider
     # throttled"; a per-repo window the ledger explains is covered below.
     selection = role_selection.select_for_config(app.config.worker.chain, app.config)
+    caps = effective_harness_caps(app.config)
+
+    def zero_cap_free_slots(harness: str) -> int | None:
+        """Lock-free ceiling reading: exactly-zero caps are full; the rest need a live count."""
+        return 0 if caps.get(harness) == 0 else None
+
+    uncapped_selection = selection
+    selection = role_selection.reselect_within_harness_caps(selection, zero_cap_free_slots)
     if selection.exhausted:
-        return selection, WorkerLaunchDeferral(
-            selection.exhausted_reason,
-            throttled_until=selection.report_fields().get("chain_retry_at"),
-            extra=selection.report_fields(),
-        )
+        if selection.skipped:
+            return selection, WorkerLaunchDeferral(
+                selection.exhausted_reason,
+                throttled_until=selection.report_fields().get("chain_retry_at"),
+                extra=selection.report_fields(),
+            )
+        # Every entry was passed over only for a cap of 0. Keep the locked
+        # zero-clamp path for that case: it is a capacity outcome, not a quota
+        # or authentication deferral with a retry time.
+        selection = uncapped_selection
     # An unreadable state (None) reads as "not throttled" here -- the
     # authoritative locked read below still runs before any launch.
     pre_state = read_state_snapshot(app.paths.state_file) or {}

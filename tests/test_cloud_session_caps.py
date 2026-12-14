@@ -10,7 +10,9 @@ says; otherwise that map's entry for the harness, else ``cloud.max_concurrent_se
 
 from __future__ import annotations
 
+import json
 from collections.abc import Mapping
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
@@ -27,13 +29,19 @@ from charlie_work.harnesses import HARNESS_REGISTRY, HarnessCapabilities
 from charlie_work.host.fakes import FakeSessionCounter
 from charlie_work.live_session_count import host_live_count
 from charlie_work.paths import runtime_paths
+from charlie_work import role_quota_ledger
+from charlie_work.adapters import AdapterSettings, SessionRequest
 from charlie_work.role_chain import RoleEntry
+from charlie_work.state import load_state, save_state, set_throttled_until
 from charlie_work.worker_launch_gate import (
     CLAMPED_BY_HARNESS_MAX,
     WorkerLaunchPermit,
+    _LaunchLedger,
+    _tier_groups,
     issue_worker_launch_permit,
     try_acquire_fleet_lock,
 )
+from charlie_work.worker_launch_gates import lock_free_launch_gates
 from charlie_work.workflow import OrchestratorApp
 
 CLOUD = RoleEntry("claude-cloud", "claude-sonnet-5-5")
@@ -414,6 +422,120 @@ def test_remoteness_is_read_from_the_registry_not_from_a_name(
     )
     assert effective_harness_caps(config) == {"elsewhere": 5}
     assert host_live_count(7, {"elsewhere": 3, "claude-code": 2}) == 4
+
+
+# --- a cap-0 first entry in the lock-free gates ------------------------------------------
+
+
+def _cap0_chain_app(tmp_path: Path, *, total_cap: int = 0) -> OrchestratorApp:
+    """Cloud first, but unusable in this repo: its effective ceiling is exactly 0."""
+    cloud = CloudConfig(trigger_id="task-1")
+    config = _config(CLOUD, LOCAL, cloud=cloud, total_cap=total_cap)
+    app = _app(tmp_path, config)
+    assert effective_harness_caps(config) == {"claude-cloud": 0}
+    return app
+
+
+def test_cap0_first_chain_preserves_the_ledger_deferral_without_the_fleet_lock(
+    tmp_path: Path, fake_host
+) -> None:
+    _live(fake_host)
+    app = _cap0_chain_app(tmp_path, total_cap=4)
+    until = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
+    assert role_quota_ledger.record_restriction(
+        LOCAL.harness, LOCAL.model, until, reason="quota_exhausted", source="test"
+    )
+
+    selection, deferral = lock_free_launch_gates(app)
+
+    assert selection is not None and selection.exhausted
+    assert [item.entry for item in selection.capped] == [CLOUD]
+    assert [item.entry for item in selection.skipped] == [LOCAL]
+    assert deferral is not None
+    assert deferral.reason == "provider_throttled"
+    assert deferral.extra["chain_retry_at"] == until.isoformat().replace("+00:00", "Z")
+    assert deferral.throttled_until == deferral.extra["chain_retry_at"]
+
+    decision = issue_worker_launch_permit(app, 5, acquire=_refuse_the_lock)
+    assert not isinstance(decision, WorkerLaunchPermit)
+    assert decision.reason == "provider_throttled"
+    assert decision.extra["chain_retry_at"] == deferral.extra["chain_retry_at"]
+
+
+def test_cap0_first_chain_lock_free_selection_lands_on_the_unlocked_local_entry(
+    tmp_path: Path, fake_host
+) -> None:
+    _live(fake_host)
+    app = _cap0_chain_app(tmp_path)
+
+    selection, deferral = lock_free_launch_gates(app)
+
+    assert deferral is None
+    assert selection is not None
+    assert selection.entry == LOCAL
+    assert selection.is_fallback
+    assert [item.entry for item in selection.capped] == [CLOUD]
+
+
+def test_empty_pass_reports_the_local_harness_fleet_throttle_window(
+    tmp_path: Path, fake_host
+) -> None:
+    _live(fake_host)
+    app = _cap0_chain_app(tmp_path / "launching")
+    app.gh.issues = []  # the empty-pass lane: no ready issue can launch
+    peer = _cap0_chain_app(tmp_path / "peer")
+    fleet = Path(str(app.fleet_dir_override))
+    fleet.mkdir(parents=True, exist_ok=True)
+    (fleet / "fleet.json").write_text(
+        json.dumps({"repos": {"o/peer": {"state_dir": str(peer.paths.state_file.parent)}}}),
+        encoding="utf-8",
+    )
+    until = (datetime.now(UTC) + timedelta(hours=1)).replace(microsecond=0)
+    save_state(
+        peer.paths.state_file,
+        set_throttled_until(
+            load_state(peer.paths.state_file),
+            until.isoformat().replace("+00:00", "Z"),
+            reason="rate_limited",
+            adapter_kind="claude-code",
+            source="test",
+        ),
+    )
+
+    result = app.dispatch()
+
+    assert result.ok is False
+    assert result.data["deferred_reason"] == "provider_throttled_fleet"
+    assert result.data["throttled_until"] == until.isoformat()
+
+
+def test_a_tier_label_skips_a_cap0_family_entry_and_serves_the_local_one(
+    tmp_path: Path, fake_host
+) -> None:
+    _live(fake_host)
+    app = _cap0_chain_app(tmp_path)
+    selection, deferral = lock_free_launch_gates(app)
+    assert deferral is None and selection is not None
+    request = SessionRequest(
+        issue_number=123,
+        issue_title="tiered",
+        prompt_path=Path("prompt.md"),
+        branch_name="agent/issue-123",
+        labels=("automated-ready", "model:sonnet"),
+    )
+
+    groups = _tier_groups(
+        app,
+        selection,
+        AdapterSettings(adapter="claude-code", config=app.config, role="worker"),
+        [request],
+        _LaunchLedger(harness_free={"claude-cloud": 0}),
+    )
+
+    tiered = [
+        (group_selection.entry, tier) for group_selection, tier, members in groups if members
+    ]
+    assert tiered == [(LOCAL, "sonnet")]
 
 
 # --- the host count --------------------------------------------------------------------

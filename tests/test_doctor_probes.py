@@ -13,11 +13,13 @@ from pathlib import Path
 from charlie_work.config import (
     AutoMergeConfig,
     ClaudeCodeConfig,
+    CloudConfig,
     DevinConfig,
     WorkerRoleConfig,
 )
 from charlie_work.doctor import run_doctor
 from charlie_work.paths import runtime_paths
+from charlie_work.role_chain import RoleEntry
 from charlie_work.subprocess_runner import RunResult
 from _doctor_fixtures import (
     FakeDoctorGitHub,
@@ -391,3 +393,42 @@ def test_doctor_adapter_probe_uses_configured_claude_binary(tmp_path: Path, monk
     assert captured[0][0] == "my-claude-wrapper", (
         "probe must use the configured binary, not the hardcoded default"
     )
+
+
+def test_doctor_adapter_probe_walks_each_distinct_worker_chain_harness(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """A cap-0 cloud first entry must not hide the local harness the repo launches on."""
+    cloud_probes: list[int] = []
+
+    def fake_cloud_probe(add, repo_root, config) -> None:
+        cloud_probes.append(1)
+        add("claude cloud CLI probe", True, "cloud ok")
+
+    claude_commands: list[tuple[str, ...]] = []
+
+    def fake_claude_probe(repo_root, **kwargs):
+        claude_commands.append(kwargs.get("command", ()))
+        return RunResult(returncode=0, stdout="claude 2.0", stderr="")
+
+    monkeypatch.setattr("charlie_work.doctor._probe_cloud", fake_cloud_probe)
+    monkeypatch.setattr("charlie_work.claude_code.probe_claude", fake_claude_probe)
+    worker = WorkerRoleConfig(
+        harness="claude-cloud",
+        model="claude-sonnet-5-5",
+        fallbacks=(RoleEntry("claude-code", "claude-sonnet-5-5"),),
+    )
+    config = _config(
+        auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
+        worker=worker,
+        cloud=CloudConfig(),
+        claude_code=ClaudeCodeConfig(venv_source=""),
+    )
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    gh = FakeDoctorGitHub(labels=config.labels.all)
+
+    run_doctor(tmp_path, paths, config, tmp_path / "c.yaml", gh, adapter_probe=True)
+
+    assert cloud_probes == [1]
+    assert len(claude_commands) == 1
+    assert claude_commands[0][0] == "claude"

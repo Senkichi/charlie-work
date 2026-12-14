@@ -46,7 +46,7 @@ def _has_bash_allow_rule(repo_root: Path) -> bool:
 def _check_claude_worker_permissions(
     add: Any, repo_root: Path, config: OrchestratorConfig
 ) -> None:
-    if config.worker.harness != "claude-code":
+    if not any(entry.harness == "claude-code" for entry in config.worker.chain):
         return
     command = config.claude_code.command or _WORKER_COMMAND_TEMPLATE
     _check_claude_worker_tool_scope(add, command, config)
