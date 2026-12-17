@@ -190,7 +190,7 @@ def test_classify_and_record_log_tail_fallback_unknown_tail_returns_none(
     """(c) An unrelated log tail (neither a worker_blocked signature nor a
     throttle signature) must fall through to None, leaving the caller's
     fallback_kind ("stalled") to apply -- proven at the workflow level by
-    the existing test_update_session_record_unknown_tail_falls_back_to_stalled."""
+    test_stall_reap_falls_back_to_stalled_when_no_throttle_signature."""
     config = _config_with_db(tmp_path / "does-not-exist" / "sessions.db")
 
     log_path = tmp_path / "issue-42.log"
