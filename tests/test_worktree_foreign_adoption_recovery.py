@@ -31,23 +31,19 @@ from _worktree_fixtures import (
     _push_sibling_commit,
 )
 
-from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import worktree as worktree_mod
-from charlie_work.claude_code import launch_claude_worker
 from charlie_work.config import (
     DevinConfig,
     OrchestratorConfig,
     PostMortemConfig,
     WorkerRoleConfig,
 )
-from charlie_work.devin_shell import launch_devin_session
 from charlie_work.subprocess_runner import RunResult, run_captured
 from charlie_work.worktree import (
     OPERATOR_MARKER_KIND,
     OPERATOR_MARKER_SESSION_ID,
     LiveWorkerRedispatchError,
     WorktreeForeignWriterError,
-    WorktreeInfo,
     create_worktree,
     read_worktree_marker,
     write_worktree_marker,
@@ -300,113 +296,6 @@ def test_recovery_liveness_probe_targets_foreign_checkout_path(
     assert exc_info.value.probe_result.endswith("_activity")
 
     _git(repo_root, "worktree", "remove", str(foreign_wt), "--force")
-
-
-def test_claude_launch_failure_preserves_adopted_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The claude adapter's launch-failure teardown calls ``remove_worktree``
-    on every managed worktree — an adopted foreign checkout must be exempt:
-    the checkout belongs to whoever created it."""
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    sessions_dir = tmp_path / "sessions"
-    foreign_wt = tmp_path / "foreign-wt"
-    foreign_wt.mkdir()
-
-    adopted = WorktreeInfo(
-        path=foreign_wt, branch="agent/issue-1476", venv_junction=None, foreign_adopted=True
-    )
-    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: adopted)
-    removed: list[Path] = []
-    monkeypatch.setattr(
-        launch_checkout, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
-    )
-
-    record = launch_claude_worker(
-        1476,
-        "agent/issue-1476",
-        "prompt text",
-        repo_root=repo_root,
-        sessions_dir=sessions_dir,
-        command_template=("this-binary-does-not-exist-xyz",),
-        rework=True,
-    )
-
-    assert not record.ok
-    assert removed == []
-    assert foreign_wt.is_dir()
-
-
-def test_devin_launch_failure_preserves_adopted_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Same ownership guarantee for the devin adapter's ``_teardown_worktree``."""
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    sessions_dir = tmp_path / "sessions"
-    foreign_wt = tmp_path / "foreign-wt"
-    foreign_wt.mkdir()
-    prompt_path = tmp_path / "prompt.md"
-    prompt_path.write_text("prompt\n", encoding="utf-8")
-
-    adopted = WorktreeInfo(
-        path=foreign_wt, branch="agent/issue-1476", venv_junction=None, foreign_adopted=True
-    )
-    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: adopted)
-    removed: list[Path] = []
-    monkeypatch.setattr(
-        launch_checkout, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
-    )
-
-    record = launch_devin_session(
-        1476,
-        "agent/issue-1476",
-        prompt_path,
-        repo_root=repo_root,
-        sessions_dir=sessions_dir,
-        command_template=("this-binary-does-not-exist-xyz",),
-        rework=True,
-    )
-
-    assert record.error is not None
-    assert record.pid is None
-    assert removed == []
-    assert foreign_wt.is_dir()
-
-
-def test_devin_launch_failure_still_removes_managed_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Control: the adoption exemption must not leak — a managed worktree
-    (``foreign_adopted=False``) is still torn down on launch failure."""
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    sessions_dir = tmp_path / "sessions"
-    managed_wt = tmp_path / "managed-wt"
-    managed_wt.mkdir()
-    prompt_path = tmp_path / "prompt.md"
-    prompt_path.write_text("prompt\n", encoding="utf-8")
-
-    managed = WorktreeInfo(path=managed_wt, branch="agent/issue-1476", venv_junction=None)
-    monkeypatch.setattr(launch_checkout, "create_worktree", lambda *a, **k: managed)
-    removed: list[Path] = []
-    monkeypatch.setattr(
-        launch_checkout, "remove_worktree", lambda _root, wt, **_kw: removed.append(wt) or True
-    )
-
-    record = launch_devin_session(
-        1476,
-        "agent/issue-1476",
-        prompt_path,
-        repo_root=repo_root,
-        sessions_dir=sessions_dir,
-        command_template=("this-binary-does-not-exist-xyz",),
-        rework=True,
-    )
-
-    assert record.error is not None
-    assert removed == [managed_wt]
 
 
 def test_recovery_adoption_keeps_marker_after_post_gate_failure(

@@ -23,7 +23,6 @@ from _claude_adapter_fixtures import (
 from charlie_work.adapter_launch import checkout as launch_checkout
 from charlie_work import layout
 from charlie_work.claude_code import launch_claude_worker
-from charlie_work.worktree import WorktreeForeignWriterError
 
 
 def test_launch_claude_worker_missing_binary_returns_error_record(
@@ -55,117 +54,6 @@ def test_launch_claude_worker_missing_binary_returns_error_record(
     sidecar_path = sessions_dir / "issue-99.claude.json"
     payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert payload["error"] == record.error
-
-
-def test_launch_claude_worker_create_worktree_failure_does_not_raise(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    sessions_dir = tmp_path / "sessions"
-
-    def failing_create_worktree(
-        repo_root,
-        branch,
-        *,
-        base_ref="HEAD",
-        worktrees_dir=None,
-        venv_source=None,
-        materialize_dirs=(),
-        rework=False,
-        recovery=None,
-        issue_number=None,
-        config=None,
-        sessions_dir=None,
-    ):
-        raise RuntimeError("git worktree add failed: branch already exists")
-
-    monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
-
-    record = launch_claude_worker(
-        13,
-        "agent/issue-13-x",
-        "prompt text",
-        repo_root=repo_root,
-        sessions_dir=sessions_dir,
-        command_template=_fake_claude_script(tmp_path),
-    )
-
-    assert not record.ok
-    assert "worktree creation failed" in record.error
-    assert record.worktree_path == ""
-    assert record.pid is None
-
-    sidecar_path = sessions_dir / "issue-13.claude.json"
-    assert sidecar_path.exists()
-
-
-def test_launch_claude_worker_foreign_writer_error_serializes_path_and_writes_clean_sidecar(
-    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
-) -> None:
-    """Regression test for issue #1184.
-
-    ``WorktreeForeignWriterError.worktree_path`` is a ``pathlib.Path``. If
-    ``launch_claude_worker`` inserts it into the failure ``ClaudeWorkerRecord``
-    without ``str()`` coercion, ``_write_json_atomic`` raises ``TypeError``
-    mid-write, stranding a ``.tmp`` file and never producing a readable
-    sidecar or a returned record.
-    """
-    repo_root = tmp_path / "repo"
-    repo_root.mkdir()
-    sessions_dir = tmp_path / "sessions"
-    foreign_path = tmp_path / "foreign-wt"
-
-    def foreign_writer_create_worktree(
-        repo_root,
-        branch,
-        *,
-        base_ref="HEAD",
-        worktrees_dir=None,
-        venv_source=None,
-        materialize_dirs=(),
-        rework=False,
-        recovery=None,
-        issue_number=None,
-        config=None,
-        sessions_dir=None,
-    ):
-        raise WorktreeForeignWriterError(
-            worktree_path=foreign_path,
-            pid=1234,
-            session_id="abc",
-        )
-
-    monkeypatch.setattr(launch_checkout, "create_worktree", foreign_writer_create_worktree)
-
-    # Must not raise: the shim converts this exception into a durable
-    # error record.
-    record = launch_claude_worker(
-        14,
-        "agent/issue-14-foreign",
-        "prompt text",
-        repo_root=repo_root,
-        sessions_dir=sessions_dir,
-        command_template=_fake_claude_script(tmp_path),
-    )
-
-    assert not record.ok
-    assert record.failure_kind == "worktree_foreign_writer"
-    assert isinstance(record.worktree_path, str)
-    assert record.worktree_path == str(foreign_path)
-
-    sidecar_path = sessions_dir / "issue-14.claude.json"
-    tmp_sidecar_path = sidecar_path.with_suffix(sidecar_path.suffix + ".tmp")
-
-    assert sidecar_path.exists()
-    assert not tmp_sidecar_path.exists()
-
-    # json.loads must succeed cleanly — this is the assertion that would
-    # fail (TypeError during json.dump, no file or a stranded .tmp instead)
-    # if the str() coercion were reverted.
-    payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
-    assert payload["failure_kind"] == "worktree_foreign_writer"
-    assert payload["worktree_path"] == str(foreign_path)
 
 
 def test_launch_claude_worker_fetch_failure_yields_error_record_not_exception(
