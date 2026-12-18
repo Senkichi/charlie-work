@@ -67,8 +67,9 @@ RETIREMENT_CALLS = {
 # site. ``call`` requires a direct call to that helper (fleet_loop's
 # wind-down dispatch must not be able to disappear behind a helper that is
 # merely imported); ``field`` requires branching on the derived registry
-# field. Keyed by ``module:qualname`` so a rename fails loudly instead of
-# silently shrinking the checked set.
+# field or the typed registry's retirement reader. Keyed by
+# ``module:qualname`` so a rename fails loudly instead of silently shrinking
+# the checked set.
 REQUIRED_EVIDENCE: dict[str, tuple[str, str]] = {
     "charlie_work.fleet_lanes:open_lane": ("call", "retired_pass_disposition"),
     "charlie_work.fleet_lanes:_run_fleet_reap_sweep": ("field", "retired"),
@@ -351,6 +352,12 @@ def test_scan_sees_the_known_lane(lane_scopes) -> None:
     assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
 
 
+def test_scan_sees_the_reap_sweep(lane_scopes) -> None:
+    """The typed registry read keeps the Reap sweep in the discovered scopes."""
+    scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
+    assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
+
+
 def test_scan_sees_the_typed_registry_lanes(lane_scopes) -> None:
     """The queue commands stay scanned when they read the typed registry."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
@@ -402,10 +409,11 @@ def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
 def test_required_lanes_prove_their_retirement_evidence() -> None:
     """Pin the exact AST evidence for every known consumer.
 
-    ``open_lane`` must call ``retired_pass_disposition``; the reap sweep,
-    queue commands, status and config sweep must branch on the retired
-    field. A bare ``"retired"`` string constant or a ``retired=`` keyword
-    does not count (see the module docstring).
+    ``open_lane`` must call ``retired_pass_disposition``; the reap sweep
+    branches on ``repo.read_retired()`` while the queue commands, status and
+    config sweep branch on the retired field. A bare ``"retired"`` string
+    constant or a ``retired=`` keyword does not count (see the module
+    docstring).
     """
     failures: list[str] = []
     for symbol, (kind, expected) in REQUIRED_EVIDENCE.items():

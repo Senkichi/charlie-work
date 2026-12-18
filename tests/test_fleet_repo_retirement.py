@@ -15,6 +15,7 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 
 from _fleet_dispatch_fixtures import (  # noqa: F401  (autouse hermeticity)
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests,
     _per_repo_runtime_paths,
@@ -608,17 +609,15 @@ def test_run_fleet_reap_sweep_skips_retired_repos(
     repo = tmp_path / "repo"
     repo.mkdir()
     entry = _repo_entry(repo, _write_config(repo, retired=True))
-    monkeypatch.setattr(
-        "charlie_work.fleet_lanes._load_registry",
-        lambda _path: {"repos": {"owner/retired": entry}},
-    )
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, {"owner/retired": entry})
     called: list[object] = []
     monkeypatch.setattr(
         "charlie_work.fleet_lanes.OrchestratorApp",
         lambda *args, **kwargs: called.append(args),
     )
 
-    assert _run_fleet_reap_sweep(fleet_dir_override=str(tmp_path / "fleet")) == {}
+    assert _run_fleet_reap_sweep(fleet_dir_override=str(fleet_dir)) == {}
     assert called == []
 
 

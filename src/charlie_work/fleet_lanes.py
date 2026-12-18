@@ -27,8 +27,7 @@ from .fleet_registry import (
     RegisteredRepo,
     Unresolved,
     UnresolvedReason,
-    _load_registry,
-    _select_repos,
+    read_fleet_registry,
 )
 from .fleet_stop import apply_fleet_drain_config
 from .github import GitHub, GitHubLike
@@ -37,8 +36,8 @@ from .global_config import load_layered_config
 from .instrumentation import log_event
 from .local_issues import github_client_for
 from .pass_deadline import PassDeadlineExceeded, set_pass_deadline_exceeded
-from .paths import RuntimePaths, runtime_paths
-from .repo_retirement import entry_config_path, retired_pass_disposition, run_wind_down
+from .paths import RepoNotFoundError, RuntimePaths, runtime_paths
+from .repo_retirement import retired_pass_disposition, run_wind_down
 from .supervise import try_acquire_supervisor_lock
 from .command_result import CommandResult
 from .budget_gates import budget_deferral
@@ -505,37 +504,33 @@ def _run_fleet_reap_sweep(
     observable from one query. ``dry_run`` propagates into the app, where
     ``_run_review_reap_sweeps`` returns the empty summary read-only.
     """
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _load_registry(fleet_json_path)
-    selected = _select_repos(registry, repos)
     fleet_state_path = layout.state_file_path(fleet_dir(override=fleet_dir_override))
     resolved_now = now if now is not None else datetime.datetime.now(datetime.UTC)
     results: dict[str, Any] = {}
-    for repo_key, entry in selected:
+    for repo in read_fleet_registry(fleet_dir_override).select(repos):
         # Issue #2754: a retired repo is reaped by its own wind-down lane on
         # the pass it still has live work; the out-of-band scheduler must not
         # keep touching it (or emit per-repo events for it) after that.
-        if entry.get("retired"):
+        if repo.read_retired():
             continue
-        repo_root = Path(entry.get("repo_root") or "")
-        if not entry.get("repo_root") or not repo_root.is_dir():
+        if repo.repo_root is None or not repo.repo_root.is_dir():
             # Stale-entry bookkeeping lives in the lane path (issue #1372);
             # the sweep just has nothing to do here. A falsy root is a
             # stale entry too, never the cwd (issue #3348).
             continue
         try:
-            config = load_layered_config(
-                repo_root,
-                entry_config_path(repo_root, entry),
-                fleet_dir_override=fleet_dir_override,
-            )
+            config = repo.load_config(load=load_layered_config)
+            if isinstance(config, Unresolved):
+                if config.error is not None:
+                    raise config.error
+                raise RepoNotFoundError(f"Repo root does not exist: {config.detail}")
             # Fleet mode owns notification emission; keep the sweep's per-repo
             # side effects quiet the same way the lane does.
             config = replace(config, notify=replace(config.notify, enabled=False))
-            paths = runtime_paths(repo_root, config.runtime.state_dir)
-            gh = github_client_for(repo_root, config, github=GitHub, dry_run=dry_run)
+            paths = runtime_paths(repo.repo_root, config.runtime.state_dir)
+            gh = github_client_for(repo.repo_root, config, github=GitHub, dry_run=dry_run)
             app = OrchestratorApp(
-                repo_root,
+                repo.repo_root,
                 paths,
                 config,
                 gh,
@@ -547,10 +542,10 @@ def _run_fleet_reap_sweep(
             finally:
                 # Issue #2439: emit even when the sweep raises, like the lane
                 # pass -- the requests spent before the failure still count.
-                emit_github_budget_pass(gh, fleet_state_path, pass_kind="reap", repo_key=repo_key)
+                emit_github_budget_pass(gh, fleet_state_path, pass_kind="reap", repo_key=repo.key)
             verdict_result = sweep.get("verdict_result") or {}
             payload = {
-                "repo_key": repo_key,
+                "repo_key": repo.key,
                 "stalled_reaped": len(sweep.get("stalled") or []),
                 "verdicts_recorded": len(verdict_result.get("recorded") or []),
                 "verdicts_missed": len(verdict_result.get("missed") or []),
@@ -561,25 +556,25 @@ def _run_fleet_reap_sweep(
             }
             try:
                 # write-gate-exempt(issue=1934): no write_gate param; sibling raw calls remain
-                log_event(fleet_state_path, "fleet_reap_sweep", payload, repo=repo_key)
+                log_event(fleet_state_path, "fleet_reap_sweep", payload, repo=repo.key)
             except Exception:
-                logger.debug("Failed to record fleet_reap_sweep for %s", repo_key)
-            results[repo_key] = payload
+                logger.debug("Failed to record fleet_reap_sweep for %s", repo.key)
+            results[repo.key] = payload
         except Exception as exc:  # noqa: BLE001 — one repo must not starve the round
             error_message = f"{type(exc).__name__}: {exc}"
-            logger.warning("fleet reap sweep failed for %s: %s", repo_key, error_message)
+            logger.warning("fleet reap sweep failed for %s: %s", repo.key, error_message)
             try:
                 # write-gate-exempt(issue=1934): no write_gate param; sibling raw calls remain
                 log_event(
                     fleet_state_path,
                     "fleet_reap_sweep",
-                    {"repo_key": repo_key, "error": error_message},
-                    repo=repo_key,
+                    {"repo_key": repo.key, "error": error_message},
+                    repo=repo.key,
                     level="warning",
                 )
             except Exception:
-                logger.debug("Failed to record fleet_reap_sweep error for %s", repo_key)
-            results[repo_key] = {"repo_key": repo_key, "error": error_message}
+                logger.debug("Failed to record fleet_reap_sweep error for %s", repo.key)
+            results[repo.key] = {"repo_key": repo.key, "error": error_message}
     return results
 
 
