@@ -98,7 +98,6 @@ from .global_config import (
     peek_runtime_state_dir,
 )
 from .instrumentation import log_event
-from .local_issues import github_client_for  # noqa: F401  (late-bound Lane port)
 from .main_sync import format_pass_lines, health_entries, run_main_sync_pass
 from .notify import AttentionDigest, AttentionEntry, emit_digest
 from .notify_freshness import (
@@ -165,7 +164,6 @@ from .supervisor_lifecycle import (
 from .wedge_watchdog import WedgeWatchdog
 from .command_result import CommandResult
 from .workflow import DEFERRED_BY_CONCURRENCY_REASON_PREFIX
-from .workflow import OrchestratorApp  # noqa: F401  (late-bound Lane port)
 
 logger = logging.getLogger(__name__)
 
@@ -1808,8 +1806,7 @@ def fleet_loop(
             entrypoints set it; the supervisor never does, so a pause written
             part-way through a fleet pass stops its remaining launches.
         lane_opener: Optional Lane opener seam. Tests pass a scripted opener;
-            production uses ``open_lane`` with the transitional late-bound
-            ``charlie_work.fleet_dispatch`` ports.
+            production uses ``open_lane`` with ``REAL_LANE_PORTS``.
 
     Returns:
         A CommandResult with per-repo results and the consolidated digest.
