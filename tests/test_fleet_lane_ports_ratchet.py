@@ -41,7 +41,6 @@ PATCH_TARGETS = frozenset(f"charlie_work.fleet_dispatch.{name}" for name in LANE
 
 LANE_PATCH_ALLOWLIST = frozenset(
     {
-        "tests/test_config_deprecations_wiring.py",
         "tests/test_fleet_dispatch_concurrency.py",
         "tests/test_fleet_dispatch_deadline.py",
         "tests/test_fleet_dispatch_loop_errors.py",
@@ -54,8 +53,6 @@ LANE_PATCH_ALLOWLIST = frozenset(
         "tests/test_fleet_repo_retirement.py",
         "tests/test_fleet_rootless_entry_stale.py",
         "tests/test_fleet_stop.py",
-        "tests/test_github_budget_fleet_wiring.py",
-        "tests/test_harness_auth_fleet_wiring.py",
         "tests/test_issue_1372_fleet_registry_stale.py",
     }
 )
