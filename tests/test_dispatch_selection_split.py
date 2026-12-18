@@ -37,6 +37,8 @@ from _workflow_consumer_scan import consumer_referenced_names
 
 _REPO_ROOT = Path(__file__).parents[1]
 _DISPATCH_SELECTION_PATH = _REPO_ROOT / "src" / "charlie_work" / "dispatch_selection.py"
+_NO_OP_CHECKPOINT_PATH = _REPO_ROOT / "src" / "charlie_work" / "no_op_checkpoint.py"
+_RESTART_INTENSITY_PATH = _REPO_ROOT / "src" / "charlie_work" / "restart_intensity.py"
 _WORKFLOW_PATH = _REPO_ROOT / "src" / "charlie_work" / "workflow.py"
 
 
@@ -70,6 +72,20 @@ def _module_level_defined_names(path: Path) -> list[str]:
             if isinstance(node.target, ast.Name) and not node.target.id.startswith("__"):
                 names.append(node.target.id)
     return names
+
+
+def _dispatch_selection_surface() -> list[str]:
+    """Names ``dispatch_selection.py`` defines, plus its ``restart_intensity`` re-exports."""
+    tree = parsed(_DISPATCH_SELECTION_PATH)
+    imported_names: list[str] = []
+    for node in tree.body:
+        if (
+            isinstance(node, ast.ImportFrom)
+            and node.level == 1
+            and node.module == "restart_intensity"
+        ):
+            imported_names.extend(alias.asname or alias.name for alias in node.names)
+    return _module_level_defined_names(_DISPATCH_SELECTION_PATH) + imported_names
 
 
 def _facade_reexported_names(workflow_path: Path) -> set[str]:
@@ -210,7 +226,7 @@ def test_all_dispatch_selection_names_are_reexported_by_identity() -> None:
     import charlie_work.dispatch_selection as dispatch_selection
     import charlie_work.workflow as workflow
 
-    names = _module_level_defined_names(_DISPATCH_SELECTION_PATH)
+    names = _dispatch_selection_surface()
     assert names, "AST derivation found zero module-level names -- derivation is broken"
 
     missing_from_facade = [n for n in names if not hasattr(workflow, n)]
@@ -305,7 +321,7 @@ def test_facade_reexports_every_name_consumers_reach_through_workflow() -> None:
     tests/scripts/src, not from a list restated by hand in this test (which
     is exactly the kind of copy that drifts the moment a consumer changes).
     """
-    candidates = set(_module_level_defined_names(_DISPATCH_SELECTION_PATH))
+    candidates = set(_dispatch_selection_surface())
     referenced = _consumer_referenced_names(
         candidates,
         [_REPO_ROOT / "tests", _REPO_ROOT / "scripts", _REPO_ROOT / "src"],
@@ -336,7 +352,7 @@ def test_consumer_reference_scan_finds_the_known_anchors() -> None:
     shows up here instead of silently shrinking the ``referenced`` set in the
     completeness test above.
     """
-    candidates = set(_module_level_defined_names(_DISPATCH_SELECTION_PATH))
+    candidates = set(_dispatch_selection_surface())
     referenced = _consumer_referenced_names(candidates, [_REPO_ROOT / "tests"])
 
     assert "_windowed_redispatch_at" in referenced
@@ -390,3 +406,90 @@ def test_reference_scan_ignores_a_backtick_docstring_mention(tmp_path: Path) -> 
     referenced = _consumer_referenced_names({"_reviewer_pid_alive"}, [tmp_path])
 
     assert referenced == {}
+
+
+_MOVED_WINDOW_READER_NAMES = (
+    "_windowed_redispatch_at",
+    "_windowed_worker_death_at",
+    "_windowed_blocked_environment_at",
+    "_windowed_foreign_writer_reaps",
+)
+_MOVED_NO_OP_HELPER_NAMES = (
+    "_no_op_checkpoint",
+    "_no_op_window_start",
+    "_normalized_timestamps",
+    "_paired_death_count",
+)
+
+
+def test_moved_window_readers_are_defined_once_in_restart_intensity() -> None:
+    """The eight moved helpers have exactly one defining module."""
+    moved_names = _MOVED_WINDOW_READER_NAMES + _MOVED_NO_OP_HELPER_NAMES
+    restart_function_names = [
+        node.name
+        for node in parsed(_RESTART_INTENSITY_PATH).body
+        if isinstance(node, ast.FunctionDef)
+    ]
+
+    assert {name: restart_function_names.count(name) for name in moved_names} == {
+        name: 1 for name in moved_names
+    }
+
+    for path in (_DISPATCH_SELECTION_PATH, _NO_OP_CHECKPOINT_PATH):
+        defined_names = [
+            node.name
+            for node in parsed(path).body
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        ]
+        assert [name for name in moved_names if name in defined_names] == []
+
+
+def test_moved_window_readers_resolve_by_identity_through_every_old_path() -> None:
+    """Every pre-move import path still resolves to the objects restart_intensity owns."""
+    import charlie_work.dispatch_selection as dispatch_selection
+    import charlie_work.no_op_checkpoint as no_op_checkpoint
+    import charlie_work.restart_intensity as restart_intensity
+    import charlie_work.workflow as workflow
+
+    for name in _MOVED_WINDOW_READER_NAMES:
+        assert (
+            getattr(restart_intensity, name)
+            is getattr(dispatch_selection, name)
+            is getattr(workflow, name)
+        )
+    for name in _MOVED_NO_OP_HELPER_NAMES:
+        assert getattr(restart_intensity, name) is getattr(no_op_checkpoint, name)
+    assert workflow._paired_death_count is restart_intensity._paired_death_count
+
+
+def test_restart_intensity_imports_no_reader_module() -> None:
+    """restart_intensity must not import any module whose readers it now owns."""
+    forbidden = {"workflow", "dispatch_selection", "no_op_checkpoint"}
+    absolute_modules = {f"charlie_work.{name}" for name in forbidden}
+    offenders: list[str] = []
+    for node in ast.walk(parsed(_RESTART_INTENSITY_PATH)):
+        if isinstance(node, ast.ImportFrom):
+            if node.level and node.module in forbidden:
+                offenders.append(f"line {node.lineno}: relative import of {node.module}")
+            if node.level and node.module is None:
+                offenders.extend(
+                    f"line {node.lineno}: relative package import of {alias.name}"
+                    for alias in node.names
+                    if alias.name in forbidden
+                )
+            if not node.level and node.module in absolute_modules:
+                offenders.append(f"line {node.lineno}: absolute import of {node.module}")
+            if not node.level and node.module == "charlie_work":
+                offenders.extend(
+                    f"line {node.lineno}: charlie_work import of {alias.name}"
+                    for alias in node.names
+                    if alias.name in forbidden
+                )
+        elif isinstance(node, ast.Import):
+            offenders.extend(
+                f"line {node.lineno}: import {alias.name}"
+                for alias in node.names
+                if alias.name in absolute_modules
+            )
+
+    assert offenders == []
