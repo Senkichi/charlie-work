@@ -119,6 +119,12 @@ from .review_interdiff import (
     packet_round_facts,
     round_info_from_record,
 )
+from .review_series_context import (
+    build_series_context,
+    issue_may_be_series,
+    render_production_caller_rule,
+    render_series_units_section,
+)
 from .worktree import (
     _reap_idle_foreign_writer,
     remote_branch_ahead_count,  # noqa: F401  (deliberate re-export; dead_worker_sweep.ports resolves it here at call time)
@@ -3688,6 +3694,10 @@ class OrchestratorApp:
             pr_dir, existing_decision, pr.get("headRefOid"), cfg=self.config.review_dispatch
         )
 
+        series_context = None
+        if issue and issue_may_be_series(issue):
+            series_context = build_series_context(issue, self.gh.issue_list(state="open"))
+
         prompt = self._render(
             "review.md",
             {
@@ -3702,6 +3712,8 @@ class OrchestratorApp:
                 "janitor_section": _janitor_section(merged_warnings),
                 "test_adequacy_section": test_adequacy_section,
                 "static_probe_section": static_probe_section,
+                "series_units_section": render_series_units_section(series_context),
+                "production_caller_rule": render_production_caller_rule(series_context),
                 "diff_size_section": diff_size_section,
                 "ci_status_section": ci_status_section,
                 "collect_gate_exemption_section": collect_gate_exemption_section,

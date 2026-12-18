@@ -72,10 +72,8 @@ by reading the diff — a flag is a lead, not a verdict, and a clean run is
 not proof either heuristic is sound for this branch. Regardless of what the
 checks below find:
 
-- **Name the production caller.** For every new public function, method, or
-  class this diff adds, name the specific `src/` call site that invokes it.
-  "Tested but never called" is a blocking (Important-or-higher) finding, not
-  a Minor one, even when the probe below stayed silent.
+$series_units_section
+- $production_caller_rule
 - **Classify test strength.** For every new test this diff adds, name its
   strongest assertion on this scale: existence < type < status < value <
   behavioral. Flag any test whose expected value is derived by calling the
