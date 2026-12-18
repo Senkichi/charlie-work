@@ -70,7 +70,7 @@ RETIREMENT_CALLS = {
 # field. Keyed by ``module:qualname`` so a rename fails loudly instead of
 # silently shrinking the checked set.
 REQUIRED_EVIDENCE: dict[str, tuple[str, str]] = {
-    "charlie_work.fleet_dispatch:fleet_loop": ("call", "retired_pass_disposition"),
+    "charlie_work.fleet_lanes:open_lane": ("call", "retired_pass_disposition"),
     "charlie_work.fleet_lanes:_run_fleet_reap_sweep": ("field", "retired"),
     "charlie_work.cli:run_fleet_review_queue": ("field", "retired"),
     "charlie_work.cli:run_fleet_operator_queue": ("field", "retired"),
@@ -346,9 +346,9 @@ def lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
 
 
 def test_scan_sees_the_known_lane(lane_scopes) -> None:
-    """Positive control: the scan must find ``fleet_loop``'s app construction."""
+    """Positive control: the scan must find the Reap sweep's app construction."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
-    assert ("charlie_work.fleet_dispatch", "fleet_loop") in scopes
+    assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
 
 
 def test_scan_sees_the_typed_registry_lanes(lane_scopes) -> None:
@@ -402,7 +402,7 @@ def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
 def test_required_lanes_prove_their_retirement_evidence() -> None:
     """Pin the exact AST evidence for every known consumer.
 
-    ``fleet_loop`` must call ``retired_pass_disposition``; the reap sweep,
+    ``open_lane`` must call ``retired_pass_disposition``; the reap sweep,
     queue commands, status and config sweep must branch on the retired
     field. A bare ``"retired"`` string constant or a ``retired=`` keyword
     does not count (see the module docstring).
