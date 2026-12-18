@@ -106,7 +106,6 @@ def test_is_mutating_classifies_readonly_and_mutating() -> None:
         ["issue", "list", "--json", "number"],
         ["pr", "view", "1", "--json", "state"],
         ["pr", "checks", "1", "--json", "name"],
-        ["run", "list", "--json", "databaseId"],
     ):
         assert request_for_argv(readonly).request.is_mutation is False
     for mutating in (["pr", "merge", "1"], ["issue", "edit", "1"], ["label", "create", "x"]):

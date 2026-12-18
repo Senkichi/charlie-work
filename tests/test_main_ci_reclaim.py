@@ -57,12 +57,11 @@ def _clone(origin: Path, repo_root: Path) -> None:
 
 @dataclass
 class FakeGh:
-    """Minimal GitHubLike double for main_ci_reclaim.py's three call shapes.
+    """Minimal GitHubLike double for main_ci_reclaim.py.
 
-    Only implements ``run()`` and ``commit()`` -- the only two methods
-    main_ci_reclaim.py calls. Always returns ``GitHubRunResult`` for
-    ``allow_failure=True`` calls, matching the real ``GitHub.run()``'s
-    contract exactly (the module under test always passes
+    Only implements the methods main_ci_reclaim.py calls. ``run()`` always
+    returns ``GitHubRunResult`` for ``allow_failure=True`` calls, matching the
+    real ``GitHub.run()`` contract exactly (the module under test always passes
     ``allow_failure=True``). ``commit()`` also returns ``GitHubRunResult``
     to match the real ``GitHub.commit()`` contract (issue #1140): callers
     read ``.value`` for the dict and ``.error`` for the failure reason.
@@ -120,18 +119,14 @@ class FakeGh:
                 stderr="",
                 value={"workflow_runs": self.workflow_runs},
             )
-        if args[0] == "api" and "/actions/runs/" in args[1]:
-            run_id = int(args[1].rsplit("/", 1)[-1])
-            self.refetch_calls.append(run_id)
-            status = self.refetch_status_overrides.get(run_id)
-            if status is None:
-                status = next(
-                    (r["status"] for r in self.workflow_runs if r["id"] == run_id), "queued"
-                )
-            return GitHubRunResult(
-                ok=True, returncode=0, stdout="", stderr="", value={"status": status}
-            )
         raise AssertionError(f"unexpected gh.run call: {args}")
+
+    def workflow_run(self, run_id: int) -> dict[str, Any] | None:
+        self.refetch_calls.append(run_id)
+        status = self.refetch_status_overrides.get(run_id)
+        if status is None:
+            status = next((r["status"] for r in self.workflow_runs if r["id"] == run_id), "queued")
+        return {"status": status}
 
     def workflow_run_command(self, run_id: int, command: str) -> GitHubRunResult:
         assert command == "cancel"

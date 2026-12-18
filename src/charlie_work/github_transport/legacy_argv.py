@@ -10,8 +10,8 @@ count).
 Every argv maps to exactly one of:
 
 * a ``RestRequest`` for the ``gh api`` REST-GET shape,
-* a ``JsonRead`` / ``RunListRead`` for the ``gh issue|pr|run ... --json``
-  reads (executed over GraphQL / REST, ``json_read.py``),
+* a ``JsonRead`` for the ``gh issue|pr ... --json`` reads (executed over
+  GraphQL, ``json_read.py``),
 * a ``CliRequest`` for the gh-local commands, or
 * ``None``: not in the table. ``GitHub.run`` raises ``GitHubError`` for it;
   there is no verbatim ``gh`` passthrough.
@@ -34,7 +34,7 @@ from urllib.parse import parse_qsl
 from .request import ACCEPT_JSON, CliCommand, CliRequest, Request, RestRequest
 
 if TYPE_CHECKING:  # json_read imports the guard, which imports this module
-    from .json_read import JsonRead, RunListRead
+    from .json_read import JsonRead
 
 # Endpoint path suffix whose request follows a redirect: the Actions job-log
 # endpoint answers 302 to a signed URL with a raw-text body (gt-design G3).
@@ -50,7 +50,7 @@ _REDIRECT_PATH_SUFFIXES = ("/logs",)
 class Translated:
     """One table lookup: the request to send and whether to follow pages."""
 
-    request: "Request | JsonRead | RunListRead"
+    request: "Request | JsonRead"
     paginate: bool = False
 
 
@@ -209,33 +209,6 @@ def _json_row(args: list[str], long_call: bool) -> Translated | None:
     )
 
 
-def _run_list_row(args: list[str], long_call: bool) -> Translated | None:
-    """`gh run list [--workflow W] [--branch B] [--status S] [--event E] [--limit N] --json F`."""
-    from .json_read import RunListRead
-
-    if len(args) < 4 or args[1] != "list" or args[-2] != "--json":
-        return None
-    values = _flag_values(
-        args[:-2], 2, frozenset({"--workflow", "--branch", "--status", "--event", "--limit"})
-    )
-    if values is None:
-        return None
-    limit = _limit(values, 20)
-    if limit is None:
-        return None
-    return Translated(
-        RunListRead(
-            fields=args[-1],
-            workflow=_single(values, "--workflow"),
-            branch=_single(values, "--branch"),
-            status=_single(values, "--status"),
-            event=_single(values, "--event"),
-            limit=limit,
-            long_call=long_call,
-        )
-    )
-
-
 # gh-local commands that never touch the HTTP API (B14: ``auth token`` is
 # resolved by the guard itself; ``auth status`` stays a gh call).
 _CLI_ROWS = {command.value: command for command in CliCommand}
@@ -248,8 +221,6 @@ def request_for_argv(args: list[str], *, long_call: bool = False) -> Translated 
         return Translated(CliRequest(_CLI_ROWS[tuple(args)]))
     if args and args[0] in ("issue", "pr"):
         return _json_row(args, long_call)
-    if args and args[0] == "run":
-        return _run_list_row(args, long_call)
     if not args or args[0] != "api":
         return None
     return _rest_row(args, long_call)

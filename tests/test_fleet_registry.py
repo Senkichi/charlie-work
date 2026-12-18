@@ -650,9 +650,9 @@ def test_count_fleet_runners_skips_local_issues_repo_quietly(
     # GitHub remote — the failure that produced the recurring warning and
     # skipped_repos entry this issue removes.
     gh_client = MagicMock()
-    gh_client.run.return_value = {"runners": [{"busy": False}, {"busy": True}]}
+    gh_client.self_hosted_runners.return_value = {"runners": [{"busy": False}, {"busy": True}]}
     local_client = MagicMock()
-    local_client.run.side_effect = GitHubError("no GitHub remote")
+    local_client.self_hosted_runners.side_effect = GitHubError("no GitHub remote")
     mock_gh_class.side_effect = [gh_client, local_client]
 
     with caplog.at_level(logging.WARNING, logger="charlie_work.fleet_registry"):
@@ -752,7 +752,7 @@ def test_count_fleet_runners_config_load_failure_falls_back_to_github(
     mock_load_config.side_effect = ConfigError("unreadable config")
 
     gh_client = MagicMock()
-    gh_client.run.side_effect = GitHubError("gh api failed")
+    gh_client.self_hosted_runners.side_effect = GitHubError("gh api failed")
     mock_gh_class.return_value = gh_client
 
     total, busy, skipped = count_fleet_runners(str(tmp_path / "fleet"))

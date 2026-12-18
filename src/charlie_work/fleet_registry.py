@@ -688,9 +688,7 @@ def count_fleet_runners(
 
         # Query runners for this repo
         try:
-            runners_data = repo_gh.run(
-                ["api", "repos/{owner}/{repo}/actions/runners"], json_output=True
-            )
+            runners_data = repo_gh.self_hosted_runners()
             runners = runners_data.get("runners", []) if runners_data else []
             total_runners += len(runners)
             total_busy_runners += sum(1 for r in runners if r.get("busy") is True)

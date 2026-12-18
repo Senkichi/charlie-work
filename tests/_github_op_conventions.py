@@ -25,6 +25,9 @@ class OpConvention:
 # later unit adds its own rows.
 OP_CONVENTIONS: dict[str, OpConvention] = {
     "workflow_run_command": OpConvention("value", (7, "rerun")),
+    "workflow_runs_on_branch": OpConvention("value", ("CI", "main")),
+    "workflow_run": OpConvention("none", (7,)),
+    "actions_job_log": OpConvention("none", (9,)),
 }
 
 

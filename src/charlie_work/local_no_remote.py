@@ -49,3 +49,20 @@ class NoRemoteCiFleet:
 class NoRemoteWorkflowRuns:
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         return no_remote_result()
+
+    def workflow_runs_on_branch(
+        self,
+        workflow: str,
+        branch: str,
+        *,
+        status: str | None = None,
+        event: str | None = None,
+        limit: int = 100,
+    ) -> GitHubRunResult:
+        return no_remote_result()
+
+    def workflow_run(self, run_id: int) -> dict[str, Any] | None:
+        return None
+
+    def actions_job_log(self, job_id: int) -> str | None:
+        return None
