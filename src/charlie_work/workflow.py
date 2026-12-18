@@ -1587,29 +1587,21 @@ def _gh_api_list(gh: GitHubLike, path: str) -> list[dict[str, Any]]:
 
 
 def _actions_job_log_text(gh: GitHubLike, job_id: int) -> str | None:
-    """Fetch an Actions job's plaintext log via ``gh api`` (issue #1686).
+    """Fetch an Actions job's plaintext log (issue #1686).
 
     ``repos/{owner}/{repo}/actions/jobs/{id}/logs`` is the read-only channel
     the collect-gate exemption evidence rides: the gate prints a
     ``COLLECT-GATE-EXEMPTION`` marker to stdout, the Actions job log
-    preserves it, and the review packet parses it back out. ``{owner}`` and
-    ``{repo}`` are literal ``gh api`` placeholders substituted from the
-    checkout remote -- the same pattern ``fleet_registry.py`` already uses.
-    The endpoint redirects to a signed download URL, which ``gh api``
-    follows automatically.
+    preserves it, and the review packet parses it back out. The named
+    operation resolves the checkout remote and follows the endpoint's
+    redirect to a signed download URL.
 
     Returns ``None`` on any failure (endpoint needs ``actions: read``, which
     the orchestrator token already holds for ``actions_job``) -- the caller
     renders "evidence unavailable" rather than treating a missing log as a
     waiver.
     """
-    result = gh.run(
-        ["api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
-        allow_failure=True,
-    )
-    if isinstance(result, GitHubRunResult):
-        return result.value if result.ok and isinstance(result.value, str) else None
-    return result if isinstance(result, str) else None
+    return gh.actions_job_log(job_id)
 
 
 def _commit_timestamp(gh: GitHubLike, sha: str | None) -> str | None:

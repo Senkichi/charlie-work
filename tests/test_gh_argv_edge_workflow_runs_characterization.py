@@ -514,20 +514,20 @@ def test_spend_label_today(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case
         ] == ["workflow_runs"]
     elif case == "cancel-superseded-list-gets":
         assert [(route, capability) for method, route, capability in rows if method == "GET"] == [
-            (WORKFLOWS, "gh.run_list"),
-            (WORKFLOW_55_RUNS, "gh.run_list"),
+            (WORKFLOWS, "workflow_runs"),
+            (WORKFLOW_55_RUNS, "workflow_runs"),
         ]
     elif case == "reclaim-list-and-reread-gets":
         assert [
             (route, capability)
             for _method, route, capability in rows
             if route in {CI_RUNS, RUN_11}
-        ] == [(CI_RUNS, "rest.actions"), (RUN_11, "rest.actions")]
+        ] == [(CI_RUNS, "rest.actions"), (RUN_11, "workflow_runs")]
     elif case == "job-log-get":
         assert [(route, capability) for _method, route, capability in rows] == [
-            (JOB_9_LOGS, "rest.actions")
+            (JOB_9_LOGS, "workflow_runs")
         ]
     else:
         assert [(route, capability) for _method, route, capability in rows] == [
-            (RUNNERS, "rest.actions")
+            (RUNNERS, "workflow_runs")
         ]

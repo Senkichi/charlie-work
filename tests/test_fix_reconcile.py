@@ -648,6 +648,8 @@ def test_valid_issue_statuses_covers_every_assigned_status_literal() -> None:
         # to the REST workflow-run key of the same name: a field-name mapping,
         # not an assigned workflow status.
         "status",
+        # ``queued`` is a workflow-run filter value, never an issue status.
+        "queued",
         # Issue #3121: a foreman *item* status (foremen/*/items.json's
         # open/snoozed/answered/dismissed domain) -- the dashboard's read side
         # (now_read_foremen) decodes an absent/unknown item status to it, and it
