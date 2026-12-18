@@ -38,10 +38,10 @@ from charlie_work.fleet_dispatch import (
 from charlie_work.fleet_registry import (
     _iter_registered_repo_contexts,
     _load_registry,
-    _select_repos,
     count_fleet_runners,
     managed_repo_roots,
 )
+from charlie_work.registered_repos import parse_registry
 
 BAD_KEY = "owner/bad"
 GOOD_KEY = "owner/good"
@@ -112,9 +112,11 @@ def test_select_repos_skips_non_mapping_entry_with_one_warning(
     shape = registry["repos"][BAD_KEY]
 
     with caplog.at_level(logging.WARNING, logger=REGISTRY_LOGGER):
-        selected = _select_repos(registry, explicit)
+        selected = parse_registry(
+            json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+        ).select(explicit)
 
-    assert [key for key, _entry in selected] == [GOOD_KEY]
+    assert [repo.key for repo in selected] == [GOOD_KEY]
     assert len(_skip_warnings(caplog, shape)) == 1
 
 

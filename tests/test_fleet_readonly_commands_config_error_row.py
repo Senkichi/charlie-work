@@ -19,7 +19,7 @@ from typing import Any
 import pytest
 import yaml
 
-from charlie_work import cli, fleet_status
+from charlie_work import cli
 from charlie_work.command_result import CommandResult
 from charlie_work.fleet_status import run_fleet_status
 
@@ -82,7 +82,7 @@ def test_fleet_status_still_forwards_a_base_exception(
     def _raise(*_args: object, **_kwargs: object) -> None:
         raise _Interrupt
 
-    monkeypatch.setattr(fleet_status, "load_layered_config", _raise)
+    monkeypatch.setattr("charlie_work.registered_repos.load_layered_config", _raise)
 
     with pytest.raises(_Interrupt):
         _invoke("status", _fleet(tmp_path))

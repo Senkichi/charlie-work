@@ -93,7 +93,6 @@ def _registered_repos(fleet_dir_override: str | None) -> tuple[RegisteredRepo, .
 
 def _load_repo_config(repo: RegisteredRepo) -> OrchestratorConfig:
     from .fleet_registry import Unresolved
-    from .global_config import load_layered_config
 
     # A missing path loads as plain defaults, which would look like a repo that
     # configures no keys rather than one whose names couldn't be read.
@@ -103,7 +102,7 @@ def _load_repo_config(repo: RegisteredRepo) -> OrchestratorConfig:
         raise FileNotFoundError(repo.repo_root)
     if repo.config_path is not None and not repo.config_path.exists():
         raise FileNotFoundError(repo.config_path)
-    config = repo.load_config(load=load_layered_config)
+    config = repo.load_config()
     if isinstance(config, Unresolved):
         if config.error is not None:
             raise config.error
