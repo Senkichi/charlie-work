@@ -12,13 +12,14 @@ from __future__ import annotations
 import datetime
 import threading
 from pathlib import Path
+from typing import Any
 from unittest.mock import MagicMock, patch
 from _fleet_dispatch_fixtures import (
     _StepClock,
     _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
-    _per_repo_runtime_paths,
+    scripted_lanes,
 )
 from charlie_work import layout
 from charlie_work.config import FleetSupervisorConfig, OrchestratorConfig
@@ -27,18 +28,9 @@ from charlie_work.instrumentation import query_events
 from charlie_work.command_result import CommandResult
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_deadline_defers_later_repos(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """Issue #1832: a pass over its in-pass deadline defers later repos cleanly.
 
@@ -57,29 +49,21 @@ def test_fleet_loop_deadline_defers_later_repos(
     before repo2's re-check, so the outcome is identical whether repo2's
     top-of-loop check or its post-wait re-check observes the trip first.
     """
-    registry = {
-        "repos": {
-            "owner/repo1": {
-                "repo_root": str(tmp_path / "repo1"),
-                "config_path": "orchestrator.config.yaml",
-            },
-            "owner/repo2": {
-                "repo_root": str(tmp_path / "repo2"),
-                "config_path": "orchestrator.config.yaml",
-            },
-            "owner/repo3": {
-                "repo_root": str(tmp_path / "repo3"),
-                "config_path": "orchestrator.config.yaml",
-            },
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    fleet_dir = tmp_path / "fleet"
+    registry_repos = {
+        f"owner/{name}": {
+            "repo_root": str(tmp_path / name),
+            "config_path": "orchestrator.config.yaml",
         }
+        for name in ("repo1", "repo2", "repo3")
     }
-    mock_load_registry.return_value = registry
+    _make_fleet_json(tmp_path, fleet_dir, registry_repos)
     for name in ("repo1", "repo2", "repo3"):
         (tmp_path / name).mkdir()
-
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    # Issue #1934: distinct lock-file root per repo for concurrent lanes.
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
 
     # Deadline budget spent the moment repo1's lane dispatches: repo1's own
     # in-lane check already passed, repo2/repo3 defer.
@@ -93,11 +77,10 @@ def test_fleet_loop_deadline_defers_later_repos(
         return CommandResult(True, "repo1 dispatch complete", {})
 
     mock_app.dispatch.side_effect = _dispatch_then_spend
-    mock_app_class.return_value = mock_app
-    mock_gh_class.return_value = MagicMock()
+    opener = scripted_lanes({"owner/repo1": mock_app}, fleet_dir=fleet_dir)
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=OrchestratorConfig(
             fleet_supervisor=FleetSupervisorConfig(fleet_lane_concurrency=1)
         ),
@@ -105,6 +88,7 @@ def test_fleet_loop_deadline_defers_later_repos(
         work_only=True,
         deadline_seconds=100,
         pass_clock=clock,
+        lane_opener=opener,
     )
 
     assert result.data["repos"].keys() == {"owner/repo1"}
@@ -114,24 +98,17 @@ def test_fleet_loop_deadline_defers_later_repos(
     assert result.ok is True
     mock_app.dispatch.assert_called_once()
 
-    from charlie_work.fleet_paths import fleet_dir
+    from charlie_work.fleet_paths import fleet_dir as resolved_fleet_dir
 
-    fleet_state_path = layout.state_file_path(fleet_dir(override=str(tmp_path / "fleet")))
+    fleet_state_path = layout.state_file_path(resolved_fleet_dir(override=str(fleet_dir)))
     deferred_events = query_events(fleet_state_path, kind="fleet_pass_deadline_deferred")
     assert len(deferred_events) == 1
     assert deferred_events[0]["payload"]["deferred_repo_keys"] == ["owner/repo2", "owner/repo3"]
 
 
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_deadline_rotates_last_seen(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """Issue #1832: only repos actually attempted this pass get last_seen bumped.
 
@@ -145,6 +122,10 @@ def test_fleet_loop_deadline_rotates_last_seen(
     from charlie_work.fleet_dispatch import _select_repos
     from charlie_work.fleet_registry import _load_registry
 
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     fleet_dir_path = tmp_path / "fleet"
     old_last_seen = "2020-01-01T00:00:00Z"
     registry_repos = {
@@ -168,10 +149,6 @@ def test_fleet_loop_deadline_rotates_last_seen(
     for name in ("repo1", "repo2", "repo3"):
         (tmp_path / name).mkdir()
 
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    # Issue #1934: distinct lock-file root per repo for concurrent lanes.
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-
     # Same event-gated clock as the sibling test above (issue #1948): lane
     # threads consume pass_clock reads now, so the budget flips inside
     # repo1's dispatch -- an observed edge -- not on a call ordinal.
@@ -185,8 +162,7 @@ def test_fleet_loop_deadline_rotates_last_seen(
         return CommandResult(True, "repo1 dispatch complete", {})
 
     mock_app.dispatch.side_effect = _dispatch_then_spend
-    mock_app_class.return_value = mock_app
-    mock_gh_class.return_value = MagicMock()
+    opener = scripted_lanes({"owner/repo1": mock_app}, fleet_dir=fleet_dir_path)
 
     pass_now = datetime.datetime(2026, 6, 1, tzinfo=datetime.UTC)
 
@@ -200,6 +176,7 @@ def test_fleet_loop_deadline_rotates_last_seen(
         deadline_seconds=100,
         pass_clock=clock,
         now=pass_now,
+        lane_opener=opener,
     )
 
     updated = _load_registry(fleet_dir_path / "fleet.json")
@@ -217,12 +194,11 @@ def test_fleet_loop_deadline_rotates_last_seen(
 
 @patch("charlie_work.fleet_dispatch._run_fleet_autoscale_prologue")
 @patch("charlie_work.fleet_dispatch._run_fleet_allocation_prologue")
-@patch("charlie_work.fleet_dispatch._load_registry")
 def test_fleet_loop_deadline_defers_autoscale_prologue(
-    mock_load_registry: MagicMock,
     mock_allocation_prologue: MagicMock,
     mock_autoscale_prologue: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """Issue #1832: the deadline is also checked between the two prologue "lanes".
 
@@ -231,20 +207,27 @@ def test_fleet_loop_deadline_defers_autoscale_prologue(
     clock reports the deadline exceeded immediately after the allocation
     prologue returns, so autoscale must never be called.
     """
-    mock_load_registry.return_value = {"repos": {}}
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, {})
     mock_allocation_prologue.return_value = []
+    opener = scripted_lanes({}, fleet_dir=fleet_dir)
 
     # steps: pass_started_at=0, allocation_lane_start=0, elapsed-log call=5
     # (>= the 3s deadline) -> autoscale prologue must be skipped.
     clock = _StepClock(steps=[0.0, 0.0, 5.0], after=5.0)
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         work_only=False,
         deadline_seconds=3,
         pass_clock=clock,
+        lane_opener=opener,
     )
 
     mock_allocation_prologue.assert_called_once()
