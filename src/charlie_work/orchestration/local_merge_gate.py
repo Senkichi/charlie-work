@@ -33,7 +33,10 @@ via the pid file instead of launching a second one, and a supervisor that
 dies mid-suite resumes from the persisted claim + result file. A result file
 is accepted only when its ``head_sha`` matches the head under test -- a
 stale artifact is indistinguishable from a missing one, and a missing one is
-never green.
+never green. A supervisor that dies after the merge but before the terminal
+save recovers only when the retained green pairing proves that exact tested
+head is already on the base; every other missing branch keeps the ordinary
+resolution error.
 
 **One gate per repo.** Base merges serialize anyway, so at most one suite is
 in flight: other approved records get a ``local_merge_deferred`` event and
@@ -76,6 +79,7 @@ from charlie_work.local_gate.model import (
     counter_updates,
     decode_gate,
 )
+from charlie_work.local_gate.recovery import recovered_landed_head
 from charlie_work.local_gate_infra import (
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,  # noqa: F401  (re-export; defined with the classifier)
 )
@@ -197,6 +201,23 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                     branch=branch,
                     reason=f"branch {branch!r} does not resolve",
                 )
+            else:
+                recovered_head = recovered_landed_head(
+                    self.repo_root, record, reviewed_head=reviewed_head, base_ref=base_ref
+                )
+                if recovered_head is not None:
+                    self._local_gate_finalize_merge(
+                        pr_key=pr_key,
+                        record=record,
+                        entry=entry,
+                        branch=branch,
+                        base_ref=base_ref,
+                        live_head=recovered_head,
+                        decision=decision,
+                        recovered_head=recovered_head,
+                    )
+                    results.append(entry)
+                    continue
             entry["outcome"] = "error"
             entry["detail"] = f"branch {branch!r} does not resolve"
             results.append(entry)
