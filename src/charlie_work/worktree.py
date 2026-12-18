@@ -438,6 +438,11 @@ def _default_worktrees_dir(repo_root: Path) -> Path:
     return layout.worktrees_dir(layout.default_state_root(repo_root))
 
 
+def managed_worktree_path_for_branch(branch: str, worktrees_dir: Path) -> Path:
+    """The managed path a branch worktree would occupy when none is registered."""
+    return worktrees_dir / _slugify(branch)
+
+
 def worktree_path_for_branch(
     repo_root: Path, branch: str, worktrees_dir: Path | None = None
 ) -> Path:
@@ -456,7 +461,7 @@ def worktree_path_for_branch(
     if registered is not None:
         return Path(registered["worktree"])
     target_dir = worktrees_dir or _default_worktrees_dir(repo_root)
-    return target_dir / _slugify(branch)
+    return managed_worktree_path_for_branch(branch, target_dir)
 
 
 def read_worker_outcome(worktree_path: Path) -> dict[str, Any] | None:

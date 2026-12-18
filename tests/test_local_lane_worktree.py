@@ -36,6 +36,7 @@ from pathlib import Path
 
 import pytest
 
+import charlie_work.worktree as worktree_module
 from _worktree_fixtures import _git
 from charlie_work.local_lane import ensure_branch_worktree, worktree_for_branch
 
@@ -92,14 +93,28 @@ def _short_spelling(path: Path) -> Path:
 
 
 class TestLocalLanePrimitives:
-    def test_ensure_branch_worktree_creates_and_reuses(self, repo: Path) -> None:
+    def test_ensure_branch_worktree_creates_and_reuses(
+        self, repo: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
         _init_repo(repo)
         _make_branch(repo, "agent/issue-7-x", "a.py", "a = 1\n")
         worktrees_dir = repo / "wt"
+        real_run_captured = worktree_module.run_captured
+        list_calls = []
+
+        def recording_run_captured(command, **kwargs):
+            if command[:3] == ["git", "worktree", "list"]:
+                list_calls.append(command)
+            return real_run_captured(command, **kwargs)
+
+        monkeypatch.setattr(worktree_module, "run_captured", recording_run_captured)
 
         wt = ensure_branch_worktree(repo, "agent/issue-7-x", worktrees_dir)
 
         assert wt is not None and wt.is_dir()
+        # Creation needs the pre-add lookup and the post-add canonical-path reread,
+        # not a second identical pre-add lookup inside the path helper.
+        assert len(list_calls) == 2
         assert worktree_for_branch(repo, "agent/issue-7-x") == wt
         # Second call returns the same worktree rather than re-adding.
         assert ensure_branch_worktree(repo, "agent/issue-7-x", worktrees_dir) == wt
