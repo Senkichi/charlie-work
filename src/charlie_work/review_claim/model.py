@@ -10,6 +10,7 @@ from __future__ import annotations
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
+from enum import StrEnum
 from typing import Any, Literal
 
 __all__ = [
@@ -18,10 +19,15 @@ __all__ = [
     "CapExhausted",
     "ClaimChange",
     "ClaimPolicy",
+    "ClaimStage",
     "ClaimStep",
+    "DeathCause",
     "DeployInterrupted",
     "LaunchAbandoned",
+    "PolicyRequired",
     "ReapView",
+    "ReviewerDied",
+    "WentStale",
 ]
 
 CLAIM_FIELDS: frozenset[str] = frozenset(
@@ -58,6 +64,28 @@ REARM_FIELDS: frozenset[str] = frozenset(
 )
 
 
+class ClaimStage(StrEnum):
+    """The on-disk values of ``review_dispatch_status``."""
+
+    PENDING = "review_dispatch_pending"
+    DISPATCHED = "review_dispatch_dispatched"
+    FAILED = "review_dispatch_failed"
+    COMPLETED = "review_dispatch_completed"
+
+
+class DeathCause(StrEnum):
+    """Why a dead Reviewer produced no verdict."""
+
+    NO_VERDICT = "not_throttled"
+    THROTTLED = "throttled"
+    LOG_UNREADABLE = "undetermined"
+    PROVIDER_API_ERROR = "provider_api_error"
+
+
+class PolicyRequired(ValueError):
+    """A Review claim step that needs caps was evaluated without them."""
+
+
 @dataclass(frozen=True)
 class ClaimPolicy:
     """Review claim caps, named for the policy rather than one config section."""
@@ -83,8 +111,24 @@ class LaunchAbandoned:
 
 
 @dataclass(frozen=True)
+class ReviewerDied:
+    """A Reviewer exited without a verdict; ``failed_at`` is its Sidecar start."""
+
+    cause: DeathCause
+    failed_at: str
+
+
+@dataclass(frozen=True)
 class DeployInterrupted:
     """A self-deploy interrupted the Reviewer: release and refund (issue #2103)."""
+
+
+@dataclass(frozen=True)
+class WentStale:
+    """An open or never-claimed Review claim aged past its stale timeout."""
+
+    stage: Literal["pending", "dispatched", "unclaimed"]
+    failed_at: str
 
 
 @dataclass(frozen=True)
@@ -94,7 +138,7 @@ class CapExhausted:
     at: str
 
 
-ClaimStep = LaunchAbandoned | DeployInterrupted | CapExhausted
+ClaimStep = LaunchAbandoned | ReviewerDied | DeployInterrupted | WentStale | CapExhausted
 
 
 @dataclass(frozen=True)

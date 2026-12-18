@@ -30,10 +30,10 @@ PINNED: dict[str, int] = {
     "orchestration/state_review_reap.py": 1,
     # Harness-auth deaths reset the three streaks and summary latch.
     "review_harness_auth.py": 4,
-    # Provider-outage counted failures and streak writes.
-    "review_provider_outage.py": 8,
-    # Stalled-sweep counted deaths, rollback streaks, and stale-claim failures.
-    "stalled_review_reap.py": 42,
+    # Provider-outage claim writes are owned by review_claim.step.
+    "review_provider_outage.py": 0,
+    # Stalled-sweep claim writes are owned by review_claim.step.
+    "stalled_review_reap.py": 0,
     # The release primitive's six literal None writes.
     "state.py": 6,
     # Verdict recording clears or resets the claim for a completed review.

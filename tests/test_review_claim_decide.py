@@ -10,32 +10,60 @@ from typing import Any
 import pytest
 
 from _escalation_reason_scan import _mechanical_escalation_reasons
+from _review_claim_decide_tables import CLAIMABLE_ROWS, REAP_VIEW_ROWS
 from _src_ast import parsed
 
 from charlie_work.review_claim import (
     CLAIM_FIELDS,
     CapExhausted,
     ClaimPolicy,
+    DeathCause,
     DeployInterrupted,
     LaunchAbandoned,
+    PolicyRequired,
     ReapView,
+    ReviewerDied,
+    WentStale,
     cap_reached,
     claimable,
     reap_view,
     step,
 )
 
+FAILED_AT = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+REFUND_POLICY = ClaimPolicy(max_log_unreadable=3, max_api_errors=3)
 REFUND_STEPS = (
-    pytest.param(LaunchAbandoned(), id="launch_abandoned"),
-    pytest.param(DeployInterrupted(), id="deploy_interrupted"),
+    pytest.param((LaunchAbandoned(), None, None), id="launch_abandoned"),
+    pytest.param((DeployInterrupted(), None, None), id="deploy_interrupted"),
+    pytest.param(
+        (ReviewerDied(DeathCause.THROTTLED, failed_at=FAILED_AT), "provider_throttled", None),
+        id="reviewer_died_throttled",
+    ),
+    pytest.param(
+        (
+            ReviewerDied(DeathCause.LOG_UNREADABLE, failed_at=FAILED_AT),
+            "review_log_unreadable",
+            1,
+        ),
+        id="reviewer_died_log_unreadable",
+    ),
+    pytest.param(
+        (
+            ReviewerDied(DeathCause.PROVIDER_API_ERROR, failed_at=FAILED_AT),
+            "provider_api_error",
+            1,
+        ),
+        id="reviewer_died_provider_api_error",
+    ),
 )
 
 
 @pytest.mark.parametrize("refund_step", REFUND_STEPS)
 def test_refund_decrements_a_positive_count(refund_step: Any) -> None:
+    claim_step, expected_reason, expected_streak = refund_step
     record = {"review_dispatch_attempt_count": 3, "unrelated": "kept"}
 
-    change = step(record, refund_step)
+    change = step(record, claim_step, REFUND_POLICY)
     merged = change.over(record)
 
     assert merged["review_dispatch_attempt_count"] == 2
@@ -51,13 +79,14 @@ def test_refund_decrements_a_positive_count(refund_step: Any) -> None:
         assert merged[key] is None
     assert change.refunded is True
     assert change.counted is False
-    assert change.reason is None
-    assert change.streak is None
+    assert change.reason == expected_reason
+    assert change.streak == expected_streak
 
 
 @pytest.mark.parametrize("refund_step", REFUND_STEPS)
 def test_refund_never_goes_negative(refund_step: Any) -> None:
-    change = step({"review_dispatch_attempt_count": 0}, refund_step)
+    claim_step, _, _ = refund_step
+    change = step({"review_dispatch_attempt_count": 0}, claim_step, REFUND_POLICY)
 
     assert "review_dispatch_attempt_count" not in change.fields
     assert change.refunded is False
@@ -67,7 +96,8 @@ def test_refund_never_goes_negative(refund_step: Any) -> None:
 def test_refund_never_creates_the_count_key(refund_step: Any) -> None:
     record = {"unrelated": "kept"}
 
-    merged = step(record, refund_step).over(record)
+    claim_step, _, _ = refund_step
+    merged = step(record, claim_step, REFUND_POLICY).over(record)
 
     assert "review_dispatch_attempt_count" not in merged
 
@@ -77,7 +107,8 @@ def test_step_never_mutates_its_input(claim_step: Any) -> None:
     record = {"review_dispatch_attempt_count": 2, "nested": {"kept": True}}
     before = {"review_dispatch_attempt_count": 2, "nested": {"kept": True}}
 
-    step(record, claim_step)
+    step_value, _, _ = claim_step
+    step(record, step_value, REFUND_POLICY)
 
     assert record == before
 
@@ -87,7 +118,8 @@ def test_over_returns_a_new_dict(claim_step: Any) -> None:
     record = {"review_dispatch_attempt_count": 2, "unrelated": "kept"}
     before = dict(record)
 
-    merged = step(record, claim_step).over(record)
+    step_value, _, _ = claim_step
+    merged = step(record, step_value, REFUND_POLICY).over(record)
 
     assert merged is not record
     assert record == before
@@ -96,356 +128,304 @@ def test_over_returns_a_new_dict(claim_step: Any) -> None:
 
 @pytest.mark.parametrize("claim_step", REFUND_STEPS)
 def test_every_written_key_is_owned(claim_step: Any) -> None:
-    change = step({"review_dispatch_attempt_count": 2}, claim_step)
+    step_value, _, _ = claim_step
+    change = step({"review_dispatch_attempt_count": 2}, step_value, REFUND_POLICY)
 
     assert set(change.fields) <= CLAIM_FIELDS
 
 
+def _release_fields(**overrides: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "review_dispatch_status": None,
+        "review_dispatch_pending_at": None,
+        "review_dispatched_at": None,
+        "review_dispatch_failed_at": None,
+        "reviewer_pid": None,
+        "reviewer_process_start_time": None,
+    }
+    fields.update(overrides)
+    return fields
+
+
+def _failure_fields(**overrides: Any) -> dict[str, Any]:
+    fields: dict[str, Any] = {
+        "review_dispatch_status": "review_dispatch_failed",
+        "review_dispatch_failed_at": FAILED_AT,
+        "review_dispatch_pending_at": None,
+        "review_dispatched_at": None,
+        "reviewer_pid": None,
+        "reviewer_process_start_time": None,
+    }
+    fields.update(overrides)
+    return fields
+
+
+def _died_record(**overrides: Any) -> dict[str, Any]:
+    record: dict[str, Any] = {
+        "review_dispatch_status": "review_dispatch_dispatched",
+        "review_dispatch_pending_at": None,
+        "review_dispatched_at": FAILED_AT,
+        "review_dispatch_failed_at": None,
+        "reviewer_pid": 99999,
+        "reviewer_process_start_time": 1.0,
+        "review_dispatch_attempt_count": 2,
+        "review_log_unreadable_streak": 0,
+        "review_api_error_streak": 0,
+        "review_turn_limit_summary_posted": False,
+        "unrelated": "kept",
+    }
+    record.update(overrides)
+    return record
+
+
+def _died(cause: DeathCause) -> ReviewerDied:
+    return ReviewerDied(cause, failed_at=FAILED_AT)
+
+
+REVIEWER_DIED_ROWS = [
+    pytest.param(
+        _died_record(review_turn_limit_summary_posted=True),
+        REFUND_POLICY,
+        _died(DeathCause.THROTTLED),
+        _failure_fields(review_log_unreadable_streak=0, review_api_error_streak=0),
+        True,
+        False,
+        "provider_throttled_turn_limit_counted",
+        None,
+        id="throttled_turn_limit_counted",
+    ),
+    pytest.param(
+        _died_record(review_turn_limit_summary_posted=False),
+        REFUND_POLICY,
+        _died(DeathCause.THROTTLED),
+        _release_fields(
+            review_dispatch_attempt_count=1,
+            review_log_unreadable_streak=0,
+            review_api_error_streak=0,
+        ),
+        False,
+        True,
+        "provider_throttled",
+        None,
+        id="throttled_refunded",
+    ),
+    pytest.param(
+        _died_record(review_log_unreadable_streak=0),
+        REFUND_POLICY,
+        _died(DeathCause.LOG_UNREADABLE),
+        _release_fields(review_dispatch_attempt_count=1, review_log_unreadable_streak=1),
+        False,
+        True,
+        "review_log_unreadable",
+        1,
+        id="unreadable_from_zero_refunded",
+    ),
+    pytest.param(
+        _died_record(review_log_unreadable_streak=2),
+        REFUND_POLICY,
+        _died(DeathCause.LOG_UNREADABLE),
+        _release_fields(review_dispatch_attempt_count=1, review_log_unreadable_streak=3),
+        False,
+        True,
+        "review_log_unreadable",
+        3,
+        id="unreadable_at_bound_refunded",
+    ),
+    pytest.param(
+        _died_record(review_log_unreadable_streak=3),
+        REFUND_POLICY,
+        _died(DeathCause.LOG_UNREADABLE),
+        _failure_fields(review_log_unreadable_streak=4),
+        True,
+        False,
+        "review_log_persistently_unreadable",
+        4,
+        id="unreadable_past_bound_counted",
+    ),
+    pytest.param(
+        _died_record(review_log_unreadable_streak=7),
+        ClaimPolicy(max_log_unreadable=0, max_api_errors=3),
+        _died(DeathCause.LOG_UNREADABLE),
+        _release_fields(review_dispatch_attempt_count=1, review_log_unreadable_streak=8),
+        False,
+        True,
+        "review_log_unreadable",
+        8,
+        id="unreadable_bound_zero_refunded",
+    ),
+    pytest.param(
+        _died_record(review_api_error_streak=0),
+        REFUND_POLICY,
+        _died(DeathCause.PROVIDER_API_ERROR),
+        _release_fields(
+            review_dispatch_attempt_count=1,
+            review_log_unreadable_streak=0,
+            review_api_error_streak=1,
+        ),
+        False,
+        True,
+        "provider_api_error",
+        1,
+        id="api_error_below_bound_refunded",
+    ),
+    pytest.param(
+        _died_record(review_api_error_streak=2),
+        REFUND_POLICY,
+        _died(DeathCause.PROVIDER_API_ERROR),
+        _release_fields(
+            review_dispatch_attempt_count=1,
+            review_log_unreadable_streak=0,
+            review_api_error_streak=3,
+        ),
+        False,
+        True,
+        "provider_api_error",
+        3,
+        id="api_error_at_bound_refunded",
+    ),
+    pytest.param(
+        _died_record(review_api_error_streak=3),
+        REFUND_POLICY,
+        _died(DeathCause.PROVIDER_API_ERROR),
+        _failure_fields(review_log_unreadable_streak=0, review_api_error_streak=4),
+        True,
+        False,
+        "provider_api_error_counted",
+        4,
+        id="api_error_past_bound_counted",
+    ),
+    pytest.param(
+        _died_record(review_api_error_streak=2),
+        ClaimPolicy(max_log_unreadable=3, max_api_errors=0),
+        _died(DeathCause.PROVIDER_API_ERROR),
+        _failure_fields(review_log_unreadable_streak=0, review_api_error_streak=0),
+        True,
+        False,
+        None,
+        None,
+        id="api_error_bound_zero_plain_death",
+    ),
+    pytest.param(
+        _died_record(review_log_unreadable_streak=6, review_api_error_streak=5),
+        REFUND_POLICY,
+        _died(DeathCause.NO_VERDICT),
+        _failure_fields(review_log_unreadable_streak=0, review_api_error_streak=0),
+        True,
+        False,
+        None,
+        None,
+        id="no_verdict_counted",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "record, policy, claim_step, expected_fields, expected_counted, "
+    "expected_refunded, expected_reason, expected_streak",
+    REVIEWER_DIED_ROWS,
+)
+def test_reviewer_died_table(
+    record: dict[str, Any],
+    policy: ClaimPolicy,
+    claim_step: ReviewerDied,
+    expected_fields: dict[str, Any],
+    expected_counted: bool,
+    expected_refunded: bool,
+    expected_reason: str | None,
+    expected_streak: int | None,
+) -> None:
+    change = step(record, claim_step, policy)
+
+    assert dict(change.fields) == expected_fields
+    assert change.counted is expected_counted
+    assert change.refunded is expected_refunded
+    assert change.reason == expected_reason
+    assert change.streak == expected_streak
+
+
+def test_reviewer_died_never_writes_number() -> None:
+    cases = (
+        (
+            _died_record(number=100, review_turn_limit_summary_posted=True),
+            REFUND_POLICY,
+            _died(DeathCause.THROTTLED),
+        ),
+        (
+            _died_record(number=100, review_log_unreadable_streak=3),
+            REFUND_POLICY,
+            _died(DeathCause.LOG_UNREADABLE),
+        ),
+        (
+            _died_record(number=100, review_api_error_streak=3),
+            REFUND_POLICY,
+            _died(DeathCause.PROVIDER_API_ERROR),
+        ),
+        (_died_record(number=100), REFUND_POLICY, _died(DeathCause.NO_VERDICT)),
+    )
+
+    for record, policy, claim_step in cases:
+        assert "number" not in step(record, claim_step, policy).fields
+
+
+def test_reviewer_died_without_policy_raises() -> None:
+    with pytest.raises(PolicyRequired):
+        step({}, _died(DeathCause.NO_VERDICT))
+
+
+@pytest.mark.parametrize(
+    "stage, expected_keys",
+    [
+        pytest.param(
+            "pending",
+            {
+                "review_dispatch_status",
+                "review_dispatch_failed_at",
+                "review_dispatch_pending_at",
+                "reviewer_pid",
+                "reviewer_process_start_time",
+            },
+            id="pending",
+        ),
+        pytest.param(
+            "dispatched",
+            {
+                "review_dispatch_status",
+                "review_dispatch_failed_at",
+                "review_dispatched_at",
+                "reviewer_pid",
+                "reviewer_process_start_time",
+            },
+            id="dispatched",
+        ),
+        pytest.param(
+            "unclaimed",
+            {
+                "review_dispatch_status",
+                "review_dispatch_failed_at",
+                "review_dispatch_pending_at",
+                "review_dispatched_at",
+                "reviewer_pid",
+                "reviewer_process_start_time",
+            },
+            id="unclaimed",
+        ),
+    ],
+)
+def test_went_stale_key_sets(stage: Any, expected_keys: set[str]) -> None:
+    change = step({}, WentStale(stage, failed_at=FAILED_AT))
+
+    expected = {key: None for key in expected_keys}
+    expected["review_dispatch_status"] = "review_dispatch_failed"
+    expected["review_dispatch_failed_at"] = FAILED_AT
+    assert dict(change.fields) == expected
+    if stage == "pending":
+        assert "review_dispatched_at" not in change.fields
+    if stage == "dispatched":
+        assert "review_dispatch_pending_at" not in change.fields
+
+
 NOW = datetime.now(UTC)
 CLAIMABLE_POLICY = ClaimPolicy(max_attempts=3, max_turn_limit_misses=2)
-
-# stage x timestamp age x liveness x caps; expectations written out per row.
-CLAIMABLE_ROWS = [
-    ("none", 4, False, "below", True),
-    ("none", 4, False, "attempt", False),
-    ("none", 4, False, "miss", False),
-    ("none", 4, False, "both", False),
-    ("none", 4, True, "below", True),
-    ("none", 4, True, "attempt", False),
-    ("none", 4, True, "miss", False),
-    ("none", 4, True, "both", False),
-    ("none", 6, False, "below", True),
-    ("none", 6, False, "attempt", False),
-    ("none", 6, False, "miss", False),
-    ("none", 6, False, "both", False),
-    ("none", 6, True, "below", True),
-    ("none", 6, True, "attempt", False),
-    ("none", 6, True, "miss", False),
-    ("none", 6, True, "both", False),
-    ("none", 14, False, "below", True),
-    ("none", 14, False, "attempt", False),
-    ("none", 14, False, "miss", False),
-    ("none", 14, False, "both", False),
-    ("none", 14, True, "below", True),
-    ("none", 14, True, "attempt", False),
-    ("none", 14, True, "miss", False),
-    ("none", 14, True, "both", False),
-    ("none", 16, False, "below", True),
-    ("none", 16, False, "attempt", False),
-    ("none", 16, False, "miss", False),
-    ("none", 16, False, "both", False),
-    ("none", 16, True, "below", True),
-    ("none", 16, True, "attempt", False),
-    ("none", 16, True, "miss", False),
-    ("none", 16, True, "both", False),
-    ("none", "missing", False, "below", True),
-    ("none", "missing", False, "attempt", False),
-    ("none", "missing", False, "miss", False),
-    ("none", "missing", False, "both", False),
-    ("none", "missing", True, "below", True),
-    ("none", "missing", True, "attempt", False),
-    ("none", "missing", True, "miss", False),
-    ("none", "missing", True, "both", False),
-    ("none", "malformed", False, "below", True),
-    ("none", "malformed", False, "attempt", False),
-    ("none", "malformed", False, "miss", False),
-    ("none", "malformed", False, "both", False),
-    ("none", "malformed", True, "below", True),
-    ("none", "malformed", True, "attempt", False),
-    ("none", "malformed", True, "miss", False),
-    ("none", "malformed", True, "both", False),
-    ("completed", 4, False, "below", True),
-    ("completed", 4, False, "attempt", False),
-    ("completed", 4, False, "miss", False),
-    ("completed", 4, False, "both", False),
-    ("completed", 4, True, "below", True),
-    ("completed", 4, True, "attempt", False),
-    ("completed", 4, True, "miss", False),
-    ("completed", 4, True, "both", False),
-    ("completed", 6, False, "below", True),
-    ("completed", 6, False, "attempt", False),
-    ("completed", 6, False, "miss", False),
-    ("completed", 6, False, "both", False),
-    ("completed", 6, True, "below", True),
-    ("completed", 6, True, "attempt", False),
-    ("completed", 6, True, "miss", False),
-    ("completed", 6, True, "both", False),
-    ("completed", 14, False, "below", True),
-    ("completed", 14, False, "attempt", False),
-    ("completed", 14, False, "miss", False),
-    ("completed", 14, False, "both", False),
-    ("completed", 14, True, "below", True),
-    ("completed", 14, True, "attempt", False),
-    ("completed", 14, True, "miss", False),
-    ("completed", 14, True, "both", False),
-    ("completed", 16, False, "below", True),
-    ("completed", 16, False, "attempt", False),
-    ("completed", 16, False, "miss", False),
-    ("completed", 16, False, "both", False),
-    ("completed", 16, True, "below", True),
-    ("completed", 16, True, "attempt", False),
-    ("completed", 16, True, "miss", False),
-    ("completed", 16, True, "both", False),
-    ("completed", "missing", False, "below", True),
-    ("completed", "missing", False, "attempt", False),
-    ("completed", "missing", False, "miss", False),
-    ("completed", "missing", False, "both", False),
-    ("completed", "missing", True, "below", True),
-    ("completed", "missing", True, "attempt", False),
-    ("completed", "missing", True, "miss", False),
-    ("completed", "missing", True, "both", False),
-    ("completed", "malformed", False, "below", True),
-    ("completed", "malformed", False, "attempt", False),
-    ("completed", "malformed", False, "miss", False),
-    ("completed", "malformed", False, "both", False),
-    ("completed", "malformed", True, "below", True),
-    ("completed", "malformed", True, "attempt", False),
-    ("completed", "malformed", True, "miss", False),
-    ("completed", "malformed", True, "both", False),
-    ("pending", 4, False, "below", False),
-    ("pending", 4, False, "attempt", False),
-    ("pending", 4, False, "miss", False),
-    ("pending", 4, False, "both", False),
-    ("pending", 4, True, "below", False),
-    ("pending", 4, True, "attempt", False),
-    ("pending", 4, True, "miss", False),
-    ("pending", 4, True, "both", False),
-    ("pending", 6, False, "below", True),
-    ("pending", 6, False, "attempt", False),
-    ("pending", 6, False, "miss", False),
-    ("pending", 6, False, "both", False),
-    ("pending", 6, True, "below", True),
-    ("pending", 6, True, "attempt", False),
-    ("pending", 6, True, "miss", False),
-    ("pending", 6, True, "both", False),
-    ("pending", 14, False, "below", True),
-    ("pending", 14, False, "attempt", False),
-    ("pending", 14, False, "miss", False),
-    ("pending", 14, False, "both", False),
-    ("pending", 14, True, "below", True),
-    ("pending", 14, True, "attempt", False),
-    ("pending", 14, True, "miss", False),
-    ("pending", 14, True, "both", False),
-    ("pending", 16, False, "below", True),
-    ("pending", 16, False, "attempt", False),
-    ("pending", 16, False, "miss", False),
-    ("pending", 16, False, "both", False),
-    ("pending", 16, True, "below", True),
-    ("pending", 16, True, "attempt", False),
-    ("pending", 16, True, "miss", False),
-    ("pending", 16, True, "both", False),
-    ("pending", "missing", False, "below", True),
-    ("pending", "missing", False, "attempt", False),
-    ("pending", "missing", False, "miss", False),
-    ("pending", "missing", False, "both", False),
-    ("pending", "missing", True, "below", True),
-    ("pending", "missing", True, "attempt", False),
-    ("pending", "missing", True, "miss", False),
-    ("pending", "missing", True, "both", False),
-    ("pending", "malformed", False, "below", True),
-    ("pending", "malformed", False, "attempt", False),
-    ("pending", "malformed", False, "miss", False),
-    ("pending", "malformed", False, "both", False),
-    ("pending", "malformed", True, "below", True),
-    ("pending", "malformed", True, "attempt", False),
-    ("pending", "malformed", True, "miss", False),
-    ("pending", "malformed", True, "both", False),
-    ("dispatched", 4, False, "below", False),
-    ("dispatched", 4, False, "attempt", False),
-    ("dispatched", 4, False, "miss", False),
-    ("dispatched", 4, False, "both", False),
-    ("dispatched", 4, True, "below", False),
-    ("dispatched", 4, True, "attempt", False),
-    ("dispatched", 4, True, "miss", False),
-    ("dispatched", 4, True, "both", False),
-    ("dispatched", 6, False, "below", False),
-    ("dispatched", 6, False, "attempt", False),
-    ("dispatched", 6, False, "miss", False),
-    ("dispatched", 6, False, "both", False),
-    ("dispatched", 6, True, "below", False),
-    ("dispatched", 6, True, "attempt", False),
-    ("dispatched", 6, True, "miss", False),
-    ("dispatched", 6, True, "both", False),
-    ("dispatched", 14, False, "below", False),
-    ("dispatched", 14, False, "attempt", False),
-    ("dispatched", 14, False, "miss", False),
-    ("dispatched", 14, False, "both", False),
-    ("dispatched", 14, True, "below", False),
-    ("dispatched", 14, True, "attempt", False),
-    ("dispatched", 14, True, "miss", False),
-    ("dispatched", 14, True, "both", False),
-    ("dispatched", 16, False, "below", True),
-    ("dispatched", 16, False, "attempt", False),
-    ("dispatched", 16, False, "miss", False),
-    ("dispatched", 16, False, "both", False),
-    ("dispatched", 16, True, "below", False),
-    ("dispatched", 16, True, "attempt", False),
-    ("dispatched", 16, True, "miss", False),
-    ("dispatched", 16, True, "both", False),
-    ("dispatched", "missing", False, "below", True),
-    ("dispatched", "missing", False, "attempt", False),
-    ("dispatched", "missing", False, "miss", False),
-    ("dispatched", "missing", False, "both", False),
-    ("dispatched", "missing", True, "below", False),
-    ("dispatched", "missing", True, "attempt", False),
-    ("dispatched", "missing", True, "miss", False),
-    ("dispatched", "missing", True, "both", False),
-    ("dispatched", "malformed", False, "below", True),
-    ("dispatched", "malformed", False, "attempt", False),
-    ("dispatched", "malformed", False, "miss", False),
-    ("dispatched", "malformed", False, "both", False),
-    ("dispatched", "malformed", True, "below", False),
-    ("dispatched", "malformed", True, "attempt", False),
-    ("dispatched", "malformed", True, "miss", False),
-    ("dispatched", "malformed", True, "both", False),
-    ("failed", 4, False, "below", False),
-    ("failed", 4, False, "attempt", False),
-    ("failed", 4, False, "miss", False),
-    ("failed", 4, False, "both", False),
-    ("failed", 4, True, "below", False),
-    ("failed", 4, True, "attempt", False),
-    ("failed", 4, True, "miss", False),
-    ("failed", 4, True, "both", False),
-    ("failed", 6, False, "below", True),
-    ("failed", 6, False, "attempt", False),
-    ("failed", 6, False, "miss", False),
-    ("failed", 6, False, "both", False),
-    ("failed", 6, True, "below", True),
-    ("failed", 6, True, "attempt", False),
-    ("failed", 6, True, "miss", False),
-    ("failed", 6, True, "both", False),
-    ("failed", 14, False, "below", True),
-    ("failed", 14, False, "attempt", False),
-    ("failed", 14, False, "miss", False),
-    ("failed", 14, False, "both", False),
-    ("failed", 14, True, "below", True),
-    ("failed", 14, True, "attempt", False),
-    ("failed", 14, True, "miss", False),
-    ("failed", 14, True, "both", False),
-    ("failed", 16, False, "below", True),
-    ("failed", 16, False, "attempt", False),
-    ("failed", 16, False, "miss", False),
-    ("failed", 16, False, "both", False),
-    ("failed", 16, True, "below", True),
-    ("failed", 16, True, "attempt", False),
-    ("failed", 16, True, "miss", False),
-    ("failed", 16, True, "both", False),
-    ("failed", "missing", False, "below", True),
-    ("failed", "missing", False, "attempt", False),
-    ("failed", "missing", False, "miss", False),
-    ("failed", "missing", False, "both", False),
-    ("failed", "missing", True, "below", True),
-    ("failed", "missing", True, "attempt", False),
-    ("failed", "missing", True, "miss", False),
-    ("failed", "missing", True, "both", False),
-    ("failed", "malformed", False, "below", True),
-    ("failed", "malformed", False, "attempt", False),
-    ("failed", "malformed", False, "miss", False),
-    ("failed", "malformed", False, "both", False),
-    ("failed", "malformed", True, "below", True),
-    ("failed", "malformed", True, "attempt", False),
-    ("failed", "malformed", True, "miss", False),
-    ("failed", "malformed", True, "both", False),
-    ("unknown", 4, False, "below", True),
-    ("unknown", 4, False, "attempt", False),
-    ("unknown", 4, False, "miss", False),
-    ("unknown", 4, False, "both", False),
-    ("unknown", 4, True, "below", True),
-    ("unknown", 4, True, "attempt", False),
-    ("unknown", 4, True, "miss", False),
-    ("unknown", 4, True, "both", False),
-    ("unknown", 6, False, "below", True),
-    ("unknown", 6, False, "attempt", False),
-    ("unknown", 6, False, "miss", False),
-    ("unknown", 6, False, "both", False),
-    ("unknown", 6, True, "below", True),
-    ("unknown", 6, True, "attempt", False),
-    ("unknown", 6, True, "miss", False),
-    ("unknown", 6, True, "both", False),
-    ("unknown", 14, False, "below", True),
-    ("unknown", 14, False, "attempt", False),
-    ("unknown", 14, False, "miss", False),
-    ("unknown", 14, False, "both", False),
-    ("unknown", 14, True, "below", True),
-    ("unknown", 14, True, "attempt", False),
-    ("unknown", 14, True, "miss", False),
-    ("unknown", 14, True, "both", False),
-    ("unknown", 16, False, "below", True),
-    ("unknown", 16, False, "attempt", False),
-    ("unknown", 16, False, "miss", False),
-    ("unknown", 16, False, "both", False),
-    ("unknown", 16, True, "below", True),
-    ("unknown", 16, True, "attempt", False),
-    ("unknown", 16, True, "miss", False),
-    ("unknown", 16, True, "both", False),
-    ("unknown", "missing", False, "below", True),
-    ("unknown", "missing", False, "attempt", False),
-    ("unknown", "missing", False, "miss", False),
-    ("unknown", "missing", False, "both", False),
-    ("unknown", "missing", True, "below", True),
-    ("unknown", "missing", True, "attempt", False),
-    ("unknown", "missing", True, "miss", False),
-    ("unknown", "missing", True, "both", False),
-    ("unknown", "malformed", False, "below", True),
-    ("unknown", "malformed", False, "attempt", False),
-    ("unknown", "malformed", False, "miss", False),
-    ("unknown", "malformed", False, "both", False),
-    ("unknown", "malformed", True, "below", True),
-    ("unknown", "malformed", True, "attempt", False),
-    ("unknown", "malformed", True, "miss", False),
-    ("unknown", "malformed", True, "both", False),
-]
-
-REAP_VIEW_ROWS = [
-    ("pending", 4, False, False, False, False),
-    ("pending", 4, False, True, False, False),
-    ("pending", 4, True, False, False, False),
-    ("pending", 4, True, True, False, False),
-    ("pending", 6, False, False, True, True),
-    ("pending", 6, False, True, True, True),
-    ("pending", 6, True, False, True, True),
-    ("pending", 6, True, True, True, True),
-    ("pending", 14, False, False, True, True),
-    ("pending", 14, False, True, True, True),
-    ("pending", 14, True, False, True, True),
-    ("pending", 14, True, True, True, True),
-    ("pending", 16, False, False, True, True),
-    ("pending", 16, False, True, True, True),
-    ("pending", 16, True, False, True, True),
-    ("pending", 16, True, True, True, True),
-    ("pending", "missing", False, False, False, False),
-    ("pending", "missing", False, True, False, False),
-    ("pending", "missing", True, False, False, False),
-    ("pending", "missing", True, True, False, False),
-    ("pending", "malformed", False, False, True, True),
-    ("pending", "malformed", False, True, True, True),
-    ("pending", "malformed", True, False, True, True),
-    ("pending", "malformed", True, True, True, True),
-    ("dispatched", 4, False, False, False, False),
-    ("dispatched", 4, False, True, False, False),
-    ("dispatched", 4, True, False, False, False),
-    ("dispatched", 4, True, True, False, False),
-    ("dispatched", 6, False, False, True, True),
-    ("dispatched", 6, False, True, True, False),
-    ("dispatched", 6, True, False, True, False),
-    ("dispatched", 6, True, True, True, False),
-    ("dispatched", 14, False, False, True, True),
-    ("dispatched", 14, False, True, True, False),
-    ("dispatched", 14, True, False, True, False),
-    ("dispatched", 14, True, True, True, False),
-    ("dispatched", 16, False, False, True, True),
-    ("dispatched", 16, False, True, True, False),
-    ("dispatched", 16, True, False, True, False),
-    ("dispatched", 16, True, True, True, False),
-    ("dispatched", "missing", False, False, False, False),
-    ("dispatched", "missing", False, True, False, False),
-    ("dispatched", "missing", True, False, False, False),
-    ("dispatched", "missing", True, True, False, False),
-    ("dispatched", "malformed", False, False, True, True),
-    ("dispatched", "malformed", False, True, True, False),
-    ("dispatched", "malformed", True, False, True, False),
-    ("dispatched", "malformed", True, True, True, False),
-]
 
 
 def _timestamp(age: int | str) -> str | None:

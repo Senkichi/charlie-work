@@ -15,7 +15,11 @@ from charlie_work.review_claim.model import (
     ClaimChange,
     ClaimPolicy,
     ClaimStep,
+    DeathCause,
+    PolicyRequired,
     ReapView,
+    ReviewerDied,
+    WentStale,
 )
 from charlie_work.state import (
     _REVIEW_DEAD_CLAIM_BACKSTOP_TIMEOUT_MINUTES,
@@ -26,11 +30,163 @@ from charlie_work.state import (
 
 __all__ = ["cap_reached", "claimable", "reap_view", "step"]
 
+# Issue #583: a Reviewer that exhausted its full turn budget did real
+# PR-specific work, so a throttle tail on its final API call does not earn a
+# refund; without the turn-limit guard the attempt cap never converges.
+# Issue #1069: an unreadable or empty log is indeterminate, so the first
+# bounded streak of deaths is refunded; once the streak passes the bound the
+# condition is persistent and the attempt stays spent so the cap can converge.
+# Issue #1808: a provider-side API error is an outage while its consecutive
+# streak is within the bound; past the bound it stays counted so a persistent
+# per-PR poison still converges. A zero API-error bound disables the rollback
+# and treats the death as an ordinary verdictless death.
+_REVIEWER_DIED_ROWS: Mapping[str, Mapping[str, Any]] = {
+    "throttled_counted": {
+        "counted": True,
+        "reason": "provider_throttled_turn_limit_counted",
+        "zero_streaks": ("review_log_unreadable_streak", "review_api_error_streak"),
+        "streak_key": None,
+    },
+    "throttled_refund": {
+        "counted": False,
+        "reason": "provider_throttled",
+        "zero_streaks": ("review_log_unreadable_streak", "review_api_error_streak"),
+        "streak_key": None,
+    },
+    "unreadable_counted": {
+        "counted": True,
+        "reason": "review_log_persistently_unreadable",
+        "zero_streaks": (),
+        "streak_key": "review_log_unreadable_streak",
+    },
+    "unreadable_refund": {
+        "counted": False,
+        "reason": "review_log_unreadable",
+        "zero_streaks": (),
+        "streak_key": "review_log_unreadable_streak",
+    },
+    "api_error_counted": {
+        "counted": True,
+        "reason": "provider_api_error_counted",
+        "zero_streaks": ("review_log_unreadable_streak",),
+        "streak_key": "review_api_error_streak",
+    },
+    "api_error_refund": {
+        "counted": False,
+        "reason": "provider_api_error",
+        "zero_streaks": ("review_log_unreadable_streak",),
+        "streak_key": "review_api_error_streak",
+    },
+    "plain_counted": {
+        "counted": True,
+        "reason": None,
+        "zero_streaks": ("review_log_unreadable_streak", "review_api_error_streak"),
+        "streak_key": None,
+    },
+}
+
+_WENT_STALE_NULL_KEYS: Mapping[str, tuple[str, ...]] = {
+    "pending": (
+        "review_dispatch_pending_at",
+        "reviewer_pid",
+        "reviewer_process_start_time",
+    ),
+    "dispatched": (
+        "review_dispatched_at",
+        "reviewer_pid",
+        "reviewer_process_start_time",
+    ),
+    "unclaimed": (
+        "review_dispatch_pending_at",
+        "review_dispatched_at",
+        "reviewer_pid",
+        "reviewer_process_start_time",
+    ),
+}
+
+
+def _refund_writes(record: Mapping[str, Any]) -> tuple[dict[str, Any], bool]:
+    n = int(record.get("review_dispatch_attempt_count", 0))
+    fields = dict(without_review_dispatch_claim({}))
+    if n > 0:
+        fields["review_dispatch_attempt_count"] = n - 1
+    return fields, n > 0
+
+
+def _failed_writes(failed_at: str) -> dict[str, Any]:
+    return {
+        "review_dispatch_status": "review_dispatch_failed",
+        "review_dispatch_failed_at": failed_at,
+        "review_dispatch_pending_at": None,
+        "review_dispatched_at": None,
+        "reviewer_pid": None,
+        "reviewer_process_start_time": None,
+    }
+
+
+def _reviewer_died_outcome(
+    record: Mapping[str, Any], s: ReviewerDied, policy: ClaimPolicy
+) -> tuple[str, int | None]:
+    if s.cause is DeathCause.THROTTLED:
+        if record.get("review_turn_limit_summary_posted"):
+            return "throttled_counted", None
+        return "throttled_refund", None
+
+    if s.cause is DeathCause.LOG_UNREADABLE:
+        streak = int(record.get("review_log_unreadable_streak", 0)) + 1
+        if policy.max_log_unreadable > 0 and streak > policy.max_log_unreadable:
+            return "unreadable_counted", streak
+        return "unreadable_refund", streak
+
+    if s.cause is DeathCause.PROVIDER_API_ERROR and policy.max_api_errors > 0:
+        streak = int(record.get("review_api_error_streak", 0)) + 1
+        if streak > policy.max_api_errors:
+            return "api_error_counted", streak
+        return "api_error_refund", streak
+
+    return "plain_counted", None
+
+
+def _reviewer_died(record: Mapping[str, Any], s: ReviewerDied, policy: ClaimPolicy) -> ClaimChange:
+    outcome, streak = _reviewer_died_outcome(record, s, policy)
+    row = _REVIEWER_DIED_ROWS[outcome]
+    counted = bool(row["counted"])
+    if counted:
+        fields = _failed_writes(s.failed_at)
+        refunded = False
+    else:
+        fields, refunded = _refund_writes(record)
+    for key in row["zero_streaks"]:
+        fields[key] = 0
+    streak_key = row["streak_key"]
+    if streak_key is not None:
+        fields[streak_key] = streak
+    return ClaimChange(
+        fields,
+        counted=counted,
+        refunded=refunded,
+        reason=row["reason"],
+        streak=streak,
+    )
+
 
 def step(
     record: Mapping[str, Any], s: ClaimStep, policy: ClaimPolicy | None = None
 ) -> ClaimChange:
     """Decide the field writes for one Review claim step."""
+    if isinstance(s, ReviewerDied):
+        if policy is None:
+            raise PolicyRequired("ReviewerDied requires a ClaimPolicy")
+        return _reviewer_died(record, s, policy)
+
+    if isinstance(s, WentStale):
+        fields = {
+            "review_dispatch_status": "review_dispatch_failed",
+            "review_dispatch_failed_at": s.failed_at,
+        }
+        fields.update(dict.fromkeys(_WENT_STALE_NULL_KEYS[s.stage], None))
+        return ClaimChange(fields, counted=True, refunded=False, reason=None, streak=None)
+
     if isinstance(s, CapExhausted):
         return ClaimChange(
             {
@@ -46,11 +202,8 @@ def step(
             reason=None,
             streak=None,
         )
-    n = int(record.get("review_dispatch_attempt_count", 0))
-    fields = dict(without_review_dispatch_claim({}))
-    if n > 0:
-        fields["review_dispatch_attempt_count"] = n - 1
-    return ClaimChange(fields, counted=False, refunded=n > 0, reason=None, streak=None)
+    fields, refunded = _refund_writes(record)
+    return ClaimChange(fields, counted=False, refunded=refunded, reason=None, streak=None)
 
 
 def claimable(
