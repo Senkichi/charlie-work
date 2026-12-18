@@ -87,6 +87,8 @@ class _SourceIndex:
         self._parents: dict[int, dict[int, ast.AST]] = {}
         # call node -> innermost enclosing scope (FunctionDef or Module).
         self._call_scope: dict[int, ast.AST] = {}
+        # callee name -> top-level function defs across the package.
+        self._top_level_defs_cache: dict[str, list[tuple[ast.Module, ast.AST]]] = {}
 
     def call_sites(self, name: str) -> list[tuple[ast.Module, ast.Call]]:
         """Every ``(module tree, call)`` in the package whose callee is
@@ -235,6 +237,47 @@ class _SourceIndex:
         self.params[id(func)] = cached
         return cached
 
+    def _top_level_defs(self, name: str) -> list[tuple[ast.Module, ast.AST]]:
+        """Top-level function definitions named ``name`` across the package."""
+        cached = self._top_level_defs_cache.get(name)
+        if cached is not None:
+            return cached
+        matches: list[tuple[ast.Module, ast.AST]] = []
+        for path in self._paths:
+            text = self._texts.get(path)
+            if text is None:
+                text = self._texts[path] = source_text(path)
+            if name not in text:
+                continue
+            tree = self._trees.setdefault(path, parsed(path))
+            for node in tree.body:
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name:
+                    self.parent_scope[id(node)] = tree
+                    matches.append((tree, node))
+        self._top_level_defs_cache[name] = matches
+        return matches
+
+    @staticmethod
+    def _return_exprs(func: ast.AST) -> list[ast.expr]:
+        """Return expressions belonging to ``func`` itself, never nested scopes."""
+        returns: list[ast.expr] = []
+
+        def visit(node: ast.AST) -> None:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(
+                    child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
+                ):
+                    continue
+                if isinstance(child, ast.Return):
+                    if child.value is not None and not (
+                        isinstance(child.value, ast.Constant) and child.value.value is None
+                    ):
+                        returns.append(child.value)
+                visit(child)
+
+        visit(func)
+        return returns
+
     # -- expression resolution --
 
     def resolve(
@@ -278,6 +321,15 @@ class _SourceIndex:
             # membership-gated to DETERMINISTIC_ESCALATION_FAILURE_KINDS at
             # every call site (judgment kinds take reason_class="judgment").
             literals.update(DETERMINISTIC_ESCALATION_FAILURE_KINDS)
+        elif isinstance(node, ast.Call):
+            callee = _callee_name(node)
+            matches = self._top_level_defs(callee) if callee is not None else []
+            if len(matches) == 1:
+                _, func = matches[0]
+                for return_expr in self._return_exprs(func):
+                    merge(self.resolve(return_expr, func, in_progress))
+            else:
+                dynamics.add(f"expr:{ast.unparse(node)}")
         else:
             dynamics.add(f"expr:{ast.unparse(node)}")
         return literals, dynamics

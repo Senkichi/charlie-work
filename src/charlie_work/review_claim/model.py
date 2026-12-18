@@ -10,15 +10,18 @@ from __future__ import annotations
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 
 __all__ = [
     "CLAIM_FIELDS",
     "REARM_FIELDS",
+    "CapExhausted",
     "ClaimChange",
+    "ClaimPolicy",
     "ClaimStep",
     "DeployInterrupted",
     "LaunchAbandoned",
+    "ReapView",
 ]
 
 CLAIM_FIELDS: frozenset[str] = frozenset(
@@ -56,6 +59,25 @@ REARM_FIELDS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
+class ClaimPolicy:
+    """Review claim caps, named for the policy rather than one config section."""
+
+    max_attempts: int = 3
+    max_turn_limit_misses: int = 0
+    max_log_unreadable: int = 0
+    max_api_errors: int = 0
+
+    @classmethod
+    def from_config(cls, cfg: Any) -> ClaimPolicy:
+        return cls(
+            max_attempts=cfg.max_review_dispatch_attempts,
+            max_turn_limit_misses=cfg.max_consecutive_turn_limit_misses,
+            max_log_unreadable=cfg.max_consecutive_review_log_unreadable,
+            max_api_errors=cfg.max_consecutive_review_api_errors,
+        )
+
+
+@dataclass(frozen=True)
 class LaunchAbandoned:
     """A claimed launch never ran: release the claim and refund the attempt."""
 
@@ -65,7 +87,24 @@ class DeployInterrupted:
     """A self-deploy interrupted the Reviewer: release and refund (issue #2103)."""
 
 
-ClaimStep = LaunchAbandoned | DeployInterrupted
+@dataclass(frozen=True)
+class CapExhausted:
+    """A Review claim cap escalated: fail the claim and keep the attempt spent."""
+
+    at: str
+
+
+ClaimStep = LaunchAbandoned | DeployInterrupted | CapExhausted
+
+
+@dataclass(frozen=True)
+class ReapView:
+    """One row of the claim-level reap view."""
+
+    stage: Literal["pending", "dispatched"]
+    claim_at: str | None
+    stale: bool
+    would_reap: bool
 
 
 @dataclass(frozen=True)
