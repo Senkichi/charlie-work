@@ -1,93 +1,82 @@
 """Per-lane error isolation for ``fleet_loop``.
 
-Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1) --
-bodies are verbatim relocations; shared helpers and the autouse hermeticity
-fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1);
+shared helpers and the autouse hermeticity fixtures live in
+``tests/_fleet_dispatch_fixtures.py``.
 """
 
 from __future__ import annotations
 
+from dataclasses import replace
+from functools import partial
 from pathlib import Path
-from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
+
+import pytest
 from _fleet_dispatch_fixtures import (
+    _make_fleet_json,
+    _make_repo,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
     _per_repo_runtime_paths,
+    _stub_fleet_config_retirement_sweep,
+    scripted_lanes,
 )
 from charlie_work import layout
-from charlie_work.config import (
-    ConfigError,
-    OrchestratorConfig,
-)
 from charlie_work.fleet_dispatch import (
     _build_fleet_attention_digest,
     fleet_loop,
 )
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, open_lane
 from charlie_work.instrumentation import query_events
 from charlie_work.github import GitHubError
 from charlie_work.command_result import CommandResult
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_github_error_isolated(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """fleet_loop isolates GitHubError from one repo and continues to others."""
-    # Setup registry with two repos
-    registry = {
-        "repos": {
+    fleet_dir = tmp_path / "fleet"
+    repo1 = tmp_path / "repo1"
+    repo2 = tmp_path / "repo2"
+    repo1.mkdir()
+    repo2.mkdir()
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {
             "owner/repo1": {
-                "repo_root": str(tmp_path / "repo1"),
+                "repo_root": str(repo1),
                 "config_path": "orchestrator.config.yaml",
             },
             "owner/repo2": {
-                "repo_root": str(tmp_path / "repo2"),
+                "repo_root": str(repo2),
                 "config_path": "orchestrator.config.yaml",
             },
-        }
-    }
-    mock_load_registry.return_value = registry
+        },
+    )
+    _stub_fleet_config_retirement_sweep(monkeypatch)
 
-    # Create temp repo dirs
-    (tmp_path / "repo1").mkdir()
-    (tmp_path / "repo2").mkdir()
-
-    # Mock config and paths
-    mock_config = OrchestratorConfig()
-    mock_load_layered_config.return_value = mock_config
-    # Issue #1934: distinct lock-file root per repo for concurrent lanes.
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-
-    # Mock OrchestratorApp instances - first one raises GitHubError
     mock_app1 = MagicMock()
     mock_app2 = MagicMock()
     mock_app1.loop.side_effect = GitHubError("API rate limit exceeded")
     mock_app2.loop.return_value = CommandResult(True, "repo2 loop complete", {})
-    mock_app_class.side_effect = [mock_app1, mock_app2]
+    opener = scripted_lanes(
+        {"owner/repo1": mock_app1, "owner/repo2": mock_app2},
+        fleet_dir=fleet_dir,
+    )
 
-    # Mock GitHub
-    mock_gh = MagicMock()
-    mock_gh_class.return_value = mock_gh
-
-    # Run fleet_loop
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     # Verify result includes both repos
@@ -103,65 +92,51 @@ def test_fleet_loop_github_error_isolated(
     assert result.ok is False
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_unclassified_exception_isolated(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """fleet_loop isolates an unclassified exception from one repo and continues to others."""
-    # Setup registry with two repos
-    registry = {
-        "repos": {
+    fleet_dir = tmp_path / "fleet"
+    repo1 = tmp_path / "repo1"
+    repo2 = tmp_path / "repo2"
+    repo1.mkdir()
+    repo2.mkdir()
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {
             "owner/repo1": {
-                "repo_root": str(tmp_path / "repo1"),
+                "repo_root": str(repo1),
                 "config_path": "orchestrator.config.yaml",
             },
             "owner/repo2": {
-                "repo_root": str(tmp_path / "repo2"),
+                "repo_root": str(repo2),
                 "config_path": "orchestrator.config.yaml",
             },
-        }
-    }
-    mock_load_registry.return_value = registry
+        },
+    )
+    _stub_fleet_config_retirement_sweep(monkeypatch)
 
-    # Create temp repo dirs
-    (tmp_path / "repo1").mkdir()
-    (tmp_path / "repo2").mkdir()
-
-    # Mock config and paths
-    mock_config = OrchestratorConfig()
-    mock_load_layered_config.return_value = mock_config
-    # Issue #1934: distinct lock-file root per repo for concurrent lanes.
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-
-    # Mock OrchestratorApp instances - first one raises an unclassified RuntimeError
     mock_app1 = MagicMock()
     mock_app2 = MagicMock()
     mock_app1.loop.side_effect = RuntimeError("provider response malformed")
     mock_app2.loop.return_value = CommandResult(True, "repo2 loop complete", {})
-    mock_app_class.side_effect = [mock_app1, mock_app2]
-
-    # Mock GitHub
-    mock_gh = MagicMock()
-    mock_gh_class.return_value = mock_gh
+    opener = scripted_lanes(
+        {"owner/repo1": mock_app1, "owner/repo2": mock_app2},
+        fleet_dir=fleet_dir,
+    )
 
     # Run fleet_loop - should not propagate the RuntimeError
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     # Verify both repos are present in the result
@@ -194,18 +169,9 @@ def test_fleet_loop_unclassified_exception_isolated(
     assert result.ok is False
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_config_load_error_isolated(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#6-G / G-AC4 (most important): a repo whose lane fails during startup —
     i.e. inside ``load_layered_config`` itself, before ``OrchestratorApp`` is
@@ -220,73 +186,68 @@ def test_fleet_loop_config_load_error_isolated(
     to keep catching this; this test would fail loudly (as a fleet-wide
     exception) if a future change narrowed or removed it.
 
-    G-AC6: the injected failure happens inside ``load_layered_config``,
-    strictly before ``paths = runtime_paths(...)`` executes in the same try
-    block, so ``paths`` is genuinely unbound in repo1's except handler (not
-    merely untested) -- see the ``mock_runtime_paths.call_count`` assertion
-    below.
+    G-AC6: the failure happens inside ``load_layered_config``, strictly
+    before ``paths = runtime_paths(...)`` executes in the same try block, so
+    ``paths`` is genuinely unbound in repo1's except handler (not merely
+    untested) -- see the ``mock_runtime_paths.call_count`` assertion below.
+    The concrete validation exception today is ``FieldError``, a
+    ``ConfigError`` subclass.
     """
-    registry = {
-        "repos": {
+    fleet_dir = tmp_path / "fleet"
+    repo1 = _make_repo(tmp_path, "repo1", api_worker=None)
+    (repo1 / "orchestrator.config.yaml").write_text(
+        "cross_family:\n  auto_verdict: true\nruntime:\n  state_dir: .var/charlie-work\n",
+        encoding="utf-8",
+    )
+    repo2 = _make_repo(tmp_path, "repo2", api_worker=None)
+    repo1_state_dir = repo1 / ".var" / "charlie-work"
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {
             "owner/repo1": {
-                "repo_root": str(tmp_path / "repo1"),
+                "repo_root": str(repo1),
                 "config_path": "orchestrator.config.yaml",
+                "state_dir": str(repo1_state_dir),
             },
             "owner/repo2": {
-                "repo_root": str(tmp_path / "repo2"),
+                "repo_root": str(repo2),
                 "config_path": "orchestrator.config.yaml",
+                "state_dir": str(repo2 / ".var" / "charlie-work"),
             },
-        }
-    }
-    mock_load_registry.return_value = registry
+        },
+    )
+    _stub_fleet_config_retirement_sweep(monkeypatch)
 
-    (tmp_path / "repo1").mkdir()
-    (tmp_path / "repo2").mkdir()
-
-    # repo1's config load raises during startup; repo2's succeeds. Only one
-    # OrchestratorApp is ever constructed (for repo2) because repo1 never
-    # reaches that line — mock_app_class.return_value (not side_effect list)
-    # pins that.
-    #
-    # Keyed by repo_root rather than a fixed-length call-order list: the
-    # fleet pass also calls load_layered_config a second time for repo1 from
-    # compute_api_worker_fleet_report (it re-loads any repo missing from
-    # preloaded_configs, which repo1 is, since its first load failed). A
-    # positional side_effect list of length 2 would exhaust after the two
-    # per-repo-loop calls and raise a spurious StopIteration on that third
-    # call. Retrying the same broken config deterministically re-raises the
-    # same ConfigError, matching real load_layered_config behavior.
-    repo1_root = tmp_path / "repo1"
-
-    def _load_layered_config_side_effect(
-        repo_root: Path, *args: Any, **kwargs: Any
-    ) -> OrchestratorConfig:
-        if Path(repo_root) == repo1_root:
-            raise ConfigError(
-                "unknown key(s) in config section 'cross_family': auto_verdict "
-                "(valid: enabled, model, command)"
-            )
-        return OrchestratorConfig()
-
-    mock_load_layered_config.side_effect = _load_layered_config_side_effect
-    # Issue #1934: distinct lock-file root per repo for concurrent lanes.
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-
+    # Only one OrchestratorApp is ever constructed (for repo2) because repo1
+    # never reaches that line — mock_app_class.return_value (not a side_effect
+    # list) pins that.
+    mock_runtime_paths = MagicMock(side_effect=_per_repo_runtime_paths)
     mock_app2 = MagicMock()
     mock_app2.loop.return_value = CommandResult(True, "repo2 loop complete", {})
-    mock_app_class.return_value = mock_app2
-
-    mock_gh = MagicMock()
-    mock_gh_class.return_value = mock_gh
+    mock_app_class = MagicMock(return_value=mock_app2)
+    mock_gh_class = MagicMock(return_value=MagicMock())
+    ports = replace(
+        REAL_LANE_PORTS,
+        runtime_paths=mock_runtime_paths,
+        GitHub=mock_gh_class,
+        OrchestratorApp=mock_app_class,
+    )
+    opener = partial(
+        open_lane,
+        fleet_state_path=layout.state_file_path(fleet_dir),
+        ports=ports,
+    )
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     # repo1 failed at startup; repo2's lane actually ran. This is the
@@ -297,7 +258,7 @@ def test_fleet_loop_config_load_error_isolated(
     assert mock_app_class.call_count == 1
     assert mock_app2.loop.call_count == 1
 
-    # G-AC6: repo1's ConfigError is raised inside load_layered_config,
+    # G-AC6: repo1's validation error is raised inside load_layered_config,
     # strictly before `paths = runtime_paths(...)` is reached in that same
     # try block. runtime_paths is therefore called exactly once (for repo2
     # only) -- proving `paths` is genuinely unbound in repo1's except
@@ -311,7 +272,7 @@ def test_fleet_loop_config_load_error_isolated(
 
     message = result.data["repos"]["owner/repo1"]["message"]
     assert "fleet pass error" in message
-    assert "ConfigError" in message
+    assert "FieldError" in message
     assert "cross_family" in message
 
     # G-AC2: the raw digest feed carries the failure even though app.loop()
@@ -335,16 +296,9 @@ def test_fleet_loop_config_load_error_isolated(
     assert result.ok is False
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_real_unknown_config_key_reproduces_incident(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#6-G / G-AC5: full reproduction of the 2026-07-29 incident.
 
@@ -367,14 +321,13 @@ def test_fleet_loop_real_unknown_config_key_reproduces_incident(
     test_check_recent_lane_failures_surfaces_past_event in test_doctor.py,
     which covers the doctor half of this chain with the same event shape).
 
-    Only load_layered_config is left unmocked; runtime_paths/GitHub/
-    OrchestratorApp stay mocked exactly as in the other fleet_loop tests —
-    this isolates "does the real config parser really raise ConfigError for
-    an unknown key, and does fleet_loop's except really catch it" from the
-    rest of the per-repo machinery.
+    The Lane opener runs for real with explicit test ports for the machinery
+    after config load. This isolates "does the real config parser really
+    raise ConfigError for an unknown key, and does fleet_loop's except really
+    catch it" from the rest of the per-repo machinery.
     """
-    repo1 = tmp_path / "repo1"
-    repo1.mkdir()
+    fleet_dir = tmp_path / "fleet"
+    repo1 = _make_repo(tmp_path, "repo1", api_worker=None)
     (repo1 / "orchestrator.config.yaml").write_text(
         "labels:\n"
         "  ready: automated-ready\n"
@@ -384,41 +337,52 @@ def test_fleet_loop_real_unknown_config_key_reproduces_incident(
         encoding="utf-8",
     )
     repo1_state_dir = repo1 / ".var" / "charlie-work"
-    repo1_state_dir.mkdir(parents=True)
+    repo2 = _make_repo(tmp_path, "repo2", api_worker=None)
 
-    repo2 = tmp_path / "repo2"
-    repo2.mkdir()
-
-    mock_load_registry.return_value = {
-        "repos": {
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {
             "owner/repo1": {
                 "repo_root": str(repo1),
                 "state_dir": str(repo1_state_dir),
-                # No config_path override: load_layered_config resolves the
-                # real file above via find_config_path(repo_root, None).
+                "config_path": "orchestrator.config.yaml",
             },
             "owner/repo2": {
                 "repo_root": str(repo2),
+                "state_dir": str(repo2 / ".var" / "charlie-work"),
+                "config_path": "orchestrator.config.yaml",
             },
-        }
-    }
+        },
+    )
+    _stub_fleet_config_retirement_sweep(monkeypatch)
 
-    # Issue #1934: distinct lock-file root per repo for concurrent lanes.
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-
+    mock_runtime_paths = MagicMock(side_effect=_per_repo_runtime_paths)
     mock_app2 = MagicMock()
     mock_app2.loop.return_value = CommandResult(True, "repo2 loop complete", {})
-    mock_app_class.return_value = mock_app2
-    mock_gh_class.return_value = MagicMock()
+    mock_app_class = MagicMock(return_value=mock_app2)
+    mock_gh_class = MagicMock(return_value=MagicMock())
+    ports = replace(
+        REAL_LANE_PORTS,
+        runtime_paths=mock_runtime_paths,
+        GitHub=mock_gh_class,
+        OrchestratorApp=mock_app_class,
+    )
+    opener = partial(
+        open_lane,
+        fleet_state_path=layout.state_file_path(fleet_dir),
+        ports=ports,
+    )
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     # (c) repo2's lane proceeded despite repo1's real ConfigError.
