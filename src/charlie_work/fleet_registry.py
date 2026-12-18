@@ -372,16 +372,12 @@ def _iter_registered_repo_contexts(
     value ``touch_repo`` records -- never the process cwd. Entries with no
     ``repo_root`` are ignored without being reported.
     """
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    data = _load_registry(fleet_json_path)
-    repos = _well_formed_entries(data.get("repos", {}))
-
-    for name_with_owner, entry in repos.items():
-        repo_root_str = entry.get("repo_root")
-        if not repo_root_str:
+    for repo in read_fleet_registry(fleet_dir_override).repos:
+        name_with_owner = repo.key
+        if repo.repo_root is None:
             continue
 
-        repo_root = Path(repo_root_str)
+        repo_root = repo.repo_root
 
         # Skip if repo_root no longer exists
         if not repo_root.exists():
@@ -403,16 +399,13 @@ def _iter_registered_repo_contexts(
         # A recorded value is checked before the config load, as before. An
         # absent, null or blank value is NOT the cwd: it is derived below from
         # repo_root and the repo's config, the same value touch_repo records.
-        state_dir_str = entry.get("state_dir")
-        state_dir: Path | None = None
-        if state_dir_str:
-            state_dir = Path(state_dir_str)
-            if not state_dir.exists():
-                logger.warning(
-                    f"Skipping fleet live-count for {name_with_owner}: state_dir {state_dir} does not exist"
-                )
-                skipped_repos.append(name_with_owner)
-                continue
+        state_dir = repo.state_dir
+        if state_dir is not None and not state_dir.exists():
+            logger.warning(
+                f"Skipping fleet live-count for {name_with_owner}: state_dir {state_dir} does not exist"
+            )
+            skipped_repos.append(name_with_owner)
+            continue
 
         # Resolve dirs from the repo's effective layered config.
         # The registry's state_dir is the resolved state root, but the repo's
@@ -422,19 +415,16 @@ def _iter_registered_repo_contexts(
         # "devin"). Use load_layered_config so both layers are merged and an
         # explicit override is resolved against repo_root via the single
         # sentinel resolver in layout.py.
-        try:
-            repo_config = load_layered_config(
-                repo_root,
-                _retirement.entry_config_path(repo_root, entry),
-                fleet_dir_override=fleet_dir_override,
-            )
-        except Exception as exc:  # noqa: BLE001 - containment is deliberate
+        config = repo.load_config(load=load_layered_config)
+        if isinstance(config, Unresolved):
+            exc = config.error if config.error is not None else config.detail
             logger.warning(
                 f"Skipping fleet live-count for {name_with_owner}: "
                 f"failed to load repo config for {repo_root}: {exc}"
             )
             skipped_repos.append(name_with_owner)
             continue
+        repo_config = config
 
         if state_dir is None:
             # Derive rather than skip: skipping a repo here fails open (its
@@ -618,19 +608,22 @@ def count_fleet_runners(
         exists or is not a git worktree.
     """
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    data = _load_registry(fleet_json_path)
-    repos = _well_formed_entries(data.get("repos", {}))
+    registry = FleetRegistry.from_mapping(
+        _load_registry(fleet_json_path),
+        path=fleet_json_path,
+        fleet_dir_override=fleet_dir_override,
+    )
 
     total_runners = 0
     total_busy_runners = 0
     skipped_repos: list[str] = []
 
-    for name_with_owner, entry in repos.items():
-        repo_root_str = entry.get("repo_root")
-        if not repo_root_str:
+    for repo in registry.repos:
+        name_with_owner = repo.key
+        if repo.repo_root is None:
             continue
 
-        repo_root = Path(repo_root_str)
+        repo_root = repo.repo_root
 
         # Skip if repo_root no longer exists
         if not repo_root.exists():
@@ -661,20 +654,16 @@ def count_fleet_runners(
         # fleet's global layer, because a bare load_config on the repo path
         # can return defaults that read as "disabled" when the knob lives in
         # the fleet layer.
+        config = repo.load_config(load=load_layered_config)
         repo_config: OrchestratorConfig | None
-        try:
-            repo_config = load_layered_config(
-                repo_root,
-                _retirement.entry_config_path(repo_root, entry),
-                fleet_dir_override=fleet_dir_override,
-            )
-        except Exception as exc:  # noqa: BLE001 - deliberate fallback
+        if isinstance(config, Unresolved):
             # An unreadable config cannot prove the repo is local, so fall
             # through to the GitHub path below: its own failure handling
             # lands the repo in skipped_repos, which is the honest outcome
             # for a repo we could not classify. Skipping here on the same
             # evidence would add a new skip reason for GitHub repos whose
             # runner query does not depend on config at all.
+            exc = config.error if config.error is not None else config.detail
             logger.debug(
                 "fleet runner-count for %s: layered config unreadable (%s); "
                 "treating as a GitHub repo",
@@ -682,6 +671,8 @@ def count_fleet_runners(
                 exc,
             )
             repo_config = None
+        else:
+            repo_config = config
         if repo_config is not None and repo_config.local_issues.enabled:
             continue
 
