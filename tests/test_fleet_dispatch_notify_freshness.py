@@ -20,6 +20,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from _fleet_dispatch_fixtures import (
     ISOLATED_NOTIFY_DIGEST_REL,
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
     _drained_fleet_result,
@@ -216,21 +217,11 @@ def test_stale_check_swallows_log_event_errors(tmp_path: Path, monkeypatch: Any)
 # ---------------------------------------------------------------------------
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_runs_stale_check_when_notify_enabled(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    mock_load_registry.return_value = {"repos": {}}
+    _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     check = MagicMock(name="check_notify_digest_freshness")
     monkeypatch.setattr("charlie_work.fleet_dispatch.check_notify_digest_freshness", check)
     notify = NotifyConfig(enabled=True, sink="file", file_path="digest.jsonl")
@@ -247,21 +238,11 @@ def test_fleet_loop_runs_stale_check_when_notify_enabled(
     assert check.call_args[0][0] is notify
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_skips_stale_check_when_notify_disabled(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    mock_load_registry.return_value = {"repos": {}}
+    _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     check = MagicMock(name="check_notify_digest_freshness")
     monkeypatch.setattr("charlie_work.fleet_dispatch.check_notify_digest_freshness", check)
     fleet_loop(
@@ -276,17 +257,7 @@ def test_fleet_loop_skips_stale_check_when_notify_disabled(
     check.assert_not_called()
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_resolves_notify_sentinel_for_stale_check(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
@@ -294,7 +265,7 @@ def test_fleet_loop_resolves_notify_sentinel_for_stale_check(
     staleness probe ALREADY resolved to the supervisor-anchored digest path
     -- the raw sentinel no-ops the probe forever (digest_file_status returns
     None on empty file_path)."""
-    mock_load_registry.return_value = {"repos": {}}
+    _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     check = MagicMock(name="check_notify_digest_freshness")
     monkeypatch.setattr("charlie_work.fleet_dispatch.check_notify_digest_freshness", check)
     fleet_loop(
@@ -313,24 +284,14 @@ def test_fleet_loop_resolves_notify_sentinel_for_stale_check(
     )
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_consolidated_emit_uses_resolved_notify(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
     """Issue #1899: the once-per-pass consolidated digest emit gets the
     sentinel-resolved config, so the file sink lands entries instead of
     failing "file_path is empty" under the documented default."""
-    mock_load_registry.return_value = {"repos": {}}
+    _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     emit = MagicMock(name="emit_digest", return_value=NotifyResult(ok=True))
     monkeypatch.setattr("charlie_work.fleet_dispatch.emit_digest", emit)
     transition = AttentionEntry(
