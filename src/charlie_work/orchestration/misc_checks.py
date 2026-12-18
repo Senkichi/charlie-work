@@ -463,24 +463,16 @@ def _drive_infra_rerun_or_escalate(
                 )
 
         for run_id in attempt_run_ids:
-            result = self.gh.run(["run", "rerun", str(run_id)], allow_failure=True)
-            if isinstance(result, _wf.GitHubRunResult):
-                if result.ok:
-                    infra_triggered_run_ids.append(run_id)
-                else:
-                    error = result.error or f"gh run rerun {run_id} exited {result.returncode}"
-                    infra_rerun_errors.append(error)
-                    if _wf._is_rerun_already_running_error(error):
-                        newly_deferred.add(run_id)
-                    elif _refusal.is_permanent_rerun_refusal(error):
-                        newly_refused.add(run_id)
-            elif isinstance(result, str):
-                # Dry-run returns a descriptive string; treat as success.
+            result = self.gh.workflow_run_command(run_id, "rerun")
+            if result.ok:
                 infra_triggered_run_ids.append(run_id)
             else:
-                infra_rerun_errors.append(
-                    f"unexpected result from gh run rerun {run_id}: {result!r}"
-                )
+                error = result.error or f"gh run rerun {run_id} exited {result.returncode}"
+                infra_rerun_errors.append(error)
+                if _wf._is_rerun_already_running_error(error):
+                    newly_deferred.add(run_id)
+                elif _refusal.is_permanent_rerun_refusal(error):
+                    newly_refused.add(run_id)
         new_deferred = still_deferred | newly_deferred
         # Issue #1936: classify_infra_failures pre-incremented every
         # eligible run id, including any this pass deferred without

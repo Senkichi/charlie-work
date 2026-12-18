@@ -19,8 +19,7 @@ from charlie_work.github_transport.legacy_argv import request_for_argv
 from _fake_transport import FakeAdapter, failure, gh_kill_switch_runtime, make_github, ok
 
 # Translated shapes: the REST GET row, the ``--json`` issue/pr dialect row
-# and the ``run list --json`` row (the run mutations are a REST POST, the
-# same request type as the GET row).
+# and the ``run list --json`` row.
 ROW_COUNT = 4
 
 
@@ -49,29 +48,15 @@ def test_job_log_route_translates_with_redirect_following() -> None:
         ["api", "graphql", "-f", "query=query { a }"],
         ["issue", "list", "--json", "number", "--assignee", "me"],
         ["api", "repos/o/r/pulls", "-H", "X-Other: 1"],
+        ["run", "cancel", "7"],
+        ["run", "rerun", "7"],
+        ["run", "rerun", "7", "--failed"],
         [],
     ],
 )
 def test_everything_else_is_a_verbatim_passthrough(argv: list[str]) -> None:
     """No row means no request: the table fails closed (ADR-0006)."""
     assert request_for_argv(argv) is None
-
-
-@pytest.mark.parametrize(
-    ("argv", "route"),
-    [
-        (["run", "cancel", "7"], "repos/{owner}/{repo}/actions/runs/7/cancel"),
-        (["run", "rerun", "7"], "repos/{owner}/{repo}/actions/runs/7/rerun"),
-        (
-            ["run", "rerun", "7", "--failed"],
-            "repos/{owner}/{repo}/actions/runs/7/rerun-failed-jobs",
-        ),
-    ],
-)
-def test_run_mutation_rows_translate_to_a_post(argv: list[str], route: str) -> None:
-    request = request_for_argv(argv).request
-    assert request == RestRequest("POST", route)
-    assert request.is_mutation is True
 
 
 def test_kill_switch_forces_passthrough_even_for_a_translatable_shape(tmp_path: Path) -> None:
@@ -170,7 +155,7 @@ def test_legacy_mutation_classification_is_unchanged() -> None:
     assert request_for_argv(["pr", "view", "1", "--json", "state"]).request.is_mutation is False
     assert request_for_argv(["api", "repos/o/r/pulls"]).request.is_mutation is False
     assert request_for_argv(["api", "repos/o/r/issues", "-f", "a=b"]) is None
-    assert request_for_argv(["run", "cancel", "7"]).request.is_mutation is True
+    assert request_for_argv(["run", "cancel", "7"]) is None
 
 
 def test_shim_serves_a_rest_get_over_http_and_parses_json(tmp_path: Path) -> None:
@@ -258,13 +243,6 @@ def test_shim_serves_run_list_over_rest(tmp_path: Path) -> None:
         "branch": "main",
         "status": "queued",
     }
-
-
-def test_shim_dry_run_short_circuits_a_mutation(tmp_path: Path) -> None:
-    gh, http, gh_adapter = make_github(tmp_path, dry_run=True)
-    assert gh.run(["run", "cancel", "7"]) == "DRY-RUN: gh run cancel 7"
-    assert gh.run(["run", "cancel", "7"], json_output=True) == []
-    assert http.calls == [] and gh_adapter.calls == []
 
 
 def test_shim_refuses_an_argv_with_no_row(tmp_path: Path) -> None:

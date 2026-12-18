@@ -19,7 +19,7 @@ def test_rerun_already_running_error_is_seen_by_the_matcher(tmp_path: Path) -> N
     reply = ok({"message": "Cannot rerun a workflow that is already running"}, status=403)
     gh, _http, _ = make_github(tmp_path, http=FakeAdapter("http", [reply]))
 
-    result = gh.run(["run", "rerun", "123"], allow_failure=True)
+    result = gh.workflow_run_command(123, "rerun")
 
     assert result.ok is False
     assert _is_rerun_already_running_error(result.error)
@@ -46,15 +46,6 @@ def test_pr_checks_with_no_checks_is_an_empty_list(tmp_path: Path) -> None:
     gh, _http, _ = make_github(tmp_path, http=FakeAdapter("http", [checks_reply()]))
 
     assert gh.pr_checks(5) == []
-
-
-def test_dry_run_mutation_through_run_keeps_the_legacy_return(tmp_path: Path) -> None:
-    gh, http, gh_adapter = make_github(tmp_path, dry_run=True)
-
-    assert gh.run(["run", "rerun", "7"]) == "DRY-RUN: gh run rerun 7"
-    assert gh.run(["run", "rerun", "7"], json_output=True) == []
-    assert http.api_requests == []
-    assert gh_adapter.api_requests == []
 
 
 def test_dry_run_capability_mutation_is_a_typed_success_without_a_request(

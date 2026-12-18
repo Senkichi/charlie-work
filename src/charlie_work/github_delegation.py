@@ -38,6 +38,7 @@ from .github_capabilities import (
     PullRequests,
     RepoMeta,
     Transport,
+    WorkflowRuns,
 )
 
 if TYPE_CHECKING:
@@ -57,6 +58,7 @@ _COLLABORATORS: tuple[tuple[str, type], ...] = (
     ("_issues", Issues),
     ("_merge_branch", MergeBranch),
     ("_transport", Transport),
+    ("_workflow_runs", WorkflowRuns),
 )
 
 

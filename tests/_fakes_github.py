@@ -34,6 +34,8 @@ from _fakes_github_ops import NamedOpsFake
 
 
 class FakeGitHub(NamedOpsFake):
+    _named_ops_base_run = True
+
     def __init__(self, repo_root: Any = None, dry_run: bool = False) -> None:
         self.repo_root = repo_root
         self.dry_run = dry_run
@@ -464,10 +466,6 @@ class FakeGitHub(NamedOpsFake):
             if hasattr(self, "runs_response"):
                 return self.runs_response
             return [] if json_output else ""
-        # Handle run cancel API calls
-        if "run" in args and "cancel" in args:
-            # Default: return success string
-            return "Cancelled"
         # Handle external findings API calls (issue #950).
         joined = " ".join(args)
         m = re.search(r"/issues/(\d+)/comments", joined)

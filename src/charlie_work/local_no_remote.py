@@ -14,6 +14,7 @@ from typing import Any, NoReturn
 from ci_fleet.github import GitHubError
 
 from charlie_work.github_capabilities._base import GitHubRunResult
+from charlie_work.github_capabilities.workflow_runs import RunCommand
 
 NO_REMOTE = "local-file issue source: this repo has no GitHub remote"
 
@@ -43,3 +44,8 @@ class NoRemoteCiFleetClient:
 class NoRemoteCiFleet:
     def ci_fleet_client(self) -> NoRemoteCiFleetClient:
         return NoRemoteCiFleetClient()
+
+
+class NoRemoteWorkflowRuns:
+    def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
+        return no_remote_result()

@@ -9,8 +9,7 @@ count).
 
 Every argv maps to exactly one of:
 
-* a ``RestRequest`` for the ``gh api`` REST-GET shape and the two
-  ``gh run cancel|rerun`` mutations,
+* a ``RestRequest`` for the ``gh api`` REST-GET shape,
 * a ``JsonRead`` / ``RunListRead`` for the ``gh issue|pr|run ... --json``
   reads (executed over GraphQL / REST, ``json_read.py``),
 * a ``CliRequest`` for the gh-local commands, or
@@ -112,25 +111,6 @@ def _rest_row(args: list[str], long_call: bool) -> Translated | None:
     except ValueError:
         return None
     return Translated(request, paginate=paginate)
-
-
-def _run_row(args: list[str], long_call: bool) -> Translated | None:
-    """`gh run cancel ID` / `gh run rerun ID [--failed]`: the two run mutations
-    that callers outside the capability layer still spell as argv (design a.2).
-    """
-    if len(args) < 3 or args[0] != "run" or not args[2].isdigit():
-        return None
-    run_id, rest = args[2], args[3:]
-    if args[1] == "cancel" and not rest:
-        suffix = "cancel"
-    elif args[1] == "rerun" and not rest:
-        suffix = "rerun"
-    elif args[1] == "rerun" and rest == ["--failed"]:
-        suffix = "rerun-failed-jobs"
-    else:
-        return None
-    route = f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}/{suffix}"
-    return Translated(RestRequest("POST", route, long_call=long_call))
 
 
 _STATES = frozenset({"open", "closed", "merged", "all"})
@@ -269,7 +249,7 @@ def request_for_argv(args: list[str], *, long_call: bool = False) -> Translated 
     if args and args[0] in ("issue", "pr"):
         return _json_row(args, long_call)
     if args and args[0] == "run":
-        return _run_row(args, long_call) or _run_list_row(args, long_call)
+        return _run_list_row(args, long_call)
     if not args or args[0] != "api":
         return None
     return _rest_row(args, long_call)
