@@ -15,10 +15,10 @@ from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 from charlie_work.local_lane import branch_diff
 
 
-def approval_survives_head_move(
+def approval_survives_live_diff(
+    live_diff: str | None,
     repo_root: Path,
     base_ref: str,
-    branch: str,
     decision: dict[str, Any],
 ) -> bool:
     """True when the live branch diff carries the content the approval reviewed.
@@ -48,7 +48,6 @@ def approval_survives_head_move(
     recorded over real content whose diff later empties is the terminal
     landed path's job, not this predicate's.
     """
-    live_diff = branch_diff(repo_root, base_ref, branch)
     if live_diff is None:
         return False
     if live_diff == "":
@@ -65,3 +64,15 @@ def approval_survives_head_move(
         return False
     reviewed_diff = branch_diff(repo_root, base_ref, str(reviewed_head))
     return bool(reviewed_diff) and _calculate_patch_id(reviewed_diff) == live_patch
+
+
+def approval_survives_head_move(
+    repo_root: Path,
+    base_ref: str,
+    branch: str,
+    decision: dict[str, Any],
+) -> bool:
+    """True when the live branch diff carries the content the approval reviewed."""
+    return approval_survives_live_diff(
+        branch_diff(repo_root, base_ref, branch), repo_root, base_ref, decision
+    )

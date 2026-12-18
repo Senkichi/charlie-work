@@ -93,6 +93,10 @@ from .foreign_worktree import (  # noqa: F401  (deliberate re-export)
     remove_worktree_marker,
     write_worktree_marker,
 )
+from .worktree_paths import (  # noqa: F401  (deliberate re-export)
+    _slugify,
+    managed_worktree_path_for_branch,
+)
 from .review_checkouts import (  # noqa: F401  (deliberate re-export)
     create_review_checkout,
     remove_review_checkout,
@@ -418,12 +422,6 @@ class WorktreeInspection:
     error: str | None = None
 
 
-def _slugify(value: str, *, max_length: int = 80) -> str:
-    slug = re.sub(r"[^a-zA-Z0-9]+", "-", value).strip("-")
-    slug = re.sub(r"-+", "-", slug)
-    return slug[:max_length].rstrip("-") or "worktree"
-
-
 def _default_worktrees_dir(repo_root: Path) -> Path:
     """Return the package-default worktrees root, ignoring any config override.
 
@@ -456,7 +454,7 @@ def worktree_path_for_branch(
     if registered is not None:
         return Path(registered["worktree"])
     target_dir = worktrees_dir or _default_worktrees_dir(repo_root)
-    return target_dir / _slugify(branch)
+    return managed_worktree_path_for_branch(branch, target_dir)
 
 
 def read_worker_outcome(worktree_path: Path) -> dict[str, Any] | None:

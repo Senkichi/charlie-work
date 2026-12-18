@@ -31,7 +31,11 @@ from typing import Any
 from . import git_probes
 from .prompt_test_command import PYTEST_FLAGS, derive_pytest_runner
 from .subprocess_runner import RunResult, command_failure_message, run_captured
-from .worktree import list_worktrees, remove_worktree, worktree_path_for_branch
+from .worktree import (
+    list_worktrees,
+    managed_worktree_path_for_branch,
+    remove_worktree,
+)
 
 # Generous bound for a full-suite run inside a branch worktree. The suite
 # failing is an ordinary outcome (routes to rework); the suite *hanging* must
@@ -129,6 +133,21 @@ def resolve_ref_sha(repo_root: Path, ref: str) -> str | None:
     )
     sha = result.stdout.strip() if result.ok else ""
     return sha or None
+
+
+def resolve_ref_sha_pair(
+    repo_root: Path, first: str, second: str
+) -> tuple[str | None, str | None]:
+    """Resolve two revision expressions in one rev-parse, with exact-probe fallback."""
+    result = run_captured(
+        ["git", "rev-parse", f"{first}^{{commit}}", f"{second}^{{commit}}"],
+        cwd=repo_root,
+        timeout_seconds=GIT_OP_TIMEOUT_SECONDS,
+    )
+    lines = result.stdout.splitlines()
+    if result.ok and len(lines) == 2 and all(line.strip() for line in lines):
+        return lines[0].strip(), lines[1].strip()
+    return resolve_ref_sha(repo_root, first), resolve_ref_sha(repo_root, second)
 
 
 def local_base_branch(repo_root: Path) -> str | None:
@@ -268,7 +287,7 @@ def ensure_branch_worktree(repo_root: Path, branch: str, worktrees_dir: Path) ->
     existing = worktree_for_branch(repo_root, branch)
     if existing is not None:
         return existing
-    target = worktree_path_for_branch(repo_root, branch, worktrees_dir)
+    target = managed_worktree_path_for_branch(branch, worktrees_dir)
     result = run_captured(
         ["git", "worktree", "add", str(target), branch],
         cwd=repo_root,
@@ -373,6 +392,48 @@ class LocalMergeOutcome:
     conflicted_paths: tuple[str, ...] = field(default_factory=tuple)
 
 
+def _branch_head_sha_pair(
+    repo_root: Path, first: str, second: str
+) -> tuple[str | None, str | None]:
+    """Resolve two branch tips in one rev-parse, falling back to the single probes.
+
+    Plain multi-revision ``git rev-parse`` has no per-ref failure channel: one
+    bad revision fails the whole child. The batched read is therefore only the
+    fast path; any nonzero exit or surprising output uses the exact probes it
+    replaces, preserving their missing/invalid-ref answers.
+    """
+    first_ref = f"refs/heads/{first}"
+    second_ref = f"refs/heads/{second}"
+    resolved_first, resolved_second = resolve_ref_sha_pair(repo_root, first_ref, second_ref)
+    if resolved_first is not None and resolved_second is not None:
+        return resolved_first, resolved_second
+    return branch_head_sha(repo_root, first), branch_head_sha(repo_root, second)
+
+
+def _ancestor_directions(repo_root: Path, head: str, base_sha: str) -> tuple[bool, bool]:
+    """``(head in base, base in head)`` from one symmetric-difference count.
+
+    ``rev-list --left-right --count`` counts the commits reachable only from
+    ``head`` and only from ``base_sha`` in one child. Zero on the left means
+    base contains head; zero on the right means head contains base. A failed
+    read answers both False, the same conservative verdict the two
+    ``--is-ancestor`` probes produced.
+    """
+    result = run_captured(
+        ["git", "rev-list", "--left-right", "--count", f"{head}...{base_sha}"],
+        cwd=repo_root,
+        timeout_seconds=GIT_OP_TIMEOUT_SECONDS,
+    )
+    parts = result.stdout.split() if result.ok else []
+    if len(parts) != 2:
+        return False, False
+    try:
+        head_only, base_only = int(parts[0]), int(parts[1])
+    except ValueError:
+        return False, False
+    return head_only == 0, base_only == 0
+
+
 def merge_branch_into_base(
     repo_root: Path,
     base_branch: str,
@@ -393,7 +454,7 @@ def merge_branch_into_base(
     atomic against a racing push of the base (the ref moves only if it still
     points where we resolved it).
     """
-    head = branch_head_sha(repo_root, branch)
+    head, base_sha = _branch_head_sha_pair(repo_root, branch, base_branch)
     if head is None:
         return LocalMergeOutcome(
             status="error",
@@ -401,7 +462,6 @@ def merge_branch_into_base(
             merged_sha=None,
             detail=f"branch {branch!r} does not resolve to a commit",
         )
-    base_sha = branch_head_sha(repo_root, base_branch)
     if base_sha is None:
         return LocalMergeOutcome(
             status="error",
@@ -409,14 +469,14 @@ def merge_branch_into_base(
             merged_sha=None,
             detail=f"base branch {base_branch!r} does not resolve to a commit",
         )
-    if is_ancestor(repo_root, head, base_sha):
+    head_contained, fast_forward = _ancestor_directions(repo_root, head, base_sha)
+    if head_contained:
         return LocalMergeOutcome(
             status="already",
             fast_forward=False,
             merged_sha=base_sha,
             detail=f"base {base_branch!r} already contains {branch!r} head {head[:12]}",
         )
-    fast_forward = is_ancestor(repo_root, base_sha, head)
     base_wt = worktree_for_branch(repo_root, base_branch)
 
     if fast_forward:

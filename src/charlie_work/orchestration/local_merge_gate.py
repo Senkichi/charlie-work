@@ -63,7 +63,7 @@ import charlie_work.local_gate.gather as local_gate_gather
 import charlie_work.workflow as _wf
 from charlie_work import local_suite_runner
 from charlie_work.env_sanitize import build_local_gate_env
-from charlie_work.local_approval_carry import approval_survives_head_move
+from charlie_work.local_approval_carry import approval_survives_live_diff
 from charlie_work.local_gate.decide import decide_claim, decide_left_approved
 from charlie_work.local_gate.model import (
     ABORT_STREAK_LIMIT,
@@ -89,7 +89,7 @@ from charlie_work.local_lane import (
     ensure_branch_worktree,
     local_base_branch,
     local_pr_records,
-    resolve_ref_sha,
+    resolve_ref_sha_pair,
     suite_command_argv,
 )
 from charlie_work.orchestration.local_gate_finalize import LOCAL_SUITE_PASSED_FIELDS
@@ -222,7 +222,8 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
             entry["detail"] = f"branch {branch!r} does not resolve"
             results.append(entry)
             continue
-        if branch_diff(self.repo_root, base_ref, branch) == "":
+        live_diff = branch_diff(self.repo_root, base_ref, branch)
+        if live_diff == "":
             # Issue #2739: the branch carries no net delta against the base
             # -- its content already landed (often by another path) and the
             # gate's own sync merge has advanced the merge base past it.
@@ -255,7 +256,7 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
             # (a rogue push, rework landing mid-gate) falls through to the
             # packet phase's rebuild + re-review -- and kills the suite,
             # which is testing a superseded head.
-            if not approval_survives_head_move(self.repo_root, base_ref, branch, decision):
+            if not approval_survives_live_diff(live_diff, self.repo_root, base_ref, decision):
                 if claimed:
                     self._local_gate_abort(
                         pr_key,
@@ -269,7 +270,7 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
 
         stale_pairing_counters: GateCounters | None = None
         if record.get("local_suite_passed_head") and not claimed:
-            if self._local_gate_passed_pairing_current(record):
+            if self._local_gate_passed_pairing_current(record, live_head=live_head):
                 if self._local_gate_finalize_merge(
                     pr_key=pr_key,
                     record=record,
@@ -370,12 +371,13 @@ def _local_gate_any_in_flight(
     record leaving ``approved`` is aborted later in the same pass, and
     deferring a launch one pass beats two suites running side by side.
     """
+    approved_records = sum(1 for _pr_key, record in records if record.get("status") == "approved")
     for pr_key, record in records:
         if record.get("local_suite_pid"):
             return True
         if record.get("status") != "approved":
             continue
-        if self._local_gate_passed_pairing_current(record):
+        if approved_records > 1 and self._local_gate_passed_pairing_current(record):
             return True
         paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, int(pr_key))
         if self._local_gate_live_runner_meta(paths) is not None:
@@ -664,8 +666,7 @@ def _local_gate_launch(
         )
         return False
 
-    gate_head = branch_head_sha(self.repo_root, branch)
-    gate_base = resolve_ref_sha(self.repo_root, base_ref)
+    gate_head, gate_base = resolve_ref_sha_pair(self.repo_root, f"refs/heads/{branch}", base_ref)
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, pr_number)
 
     # Test impact selection: the suite runs inside ``ci-fleet test --context gate``

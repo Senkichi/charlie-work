@@ -288,7 +288,7 @@ def test_local_merge_fast_forward_check(
     worktrees_dir = wt_scratch / "merge-worktrees"
     worktrees_dir.mkdir()
     if faulted is not None:
-        fault_operation(monkeypatch, local_lane, "is_ancestor", faulted)
+        fault_operation(monkeypatch, local_lane, "rev_list_left_right_count", faulted)
 
     outcome = local_lane.merge_branch_into_base(
         repo,
