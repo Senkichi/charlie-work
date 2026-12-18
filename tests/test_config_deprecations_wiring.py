@@ -24,6 +24,7 @@ from charlie_work.fleet_dispatch import fleet_loop
 from charlie_work.global_config import config_layer_paths, load_layered_config
 from _config_deprecations_fixtures import _DOTTED, _NOW, _write_repo_config
 from _fleet_dispatch_fixtures import (
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
 )
@@ -94,24 +95,14 @@ def test_config_layer_paths_match_what_the_loader_reads(tmp_path: Path):
 
 @patch("charlie_work.fleet_dispatch.compute_api_worker_fleet_report")
 @patch("charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep")
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_runs_retirement_sweep_and_surfaces_attention(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     mock_sweep: MagicMock,
     mock_compute_report: MagicMock,
     tmp_path: Path,
 ):
     """fleet_loop invokes the retirement sweep once per pass and its
     attention entries reach the consolidated digest (issue #1976)."""
-    mock_load_registry.return_value = {"repos": {}}
+    _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     mock_compute_report.return_value = None
     mock_sweep.return_value = [
         {

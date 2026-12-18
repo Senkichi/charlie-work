@@ -694,3 +694,19 @@ def test_snapshot_config_cache_sees_a_same_size_same_mtime_replacement(
 
     fleet_dispatch._snapshot_config(repo, None, None)
     assert len(loads) == 2
+
+
+def test_stale_entry_prune_lives_in_fleet_registry_touch() -> None:
+    from charlie_work import fleet_dispatch, fleet_registry_touch
+
+    assert (
+        fleet_dispatch._prune_stale_registry_entries
+        is fleet_registry_touch._prune_stale_registry_entries
+    )
+    assert (
+        fleet_dispatch._parse_registry_timestamp is fleet_registry_touch._parse_registry_timestamp
+    )
+    assert (
+        fleet_dispatch._prune_stale_registry_entries.__module__
+        == "charlie_work.fleet_registry_touch"
+    )

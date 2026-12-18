@@ -32,8 +32,9 @@ from _deadline_fixtures import _build_app
 from _fakes_github import FakeGitHubWithMissingRequired
 from _fleet_dispatch_fixtures import (
     _StepClock,
-    _per_repo_runtime_paths,
+    _make_fleet_json,
     registered_repo,
+    scripted_lanes,
 )
 from charlie_work.config import (
     AutoMergeConfig,
@@ -389,20 +390,11 @@ def test_merge_ready_deadline_spent_pass_preserves_failure_streak(tmp_path: Path
 
 @patch("charlie_work.fleet_dispatch._build_fleet_attention_digest")
 @patch("charlie_work.fleet_dispatch._fleet_notify_config")
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_excludes_partial_repo_from_observed_repo_keys(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     mock_notify_config: MagicMock,
     mock_digest: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The digest's observed_repo_keys must exclude a deadline-partial repo.
 
@@ -412,18 +404,22 @@ def test_fleet_loop_excludes_partial_repo_from_observed_repo_keys(
     them. The lane returns a real partial result; the collector sorts it
     out of the observed set.
     """
-    registry = {
-        "repos": {
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {
             "owner/repo1": {
                 "repo_root": str(tmp_path / "repo1"),
                 "config_path": "orchestrator.config.yaml",
             },
-        }
-    }
-    mock_load_registry.return_value = registry
+        },
+    )
     (tmp_path / "repo1").mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
     mock_notify_config.return_value = MagicMock(enabled=True)
 
     captured: dict[str, Any] = {}
@@ -438,17 +434,17 @@ def test_fleet_loop_excludes_partial_repo_from_observed_repo_keys(
     mock_app.loop.return_value = CommandResult(
         True, "loop complete (partial: in-pass deadline reached)", {"deadline_deferred": True}
     )
-    mock_app_class.return_value = mock_app
-    mock_gh_class.return_value = MagicMock()
+    opener = scripted_lanes({"owner/repo1": mock_app}, fleet_dir=fleet_dir)
 
     clock = _StepClock(steps=[0.0], after=1.0)
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=("owner/repo1",),
         work_only=False,
         deadline_seconds=100,
         pass_clock=clock,
+        lane_opener=opener,
     )
 
     assert result.ok is True

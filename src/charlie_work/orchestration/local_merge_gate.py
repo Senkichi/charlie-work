@@ -55,11 +55,13 @@ from __future__ import annotations
 
 from typing import Any
 
+import charlie_work.local_gate.apply as local_gate_apply
+import charlie_work.local_gate.gather as local_gate_gather
 import charlie_work.workflow as _wf
 from charlie_work import local_suite_runner
 from charlie_work.env_sanitize import build_local_gate_env
 from charlie_work.local_approval_carry import approval_survives_head_move
-from charlie_work.local_gate.decide import decide_left_approved
+from charlie_work.local_gate.decide import decide_claim, decide_left_approved
 from charlie_work.local_gate.model import (
     ABORT_STREAK_LIMIT,
     CLAIM_KEYS,
@@ -76,12 +78,8 @@ from charlie_work.local_gate.model import (
 )
 from charlie_work.local_gate_infra import (
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,  # noqa: F401  (re-export; defined with the classifier)
-    SuiteOutcome,
-    classify_suite_outcome,
-    effective_suite_timeout,
 )
 from charlie_work.local_lane import (
-    _iso_dt,
     branch_diff,
     branch_head_sha,
     ensure_branch_worktree,
@@ -519,257 +517,48 @@ def _local_gate_poll(
     outcome this pass.
     """
     pr_number = int(pr_key)
-    issue_number = int(record.get("issue_number") or pr_number)
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, pr_number)
+    gate_state = decode_gate(record)
+    stored_argv = record.get("local_suite_argv")
+    claim = gate_state.claim or GateClaim(
+        pid=None,
+        process_start_time=record.get("local_suite_process_start_time"),
+        started_at=record.get("local_suite_started_at"),
+        log=record.get("local_suite_log"),
+        gate_dir=record.get("local_suite_gate_dir"),
+        head=record.get("local_suite_head"),
+        base_sha=record.get("local_suite_base_sha"),
+        argv=tuple(stored_argv) if isinstance(stored_argv, (list, tuple)) else None,
+    )
     gate_head = record.get("local_suite_head")
 
-    result = self._local_gate_read_current_result(paths, gate_head)
-    if result is not None:
-        return self._local_gate_resolve_result(
-            pr_key=pr_key,
-            record=record,
-            entry=entry,
-            branch=branch,
-            base_ref=base_ref,
-            live_head=live_head,
-            decision=decision,
-            result=result,
-            paths=paths,
-        )
-
-    pid = record.get("local_suite_pid")
-    start_time = record.get("local_suite_process_start_time")
-    if isinstance(pid, int) and pid > 0:
-        if self.host.probe.is_alive(pid, start_time):
-            started = _iso_dt(record.get("local_suite_started_at"))
-            age = (self.host.clock.now() - started).total_seconds() if started else 0
-            timeout = effective_suite_timeout(self.paths.dispatches, self.paths.state_file)
-            if age > timeout:
-                killed = self.write_gate.kill_process_tree(pid, start_time)
-                self._local_gate_clear_claim(pr_key)
-                self._local_gate_event(
-                    "local_suite_result",
-                    {
-                        "pr_number": pr_number,
-                        "issue_number": issue_number,
-                        "ok": False,
-                        "timed_out": True,
-                        "timeout_seconds": timeout,
-                        "pid": pid,
-                        "killed_pids": killed,
-                        "argv": record.get("local_suite_argv") or [],
-                        "head_sha": gate_head,
-                        "tail": local_suite_runner.read_log_tail(paths.log),
-                    },
-                )
-                entry["timed_out"] = True
-                return self._local_gate_infra_relaunch(
-                    pr_key=pr_key,
-                    record=record,
-                    entry=entry,
-                    branch=branch,
-                    base_ref=base_ref,
-                    decision=decision,
-                    outcome=SuiteOutcome.SUITE_TIMED_OUT,
-                    duration_seconds=round(age, 3),
-                )
-            entry["outcome"] = "suite_running"
-            entry["pid"] = pid
-            return True
-
-    # The recorded pid is dead or its fingerprint no longer verifies. Before
-    # declaring an orphan, consult the pid file the wrapper wrote for itself:
-    # a live, fingerprint-matched pid there means the runner is alive under a
-    # corrected identity -- heal the claim rather than double-launching a
-    # second suite next to the first.
-    meta = local_suite_runner.read_gate_pid(paths)
-    meta_pid = meta.get("pid") if meta else None
-    if (
-        isinstance(meta_pid, int)
-        and meta_pid > 0
-        and meta is not None
-        and meta.get("head_sha") == gate_head
-        and self.host.probe.is_alive(meta_pid, meta.get("process_start_time"))
-    ):
-        self._local_gate_update(
-            pr_key,
-            {
-                "local_suite_pid": meta_pid,
-                "local_suite_process_start_time": meta.get("process_start_time"),
-                "local_suite_started_at": meta.get("started_at")
-                or record.get("local_suite_started_at"),
-            },
-        )
-        entry["outcome"] = "suite_running"
-        entry["pid"] = meta_pid
-        return True
-
-    # The wrapper writes its result and then exits, so a result landing
-    # between this pass's first read and the liveness probes above still
-    # belongs to this claim -- read once more before the orphan verdict
-    # (issue #3337).
-    result = self._local_gate_read_current_result(paths, gate_head)
-    if result is not None:
-        return self._local_gate_resolve_result(
-            pr_key=pr_key,
-            record=record,
-            entry=entry,
-            branch=branch,
-            base_ref=base_ref,
-            live_head=live_head,
-            decision=decision,
-            result=result,
-            paths=paths,
-        )
-
-    # Dead pid + no usable result: the wrapper exited without reporting --
-    # never green. Relaunch bounded, then escalate the anomaly.
-    nxt = decode_gate(record).counters.bumped(RelaunchReason.ORPHAN)
-    self._local_gate_clear_claim(pr_key)
-    if nxt.orphan > LOCAL_SUITE_GATE_MAX_ORPHANS:
-        detail = (
-            f"merge-gate suite runner died without writing a result "
-            f"{nxt.orphan - 1} times for pr-{pr_number}"
-        )
-        entry["outcome"] = "error"
-        entry["detail"] = detail
-        self._local_merge_error_escalate(pr_number, issue_number, branch, detail)
-        return False
-    return self._local_gate_launch(
+    facts = local_gate_gather.gather_claimed(
+        pr_number=pr_number,
+        claim=claim,
+        counters=gate_state.counters,
+        live_head=live_head,
+        paths=paths,
+        read_result=lambda: self._local_gate_read_current_result(paths, gate_head),
+        dispatches_dir=self.paths.dispatches,
+        state_file=self.paths.state_file,
+        repo_root=self.repo_root,
+        base_ref=base_ref,
+        probe=self.host.probe,
+        clock=self.host.clock,
+    )
+    step = decide_claim(facts)
+    return local_gate_apply.apply_claim_step(
+        self,
         pr_key=pr_key,
         record=record,
         entry=entry,
         branch=branch,
         base_ref=base_ref,
         decision=decision,
-        reason="orphaned_gate",
-        counters=nxt,
+        facts=facts,
+        step=step,
+        paths=paths,
     )
-
-
-def _local_gate_resolve_result(
-    self,
-    *,
-    pr_key: str,
-    record: dict[str, Any],
-    entry: dict[str, Any],
-    branch: str,
-    base_ref: str,
-    live_head: str,
-    decision: dict[str, Any],
-    result: dict[str, Any],
-    paths: local_suite_runner.SuiteGatePaths,
-) -> bool:
-    """A head-matched result exists: drift-check, then merge or rework."""
-    pr_number = int(pr_key)
-    issue_number = int(record.get("issue_number") or pr_number)
-    gate_head = record.get("local_suite_head")
-    gate_base = record.get("local_suite_base_sha")
-    base_now = resolve_ref_sha(self.repo_root, base_ref)
-    drifted = live_head != gate_head or (
-        gate_base is not None and base_now is not None and base_now != gate_base
-    )
-    if drifted:
-        # The tested pairing is stale -- never merge a head the suite did
-        # not see against the current base (issue #1974 AC).
-        nxt = decode_gate(record).counters.bumped(RelaunchReason.RESYNC)
-        self._local_gate_clear_claim(pr_key)
-        if nxt.resync > LOCAL_SUITE_GATE_MAX_RESYNCS:
-            detail = (
-                f"base moved under the in-flight merge gate {nxt.resync - 1} "
-                f"times for pr-{pr_number}; cannot converge on a tested pairing"
-            )
-            entry["outcome"] = "error"
-            entry["detail"] = detail
-            self._local_merge_error_escalate(pr_number, issue_number, branch, detail)
-            return False
-        return self._local_gate_launch(
-            pr_key=pr_key,
-            record=record,
-            entry=entry,
-            branch=branch,
-            base_ref=base_ref,
-            decision=decision,
-            reason="resync",
-            counters=nxt,
-        )
-
-    ok = bool(result.get("ok"))
-    argv = record.get("local_suite_argv") or result.get("suite_argv") or []
-    tail = local_suite_runner.read_log_tail(paths.log)
-    self._local_gate_update(
-        pr_key,
-        {
-            **CLEARED_CLAIM,
-            "local_suite_passed_head": gate_head if ok else None,
-            "local_suite_passed_base": gate_base if ok else None,
-        },
-        event=(
-            "local_suite_result",
-            {
-                "pr_number": pr_number,
-                "issue_number": issue_number,
-                "ok": ok,
-                "argv": argv,
-                "returncode": result.get("returncode"),
-                "head_sha": gate_head,
-                "tail": _wf._truncate_for_event(tail),
-                "duration_seconds": result.get("duration_seconds"),
-            },
-        ),
-    )
-    if ok:
-        self._local_gate_event(
-            "local_suite_ok",
-            {
-                "pr_number": pr_number,
-                "issue_number": issue_number,
-                "argv": argv,
-                "returncode": result.get("returncode"),
-                "head_sha": gate_head,
-                "duration_seconds": result.get("duration_seconds"),
-            },
-        )
-        return self._local_gate_finalize_merge(
-            pr_key=pr_key,
-            record=record,
-            entry=entry,
-            branch=branch,
-            base_ref=base_ref,
-            live_head=live_head,
-            decision=decision,
-        )
-
-    entry["returncode"] = result.get("returncode")
-    outcome = classify_suite_outcome(timed_out=False, tail=tail)
-    if outcome is not SuiteOutcome.CODE_FAILURE:
-        return self._local_gate_infra_relaunch(
-            pr_key=pr_key,
-            record=record,
-            entry=entry,
-            branch=branch,
-            base_ref=base_ref,
-            decision=decision,
-            outcome=outcome,
-            returncode=result.get("returncode"),
-            duration_seconds=result.get("duration_seconds"),
-        )
-    entry["outcome"] = "suite_failed"
-    entry["routed_to"] = self._local_route_merge_rework(
-        pr_number,
-        issue_number,
-        record,
-        decision,
-        reason="suite_failed",
-        note=(
-            "The full test suite failed on your branch after the base "
-            f"merge ({' '.join(argv)}, exit {result.get('returncode')}). "
-            "The code changes are already approved; fix the failing "
-            "tests. Tail of the suite output:\n\n"
-            f"```\n{tail}\n```"
-        ),
-    )
-    return False
 
 
 def _local_gate_launch(
@@ -791,8 +580,8 @@ def _local_gate_launch(
     Returns True only when a suite is actually in flight.
 
     Precondition: the caller verified the branch diff is non-empty this
-    pass. Every launch path -- new launch, orphan relaunch, resync (this
-    module and ``local_gate_infra_relaunch.py``) -- runs inside
+    pass. Every launch path -- new launch, orphan relaunch, resync and
+    infrastructure relaunch -- runs inside
     ``_local_merge_approved`` after its single landed check, which fires
     the terminal edge and skips every downstream launch path in the same
     walk. The launch-site re-check reviewed as redundant in issue #2739's

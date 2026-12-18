@@ -66,3 +66,8 @@ class NoRemoteWorkflowRuns:
 
     def actions_job_log(self, job_id: int) -> str | None:
         return None
+
+
+class NoRemoteTimeline:
+    def issue_timeline_events(self, number: int) -> list[dict[str, Any]] | None:
+        return None

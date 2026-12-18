@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 from _fleet_dispatch_fixtures import (
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
 )
@@ -36,16 +37,16 @@ def digests(monkeypatch: pytest.MonkeyPatch) -> list:
 
 
 def _run(fleet: Path, *, work_only: bool, dry_run: bool = False) -> Any:
-    with patch("charlie_work.fleet_dispatch._load_registry", return_value={"repos": {}}):
-        return fleet_loop(
-            fleet_dir_override=str(fleet),
-            global_config=make_config(),
-            repos=None,
-            limit=1,
-            merge=None,
-            dry_run=dry_run,
-            work_only=work_only,
-        )
+    _make_fleet_json(fleet.parent, fleet, {})
+    return fleet_loop(
+        fleet_dir_override=str(fleet),
+        global_config=make_config(),
+        repos=None,
+        limit=1,
+        merge=None,
+        dry_run=dry_run,
+        work_only=work_only,
+    )
 
 
 @pytest.mark.parametrize(

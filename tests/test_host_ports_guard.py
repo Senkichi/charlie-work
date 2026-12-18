@@ -66,11 +66,12 @@ _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/multiples.py",
     "dashboard/charts/strip.py",
     "devin_terminal_record.py",
+    "orchestration/local_gate_infra_relaunch.py",
 )
 
 # POSIX paths relative to ``src/charlie_work``, one per deleted module, kept
 # as skipped leaves so the collect-only gate sees no removed leaf.
-_RETIRED_HOST_READ_MODULES: tuple[str, ...] = ()
+_RETIRED_HOST_READ_MODULES: tuple[str, ...] = ("orchestration/local_gate_infra_relaunch.py",)
 
 # Dotted call names that bypass the host ports. ``is_pid_alive`` also matches
 # any ``*.is_pid_alive`` attribute call — either form bypasses the probe.

@@ -43,6 +43,7 @@ from .pull_requests import (
     _pr_number_from_url,
 )
 from .repo_meta import RepoMeta, RepoMetaLike
+from .timeline import Timeline, TimelineLike
 from .transport import (
     RECONCILE_ISSUE_FIELDS,
     RECONCILE_PR_FIELDS,
@@ -80,6 +81,8 @@ __all__ = [
     "RepoMeta",
     "RepoMetaLike",
     "RunCommand",
+    "Timeline",
+    "TimelineLike",
     "Transport",
     "WorkflowRuns",
     "WorkflowRunsLike",

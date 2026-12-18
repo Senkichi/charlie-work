@@ -43,16 +43,15 @@ import argparse
 import threading
 import time
 from concurrent.futures import Future, wait
-from pathlib import Path
 from typing import Any
 
 from .fleet_dispatch import compute_api_worker_fleet_report
 from .fleet_pause import fleet_pause_status
-from .fleet_registry import read_fleet_registry
+from .fleet_registry import RegisteredRepo, Unresolved, read_fleet_registry
 from .github import GitHub
 from .global_config import load_layered_config
 from .local_issues import github_client_for
-from .paths import runtime_paths
+from .paths import RepoNotFoundError, runtime_paths
 from .command_result import CommandResult
 from .workflow import OrchestratorApp
 
@@ -65,12 +64,7 @@ from .workflow import OrchestratorApp
 FLEET_STATUS_REPO_TIMEOUT_SECONDS = 90.0
 
 
-def _fleet_status_repo(
-    fut: Future[CommandResult],
-    repo_root: Path,
-    fleet_dir_override: str | None,
-    use_cache: bool,
-) -> None:
+def _fleet_status_repo(fut: Future[CommandResult], repo: RegisteredRepo, use_cache: bool) -> None:
     """Resolve one registered repo's ``status()`` result into ``fut`` (issue #1941).
 
     Runs on a daemon thread spawned by ``run_fleet_status``. Every exception
@@ -78,10 +72,21 @@ def _fleet_status_repo(
     failure surface the serial loop used to produce.
     """
     try:
-        config = load_layered_config(repo_root, None, fleet_dir_override=fleet_dir_override)
-        paths = runtime_paths(repo_root, config.runtime.state_dir)
-        gh = github_client_for(repo_root, config, github=GitHub, dry_run=True)
-        app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
+        config = repo.load_config(load=load_layered_config)
+        if isinstance(config, Unresolved):
+            if config.error is not None:
+                raise config.error
+            raise RepoNotFoundError(f"Repo root does not exist: {repo.repo_root}")
+        paths = runtime_paths(repo.repo_root, config.runtime.state_dir)
+        gh = github_client_for(repo.repo_root, config, github=GitHub, dry_run=True)
+        app = OrchestratorApp(
+            repo.repo_root,
+            paths,
+            config,
+            gh,
+            dry_run=True,
+            fleet_dir_override=repo.fleet_dir_override,
+        )
         fut.set_result(app.status(use_cache=use_cache))
     except BaseException as exc:
         fut.set_exception(exc)
@@ -118,7 +123,7 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
     # waiting for the supervisor.
     retired: list[dict[str, str]] = []
 
-    live: dict[str, Path] = {}
+    live: dict[str, RegisteredRepo] = {}
     for repo in registry.select():
         repo_root = repo.repo_root
         repo_root_text = str(repo_root) if repo_root is not None else ""
@@ -132,7 +137,7 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
             # Issue #3348: an unrecorded root reports "", never the cwd.
             stale.append({"repo_key": repo.key, "repo_root": repo_root_text})
             continue
-        live[repo.key] = repo_root
+        live[repo.key] = repo
 
     # Issue #1941: fan the per-repo status calls out on daemon threads --
     # the work is I/O-bound (gh subprocesses / HTTP), each repo gets its own
@@ -148,12 +153,12 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
     # collection semantics.
     use_cache = not getattr(args, "no_cache", False)
     futures: dict[str, Future[CommandResult]] = {}
-    for repo_key, repo_root in live.items():
+    for repo_key, repo in live.items():
         fut: Future[CommandResult] = Future()
         futures[repo_key] = fut
         threading.Thread(
             target=_fleet_status_repo,
-            args=(fut, repo_root, args.fleet_dir, use_cache),
+            args=(fut, repo, use_cache),
             name=f"fleet-status-{repo_key}",
             daemon=True,
         ).start()
@@ -166,6 +171,7 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
     # returns instantly for an already-complete future even at timeout=0.
     deadline = time.monotonic() + FLEET_STATUS_REPO_TIMEOUT_SECONDS
     for repo_key, fut in futures.items():
+        repo = live[repo_key]
         # wait() decides the budget by its return value, not by exception
         # identity: fut.result(timeout=...) raises TimeoutError both for an
         # expired wait AND for a worker whose stored exception is
@@ -179,7 +185,7 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
             stale.append(
                 {
                     "repo_key": repo_key,
-                    "repo_root": str(live[repo_key]),
+                    "repo_root": str(repo.repo_root),
                     "reason": "status_timeout",
                 }
             )

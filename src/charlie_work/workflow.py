@@ -23,6 +23,7 @@ from .opencode_worker import launch_opencode_worker  # noqa: F401  (deliberate r
 from .checks import (
     summarize_checks,
 )
+from .collect_gate_exemption_rerun import prepare_collect_gate_exemption_rerun
 from .config import (
     OrchestratorConfig,
 )
@@ -2526,6 +2527,24 @@ class OrchestratorApp:
                 state = load_state(self.paths.state_file)
                 pr_state = state["prs"].get(str(pr_number), {})
 
+        collect_gate_exemption = prepare_collect_gate_exemption_rerun(
+            config=self.config,
+            state_file=self.paths.state_file,
+            write_gate=self.write_gate,
+            gh=self.gh,
+            pr=pr,
+            pr_number=pr_number,
+            issue_number=issue_number,
+            checks=checks,
+            pr_state=pr_state,
+            now=self.host.clock.now(),
+        )
+        janitor_config = self.config
+        if collect_gate_exemption.checks is not None:
+            checks = collect_gate_exemption.checks
+        if collect_gate_exemption.janitor_config is not None:
+            janitor_config = collect_gate_exemption.janitor_config
+
         # Fetch diff for patch-id based no-op rework detection (issue #222)
         # This is needed before the janitor gate to detect actual content changes
         # Issue #1807: a None here is a *fetch failure*, not an empty diff
@@ -2567,7 +2586,7 @@ class OrchestratorApp:
         verdict = run_janitor(
             pr,
             checks,
-            self.config,
+            janitor_config,
             pr_state=pr_state,
             repo_root=self.repo_root,
             pr_diff=diff,
@@ -2575,6 +2594,27 @@ class OrchestratorApp:
             issue_labels=_hm_issue_labels,
             pr_commits=pr_commits,
         )
+
+        if collect_gate_exemption.suppress_check and verdict.ok:
+            data = {
+                "pr": pr_number,
+                "issue": issue_number,
+                "run_id": collect_gate_exemption.run_id,
+                "checks_unavailable": checks is None,
+            }
+            if collect_gate_exemption.triggered:
+                data["collect_gate_exemption_rerun"] = True
+                message = (
+                    f"Collect-only gate failure on PR #{pr_number} is stale under the "
+                    f"exemption label; re-run requested for run "
+                    f"{collect_gate_exemption.run_id} (deferring to next pass)"
+                )
+            else:
+                data["collect_gate_exemption_rerun_in_progress"] = True
+                message = (
+                    f"Collect-only gate exemption re-run for PR #{pr_number} is still in progress"
+                )
+            return _CommandResult(False, message, data)
 
         # Issue #1116: the stale-CI skip let a reworked-but-unchanged PR
         # through the gate it was permanently wedged behind. Record it so the

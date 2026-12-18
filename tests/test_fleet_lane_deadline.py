@@ -30,16 +30,17 @@ import datetime
 import sys
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from _fakes_github import FakeGitHub
 from _fleet_dispatch_fixtures import (
     _StepClock,
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
-    _per_repo_runtime_paths,
     registered_repo,
+    scripted_lanes,
 )
 from _fake_transport import FakeAdapter, failure, make_github, ok
 from charlie_work import github as github_module
@@ -528,18 +529,9 @@ def test_loop_body_unarmed_deadline_runs_full_pass(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_records_mid_lane_partial_repo(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A lane that ran and returned ``deadline_deferred`` is a PARTIAL pass.
 
@@ -548,37 +540,41 @@ def test_fleet_loop_records_mid_lane_partial_repo(
     never in ``data["deferred"]``, which is reserved for lanes that never
     started.
     """
-    registry = {
-        "repos": {
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    fleet_dir_path = tmp_path / "fleet"
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir_path,
+        {
             "owner/repo1": {
                 "repo_root": str(tmp_path / "repo1"),
                 "config_path": "orchestrator.config.yaml",
             },
-        }
-    }
-    mock_load_registry.return_value = registry
+        },
+    )
     (tmp_path / "repo1").mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
 
     mock_app = MagicMock()
     mock_app.loop.return_value = CommandResult(
         True, "loop complete (partial: in-pass deadline reached)", {"deadline_deferred": True}
     )
-    mock_app_class.return_value = mock_app
-    mock_gh_class.return_value = MagicMock()
+    opener = scripted_lanes({"owner/repo1": mock_app}, fleet_dir=fleet_dir_path)
 
     # Clock always under the fleet-level deadline -> the partial marking
     # came from the lane itself, not a between-lane deferral.
     clock = _StepClock(steps=[0.0], after=1.0)
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir_path),
         global_config=None,
         repos=("owner/repo1",),
         work_only=False,
         deadline_seconds=100,
         pass_clock=clock,
+        lane_opener=opener,
     )
 
     assert result.ok is True
@@ -592,7 +588,7 @@ def test_fleet_loop_records_mid_lane_partial_repo(
     assert callable(kwargs["deadline_exceeded"])
     assert kwargs["deadline_exceeded"]() is False
 
-    fleet_state_path = layout.state_file_path(fleet_dir(override=str(tmp_path / "fleet")))
+    fleet_state_path = layout.state_file_path(fleet_dir(override=str(fleet_dir_path)))
     events = query_events(fleet_state_path, kind="fleet_pass_deadline_deferred")
     assert len(events) == 1
     assert events[0]["payload"]["deadline_partial_repo_keys"] == ["owner/repo1"]
