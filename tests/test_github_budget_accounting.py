@@ -30,6 +30,7 @@ from charlie_work.github_transport.guarded import UsedCursor
 from charlie_work.instrumentation import close_db, query_events
 
 from _fake_transport import FakeAdapter, Runtime, Sleeps, graphql_ok, ok
+from _fleet_dispatch_fixtures import registered_repo
 
 GET_PR = RestRequest.of("GET", "repos/{owner}/{repo}/pulls/7")
 LIST_ISSUES = RestRequest.of("GET", "repos/{owner}/{repo}/issues")
@@ -379,7 +380,7 @@ def test_a_fleet_lane_emits_one_budget_pass_event_even_when_the_lane_raises(
     from unittest.mock import MagicMock
 
     from charlie_work.config import OrchestratorConfig
-    from charlie_work.fleet_lanes import _run_fleet_repo_lane
+    from charlie_work.fleet_lanes import Lane, LanePolicy, _run_fleet_repo_lane
     from _fake_transport import make_github
 
     state = tmp_path / "fleet" / "state.json"
@@ -402,16 +403,20 @@ def test_a_fleet_lane_emits_one_budget_pass_event_even_when_the_lane_raises(
     try:
         try:
             _run_fleet_repo_lane(
-                "octo/hello",
-                app,
-                OrchestratorConfig(),
-                lock,
+                Lane.adopt(
+                    registered_repo("octo/hello"),
+                    app,
+                    gh,
+                    OrchestratorConfig(),
+                    policy=LanePolicy(drain=False),
+                    fleet_state_path=state,
+                    lock=lock,
+                    retired=False,
+                ),
                 work_only=False,
-                drain=False,
                 limit=1,
                 merge=True,
                 ensure_labels=False,
-                fleet_state_path=state,
             )
         except RuntimeError:
             pass

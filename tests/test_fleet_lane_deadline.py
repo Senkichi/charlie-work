@@ -39,6 +39,7 @@ from _fleet_dispatch_fixtures import (
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
     _per_repo_runtime_paths,
+    registered_repo,
 )
 from _fake_transport import FakeAdapter, failure, make_github, ok
 from charlie_work import github as github_module
@@ -54,7 +55,7 @@ from charlie_work.config import (
     WorktreeReclamationConfig,
 )
 from charlie_work.fleet_dispatch import fleet_loop
-from charlie_work.fleet_lanes import _run_fleet_repo_lane
+from charlie_work.fleet_lanes import Lane, LanePolicy, _run_fleet_repo_lane
 from charlie_work.fleet_paths import fleet_dir
 from charlie_work.github import GitHub
 from charlie_work.github_transport import FailureKind
@@ -206,16 +207,20 @@ def test_fleet_repo_lane_arms_deadline_on_real_github(tmp_path: Path) -> None:
     predicate = lambda: False  # noqa: E731 -- tiny predicate, not a named fn
 
     result = _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        OrchestratorConfig(),
-        _lane_lock(),
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            OrchestratorConfig(),
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=_lane_lock(),
+            retired=False,
+        ),
         work_only=False,
-        drain=False,
         limit=3,
         merge=True,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
         deadline_exceeded=predicate,
     )
 
@@ -236,16 +241,20 @@ def test_fleet_repo_lane_stops_between_dispatch_and_review_dispatch(tmp_path: Pa
 
     checks = iter((False, True))
     result = _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        config,
-        lock,
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            config,
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=lock,
+            retired=False,
+        ),
         work_only=True,
-        drain=False,
         limit=3,
         merge=None,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
         deadline_exceeded=lambda: next(checks),
     )
 
@@ -262,16 +271,20 @@ def test_fleet_repo_lane_bails_before_first_phase(tmp_path: Path) -> None:
     lock = _lane_lock()
 
     result = _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        OrchestratorConfig(),
-        lock,
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            OrchestratorConfig(),
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=lock,
+            retired=False,
+        ),
         work_only=True,
-        drain=False,
         limit=3,
         merge=None,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
         deadline_exceeded=lambda: True,
     )
 
@@ -289,16 +302,20 @@ def test_fleet_repo_lane_threads_deadline_into_loop(tmp_path: Path) -> None:
     predicate = lambda: False  # noqa: E731 -- tiny predicate, not a named fn
 
     _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        OrchestratorConfig(),
-        _lane_lock(),
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            OrchestratorConfig(),
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=_lane_lock(),
+            retired=False,
+        ),
         work_only=False,
-        drain=False,
         limit=3,
         merge=True,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
         deadline_exceeded=predicate,
     )
 
@@ -311,16 +328,20 @@ def test_fleet_repo_lane_no_deadline_is_inert(tmp_path: Path) -> None:
     app.loop.return_value = CommandResult(True, "ok", {})
 
     _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        OrchestratorConfig(),
-        _lane_lock(),
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            OrchestratorConfig(),
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=_lane_lock(),
+            retired=False,
+        ),
         work_only=False,
-        drain=False,
         limit=3,
         merge=True,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
     )
 
     app.loop.assert_called_once_with(3, merge=True, deadline_exceeded=None)

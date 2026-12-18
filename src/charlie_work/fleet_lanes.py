@@ -14,15 +14,15 @@ import datetime
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Protocol
 
 from . import layout, markdown_guard
 from .config import OrchestratorConfig
 from .fleet_paths import fleet_dir
-from .fleet_registry import _load_registry, _select_repos
-from .github import GitHub
+from .fleet_registry import RegisteredRepo, _load_registry, _select_repos
+from .github import GitHub, GitHubLike
 from .github_transport.budget_pass import emit_github_budget_pass
 from .global_config import load_layered_config
 from .instrumentation import log_event
@@ -60,33 +60,129 @@ def _resolve_fleet_lane_concurrency(global_config: Any) -> int:
     return value
 
 
+@dataclass(frozen=True)
+class LanePolicy:
+    dry_run: bool = False
+    drain: bool = False
+    ignore_pause: bool = False
+
+
+class _LaneLock(Protocol):
+    def release(self) -> None: ...
+
+
+class Lane:
+    """One repo lane's owned resources; not a value object."""
+
+    repo: RegisteredRepo
+    app: OrchestratorApp
+    gh: GitHubLike
+    config: OrchestratorConfig
+    raw_config: OrchestratorConfig
+    retired: bool
+    policy: LanePolicy
+    fleet_state_path: Path
+
+    def __init__(
+        self,
+        repo: RegisteredRepo,
+        app: OrchestratorApp,
+        gh: GitHubLike,
+        config: OrchestratorConfig,
+        *,
+        policy: LanePolicy,
+        fleet_state_path: Path,
+        lock: _LaneLock | None = None,
+        retired: bool = False,
+        raw_config: OrchestratorConfig | None = None,
+    ) -> None:
+        self.repo = repo
+        self.app = app
+        self.gh = gh
+        self.config = config
+        self.raw_config = config if raw_config is None else raw_config
+        self.retired = retired
+        self.policy = policy
+        self.fleet_state_path = fleet_state_path
+        self._lock = lock
+        self._closed = False
+
+    @classmethod
+    def adopt(
+        cls,
+        repo: RegisteredRepo,
+        app: OrchestratorApp,
+        gh: GitHubLike,
+        config: OrchestratorConfig,
+        *,
+        policy: LanePolicy,
+        fleet_state_path: Path,
+        lock: _LaneLock | None = None,
+        retired: bool = False,
+        raw_config: OrchestratorConfig | None = None,
+    ) -> Lane:
+        return cls(
+            repo,
+            app,
+            gh,
+            config,
+            policy=policy,
+            fleet_state_path=fleet_state_path,
+            lock=lock,
+            retired=retired,
+            raw_config=raw_config,
+        )
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            emit_github_budget_pass(
+                self.gh,
+                self.fleet_state_path,
+                pass_kind="lane",
+                repo_key=self.repo.key,
+            )
+        except Exception:
+            logger.debug(
+                "Failed to record lane GitHub budget pass for %s", self.repo.key, exc_info=True
+            )
+        finally:
+            try:
+                if self._lock is not None:
+                    self._lock.release()
+            except Exception:
+                logger.debug("Failed to release lane lock for %s", self.repo.key, exc_info=True)
+
+    def __enter__(self) -> Lane:
+        return self
+
+    def __exit__(self, *exc_info: object) -> None:
+        self.close()
+
+
 def _run_fleet_repo_lane(
-    repo_key: str,
-    app: OrchestratorApp,
-    config: OrchestratorConfig,
-    lock: Any,
+    lane: Lane,
     *,
     work_only: bool,
-    drain: bool,
     limit: int | None,
     merge: bool | None,
     ensure_labels: bool,
-    fleet_state_path: Path,
     deadline_exceeded: Callable[[], bool] | None = None,
-    retired: bool = False,
 ) -> CommandResult:
     """One repo's lane body, executed on a pool thread (issue #1934).
 
-    Everything this touches is per-repo: ``app`` was constructed on the
+    Everything this touches is per-repo: ``lane.app`` was constructed on the
     submitting thread for this repo alone and no lane shares an
-    OrchestratorApp/GitHub client/config instance. The supervisor ``lock``
-    is held from submission until this lane returns (released here in
-    ``finally``), preserving the pre-#1934 "one lane owns the repo for the
-    pass" invariant. A raised exception propagates to the collector future,
+    OrchestratorApp/GitHub client/config instance. The supervisor lock the
+    Lane owns is held from submission until this lane returns (released when
+    the ``with lane`` context exits), preserving the pre-#1934 "one lane
+    owns the repo for the pass" invariant. A raised exception propagates to the collector future,
     which renders it into the same per-repo error result the serial loop
     produced.
 
-    ``retired`` (issue #2754) is set by ``fleet_loop`` when the repo's own
+    ``lane.retired`` (issue #2754) is set by ``fleet_loop`` when the repo's own
     config says ``fleet.retired: true`` and it still has live work. The lane
     then runs wind-down only (reap + verdict ingestion): it launches no
     worker, rework, rescue, reviewer or merge-gate suite and makes no tracker
@@ -98,121 +194,128 @@ def _run_fleet_repo_lane(
     minutes of sequential gh timeouts and retry backoffs. The lane arms it
     on its own ``GitHub`` client (``run()`` then refuses new calls/aborts
     retry chains the moment the budget is spent), checks it at the lane's
-    own yield points, and threads it into ``app.loop()`` for the
+    own yield points, and threads it into ``lane.app.loop()`` for the
     sub-phase-boundary checks there. A lane cut short returns a
     ``CommandResult`` carrying ``data["deadline_deferred"] = True`` instead
     of finishing every queued phase.
     """
-    # This lane's own ambient sink for markdown_guard_disagreement events: the
-    # pool thread has no binding until it sets one, and `app` was built on the
-    # submitting thread, so the last-constructed repo must not receive it.
-    sink_token = None
-    try:
-        sink_token = markdown_guard.bind_sink(app.paths.state_file, app.repo_root.name)
-        # Arm the deadline hook on this lane's own client (issue #1948).
-        # isinstance, not getattr duck-typing: the suite patches
-        # ``charlie_work.fleet_dispatch.GitHub`` with a MagicMock, so
-        # ``app.gh`` on a mocked app must be skipped here; a real app built
-        # on LocalFileGitHub (local_issues backend) has no run() loop to
-        # bound and is skipped the same way.
-        if deadline_exceeded is not None and isinstance(app.gh, GitHub):
-            set_pass_deadline_exceeded(app.gh, deadline_exceeded)
-
-        # Issue #2754: a retired repo's lane is wind-down only. It deliberately
-        # runs before label-ensure so a retired repo launches/labels nothing.
-        if retired:
-            return CommandResult(
-                True,
-                "retired repo: wind-down (reap and verdict ingestion only)",
-                run_wind_down(app),
+    # Issue #2439: this lane's GitHub spend, by capability, goes into the one
+    # fleet-level events.db so the hourly ranking is a single query.
+    # ``lane.fleet_state_path`` is required: a silent ``None`` default would
+    # disable the accounting without any signal. The ``with lane`` exit emits
+    # the row and releases the lock after the sink cleanup, even if that cleanup
+    # raises.
+    with lane:
+        # This lane's own ambient sink for markdown_guard_disagreement events: the
+        # pool thread has no binding until it sets one, and `lane.app` was built on the
+        # submitting thread, so the last-constructed repo must not receive it.
+        sink_token = None
+        try:
+            sink_token = markdown_guard.bind_sink(
+                lane.app.paths.state_file, lane.app.repo_root.name
             )
+            # Arm the deadline hook on this lane's own client (issue #1948).
+            # isinstance, not getattr duck-typing: the suite patches
+            # ``charlie_work.fleet_dispatch.GitHub`` with a MagicMock, so
+            # ``lane.gh`` on a mocked app must be skipped here; a real app built
+            # on LocalFileGitHub (local_issues backend) has no run() loop to
+            # bound and is skipped the same way.
+            if deadline_exceeded is not None and isinstance(lane.gh, GitHub):
+                set_pass_deadline_exceeded(lane.gh, deadline_exceeded)
 
-        # Issue #1339: ensure every LabelConfig-derived label exists on the
-        # repo before the lane runs. Idempotent and best-effort:
-        # ``ensure_labels`` records failures as events and never raises, so
-        # a missing-label drift self-heals on the supervisor's first pass
-        # without blocking the lane. The supervisor passes
-        # ``ensure_labels=True`` on its first pass only (see
-        # run_fleet_supervise), so this is once per startup per repo, not
-        # once per pass.
-        if ensure_labels:
-            try:
-                app.ensure_labels()
-            except Exception as exc:  # noqa: BLE001 — never block a lane
-                logger.warning("fleet label ensure failed for %s: %s", repo_key, exc)
-
-        # Issue #1948: label-ensure can consume the remainder of the pass
-        # budget after fleet_loop's post-slot-wait re-check ran. Bail before
-        # the lane's first real phase rather than starting work on a dead
-        # budget -- the unfinished work defers to the next pass.
-        if deadline_exceeded is not None and deadline_exceeded():
-            return CommandResult(
-                True,
-                "in-pass deadline reached before lane work; deferred to next pass",
-                {"deadline_deferred": True},
-            )
-
-        if work_only:
-            # Dispatch-only path (worker dispatch + optional review dispatch)
-            if budget_deferral(app, "dispatch") is not None:
+            # Issue #2754: a retired repo's lane is wind-down only. It deliberately
+            # runs before label-ensure so a retired repo launches/labels nothing.
+            if lane.retired:
                 return CommandResult(
                     True,
-                    "work-only dispatch deferred: GitHub budget below reserve",
-                    {"budget_deferred": True},
+                    "retired repo: wind-down (reap and verdict ingestion only)",
+                    run_wind_down(lane.app),
                 )
-            result = app.dispatch(0 if drain else limit)
-            if config.review_dispatch.enabled:
-                # Issue #1948: yield-point check between the work lane's two
-                # sequential GitHub phases -- skip review dispatch once the
-                # pass budget is spent instead of accumulating timeouts.
-                if deadline_exceeded is not None and deadline_exceeded():
-                    combined_data = dict(result.data)
-                    combined_data["deadline_deferred"] = True
-                    combined_data["dispatch_reviews"] = {"deadline_deferred": True}
+
+            # Issue #1339: ensure every LabelConfig-derived label exists on the
+            # repo before the lane runs. Idempotent and best-effort:
+            # ``ensure_labels`` records failures as events and never raises, so
+            # a missing-label drift self-heals on the supervisor's first pass
+            # without blocking the lane. The supervisor passes
+            # ``ensure_labels=True`` on its first pass only (see
+            # run_fleet_supervise), so this is once per startup per repo, not
+            # once per pass.
+            if ensure_labels:
+                try:
+                    lane.app.ensure_labels()
+                except Exception as exc:  # noqa: BLE001 — never block a lane
+                    logger.warning("fleet label ensure failed for %s: %s", lane.repo.key, exc)
+
+            # Issue #1948: label-ensure can consume the remainder of the pass
+            # budget after fleet_loop's post-slot-wait re-check ran. Bail before
+            # the lane's first real phase rather than starting work on a dead
+            # budget -- the unfinished work defers to the next pass.
+            if deadline_exceeded is not None and deadline_exceeded():
+                return CommandResult(
+                    True,
+                    "in-pass deadline reached before lane work; deferred to next pass",
+                    {"deadline_deferred": True},
+                )
+
+            if work_only:
+                # Dispatch-only path (worker dispatch + optional review dispatch)
+                if budget_deferral(lane.app, "dispatch") is not None:
                     return CommandResult(
-                        result.ok,
-                        f"{result.message}; review dispatch deferred: in-pass deadline",
-                        combined_data,
+                        True,
+                        "work-only dispatch deferred: GitHub budget below reserve",
+                        {"budget_deferred": True},
                     )
-                review_dispatch_result = app.dispatch_reviews(0 if drain else limit)
-                ok = result.ok and review_dispatch_result.ok
-                message = (
-                    "work-only dispatch: "
-                    f"workers={result.data.get('selected_count', 0)}, "
-                    f"reviews={review_dispatch_result.data.get('selected_count', 0)}"
-                )
-                combined_data = dict(result.data)
-                combined_data["dispatch_reviews"] = review_dispatch_result.data
-                result = CommandResult(ok, message, combined_data)
-            return result
-        # Full loop (intake -> dispatch -> review -> merge). A
-        # drain pass forces limit=0: dispatch_rework/dispatch
-        # slice candidates[:0] (0 is not None, so it is never
-        # replaced by default_limit) while the reap, review, and
-        # merge lanes below them run normally.
-        # ``deadline_exceeded`` (issue #1948) lets _loop_body's
-        # sub-phase-boundary checks stop the pass mid-lane.
-        return app.loop(0 if drain else limit, merge=merge, deadline_exceeded=deadline_exceeded)
-    except PassDeadlineExceeded:
-        # Issue #1948: a refusal escaped the lane body -- the pass budget
-        # was spent mid-flight on a path the pass's own deadline markers
-        # didn't cover (a work_only dispatch has no _loop_impl wrapper).
-        # Report the lane as a deadline partial -- a distinct shape from
-        # both a hard lane failure and an observed repo, so fleet_loop's
-        # collector sorts it into deadline_partial_repo_keys.
-        return CommandResult(
-            True,
-            "in-pass deadline reached mid-lane; deferred to next pass",
-            {"deadline_deferred": True},
-        )
-    finally:
-        markdown_guard.unbind_sink(sink_token)
-        # Issue #2439: this lane's GitHub spend, by capability, in the one
-        # fleet-level events.db so the hourly ranking is a single query.
-        # ``fleet_state_path`` is required: a silent ``None`` default would
-        # disable the accounting without any signal.
-        emit_github_budget_pass(app.gh, fleet_state_path, pass_kind="lane", repo_key=repo_key)
-        lock.release()
+                result = lane.app.dispatch(0 if lane.policy.drain else limit)
+                if lane.config.review_dispatch.enabled:
+                    # Issue #1948: yield-point check between the work lane's two
+                    # sequential GitHub phases -- skip review dispatch once the
+                    # pass budget is spent instead of accumulating timeouts.
+                    if deadline_exceeded is not None and deadline_exceeded():
+                        combined_data = dict(result.data)
+                        combined_data["deadline_deferred"] = True
+                        combined_data["dispatch_reviews"] = {"deadline_deferred": True}
+                        return CommandResult(
+                            result.ok,
+                            f"{result.message}; review dispatch deferred: in-pass deadline",
+                            combined_data,
+                        )
+                    review_dispatch_result = lane.app.dispatch_reviews(
+                        0 if lane.policy.drain else limit
+                    )
+                    ok = result.ok and review_dispatch_result.ok
+                    message = (
+                        "work-only dispatch: "
+                        f"workers={result.data.get('selected_count', 0)}, "
+                        f"reviews={review_dispatch_result.data.get('selected_count', 0)}"
+                    )
+                    combined_data = dict(result.data)
+                    combined_data["dispatch_reviews"] = review_dispatch_result.data
+                    result = CommandResult(ok, message, combined_data)
+                return result
+            # Full loop (intake -> dispatch -> review -> merge). A
+            # drain pass forces limit=0: dispatch_rework/dispatch
+            # slice candidates[:0] (0 is not None, so it is never
+            # replaced by default_limit) while the reap, review, and
+            # merge lanes below them run normally.
+            # ``deadline_exceeded`` (issue #1948) lets _loop_body's
+            # sub-phase-boundary checks stop the pass mid-lane.
+            return lane.app.loop(
+                0 if lane.policy.drain else limit, merge=merge, deadline_exceeded=deadline_exceeded
+            )
+        except PassDeadlineExceeded:
+            # Issue #1948: a refusal escaped the lane body -- the pass budget
+            # was spent mid-flight on a path the pass's own deadline markers
+            # didn't cover (a work_only dispatch has no _loop_impl wrapper).
+            # Report the lane as a deadline partial -- a distinct shape from
+            # both a hard lane failure and an observed repo, so fleet_loop's
+            # collector sorts it into deadline_partial_repo_keys.
+            return CommandResult(
+                True,
+                "in-pass deadline reached mid-lane; deferred to next pass",
+                {"deadline_deferred": True},
+            )
+        finally:
+            markdown_guard.unbind_sink(sink_token)
 
 
 def _run_fleet_reap_sweep(

@@ -33,13 +33,14 @@ from _fakes_github import FakeGitHubWithMissingRequired
 from _fleet_dispatch_fixtures import (
     _StepClock,
     _per_repo_runtime_paths,
+    registered_repo,
 )
 from charlie_work.config import (
     AutoMergeConfig,
     OrchestratorConfig,
 )
 from charlie_work.fleet_dispatch import fleet_loop
-from charlie_work.fleet_lanes import _run_fleet_repo_lane
+from charlie_work.fleet_lanes import Lane, LanePolicy, _run_fleet_repo_lane
 from charlie_work.instrumentation import query_events
 from charlie_work.pass_deadline import (
     PassDeadlineExceeded,
@@ -75,16 +76,20 @@ def test_fleet_repo_lane_converts_mid_loop_refusal_to_partial(tmp_path: Path) ->
     lock = _lane_lock()
 
     result = _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        OrchestratorConfig(),
-        lock,
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            OrchestratorConfig(),
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=lock,
+            retired=False,
+        ),
         work_only=False,
-        drain=False,
         limit=3,
         merge=True,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
         deadline_exceeded=lambda: False,
     )
 
@@ -107,16 +112,20 @@ def test_fleet_repo_lane_converts_work_only_refusal_to_partial(tmp_path: Path) -
     lock = _lane_lock()
 
     result = _run_fleet_repo_lane(
-        "owner/repo1",
-        app,
-        OrchestratorConfig(),
-        lock,
+        Lane.adopt(
+            registered_repo("owner/repo1"),
+            app,
+            app.gh,
+            OrchestratorConfig(),
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "state.json",
+            lock=lock,
+            retired=False,
+        ),
         work_only=True,
-        drain=False,
         limit=3,
         merge=None,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "state.json",
         deadline_exceeded=lambda: False,
     )
 

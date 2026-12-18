@@ -48,6 +48,7 @@ from charlie_work.orchestration.misc_review_verdicts import _run_review_reap_swe
 from charlie_work.pass_deadline import PassDeadline
 
 from _fake_transport import FakeAdapter, Runtime, Sleeps, ok
+from _fleet_dispatch_fixtures import registered_repo
 from _src_ast import parsed, source_files, source_text
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
@@ -620,7 +621,7 @@ def test_exactly_one_rate_limited_event_per_window_across_clients(tmp_path: Path
 
 
 def test_the_work_only_lane_defers_dispatch_below_800(tmp_path: Path) -> None:
-    from charlie_work.fleet_lanes import _run_fleet_repo_lane
+    from charlie_work.fleet_lanes import Lane, LanePolicy, _run_fleet_repo_lane
 
     app = _app(tmp_path, 600)
     app.repo_root = tmp_path
@@ -628,16 +629,20 @@ def test_the_work_only_lane_defers_dispatch_below_800(tmp_path: Path) -> None:
     released: list[bool] = []
     lock = SimpleNamespace(release=lambda: released.append(True))
     result = _run_fleet_repo_lane(
-        "r",
-        app,  # type: ignore[arg-type]
-        SimpleNamespace(review_dispatch=SimpleNamespace(enabled=True)),  # type: ignore[arg-type]
-        lock,
+        Lane.adopt(
+            registered_repo("r"),
+            app,  # type: ignore[arg-type]
+            app.gh,
+            SimpleNamespace(review_dispatch=SimpleNamespace(enabled=True)),  # type: ignore[arg-type]
+            policy=LanePolicy(drain=False),
+            fleet_state_path=tmp_path / "fleet-state.json",
+            lock=lock,
+            retired=False,
+        ),
         work_only=True,
-        drain=False,
         limit=None,
         merge=None,
         ensure_labels=False,
-        fleet_state_path=tmp_path / "fleet-state.json",
     )
     try:
         assert result.ok and result.data == {"budget_deferred": True}

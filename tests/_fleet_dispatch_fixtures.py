@@ -27,6 +27,7 @@ from charlie_work.fleet_dispatch import _CiFleetDirtyCheck
 from charlie_work.main_sync import MainSyncPassResult
 from charlie_work.notify import NotifyResult
 from charlie_work.pending_sync import BootSyncRepair
+from charlie_work.registered_repos import RegisteredRepo
 from charlie_work.supervise import SelfDeployResult
 from charlie_work.command_result import CommandResult
 
@@ -48,6 +49,10 @@ SUPERVISOR_STARTED_AT = _iso(_supervisor_started)
 
 
 SUPERVISOR_BEAT_AT = _iso(_supervisor_started + timedelta(seconds=2609))
+
+
+def registered_repo(key: str = "owner/repo1", repo_root: Path | None = None) -> RegisteredRepo:
+    return RegisteredRepo(key, repo_root, None, None, False, "", None)
 
 
 class _StepClock:
