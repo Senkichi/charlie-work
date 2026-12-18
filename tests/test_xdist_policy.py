@@ -1,13 +1,24 @@
-"""Tests for ``tests/_xdist_policy.py`` (HS-CW-1): small explicit runs stay serial."""
+"""Tests for the xdist execution policy (HS-CW-1)."""
 
 from __future__ import annotations
 
+import tomllib
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from _xdist_policy import SMALL_RUN_MAX_ARGS, small_run_workers
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def test_distributed_runs_keep_each_file_on_one_worker() -> None:
+    """Module-scoped fixtures are per xdist process, so a file stays on one worker."""
+    ini = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["tool"]["pytest"][
+        "ini_options"
+    ]
+    assert "--dist=loadfile" in ini["addopts"].split()
 
 
 def _touch(tmp_path: Path, name: str) -> Path:

@@ -76,8 +76,8 @@ def _warm_repo_template() -> None:
     """Charge the per-process repo template build to setup, not a test's call.
 
     ``run_both`` takes ~0.5 s when it is a worker's first ``_fresh_repo`` caller
-    and ~0.2 s after; under ``--dist=load`` and shard splits any test can be
-    that caller, and the test ledger samples call time only (issue #3188).
+    and ~0.2 s after; xdist scheduling and shard splits decide which worker pays
+    that per-process cost, and the test ledger samples call time only (issue #3188).
     """
     warm_repo_template()
 
