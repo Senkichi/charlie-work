@@ -10,6 +10,10 @@ from __future__ import annotations
 from typing import Any
 
 from charlie_work import local_suite_runner
+from charlie_work.local_gate import apply as local_gate_apply
+from charlie_work.local_gate import gather as local_gate_gather
+from charlie_work.local_gate.decide import decide_claim
+from charlie_work.local_gate.model import GateClaim, decode_gate
 
 
 def _local_gate_try_reuse(
@@ -29,8 +33,8 @@ def _local_gate_try_reuse(
 
     Must run before ``launch_suite_gate``, which scrubs the prior result. A
     passing suite for this exact (head, base) pair settles through the normal
-    ``_local_gate_resolve_result`` path: no new suite process, same drift check,
-    same merge bookkeeping.
+    gather/decide/apply path: no new suite process, same drift check, same
+    merge bookkeeping.
     """
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, int(pr_key))
     reused = local_suite_runner.reusable_gate_result(
@@ -53,19 +57,41 @@ def _local_gate_try_reuse(
         },
     )
     entry["reused_result"] = True
-    return self._local_gate_resolve_result(
+    record = {
+        **record,
+        "local_suite_head": gate_head,
+        "local_suite_base_sha": gate_base,
+        "local_suite_argv": list(argv),
+    }
+    claim = GateClaim(
+        pid=None,
+        process_start_time=None,
+        started_at=None,
+        log=None,
+        gate_dir=None,
+        head=gate_head,
+        base_sha=gate_base,
+        argv=tuple(argv),
+    )
+    facts = local_gate_gather.gather_reused(
+        pr_number=pr_number,
+        claim=claim,
+        counters=decode_gate(record).counters,
+        result=reused,
+        paths=paths,
+        repo_root=self.repo_root,
+        base_ref=base_ref,
+    )
+    step = decide_claim(facts)
+    return local_gate_apply.apply_claim_step(
+        self,
         pr_key=pr_key,
-        record={
-            **record,
-            "local_suite_head": gate_head,
-            "local_suite_base_sha": gate_base,
-            "local_suite_argv": list(argv),
-        },
+        record=record,
         entry=entry,
         branch=branch,
         base_ref=base_ref,
-        live_head=gate_head or "",
         decision=decision,
-        result=reused,
+        facts=facts,
+        step=step,
         paths=paths,
     )

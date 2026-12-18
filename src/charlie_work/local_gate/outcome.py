@@ -9,7 +9,7 @@ import re
 from enum import Enum
 
 
-# Issue #2127: bound on infra relaunches per gate episode (see local_gate_infra_relaunch).
+# Issue #2127: bound on infra relaunches per gate episode.
 LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES = 2
 
 
