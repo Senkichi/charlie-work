@@ -18,7 +18,8 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from .config import OrchestratorConfig
-from .state import reviewer_quota_last_probe_cleared_at, without_review_dispatch_claim
+from .review_claim import LaunchAbandoned, step
+from .state import reviewer_quota_last_probe_cleared_at
 from .verdict_parsing import _extract_terminating_cause
 from .worker import WorkerView
 from .write_gate import WriteGate
@@ -133,10 +134,8 @@ def apply_provider_api_error(
                 },
                 level="warning",
             )
-        new_pr = without_review_dispatch_claim(pr_state)
-        attempts = int(pr_state.get("review_dispatch_attempt_count", 0))
-        if attempts > 0:
-            new_pr["review_dispatch_attempt_count"] = attempts - 1
+        change = step(pr_state, LaunchAbandoned())
+        new_pr = change.over(pr_state)
     new_pr["review_log_unreadable_streak"] = 0
     new_pr["review_api_error_streak"] = streak
     state["prs"][pr_key] = new_pr

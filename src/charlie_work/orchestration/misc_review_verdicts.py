@@ -27,6 +27,7 @@ from charlie_work.budget_gates import budget_deferral
 from charlie_work.devin_review_resume import resume_exec_rejected_review
 from charlie_work.harnesses import REVIEWER_ADAPTER_KINDS
 from charlie_work.process_utils import find_worker_terminal_status
+from charlie_work.review_claim import DeployInterrupted, step
 from charlie_work.review_deploy_interruption import (
     deploy_interrupted_review,
     self_deploy_state_path,
@@ -44,7 +45,6 @@ from charlie_work.verdict_parsing import (
     _parse_review_verdict_from_log,
     _reviewer_session_metrics,
 )
-from charlie_work.state import without_review_dispatch_claim
 from charlie_work.worker import iter_workers
 from charlie_work.worktree import review_checkout_kwargs
 
@@ -178,11 +178,8 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
             with _wf.state_lock(self.paths.state_file):
                 state = _wf.load_state(self.paths.state_file)
                 ps = state["prs"].get(str(pr_number), {})
-                rolled_back = without_review_dispatch_claim(ps)
-                attempts = int(ps.get("review_dispatch_attempt_count", 0))
-                if attempts > 0:
-                    rolled_back["review_dispatch_attempt_count"] = attempts - 1
-                state["prs"][str(pr_number)] = rolled_back
+                change = step(ps, DeployInterrupted())
+                state["prs"][str(pr_number)] = change.over(ps)
                 # write-gate-exempt(issue=2103): same raw state write shape as the other review-reap sites in this module; no write_gate param.
                 state = _wf.append_event(
                     state,
