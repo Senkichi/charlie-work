@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+from _src_ast import parsed
+
 
 def test_workflow_reexports_the_moved_helpers() -> None:
     import charlie_work.review_turn_cap as review_turn_cap
@@ -22,7 +24,7 @@ def test_review_turn_cap_does_not_import_workflow() -> None:
     source_path = (
         Path(__file__).resolve().parents[1] / "src" / "charlie_work" / "review_turn_cap.py"
     )
-    tree = ast.parse(source_path.read_text(encoding="utf-8"), filename=str(source_path))
+    tree = parsed(source_path)
 
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
