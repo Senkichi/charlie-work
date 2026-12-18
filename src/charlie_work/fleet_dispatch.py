@@ -42,9 +42,11 @@ from .fleet_health_baseline import (  # noqa: F401  (deliberate re-export)
 )
 from .fleet_paths import fleet_dir, warn_fleet_dir_virtualization_on_write
 from .fleet_registry import (
+    FleetRegistry,
+    RegisteredRepo,
+    Unresolved,
     _load_registry,
     _select_repos,
-    _well_formed_entries,
     count_fleet_live_sessions,
     count_fleet_runners,
 )
@@ -104,7 +106,6 @@ from .pending_sync import (
 )
 from .repo_retirement import (
     entry_config_path,
-    entry_is_retired,
     retired_pass_disposition,
     retired_repo_is_quiescent,
 )
@@ -414,6 +415,16 @@ def _api_worker_configured(config: OrchestratorConfig) -> bool:
     return config.api_worker != ApiWorkerConfig()
 
 
+def _typed_registry(fleet_dir_override: str | None) -> FleetRegistry:
+    """The Fleet registry for the config-only walkers. Transitional: read through
+    this module's ``_load_registry`` name so tests that patch it keep intercepting.
+    """
+    path = layout.fleet_registry_path(override=fleet_dir_override)
+    return FleetRegistry.from_mapping(
+        _load_registry(path), path=path, fleet_dir_override=fleet_dir_override
+    )
+
+
 def compute_api_worker_fleet_report(
     *,
     fleet_dir_override: str | None = None,
@@ -454,63 +465,57 @@ def compute_api_worker_fleet_report(
     from .api_budget import budget_status, ledger_path, load_ledger
     from .worker import iter_workers
 
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _load_registry(fleet_json_path)
-    repos = _well_formed_entries(registry.get("repos", {}))
-    if not repos:
+    registry = _typed_registry(fleet_dir_override)
+    if not registry.repos:
         return None
 
     enabled_k = 0
     configured_m = 0
-    representative: tuple[str, OrchestratorConfig, dict[str, Any]] | None = None
+    representative: tuple[str, OrchestratorConfig, RegisteredRepo] | None = None
 
     # Keep every successfully resolved config so the live-api count loop below
     # can honor devin.sessions_dir without re-loading per-repo config twice.
-    repo_configs: dict[str, tuple[Path, OrchestratorConfig, dict[str, Any]]] = {}
+    repo_configs: dict[str, tuple[Path, OrchestratorConfig, RegisteredRepo]] = {}
 
-    for repo_key, entry in repos.items():
-        repo_root = Path(entry.get("repo_root") or "")
+    for repo in registry.repos:
+        repo_root = repo.repo_root
         # Issue #3348: no recorded root is a stale entry, never the cwd.
-        if not entry.get("repo_root") or not repo_root.is_dir():
+        if repo_root is None or not repo_root.is_dir():
             continue
-        config = preloaded_configs.get(repo_key) if preloaded_configs else None
+        config = preloaded_configs.get(repo.key) if preloaded_configs else None
         if config is None:
-            try:
-                config = load_layered_config(
-                    repo_root,
-                    entry_config_path(repo_root, entry),
-                    fleet_dir_override=fleet_dir_override,
-                )
-            except Exception:  # noqa: BLE001 - match _take_fleet_snapshot / count_fleet_live_sessions containment
+            loaded = repo.load_config(load=load_layered_config)
+            if isinstance(loaded, Unresolved):
                 continue
+            config = loaded
         if config is None:
             continue
-        repo_configs[repo_key] = (repo_root, config, entry)
+        repo_configs[repo.key] = (repo_root, config, repo)
         if not _api_worker_configured(config):
             continue
         configured_m += 1
         if config.api_worker.enabled:
             enabled_k += 1
             if representative is None:
-                representative = (repo_key, config, entry)
+                representative = (repo.key, config, repo)
         elif representative is None:
-            representative = (repo_key, config, entry)
+            representative = (repo.key, config, repo)
 
     if configured_m == 0:
         return None
 
     assert representative is not None  # configured_m > 0 guarantees this
-    _, rep_config, rep_entry = representative
+    _, rep_config, rep_repo = representative
     provider_name = rep_config.api_worker.provider
 
     # Spend from the representative repo's ledger (read-only).
-    state_dir_str = rep_entry.get("state_dir")
+    rep_state_dir = rep_repo.state_dir
     today_usd = 0.0
     lifetime_usd = 0.0
     cap_usd = rep_config.api_worker.budget.lifetime_usd
-    if state_dir_str:
+    if rep_state_dir is not None:
         try:
-            ledger_file = ledger_path(Path(state_dir_str))
+            ledger_file = ledger_path(rep_state_dir)
             ledger = load_ledger(ledger_file)
             resolved_now = now if now is not None else datetime.now(UTC)
             today = resolved_now.strftime("%Y-%m-%d")
@@ -524,18 +529,17 @@ def compute_api_worker_fleet_report(
     # above so devin.sessions_dir overrides (including the fleet-wide layer)
     # are honored and no redundant config load is performed.
     live = 0
-    for _repo_key, entry in repos.items():
-        state_dir_str = entry.get("state_dir")
-        if not state_dir_str:
+    for repo in registry.repos:
+        state_dir = repo.state_dir
+        if state_dir is None:
             continue
-        repo_data = repo_configs.get(_repo_key)
+        repo_data = repo_configs.get(repo.key)
         if repo_data is None:
             continue
-        _, config, _ = repo_data
-        state_dir = Path(state_dir_str)
+        repo_root, config, _ = repo_data
         sessions_dir = layout.resolve_state_child(
             config.devin.sessions_dir,
-            repo_root=Path(entry.get("repo_root") or ""),
+            repo_root=repo_root,
             default=layout.sessions_dir_default(state_dir),
         )
         if not sessions_dir.is_dir():
@@ -676,13 +680,12 @@ def _run_fleet_allocation_prologue(
     # fleet-level store is the correct target — it is the same one
     # ``supervisor_lifecycle`` already writes host-wide events to, and the
     # per-repo databases are disjoint from it by event scope.
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _load_registry(fleet_json_path)
+    registry = _typed_registry(fleet_dir_override)
     anchor_root: Path | None = None
-    for entry in _well_formed_entries(registry.get("repos", {})).values():
-        candidate = Path(entry.get("repo_root") or "")
+    for repo in registry.repos:
+        candidate = repo.repo_root
         # Issue #3348: no recorded root is a stale entry, never the cwd.
-        if entry.get("repo_root") and candidate.is_dir():
+        if candidate is not None and candidate.is_dir():
             anchor_root = candidate
             break
 
@@ -918,29 +921,24 @@ def _run_fleet_autoscale_prologue(
     # Pick a representative repo with runner_scaling enabled. Its runtime config
     # is used for the fleet-wide runner count (all repos share the same retry
     # knobs) and for the subsequent autoscale observation/actions.
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _load_registry(fleet_json_path)
-    repos_map = _well_formed_entries(registry.get("repos", {}))
+    registry = _typed_registry(fleet_dir_override)
 
     representative_repo = None
-    for repo_key, entry in repos_map.items():
-        repo_root = Path(entry.get("repo_root") or "")
+    for repo in registry.repos:
+        repo_root = repo.repo_root
         # Issue #3348: no recorded root is a stale entry, never the cwd.
-        if not entry.get("repo_root") or not repo_root.exists():
+        if repo_root is None or not repo_root.exists():
             continue
 
-        try:
-            # Load per-repo config to check if runner_scaling is enabled
-            config = load_layered_config(
-                repo_root,
-                entry_config_path(repo_root, entry),
-                fleet_dir_override=fleet_dir_override,
-            )
-            if config.runner_scaling.enabled:
-                representative_repo = (repo_key, repo_root, config)
-                break
-        except (ConfigError, GitHubError):
-            continue
+        # Load per-repo config to check if runner_scaling is enabled
+        config = repo.load_config(load=load_layered_config)
+        if isinstance(config, Unresolved):
+            if config.error is None or isinstance(config.error, (ConfigError, GitHubError)):
+                continue
+            raise config.error
+        if config.runner_scaling.enabled:
+            representative_repo = (repo.key, repo_root, config)
+            break
 
     if not representative_repo:
         logger.info("Fleet autoscale prologue: no repo with runner_scaling enabled found")
@@ -2670,37 +2668,36 @@ def _take_fleet_snapshot(
     fleet_dir_override: str | None = None,
 ) -> FleetLocalSnapshot:
     """Capture a cheap, network-free snapshot across all registered fleet repos."""
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _load_registry(fleet_json_path)
-    repos = _well_formed_entries(registry.get("repos", {}))
+    registry = _typed_registry(fleet_dir_override)
 
     repo_snapshots: set[tuple[str, LocalSnapshot]] = set()
-    for repo_key, entry in repos.items():
-        retired = entry_is_retired(entry)
-        state_dir_str = entry.get("state_dir")
-        if not state_dir_str:
+    for repo in registry.repos:
+        retired = repo.read_retired()
+        state_dir = repo.state_dir
+        if state_dir is None or not state_dir.exists():
             continue
-        state_dir = Path(state_dir_str)
-        if not state_dir.exists():
-            continue
-        repo_root = Path(entry.get("repo_root") or "")
+        recorded_root = repo.repo_root
         config: OrchestratorConfig | None = None
         # Issue #3348: no recorded root is a stale entry, never the cwd.
-        if entry.get("repo_root") and repo_root.is_dir():
+        if recorded_root is not None and recorded_root.is_dir():
             try:
                 config = _snapshot_config(
-                    repo_root,
-                    entry_config_path(repo_root, entry),
+                    recorded_root,
+                    repo.config_path,
                     fleet_dir_override,
                 )
             except Exception:  # noqa: BLE001 - match count_fleet_live_sessions containment
                 config = None
+        # With no recorded root, retired is False and config stays None, so
+        # neither retired_repo_is_quiescent nor _repo_state_dirs reads this
+        # placeholder.
+        repo_root = recorded_root if recorded_root is not None else Path()
         # Issue #2754 drain rule: a retired repo leaves the snapshot only once
         # quiescent, so `fleet stop --drain` waits for its wind-down workers.
         if retired and retired_repo_is_quiescent(repo_root, config, state_dir):
             continue
         sessions_dir, prs_dir, worktrees_dir = _repo_state_dirs(repo_root, state_dir, config)
-        repo_snapshots.add((repo_key, take_snapshot(sessions_dir, prs_dir, worktrees_dir)))
+        repo_snapshots.add((repo.key, take_snapshot(sessions_dir, prs_dir, worktrees_dir)))
 
     return FleetLocalSnapshot(frozenset(repo_snapshots))
 
@@ -2726,9 +2723,10 @@ def _fleet_has_configured_repos(
     the #851 exit shape this alarm targets breaks out of the supervisor loop
     *before* ``fleet_loop`` is ever called.
     """
-    registry = _load_registry(layout.fleet_registry_path(override=fleet_dir_override))
     # Issue #2754: retired repos do not count as configured fleet work.
-    return any(not entry.get("retired") for _key, entry in _select_repos(registry, repos))
+    return any(
+        not repo.read_retired() for repo in _typed_registry(fleet_dir_override).select(repos)
+    )
 
 
 # Exit reasons that mean "the code on disk changed underneath this process", so
