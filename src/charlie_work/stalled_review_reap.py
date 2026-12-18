@@ -50,6 +50,7 @@ from .config import OrchestratorConfig
 from .github import GitHubLike
 from . import host as _host
 from .instrumentation import log_event
+from .review_claim import LaunchAbandoned, step
 from .review_decision import resolve_decision_payload
 from .state import (
     _REVIEW_STALE_CLAIM_TIMEOUT_MINUTES,
@@ -726,10 +727,8 @@ def _detect_and_handle_stalled_reviews(
             # decrement the attempt counter: the reviewer hit a provider
             # limit, not a PR-specific failure, so this must not consume the
             # per-PR dispatch attempt budget.
-            rolled_back = without_review_dispatch_claim(pr_state)
-            attempt_count = int(pr_state.get("review_dispatch_attempt_count", 0))
-            if attempt_count > 0:
-                rolled_back["review_dispatch_attempt_count"] = attempt_count - 1
+            change = step(pr_state, LaunchAbandoned())
+            rolled_back = change.over(pr_state)
             rolled_back["review_log_unreadable_streak"] = 0
             rolled_back["review_api_error_streak"] = 0
             state["prs"][pr_key] = rolled_back
@@ -902,10 +901,8 @@ def _detect_and_handle_stalled_reviews(
             # reviewer whose readable log will classify correctly and arm
             # backoff on the next sweep; if it is not, the PR re-dispatches
             # without burning its budget (issue #1069).
-            rolled_back = without_review_dispatch_claim(pr_state)
-            attempt_count = int(pr_state.get("review_dispatch_attempt_count", 0))
-            if attempt_count > 0:
-                rolled_back["review_dispatch_attempt_count"] = attempt_count - 1
+            change = step(pr_state, LaunchAbandoned())
+            rolled_back = change.over(pr_state)
             rolled_back["review_log_unreadable_streak"] = streak
             state["prs"][pr_key] = rolled_back
             event_payload = {

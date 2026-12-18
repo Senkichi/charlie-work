@@ -31,6 +31,7 @@ from _review_claim_sites_sweep_driver import (
     deploy_interrupted,
     outage_past_bound,
     outage_within_bound,
+    sweep_harness_auth_refund,
     sweep_not_throttled,
     sweep_stale_dispatched,
     sweep_stale_pending,
@@ -468,6 +469,30 @@ def test_sweep_unreadable_refund(tmp_path, fake_host) -> None:
    'reason': 'review_log_unreadable',
    'started_at': '2026-02-03T03:04:05Z',
    'streak': 1})]
+
+
+def test_sweep_harness_auth_refund(tmp_path, fake_host) -> None:
+    result = sweep_harness_auth_refund(tmp_path, fake_host)
+    assert result.claims == {'100': _seeded_claim(**{'review_api_error_streak': 0,
+ 'review_dispatch_attempt_count': 0,
+ 'review_dispatch_failed_at': None,
+ 'review_dispatch_pending_at': None,
+ 'review_dispatched_at': None,
+ 'review_log_unreadable_streak': 0,
+ 'review_reaped_for': None,
+ 'review_turn_limit_summary_posted': False,
+ 'reviewer_pid': None,
+ 'reviewer_process_start_time': None})}
+    assert result.events == [('review_dispatch_stalled',
+  {'evidence': (
+   '{"type":"assistant","message":{"model":"<synthetic>","error":"authentication_failed",'
+   '"content":[{"type":"text","text":"Failed to authenticate: this login reached its time limit and cannot be renewed"}],'
+   '"usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_toke'),
+   'harness': 'claude-code',
+   'pid': 99999,
+   'pr_number': 100,
+   'reason': 'harness_auth_failed',
+   'started_at': '2026-02-03T03:04:05Z'})]
 
 
 def test_sweep_not_throttled(tmp_path, fake_host) -> None:

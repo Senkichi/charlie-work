@@ -13,8 +13,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any, NamedTuple
 
+from .review_claim import LaunchAbandoned, step
 from .role_quota_ledger import record_classified_death
-from .state import without_review_dispatch_claim
 from .throttle_signatures import HARNESS_AUTH_FAILED_KIND
 from .worker import WorkerView
 from .write_gate import WriteGate
@@ -85,10 +85,8 @@ def apply_harness_auth_failure(
         repo=repo,
     )
 
-    rolled_back = without_review_dispatch_claim(pr_state)
-    attempt_count = int(pr_state.get("review_dispatch_attempt_count", 0))
-    if attempt_count > 0:
-        rolled_back["review_dispatch_attempt_count"] = attempt_count - 1
+    change = step(pr_state, LaunchAbandoned())
+    rolled_back = change.over(pr_state)
     rolled_back["review_log_unreadable_streak"] = 0
     rolled_back["review_api_error_streak"] = 0
     rolled_back["review_turn_limit_miss_streak"] = 0
