@@ -9,6 +9,8 @@ request.
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import functools
 from pathlib import Path
 from typing import Any
 from unittest.mock import ANY, MagicMock, patch
@@ -17,6 +19,8 @@ import pytest
 
 from _fleet_dispatch_fixtures import (
     _drained_fleet_result,
+    _make_fleet_json,
+    _make_repo,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
 )
@@ -30,6 +34,8 @@ from charlie_work.fleet_dispatch import (
     run_fleet_supervise,
     run_fleet_supervise_loop,
 )
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, open_lane
+from charlie_work.fleet_paths import fleet_dir
 from charlie_work.fleet_stop import (
     clear_fleet_stop_request,
     read_fleet_stop_request,
@@ -41,6 +47,8 @@ from charlie_work.supervise import LocalSnapshot
 from charlie_work.supervise_loop import EXIT_RESTART_REQUESTED
 from charlie_work.supervisor_lifecycle import supervisor_heartbeat_path
 from charlie_work.command_result import CommandResult
+
+_RETIREMENT_SWEEP_PATCH_TARGET = "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep"
 
 
 def test_write_then_read_round_trips(tmp_path: Path) -> None:
@@ -530,18 +538,9 @@ def test_run_fleet_supervise_loop_keyboard_interrupt_exits_cleanly(
 # --- drain dispatch suppression inside a pass --------------------------------
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_drain_suppresses_all_new_dispatch(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Issue #1716: fleet_loop(drain=True) launches nothing new.
 
@@ -551,33 +550,31 @@ def test_fleet_loop_drain_suppresses_all_new_dispatch(
     so a repo whose real config enables review dispatch still launches no
     reviewer while the fleet drains.
     """
-    registry = {
-        "repos": {
-            "owner/repo1": {
-                "repo_root": str(tmp_path / "repo1"),
-                "config_path": "orchestrator.config.yaml",
-            }
-        }
+    fleet_root = tmp_path / "fleet"
+    repo_root = _make_repo(tmp_path, "repo1", api_worker=None)
+    repos = {
+        "owner/repo1": {"repo_root": str(repo_root), "config_path": "orchestrator.config.yaml"}
     }
-    mock_load_registry.return_value = registry
-    (tmp_path / "repo1").mkdir()
+    _make_fleet_json(tmp_path, fleet_root, repos)
+    monkeypatch.setattr(_RETIREMENT_SWEEP_PATCH_TARGET, lambda *_args: [])
 
     # Enabled deliberately: drain must flip it, and a default-False config
     # could not prove that.
-    mock_load_layered_config.return_value = OrchestratorConfig(
-        review_dispatch=ReviewDispatchConfig(enabled=True)
-    )
-    mock_paths = MagicMock()
-    mock_paths.root = tmp_path / ".var" / "charlie-work"
-    mock_runtime_paths.return_value = mock_paths
-
+    config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
     mock_app = MagicMock()
     mock_app.loop.return_value = CommandResult(True, "repo1 loop complete", {})
-    mock_app_class.return_value = mock_app
-    mock_gh_class.return_value = MagicMock()
+    app_class = MagicMock(return_value=mock_app)
+    state_path = layout.state_file_path(fleet_dir(override=str(fleet_root)))
+    ports = dataclasses.replace(
+        REAL_LANE_PORTS,
+        load_layered_config=lambda *_args, **_kwargs: config,
+        GitHub=MagicMock(),
+        OrchestratorApp=app_class,
+    )
+    opener = functools.partial(open_lane, fleet_state_path=state_path, ports=ports)
 
     fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_root),
         global_config=None,
         repos=None,
         limit=3,
@@ -585,6 +582,7 @@ def test_fleet_loop_drain_suppresses_all_new_dispatch(
         dry_run=False,
         work_only=False,
         drain=True,
+        lane_opener=opener,
     )
 
     # limit 0 reaches the per-repo loop — dispatch_rework/dispatch slice
@@ -593,57 +591,47 @@ def test_fleet_loop_drain_suppresses_all_new_dispatch(
     # The config handed to OrchestratorApp is the pass-local copy with
     # review dispatch disabled — dispatch_reviews() early-returns after its
     # reaper sweeps, so no reviewer is launched either.
-    config_seen = mock_app_class.call_args.args[2]
+    config_seen = app_class.call_args.args[2]
     assert config_seen.review_dispatch.enabled is False
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_no_drain_keeps_limit_and_review_dispatch(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Control for the drain test: drain=False (default) changes nothing."""
-    registry = {
-        "repos": {
-            "owner/repo1": {
-                "repo_root": str(tmp_path / "repo1"),
-                "config_path": "orchestrator.config.yaml",
-            }
-        }
+    fleet_root = tmp_path / "fleet"
+    repo_root = _make_repo(tmp_path, "repo1", api_worker=None)
+    repos = {
+        "owner/repo1": {"repo_root": str(repo_root), "config_path": "orchestrator.config.yaml"}
     }
-    mock_load_registry.return_value = registry
-    (tmp_path / "repo1").mkdir()
+    _make_fleet_json(tmp_path, fleet_root, repos)
+    monkeypatch.setattr(_RETIREMENT_SWEEP_PATCH_TARGET, lambda *_args: [])
 
-    mock_load_layered_config.return_value = OrchestratorConfig(
-        review_dispatch=ReviewDispatchConfig(enabled=True)
-    )
-    mock_paths = MagicMock()
-    mock_paths.root = tmp_path / ".var" / "charlie-work"
-    mock_runtime_paths.return_value = mock_paths
-
+    config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
     mock_app = MagicMock()
     mock_app.loop.return_value = CommandResult(True, "repo1 loop complete", {})
-    mock_app_class.return_value = mock_app
-    mock_gh_class.return_value = MagicMock()
+    app_class = MagicMock(return_value=mock_app)
+    state_path = layout.state_file_path(fleet_dir(override=str(fleet_root)))
+    ports = dataclasses.replace(
+        REAL_LANE_PORTS,
+        load_layered_config=lambda *_args, **_kwargs: config,
+        GitHub=MagicMock(),
+        OrchestratorApp=app_class,
+    )
+    opener = functools.partial(open_lane, fleet_state_path=state_path, ports=ports)
 
     fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_root),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     mock_app.loop.assert_called_once_with(3, merge=True, deadline_exceeded=ANY)
-    config_seen = mock_app_class.call_args.args[2]
+    config_seen = app_class.call_args.args[2]
     assert config_seen.review_dispatch.enabled is True
