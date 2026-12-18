@@ -10,7 +10,10 @@ from collections.abc import Callable
 from typing import Any
 
 from charlie_work.github_capabilities._base import GitHubRunResult
-from charlie_work.github_capabilities.workflow_runs import RunCommand
+from charlie_work.github_capabilities.workflow_runs import (
+    RunCommand,
+    WORKFLOW_RUN_ROW_FIELDS,
+)
 
 
 class OpScript:
@@ -102,6 +105,76 @@ class NamedOpsFake:
             {},
             default=default,
         )
+
+    def workflow_runs_on_branch(
+        self,
+        workflow: str,
+        branch: str,
+        *,
+        status: str | None = None,
+        event: str | None = None,
+        limit: int = 100,
+    ) -> GitHubRunResult:
+        def default() -> GitHubRunResult:
+            answer: Any = None
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+                argv = ["run", "list", "--workflow", workflow, "--branch", branch]
+                if status is not None:
+                    argv.extend(["--status", status])
+                if event is not None:
+                    argv.extend(["--event", event])
+                argv.extend(["--limit", str(limit), "--json", WORKFLOW_RUN_ROW_FIELDS])
+                answer = legacy_run(argv, json_output=True, allow_failure=True)
+                if isinstance(answer, list) and not answer and hasattr(self, "runs_response"):
+                    answer = getattr(self, "runs_response")
+            else:
+                answer = getattr(self, "runs_response", [])
+            if isinstance(answer, GitHubRunResult):
+                return answer
+            if isinstance(answer, list):
+                return op_ok(answer)
+            return op_ok([])
+
+        return self.ops.resolve(
+            "workflow_runs_on_branch",
+            (workflow, branch),
+            {"status": status, "event": event, "limit": limit},
+            default=default,
+        )
+
+    def workflow_run(self, run_id: int) -> dict[str, Any] | None:
+        def default() -> dict[str, Any] | None:
+            answer: Any = None
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+                answer = legacy_run(
+                    ["api", f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"],
+                    json_output=True,
+                    allow_failure=True,
+                )
+            if isinstance(answer, GitHubRunResult):
+                return answer.value if answer.ok and isinstance(answer.value, dict) else None
+            return answer if isinstance(answer, dict) else None
+
+        return self.ops.resolve("workflow_run", (run_id,), {}, default=default)
+
+    def actions_job_log(self, job_id: int) -> str | None:
+        def default() -> str | None:
+            answer: Any = None
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+                answer = legacy_run(
+                    ["api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
+                    allow_failure=True,
+                )
+            else:
+                return getattr(self, "job_logs", {}).get(job_id)
+            if isinstance(answer, GitHubRunResult):
+                return answer.value if answer.ok and isinstance(answer.value, str) else None
+            return answer if isinstance(answer, str) else None
+
+        return self.ops.resolve("actions_job_log", (job_id,), {}, default=default)
 
     @property
     def ops(self) -> OpScript:

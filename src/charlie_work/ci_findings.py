@@ -602,9 +602,9 @@ def _collect_gate_exemption_section(
     ``fetch_job_log`` is injected (rather than this function calling
     ``GitHub`` directly) so the section logic stays pure and unit-testable --
     the same seam ``_required_changes_from_checks`` uses for
-    ``fetch_annotations``. The caller passes a wrapper over
-    ``gh.run(["api", "repos/{owner}/{repo}/actions/jobs/{id}/logs"])`` that
-    returns the log text or ``None``.
+    ``fetch_annotations``. The caller passes a wrapper over the
+    ``actions_job_log`` named operation that returns the log text or
+    ``None``.
 
     Trust model, mirroring the gate itself:
 
