@@ -2354,8 +2354,8 @@ def fleet_loop(
         _record_lane_overruns()
     finally:
         # No cancel_futures: a submitted-but-never-started future cancelled here
-        # would skip the lane body's `finally: lock.release()` and strand the
-        # phase-1 supervisor lock for the process lifetime.
+        # would skip the lane body's close path and strand the phase-1
+        # supervisor lock for the process lifetime.
         lane_pool.shutdown(wait=False)
 
     # Results were recorded from two interleaved sources -- skips/prep errors
