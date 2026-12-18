@@ -9,25 +9,36 @@ for shared test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
 from __future__ import annotations
 
 import dataclasses
+import inspect
 import json as _json
 import os
 import subprocess
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
 import pytest
 from charlie_work import fleet_dispatch as _fleet_dispatch_module
+from charlie_work import layout
 from charlie_work.config import (
     OrchestratorConfig,
     RunnerAllocationConfig,
     RunnerScalingConfig,
 )
 from charlie_work.fleet_dispatch import _CiFleetDirtyCheck
+from charlie_work.fleet_lanes import (
+    REAL_LANE_PORTS,
+    Lane,
+    LanePolicy,
+    LaneSkip,
+    LaneSkipped,
+    open_lane,
+)
 from charlie_work.main_sync import MainSyncPassResult
 from charlie_work.notify import NotifyResult
 from charlie_work.pending_sync import BootSyncRepair
-from charlie_work.registered_repos import RegisteredRepo
+from charlie_work.registered_repos import RegisteredRepo, Unresolved, UnresolvedReason
 from charlie_work.supervise import SelfDeployResult
 from charlie_work.command_result import CommandResult
 
@@ -53,6 +64,105 @@ SUPERVISOR_BEAT_AT = _iso(_supervisor_started + timedelta(seconds=2609))
 
 def registered_repo(key: str = "owner/repo1", repo_root: Path | None = None) -> RegisteredRepo:
     return RegisteredRepo(key, repo_root, None, None, False, "", None)
+
+
+class ScriptedLanes:
+    """A scripted ``LaneOpener`` for fleet-pass tests.
+
+    Every call is recorded in ``calls`` as ``(repo.key, policy)``. A repo
+    whose ``repo_root`` is absent or not a directory gets exactly the stale
+    skip ``open_lane`` returns. Otherwise the key must be present in the
+    outcome mapping: a ``Lane`` or ``LaneSkipped`` is returned unchanged; a
+    ``LaneSkip`` member builds the matching skip; an ``Exception`` becomes
+    ``OPEN_FAILED`` carrying it; another ``BaseException`` is raised; a plain
+    function is called with ``(repo, policy)`` and its return is used; any
+    other value is treated as the lane's app and wrapped in a lockless
+    ``Lane.adopt`` against ``app.gh``. The scripted opener applies no notify
+    or drain transformation to ``config``.
+    """
+
+    def __init__(
+        self, outcomes: Mapping[str, object], *, fleet_dir: Path, config: OrchestratorConfig
+    ):
+        self.outcomes = dict(outcomes)
+        self.fleet_dir = fleet_dir
+        self.config = config
+        self.calls: list[tuple[str, LanePolicy]] = []
+
+    def __call__(self, repo: RegisteredRepo, policy: LanePolicy) -> Lane | LaneSkipped:
+        self.calls.append((repo.key, policy))
+        if repo.repo_root is None or not repo.repo_root.is_dir():
+            return open_lane(
+                repo,
+                policy,
+                fleet_state_path=layout.state_file_path(self.fleet_dir),
+                ports=REAL_LANE_PORTS,
+            )
+        if repo.key not in self.outcomes:
+            raise AssertionError(f"scripted_lanes has no outcome for {repo.key}")
+        outcome = self.outcomes[repo.key]
+        if isinstance(outcome, (Lane, LaneSkipped)):
+            return outcome
+        if isinstance(outcome, LaneSkip):
+            if outcome is LaneSkip.STALE:
+                return LaneSkipped(
+                    repo,
+                    LaneSkip.STALE,
+                    unresolved=Unresolved(
+                        UnresolvedReason.REPO_ROOT_MISSING,
+                        str(repo.repo_root),
+                    ),
+                )
+            if outcome is LaneSkip.RETIRED_QUIESCENT:
+                return LaneSkipped(
+                    repo,
+                    LaneSkip.RETIRED_QUIESCENT,
+                    raw_config=self.config,
+                    retired=True,
+                )
+            if outcome is LaneSkip.LOCK_HELD:
+                return LaneSkipped(
+                    repo,
+                    LaneSkip.LOCK_HELD,
+                    raw_config=self.config,
+                    retired=False,
+                )
+            return LaneSkipped(
+                repo,
+                LaneSkip.OPEN_FAILED,
+                error=RuntimeError("scripted open failure"),
+            )
+        if isinstance(outcome, Exception):
+            return LaneSkipped(repo, LaneSkip.OPEN_FAILED, error=outcome)
+        if isinstance(outcome, BaseException):
+            raise outcome
+        if inspect.isfunction(outcome):
+            return outcome(repo, policy)
+        return Lane.adopt(
+            repo,
+            outcome,
+            outcome.gh,
+            self.config,
+            policy=policy,
+            fleet_state_path=layout.state_file_path(self.fleet_dir),
+            lock=None,
+            retired=False,
+            raw_config=self.config,
+        )
+
+
+def scripted_lanes(
+    outcomes: Mapping[str, object] | None = None,
+    *,
+    fleet_dir: Path,
+    config: OrchestratorConfig | None = None,
+) -> ScriptedLanes:
+    """Build a callable scripted Lane opener; see ``ScriptedLanes``."""
+    return ScriptedLanes(
+        outcomes or {},
+        fleet_dir=fleet_dir,
+        config=OrchestratorConfig() if config is None else config,
+    )
 
 
 class _StepClock:
