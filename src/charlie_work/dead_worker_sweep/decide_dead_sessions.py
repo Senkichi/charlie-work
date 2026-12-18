@@ -30,7 +30,6 @@ from datetime import datetime
 from typing import Any
 
 from ..restart_intensity import Moment, RestartCaps, escalation_class, judge_redispatch
-from ..restart_intensity import EscalationClass  # noqa: F401 (deliberate re-export)
 from ..throttle_signatures import is_provider_throttle_failure
 from ..worktree import WORKTREE_UNSAFE_KINDS
 

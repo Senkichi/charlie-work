@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import ast
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import pytest
+from _src_ast import parsed
+
 from charlie_work import restart_intensity
 from charlie_work.config import WatchdogConfig
 from charlie_work.dead_worker_sweep import decide_dead_sessions
@@ -449,3 +453,24 @@ def test_judges_at_before_match_todays_dispatch_precheck_expressions() -> None:
 
 def test_escalation_class_has_one_definition() -> None:
     assert decide_dead_sessions.escalation_class is restart_intensity.escalation_class
+
+
+def test_sweep_modules_compare_no_restart_cap_inline() -> None:
+    root = Path(__file__).resolve().parents[1]
+    offenders: list[str] = []
+    for relative in (
+        "src/charlie_work/dead_worker_sweep/effects_rework.py",
+        "src/charlie_work/dead_worker_sweep/decide_dead_sessions.py",
+        "src/charlie_work/dead_worker_sweep/decide_redispatch.py",
+    ):
+        tree = parsed(root / relative)
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Compare):
+                continue
+            if any(
+                (isinstance(operand, ast.Name) and operand.id == "max_auto_redispatch")
+                or (isinstance(operand, ast.Attribute) and operand.attr == "max_auto_redispatch")
+                for operand in (node.left, *node.comparators)
+            ):
+                offenders.append(f"{relative}:{node.lineno}")
+    assert offenders == []
