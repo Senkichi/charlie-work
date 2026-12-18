@@ -20,7 +20,18 @@ of the scan.
 from __future__ import annotations
 
 import ast
+import io
+import itertools
+import tokenize
+from collections.abc import Iterator
 from pathlib import Path
+
+import pytest
+
+try:
+    import _tokenize
+except ImportError:  # PyPy and Python builds without the private C tokenizer
+    _tokenize = None
 
 import charlie_work
 from charlie_work import (
@@ -32,12 +43,13 @@ from charlie_work import (
     harnesses,
     opencode_worker,
 )
-from _src_ast import parsed, source_files, source_text
+from _src_ast import source_files
 
 PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 
 SUBJECT = "adapter_kind"
 RECORD_KINDS = "CLAUDE_RECORD_KINDS"
+_SUBJECT_BYTES = SUBJECT.encode("ascii")
 assert isinstance(getattr(claude_code, RECORD_KINDS), frozenset)  # the name still exists
 
 # Both spellings name a harness: the registry key ("devin-shell") and the
@@ -123,16 +135,132 @@ def _branch_lines(tree: ast.AST) -> list[int]:
     return sorted(lines)
 
 
+_TOKEN = tuple[int, str, tuple[int, int], tuple[int, int], str]
+_LOGICAL_LINE = tuple[int, int, str, int, str, bool]
+_TOKEN_LAYOUT_IGNORED = frozenset(
+    {
+        tokenize.ENCODING,
+        tokenize.ENDMARKER,
+        tokenize.NL,
+        tokenize.INDENT,
+        tokenize.DEDENT,
+        tokenize.COMMENT,
+    }
+)
+
+
+def _tokens(source: str) -> Iterator[_TOKEN]:
+    """Python tokens in the uniform five-field shape, fastest tokenizer first."""
+    if _tokenize is not None:
+        try:
+            raw = _tokenize.TokenizerIter(io.StringIO(source).readline, extra_tokens=True)
+            first = next(raw, None)
+        except (AttributeError, TypeError):
+            pass
+        else:
+            if (
+                first is not None
+                and len(first) == 5
+                and isinstance(first[0], int)
+                and isinstance(first[1], str)
+                and isinstance(first[2], tuple)
+            ):
+                # Some CPython versions expose the parser's C tokenizer here. It is
+                # private, so the shape check above is the compatibility gate;
+                # other versions fall back to the documented tokenizer below.
+                return itertools.chain((first,), raw)
+    return tokenize.generate_tokens(io.StringIO(source).readline)
+
+
+def _subject_logical_lines(source: str) -> list[_LOGICAL_LINE]:
+    """Subject-bearing logical-line spans and their harness-operand hints."""
+    logical: list[_LOGICAL_LINE] = []
+    start: int | None = None
+    first = ""
+    first_column = 0
+    last = ""
+    subject = False
+    harness_operand = False
+    for token in _tokens(source):
+        kind, text, position = token[0], token[1], token[2]
+        if kind == tokenize.NEWLINE:
+            if start is not None and subject:
+                logical.append((start, position[0], first, first_column, last, harness_operand))
+            start = None
+            first = ""
+            first_column = 0
+            last = ""
+            subject = False
+            harness_operand = False
+        elif kind in _TOKEN_LAYOUT_IGNORED:
+            continue
+        else:
+            if start is None:
+                start = position[0]
+                first = text
+                first_column = position[1]
+            if (kind == tokenize.NAME and text == SUBJECT) or (
+                kind == tokenize.STRING and SUBJECT in text
+            ):
+                subject = True
+            if (kind == tokenize.NAME and text == RECORD_KINDS) or kind == tokenize.STRING:
+                harness_operand = True
+            last = text
+    if start is not None and subject:
+        logical.append((start, source.count("\n") + 1, first, first_column, last, harness_operand))
+    return logical
+
+
+def _branch_lines_in_source(source: str) -> list[int]:
+    """Branch lines in ``source``, parsing only logical lines naming the subject.
+
+    A comparison cannot span logical lines, so each candidate line is a complete
+    parse unit. Context-only headers fall back to the whole file; ``elif`` is
+    rewritten to ``if`` because the rewrite preserves every expression inside it.
+    """
+    rows = source.splitlines(keepends=True)
+    lines: list[int] = []
+    for start, end, first, first_column, last, harness_operand in _subject_logical_lines(source):
+        segment = "".join(rows[start - 1 : end])
+        if first == "match":
+            return _branch_lines(ast.parse(source))
+        if not harness_operand:
+            continue
+        if first in {"case", "except"}:
+            return _branch_lines(ast.parse(source))
+        if first == "elif":
+            segment = segment[:first_column] + "if" + segment[first_column + 4 :]
+        first_row = rows[start - 1]
+        indent = first_row[: len(first_row) - len(first_row.lstrip(" \t"))]
+        wrapped = bool(indent)
+        if wrapped:
+            segment = "if True:\n" + segment
+        if last == ":":
+            if not segment.endswith("\n"):
+                segment += "\n"
+            segment += indent + "    pass\n"
+        try:
+            tree = ast.parse(segment)
+        except SyntaxError:
+            return _branch_lines(ast.parse(source))
+        offset = start - 1 - int(wrapped)
+        lines.extend(line + offset for line in _branch_lines(tree))
+    return sorted(lines)
+
+
 def _sites(root: Path) -> dict[str, list[int]]:
     """``{relative posix path: branch lines}`` for every non-exempt file under ``root``."""
     sites: dict[str, list[int]] = {}
     for path in source_files(root):
         relative = path.relative_to(root).as_posix()
-        # A comparison of ``adapter_kind`` cannot exist in a file whose text
-        # lacks the identifier; the filter keeps untouched files out of the parse.
-        if relative in ALLOWED or SUBJECT not in source_text(path):
+        if relative in ALLOWED:
             continue
-        lines = _branch_lines(parsed(path))
+        data = path.read_bytes()
+        # The ASCII byte filter avoids decoding files the scan never uses; a
+        # comparison of ``adapter_kind`` cannot exist without those bytes.
+        if _SUBJECT_BYTES not in data:
+            continue
+        lines = _branch_lines_in_source(data.decode("utf-8"))
         if lines:
             sites[relative] = lines
     return sites
@@ -185,6 +313,80 @@ match w.adapter_kind:
     case _: ...
 """
     assert _branch_lines(ast.parse(source)) == []
+
+
+def test_scan_parses_only_logical_lines_containing_the_subject(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sentinel = "whole-file parse sentinel"
+    (tmp_path / "lane.py").write_text(
+        f'MARKER = "{sentinel}"\n'
+        "def reap(w):\n"
+        "    if w is None:\n"
+        "        return 0\n"
+        "    elif (\n"
+        "        w.adapter_kind\n"
+        '        == "devin"\n'
+        "    ):\n"
+        "        return 1\n"
+        "    value = adapter_kind\n"
+        "    return 0\n",
+        encoding="utf-8",
+    )
+    parsed_sources: list[str] = []
+    real_parse = ast.parse
+
+    def recording_parse(source: str, *args: object, **kwargs: object) -> ast.AST:
+        parsed_sources.append(source)
+        return real_parse(source, *args, **kwargs)
+
+    monkeypatch.setattr(ast, "parse", recording_parse)
+
+    assert _sites(tmp_path) == {"lane.py": [6]}
+    assert len(parsed_sources) == 1
+    assert sentinel not in parsed_sources[0]
+
+
+def test_scan_works_without_the_c_tokenizer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setitem(globals(), "_tokenize", None)
+    (tmp_path / "lane.py").write_text(
+        'def reap(w):\n    return w.adapter_kind == "devin"\n', encoding="utf-8"
+    )
+
+    assert _sites(tmp_path) == {"lane.py": [2]}
+
+
+def test_scan_sees_escaped_and_concatenated_harness_literals(tmp_path: Path) -> None:
+    (tmp_path / "lane.py").write_text(
+        'if adapter_kind == "dev\\x69n": ...\nif adapter_kind == "claude" "-code": ...\n',
+        encoding="utf-8",
+    )
+
+    assert _sites(tmp_path) == {"lane.py": [1, 2]}
+
+
+def test_scan_counts_two_branches_on_one_line(tmp_path: Path) -> None:
+    (tmp_path / "lane.py").write_text(
+        'if adapter_kind == "devin" or adapter_kind == "api": ...\n', encoding="utf-8"
+    )
+
+    assert _sites(tmp_path) == {"lane.py": [1, 1]}
+
+
+def test_scan_sees_a_match_statement_in_a_source_file(tmp_path: Path) -> None:
+    (tmp_path / "lane.py").write_text(
+        "def reap(w):\n"
+        "    match w.adapter_kind:\n"
+        '        case "manual" | "command":\n'
+        "            return 1\n"
+        "        case _:\n"
+        "            return 0\n",
+        encoding="utf-8",
+    )
+
+    assert _sites(tmp_path) == {"lane.py": [3]}
 
 
 def test_scan_sees_the_pinned_branches() -> None:
