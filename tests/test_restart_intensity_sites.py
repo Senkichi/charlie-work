@@ -444,11 +444,12 @@ def test_launch_death_restore_cycles_stamp_once_and_reach_the_death_loop_prechec
 
 @pytest.mark.parametrize(
     ("windowed", "expected"),
-    [pytest.param(3, False, id="at-cap"), pytest.param(4, True, id="cap-plus-one")],
+    [pytest.param(3, False, id="at-cap"), pytest.param(4, False, id="cap-plus-one")],
 )
 def test_redispatch_verdict_escalates_a_throttle_death_over_the_cap(
     windowed: int, expected: bool
 ) -> None:
+    # Issue #3589: a provider-throttle death never trips this cap.
     assert THROTTLE_KIND in PROVIDER_THROTTLE_FAILURE_KINDS
     verdict = redispatch_verdict(
         recent_stamps(windowed),
