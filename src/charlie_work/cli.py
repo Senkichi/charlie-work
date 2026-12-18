@@ -1453,7 +1453,7 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
-            config = repo.load_config(load=load_layered_config)
+            config = repo.load_config()
             if isinstance(config, Unresolved):
                 if config.error is not None:
                     raise config.error
@@ -1491,7 +1491,7 @@ def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
-            config = repo.load_config(load=load_layered_config)
+            config = repo.load_config()
             if isinstance(config, Unresolved):
                 if config.error is not None:
                     raise config.error

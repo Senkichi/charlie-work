@@ -467,7 +467,9 @@ def _reap_once(tmp_path: Path, monkeypatch, sweep) -> Path:
     gh = _isolated_gh(tmp_path)
     app = MagicMock()
     app._run_review_reap_sweeps.side_effect = lambda now: sweep(gh)
-    monkeypatch.setattr(fleet_lanes, "load_layered_config", lambda *a, **k: OrchestratorConfig())
+    monkeypatch.setattr(
+        "charlie_work.registered_repos.load_layered_config", lambda *a, **k: OrchestratorConfig()
+    )
     monkeypatch.setattr(fleet_lanes, "runtime_paths", lambda *a, **k: MagicMock())
     monkeypatch.setattr(fleet_lanes, "github_client_for", lambda *a, **k: gh)
     monkeypatch.setattr(fleet_lanes, "OrchestratorApp", lambda *a, **k: app)

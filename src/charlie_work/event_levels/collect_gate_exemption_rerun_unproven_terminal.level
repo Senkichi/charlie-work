@@ -1,0 +1,2 @@
+warning
+# Bounded suppression expired without proof that the exemption re-run reached a terminal state; ordinary CI is back in force.

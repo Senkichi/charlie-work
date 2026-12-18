@@ -49,3 +49,8 @@ class NoRemoteCiFleet:
 class NoRemoteWorkflowRuns:
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         return no_remote_result()
+
+
+class NoRemoteTimeline:
+    def issue_timeline_events(self, number: int) -> list[dict[str, Any]] | None:
+        return None

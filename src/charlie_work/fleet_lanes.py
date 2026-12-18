@@ -11,11 +11,10 @@ patch seams keep resolving on the ``fleet_dispatch.<name>`` facade.
 from __future__ import annotations
 
 import datetime
-import importlib
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, field, fields, replace
+from dataclasses import dataclass, field, replace
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
@@ -111,21 +110,6 @@ REAL_LANE_PORTS = LanePorts(
     OrchestratorApp,
     try_acquire_supervisor_lock,
 )
-
-
-def _late_bound_lane_port(attr: str, module: str) -> Callable[..., Any]:
-    def call(*args: Any, **kwargs: Any) -> Any:
-        return getattr(importlib.import_module(module), attr)(*args, **kwargs)
-
-    call.__name__ = attr
-    return call
-
-
-def late_bound_ports(module: str) -> LanePorts:
-    """Ports that resolve every collaborator on *module* at call time."""
-    return LanePorts(
-        **{port.name: _late_bound_lane_port(port.name, module) for port in fields(LanePorts)}
-    )
 
 
 LaneOpener = Callable[[RegisteredRepo, LanePolicy], "Lane | LaneSkipped"]
@@ -247,11 +231,14 @@ def open_lane(
             unresolved=Unresolved(UnresolvedReason.REPO_ROOT_MISSING, str(repo.repo_root)),
         )
 
-    raw = repo.load_config(load=ports.load_layered_config)
-    if isinstance(raw, Unresolved):
-        if raw.reason is UnresolvedReason.CONFIG_ERROR:
-            return LaneSkipped(repo, LaneSkip.OPEN_FAILED, error=raw.error)
-        return LaneSkipped(repo, LaneSkip.STALE, unresolved=raw)
+    try:
+        raw = ports.load_layered_config(
+            repo.repo_root,
+            repo.config_path,
+            fleet_dir_override=repo.fleet_dir_override,
+        )
+    except Exception as exc:
+        return LaneSkipped(repo, LaneSkip.OPEN_FAILED, error=exc)
 
     retired_by_key: dict[str, bool] = {}
     retired: bool | None = None
@@ -374,11 +361,9 @@ def _run_fleet_repo_lane(
                 lane.app.paths.state_file, lane.app.repo_root.name
             )
             # Arm the deadline hook on this lane's own client (issue #1948).
-            # isinstance, not getattr duck-typing: the suite patches
-            # ``charlie_work.fleet_dispatch.GitHub`` with a MagicMock, so
-            # ``lane.gh`` on a mocked app must be skipped here; a real app built
-            # on LocalFileGitHub (local_issues backend) has no run() loop to
-            # bound and is skipped the same way.
+            # isinstance, not getattr duck-typing: scripted Lanes in tests carry
+            # MagicMock clients, and a local-issues backend has no run() loop to
+            # bound, so both are skipped here.
             if deadline_exceeded is not None and isinstance(lane.gh, GitHub):
                 set_pass_deadline_exceeded(lane.gh, deadline_exceeded)
 
@@ -519,7 +504,7 @@ def _run_fleet_reap_sweep(
             # stale entry too, never the cwd (issue #3348).
             continue
         try:
-            config = repo.load_config(load=load_layered_config)
+            config = repo.load_config()
             if isinstance(config, Unresolved):
                 if config.error is not None:
                     raise config.error

@@ -10,6 +10,7 @@ file) would have been the wrong call.
 from __future__ import annotations
 
 import datetime
+import json
 import threading
 from pathlib import Path
 from typing import Any
@@ -112,15 +113,15 @@ def test_fleet_loop_deadline_rotates_last_seen(
 ) -> None:
     """Issue #1832: only repos actually attempted this pass get last_seen bumped.
 
-    _select_repos orders an implicit (no explicit repos=) pass by oldest
+    FleetRegistry.select orders an implicit (no explicit repos=) pass by oldest
     last_seen first. Without bumping last_seen for attempted repos, that
     order never changes pass to pass; a repo deferred every time would keep
     sorting identically to one that always runs. This test proves the fix:
     repo1 (attempted) gets a fresh last_seen; repo2/repo3 (deferred) keep
-    their original last_seen, so _select_repos sorts them first next pass.
+    their original last_seen, so it sorts them first next pass.
     """
-    from charlie_work.fleet_dispatch import _select_repos
     from charlie_work.fleet_registry import _load_registry
+    from charlie_work.registered_repos import parse_registry
 
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
@@ -187,7 +188,10 @@ def test_fleet_loop_deadline_rotates_last_seen(
 
     # Rotation in practice: next pass's implicit ordering now starts with
     # the two repos that were deferred, not the one that just ran.
-    next_order = [key for key, _ in _select_repos(updated, None)]
+    next_registry = parse_registry(
+        json.dumps(updated), path=Path("fleet.json"), fleet_dir_override=None
+    )
+    next_order = [repo.key for repo in next_registry.select(None)]
     assert next_order[0] in {"owner/repo2", "owner/repo3"}
     assert next_order[-1] == "owner/repo1"
 

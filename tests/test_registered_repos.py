@@ -18,7 +18,6 @@ import charlie_work.fleet_registry as fleet_registry_module
 import charlie_work.registered_repos as registered_repos_module
 from charlie_work.config import OrchestratorConfig
 from charlie_work.fleet_registry import (
-    _select_repos,
     managed_repo_names,
     managed_repo_roots,
     registered_state_dirs,
@@ -306,21 +305,36 @@ def test_select_explicit_keys_keep_order_and_drop_unknown(tmp_path: Path) -> Non
 
 
 @pytest.mark.parametrize(
-    ("case", "keys"),
+    ("case", "keys", "expected"),
     [
-        pytest.param("mixed", None, id="none-selects-all"),
-        pytest.param("mixed", (), id="empty-tuple-selects-all"),
+        pytest.param(
+            "mixed", None, ["owner/old", "owner/new", "owner/never"], id="none-selects-all"
+        ),
+        pytest.param(
+            "mixed", (), ["owner/old", "owner/new", "owner/never"], id="empty-tuple-selects-all"
+        ),
         pytest.param(
             "mixed",
             ("owner/new", "owner/unknown", "owner/old", "owner/new"),
+            ["owner/new", "owner/old", "owner/new"],
             id="explicit-unknown-and-repeat",
         ),
-        pytest.param("without-last-seen", None, id="entries-without-last-seen"),
-        pytest.param("equal-last-seen", None, id="equal-last-seen-ties"),
+        pytest.param(
+            "without-last-seen",
+            None,
+            ["owner/b", "owner/a", "owner/c"],
+            id="entries-without-last-seen",
+        ),
+        pytest.param(
+            "equal-last-seen",
+            None,
+            ["owner/c", "owner/a", "owner/b"],
+            id="equal-last-seen-ties",
+        ),
     ],
 )
 def test_select_matches_select_repos(
-    case: str, keys: tuple[str, ...] | None, tmp_path: Path
+    case: str, keys: tuple[str, ...] | None, expected: list[str], tmp_path: Path
 ) -> None:
     old = _iso_days_from_now(-4)
     new = _iso_days_from_now(-1)
@@ -343,9 +357,8 @@ def test_select_matches_select_repos(
     typed = FleetRegistry.from_mapping(
         copy.deepcopy(document), path=_registry_path(tmp_path), fleet_dir_override=None
     ).select(keys)
-    legacy = _select_repos(copy.deepcopy(document), keys)
 
-    assert [repo.key for repo in typed] == [key for key, _entry in legacy]
+    assert [repo.key for repo in typed] == expected
 
 
 def _write_repo_config(path: Path, text: str) -> Path:
@@ -412,7 +425,9 @@ def test_load_config_reports_each_unresolved_reason(tmp_path: Path) -> None:
     assert config_error.detail.startswith(type(config_error.error).__name__)
 
 
-def test_load_config_passes_its_fields_to_the_injected_loader(tmp_path: Path) -> None:
+def test_load_config_passes_its_fields_to_the_injected_loader(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     override = str(tmp_path / "fleet")
@@ -436,7 +451,9 @@ def test_load_config_passes_its_fields_to_the_injected_loader(tmp_path: Path) ->
         calls.append((root, config_path, fleet_dir_override))
         return loaded
 
-    result = repo.load_config(load=fake_load)
+    monkeypatch.setattr("charlie_work.registered_repos.load_layered_config", fake_load)
+
+    result = repo.load_config()
 
     assert result is loaded
     assert calls == [(repo_root, repo_root / "nested" / "custom.yaml", override)]
