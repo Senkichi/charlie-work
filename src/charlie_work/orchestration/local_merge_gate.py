@@ -79,6 +79,7 @@ from charlie_work.local_gate.model import (
     counter_updates,
     decode_gate,
 )
+from charlie_work.local_gate.recovery import recovered_landed_head
 from charlie_work.local_gate_infra import (
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,  # noqa: F401  (re-export; defined with the classifier)
 )
@@ -86,7 +87,6 @@ from charlie_work.local_lane import (
     branch_diff,
     branch_head_sha,
     ensure_branch_worktree,
-    is_ancestor,
     local_base_branch,
     local_pr_records,
     resolve_ref_sha,
@@ -202,34 +202,19 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                     reason=f"branch {branch!r} does not resolve",
                 )
             else:
-                passed_head = record.get("local_suite_passed_head")
-                passed_base = record.get("local_suite_passed_base")
-                base_sha = resolve_ref_sha(self.repo_root, base_ref)
-                if (
-                    isinstance(passed_head, str)
-                    and isinstance(passed_base, str)
-                    and isinstance(reviewed_head, str)
-                    and isinstance(base_sha, str)
-                    # The passed head is the gate's base-sync integration of
-                    # the reviewed head: identical when no sync was needed,
-                    # otherwise a merge commit descending from it. Requiring
-                    # that chain keeps recovery pinned to the approved review.
-                    and (
-                        reviewed_head == passed_head
-                        or is_ancestor(self.repo_root, reviewed_head, passed_head)
-                    )
-                    and is_ancestor(self.repo_root, passed_base, passed_head)
-                    and is_ancestor(self.repo_root, passed_head, base_sha)
-                ):
+                recovered_head = recovered_landed_head(
+                    self.repo_root, record, reviewed_head=reviewed_head, base_ref=base_ref
+                )
+                if recovered_head is not None:
                     self._local_gate_finalize_merge(
                         pr_key=pr_key,
                         record=record,
                         entry=entry,
                         branch=branch,
                         base_ref=base_ref,
-                        live_head=passed_head,
+                        live_head=recovered_head,
                         decision=decision,
-                        recovered_head=passed_head,
+                        recovered_head=recovered_head,
                     )
                     results.append(entry)
                     continue
