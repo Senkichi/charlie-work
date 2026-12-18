@@ -421,8 +421,13 @@ def test_reclaim_list_request_today(tmp_path: Path) -> None:
     assert len(requests) == 1
     request = requests[0]
     assert getattr(request, "method") == "GET"
-    assert request.query == (("branch", "main"), ("event", "push"), ("per_page", "30"))
-    assert "exclude_pull_requests" not in dict(request.query)
+    assert set(request.query) == {
+        ("branch", "main"),
+        ("event", "push"),
+        ("per_page", "30"),
+        ("exclude_pull_requests", "true"),
+    }
+    assert len(request.query) == 4
     assert probe.result.cancelled[0].run_id == 11
     assert probe.result.cancelled[0].head_sha == probe.c1
     assert probe.result.cancelled[0].created_at == probe.created_at
@@ -522,7 +527,7 @@ def test_spend_label_today(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case
             (route, capability)
             for _method, route, capability in rows
             if route in {CI_RUNS, RUN_11}
-        ] == [(CI_RUNS, "rest.actions"), (RUN_11, "workflow_runs")]
+        ] == [(CI_RUNS, "workflow_runs"), (RUN_11, "workflow_runs")]
     elif case == "job-log-get":
         assert [(route, capability) for _method, route, capability in rows] == [
             (JOB_9_LOGS, "workflow_runs")
