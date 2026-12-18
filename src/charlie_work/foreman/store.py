@@ -8,19 +8,17 @@ calls — it creates the one directory a foreman needs to exist
 ``state.json``), either from built-in minimal documents or copied from a
 ``--from`` directory.
 
-The fleet registry is read straight from ``fleet.json`` — a foreman's
+The fleet registry is read through the typed registry reader — a foreman's
 ``repos`` entry must name a registered key, so the keys are all this layer
 needs.
 """
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
-from typing import Any
 
-from .. import layout
 from ..atomic_write import write_text_atomic
+from ..registered_repos import read_fleet_registry
 from . import Result
 from .paths import (
     CHARTER_FILENAME,
@@ -69,15 +67,8 @@ def registered_repo_keys(fleet_dir: Path) -> tuple[str, ...]:
     A missing or corrupt registry yields no keys — charter validation then
     reports the charter's repo as unregistered rather than crashing.
     """
-    path = Path(fleet_dir) / layout.FLEET_REGISTRY_FILENAME
-    try:
-        data: Any = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return ()
-    repos = data.get("repos") if isinstance(data, dict) else None
-    if not isinstance(repos, dict):
-        return ()
-    return tuple(sorted(str(key) for key in repos))
+    registry = read_fleet_registry(str(fleet_dir))
+    return tuple(sorted({repo.key for repo in registry.repos} | set(registry.malformed_keys)))
 
 
 def list_foremen(fleet_dir: Path) -> tuple[tuple[str, Path], ...]:
