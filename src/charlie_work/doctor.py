@@ -28,7 +28,7 @@ from .doctor_local_backend import _check_local_issue_backend
 from .doctor_worker_permissions import _check_claude_worker_permissions
 from .doctor_sync_starvation import _check_sync_starvation
 from .fleet_paths import fleet_dir, fleet_dir_virtualization
-from .fleet_registry import _load_registry
+from .fleet_registry import read_fleet_registry
 from . import layout
 from .instrumentation import _db_path, query_events
 from .github import (
@@ -945,12 +945,8 @@ def _check_fleet_supervisor(add: Any, fleet_dir_override: str | None = None) -> 
     repo's per-repo supervisor lock is checked individually. A single supervised
     repo no longer hides an unsupervised one.
     """
-    fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    if not fleet_json_path.exists():
-        return
-    registry = _load_registry(fleet_json_path)
-    repos = registry.get("repos", {})
-    if not repos:
+    registry = read_fleet_registry(fleet_dir_override)
+    if not registry.repos:
         return
 
     fleet_lock_path = layout.fleet_supervisor_lock_path(override=fleet_dir_override)
@@ -964,25 +960,24 @@ def _check_fleet_supervisor(add: Any, fleet_dir_override: str | None = None) -> 
     supervised_repo_keys: list[str] = []
     unsupervised_repo_keys: list[str] = []
     unreachable_repo_keys: list[str] = []
-    for repo_key, entry in repos.items():
-        state_dir_str = entry.get("state_dir")
-        if not state_dir_str:
-            unsupervised_repo_keys.append(repo_key)
+    for repo in registry.repos:
+        state_dir = repo.state_dir
+        if state_dir is None:
+            unsupervised_repo_keys.append(repo.key)
             continue
-        state_dir = Path(state_dir_str)
         if not state_dir.exists():
-            unreachable_repo_keys.append(repo_key)
+            unreachable_repo_keys.append(repo.key)
             continue
         repo_lock_path = layout.supervisor_lock_path(state_dir)
         if repo_lock_path.exists():
             repo_lock = try_acquire_supervisor_lock(repo_lock_path)
             if repo_lock is None:
-                supervised_repo_keys.append(repo_key)
+                supervised_repo_keys.append(repo.key)
             else:
                 repo_lock.release()
-                unsupervised_repo_keys.append(repo_key)
+                unsupervised_repo_keys.append(repo.key)
         else:
-            unsupervised_repo_keys.append(repo_key)
+            unsupervised_repo_keys.append(repo.key)
 
     parts: list[str] = []
     if supervised_repo_keys:
@@ -1006,7 +1001,7 @@ def _check_fleet_supervisor(add: Any, fleet_dir_override: str | None = None) -> 
         return
 
     detail = (
-        f"{len(repos)} repo(s) registered in fleet.json; "
+        f"{len(registry.repos)} repo(s) registered in fleet.json; "
         "fleet supervisor not running; " + ", ".join(parts)
     )
     if supervised_repo_keys:
@@ -1060,8 +1055,8 @@ def _check_foremen(add: Any, fleet_dir_override: str | None = None) -> None:
     if not foremen:
         return
 
-    registry = _load_registry(layout.fleet_registry_path(override=fleet_dir_override))
-    registered = set((registry.get("repos") or {}).keys())
+    registry = read_fleet_registry(fleet_dir_override)
+    registered = {repo.key for repo in registry.repos} | set(registry.malformed_keys)
 
     for fdir in foremen:
         problems: list[str] = []

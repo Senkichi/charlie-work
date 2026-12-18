@@ -37,11 +37,17 @@ def _default_head_reader() -> str | None:
 def _log_theme_drift(fleet_dir_override: str | None) -> None:
     """Log (only) whether the vendored theme tokens differ from the swole checkout."""
     try:
-        from ..fleet_registry import _load_registry
-        from ..layout import fleet_registry_path
+        from ..fleet_registry import read_fleet_registry
 
+        registry = read_fleet_registry(fleet_dir_override)
         root: Path | None = find_swole_root(
-            _load_registry(fleet_registry_path(fleet_dir_override))
+            {
+                "repos": {
+                    repo.key: {"repo_root": str(repo.repo_root)}
+                    for repo in registry.repos
+                    if repo.repo_root is not None
+                }
+            }
         )
         result = swole_drift(root)
     except Exception as exc:  # noqa: BLE001 - startup diagnostics must never block serving
