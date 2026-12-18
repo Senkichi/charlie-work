@@ -23,7 +23,7 @@ from typing import TYPE_CHECKING, Any
 from ci_fleet.github import GitHubError
 
 from ..github_transport.capability import capability_scope
-from ..github_transport.json_read import JsonRead, RunListRead
+from ..github_transport.json_read import JsonRead
 from ..github_transport.legacy_argv import request_for_argv
 from ..github_transport.outcome import FailureKind, Outcome, TransportFailure
 from ..github_transport.pagination import paginate_rest
@@ -59,7 +59,7 @@ def run_legacy(
         else nullcontext()
     )
     with scope:
-        if isinstance(request, (JsonRead, RunListRead)):
+        if isinstance(request, JsonRead):
             try:
                 owner, name = gh._repo_owner_name()
             except GitHubError as exc:
