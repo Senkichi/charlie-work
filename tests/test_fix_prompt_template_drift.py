@@ -31,6 +31,7 @@ from pathlib import Path
 
 import pytest
 
+from _prompt_render_contract_fixtures import REVIEW_MD_SUPPLIED_KEYS
 from charlie_work.prompts import PromptTemplateError, render_prompt
 
 
@@ -140,32 +141,13 @@ def test_stale_placeholder_in_an_unreferenced_section_is_ignored(tmp_path: Path)
 def test_packaged_review_template_is_satisfied_by_its_call_site() -> None:
     """The packaged templates must not themselves trip the guard.
 
-    Values mirror ``OrchestratorApp.review``'s render call. If a future edit
-    adds a ``$placeholder`` to review.md without supplying it, this fails here
-    rather than in production against a live PR.
+    Keys come from the shared ``OrchestratorApp.review`` render-contract pin.
+    If a future edit adds a ``$placeholder`` to review.md without supplying it,
+    this fails here rather than in production against a live PR.
     """
-    rendered = render_prompt(
-        "review.md",
-        {
-            "pr_number": 1,
-            "pr_title": "t",
-            "pr_url": "u",
-            "issue_number": 2,
-            "issue_title": "it",
-            "issue_url": "iu",
-            "pr_json_path": "p.json",
-            "diff_path": "d.patch",
-            "janitor_section": "",
-            "test_adequacy_section": "",
-            "static_probe_section": "",
-            "diff_size_section": "",
-            "ci_status_section": "",
-            "collect_gate_exemption_section": "",
-            "over_cap_section": "",
-            "attachment_budget_section": "",
-            "prior_review_section": "",
-            "incremental_review_procedure": "",
-        },
-    )
+    values = {key: f"<{key}>" for key in REVIEW_MD_SUPPLIED_KEYS}
+    values["pr_number"] = 1
+
+    rendered = render_prompt("review.md", values)
 
     assert "PR #1" in rendered

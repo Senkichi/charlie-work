@@ -201,6 +201,8 @@ _REVIEW_MD_VALUES = {
     "janitor_section": "",
     "test_adequacy_section": "",
     "static_probe_section": "",
+    "series_units_section": "",
+    "production_caller_rule": "**Name the production caller.**",
     "diff_size_section": "",
     "ci_status_section": "",
     "collect_gate_exemption_section": "",
