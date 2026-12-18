@@ -67,6 +67,14 @@ from charlie_work.dispatch_selection import (
 )
 from charlie_work.escalation import _escalate_issue
 from charlie_work.labels import TransitionOutcome, TransitionResult
+from charlie_work.restart_intensity import (
+    Moment,
+    Remedy,
+    RestartCaps,
+    RestartHistory,
+    judge_blocked_environment,
+    judge_redispatch,
+)
 from charlie_work.state import (
     clear_dead_worker_failure_kind,
     clear_escalation,
@@ -359,6 +367,7 @@ def record_failed_launch(
         now=now,
         window_minutes=window_minutes,
         max_auto_redispatch=max_auto_redispatch,
+        max_reaps=max_reaps,
         recent_attempts=recent_attempts,
         rework=rework,
         save_inline=save_inline,
@@ -396,7 +405,18 @@ def _record_blocked_environment(
     ) + [now_iso]
     blocking_error = failed_result.error if failed_result else None
     entry["blocked_environment_at"] = blocked_environment_at
-    if len(blocked_environment_at) > max_auto_redispatch:
+    prior_reaps = _windowed_foreign_writer_reaps(entry, window_minutes=window_minutes)
+    caps = RestartCaps(
+        max_auto_redispatch=max_auto_redispatch,
+        max_foreign_writer_reaps=max_reaps,
+        window_minutes=window_minutes,
+    )
+    history = RestartHistory(
+        blocked_environment_at=tuple(blocked_environment_at),
+        foreign_writer_reaps=tuple(prior_reaps),
+    )
+    verdict = judge_blocked_environment(history, caps, moment=Moment.AFTER_THIS_ATTEMPT)
+    if verdict is not None:
         # Issue #1423: before escalating a blocked-environment cap exhaustion for
         # a foreign writer, attempt to reap it one more time. A writer that was
         # active on earlier passes but has since gone idle is reaped here instead
@@ -406,17 +426,20 @@ def _record_blocked_environment(
         # without the windowed ``foreign_writer_reaps`` counter (which survives
         # the reset) a persistently-blocked worktree would loop forever between
         # reap and redispatch.
-        reap_event = reap_blocked_foreign_writer_at_cap(
-            entry,
-            prior_reaps=_windowed_foreign_writer_reaps(entry, window_minutes=window_minutes),
-            max_reaps=max_reaps,
-            try_reap=try_reap,
-            now_iso=now_iso,
-            issue_number=issue_number,
-            failure_kind=failure_kind,
-            pid=failed_result.pid if failed_result else None,
-            blocked_environment_count=len(blocked_environment_at),
-        )
+        if verdict.remedy is Remedy.REAP_FOREIGN_WRITER:
+            reap_event = reap_blocked_foreign_writer_at_cap(
+                entry,
+                prior_reaps=prior_reaps,
+                max_reaps=max_reaps,
+                try_reap=try_reap,
+                now_iso=now_iso,
+                issue_number=issue_number,
+                failure_kind=failure_kind,
+                pid=failed_result.pid if failed_result else None,
+                blocked_environment_count=len(blocked_environment_at),
+            )
+        else:
+            reap_event = None
         if reap_event is not None:
             if clear_stale_escalation:
                 clear_escalation(entry)
@@ -493,6 +516,7 @@ def _record_generic_failure(
     now: datetime,
     window_minutes: int,
     max_auto_redispatch: int,
+    max_reaps: int,
     recent_attempts: Callable[[list[str]], list[str]] | None,
     rework: bool,
     save_inline: bool,
@@ -523,7 +547,20 @@ def _record_generic_failure(
     terminal_failure = failure_kind in DETERMINISTIC_ESCALATION_FAILURE_KINDS
     deterministic_judgment = failure_kind in DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS
     immediate_escalation = terminal_failure or deterministic_judgment
-    if immediate_escalation or len(recent) > max_auto_redispatch:
+    caps = RestartCaps(
+        max_auto_redispatch=max_auto_redispatch,
+        max_foreign_writer_reaps=max_reaps,
+        window_minutes=window_minutes,
+    )
+    if (
+        judge_redispatch(
+            len(recent),
+            caps,
+            moment=Moment.AFTER_THIS_ATTEMPT,
+            failure_kind=failure_kind,
+        )
+        is not None
+    ):
         reason = failure_kind if immediate_escalation else cap_reason
         reason_class = "judgment" if deterministic_judgment else "mechanical"
         state = _escalate_issue(

@@ -20,6 +20,7 @@ from charlie_work.adapters import (
 import charlie_work.fleet_provider_throttle as fleet_provider_throttle
 from charlie_work.github import GitHubError
 from charlie_work.no_op_rework_body import _request_changes_body_drifted
+from charlie_work.restart_intensity import Moment, judge_redispatch, restart_caps
 from charlie_work.state import StateLockBusy
 import charlie_work.worker_launch_outcome as worker_launch_outcome
 from charlie_work.worker_fate import persisted_failure
@@ -1442,7 +1443,14 @@ def _dispatch_rework_impl(
                 redispatch_at = _wf._windowed_redispatch_at(
                     entry, window_minutes=self.config.watchdog.redispatch_window_minutes
                 ) + [now.isoformat().replace("+00:00", "Z")]
-                if len(redispatch_at) > self.config.watchdog.max_auto_redispatch:
+                if (
+                    judge_redispatch(
+                        len(redispatch_at),
+                        restart_caps(self.config.watchdog),
+                        moment=Moment.AFTER_THIS_ATTEMPT,
+                    )
+                    is not None
+                ):
                     # Escalate to human review
                     # Issue #783: rework dispatch redispatch cap is a
                     # process failure, not a judgment call -- mechanical.
