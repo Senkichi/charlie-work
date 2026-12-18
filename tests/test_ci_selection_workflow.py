@@ -28,7 +28,7 @@ LOCATE = find_step(WF, "coverage", "Locate the map")
 COMPLETE = find_step(WF, "map", "Check every shard mapped")
 SHA = "b" * 40
 PYTEST = (
-    "uv run --no-sync pytest --tb=short -n auto --dist=load --splits 3 --group {g} "
+    "uv run --no-sync pytest --tb=short -n auto --dist=loadfile --splits 3 --group {g} "
     "--splitting-algorithm duration_based_chunks --durations-path .test_durations "
     "--junit-xml=pytest-junit-{g}.xml"
 )
