@@ -16,7 +16,7 @@ import pytest
 
 from charlie_work.ci_fleet_env_strip import _load_repo_config
 from charlie_work.config_retirement_sweep import _enumerate_layer_slots
-from charlie_work.fleet_registry import _iter_registered_repo_contexts
+from charlie_work.fleet_registry import _iter_registered_repo_contexts, read_fleet_registry
 from charlie_work.repo_retirement import entry_is_retired
 
 
@@ -94,7 +94,7 @@ def test_env_strip_loads_the_anchored_repo_config(
     fleet_dir = _write_fleet(tmp_path, {"owner/r": entry})
     _chdir_elsewhere(tmp_path, monkeypatch)
 
-    config = _load_repo_config(entry, str(fleet_dir))
+    config = _load_repo_config(read_fleet_registry(str(fleet_dir)).get("owner/r"))
 
     assert config.fleet.retired is True
 
