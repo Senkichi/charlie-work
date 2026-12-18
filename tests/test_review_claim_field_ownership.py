@@ -64,7 +64,10 @@ def _scan_tree(root: Path) -> dict[str, int]:
     counts: dict[str, int] = {}
     for path in source_files(root):
         relative = path.relative_to(root).as_posix()
-        if relative.startswith("review_claim/") or "review_" not in source_text(path):
+        if relative.startswith("review_claim/"):
+            continue
+        text = source_text(path)
+        if not any(field in text for field in CLAIM_FIELDS):
             continue
         count = _scan_file(path)
         if count:
@@ -109,6 +112,19 @@ record["not_a_claim_field"] = 0
     )
 
     assert _scan_tree(tmp_path) == {"sample.py": 4}
+
+
+def test_scanner_finds_reviewer_identity_only_claim_writes(tmp_path: Path) -> None:
+    (tmp_path / "identity.py").write_text(
+        "def clear(record):\n"
+        '    record["reviewer_pid"] = None\n'
+        '    record["reviewer_process_start_time"] = None\n',
+        encoding="utf-8",
+    )
+
+    source = (tmp_path / "identity.py").read_text(encoding="utf-8")
+    assert "review_" not in source
+    assert _scan_tree(tmp_path) == {"identity.py": 2}
 
 
 def test_scanner_fails_a_new_file(tmp_path: Path) -> None:

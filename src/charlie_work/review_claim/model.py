@@ -1,4 +1,4 @@
-"""Review claim model: stages, owned fields, policy and step values.
+"""Review claim model: owned fields, step values, and change values.
 
 Pure data only. The package owns the Review claim policy vocabulary; this
 module deliberately performs no I/O and reads no clock so every decision can
@@ -10,34 +10,16 @@ from __future__ import annotations
 import types
 from collections.abc import Mapping
 from dataclasses import dataclass
-from enum import StrEnum
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from charlie_work.config import ReviewDispatchConfig
+from typing import Any
 
 __all__ = [
     "CLAIM_FIELDS",
     "REARM_FIELDS",
     "ClaimChange",
-    "ClaimPolicy",
-    "ClaimStage",
     "ClaimStep",
-    "Claimed",
-    "DeathCause",
     "DeployInterrupted",
     "LaunchAbandoned",
 ]
-
-
-class ClaimStage(StrEnum):
-    """The persisted stages of one Review claim."""
-
-    PENDING = "review_dispatch_pending"
-    DISPATCHED = "review_dispatch_dispatched"
-    FAILED = "review_dispatch_failed"
-    COMPLETED = "review_dispatch_completed"
-
 
 CLAIM_FIELDS: frozenset[str] = frozenset(
     {
@@ -74,45 +56,6 @@ REARM_FIELDS: frozenset[str] = frozenset(
 
 
 @dataclass(frozen=True)
-class ClaimPolicy:
-    """The Review claim bounds, projected from ``ReviewDispatchConfig``."""
-
-    max_attempts: int = 3
-    max_turn_limit_misses: int = 0
-    max_log_unreadable: int = 0
-    max_api_errors: int = 0
-
-    @classmethod
-    def from_config(cls, cfg: ReviewDispatchConfig) -> ClaimPolicy:
-        return cls(
-            max_attempts=cfg.max_review_dispatch_attempts,
-            max_turn_limit_misses=cfg.max_consecutive_turn_limit_misses,
-            max_log_unreadable=cfg.max_consecutive_review_log_unreadable,
-            max_api_errors=cfg.max_consecutive_review_api_errors,
-        )
-
-
-class DeathCause(StrEnum):
-    """The dead-Reviewer causes the claim policy distinguishes."""
-
-    NO_VERDICT = "not_throttled"
-    THROTTLED = "throttled"
-    LOG_UNREADABLE = "undetermined"
-    PROVIDER_API_ERROR = "provider_api_error"
-
-
-@dataclass(frozen=True)
-class Claimed:
-    """A new pending Review claim."""
-
-    at: str
-    issue_number: int | None
-    effort_arm: str | None
-    effort_used: str | None
-    turn_cap: int
-
-
-@dataclass(frozen=True)
 class LaunchAbandoned:
     """A claimed launch never ran: release the claim and refund the attempt."""
 
@@ -122,7 +65,7 @@ class DeployInterrupted:
     """A self-deploy interrupted the Reviewer: release and refund (issue #2103)."""
 
 
-ClaimStep = Claimed | LaunchAbandoned | DeployInterrupted
+ClaimStep = LaunchAbandoned | DeployInterrupted
 
 
 @dataclass(frozen=True)

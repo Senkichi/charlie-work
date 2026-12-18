@@ -10,11 +10,8 @@ import pytest
 
 from _src_ast import parsed
 
-from charlie_work.config import ReviewDispatchConfig
 from charlie_work.review_claim import (
     CLAIM_FIELDS,
-    ClaimPolicy,
-    Claimed,
     DeployInterrupted,
     LaunchAbandoned,
     step,
@@ -23,19 +20,6 @@ from charlie_work.review_claim import (
 REFUND_STEPS = (
     pytest.param(LaunchAbandoned(), id="launch_abandoned"),
     pytest.param(DeployInterrupted(), id="deploy_interrupted"),
-)
-ALL_STEPS = (
-    pytest.param(
-        Claimed(
-            at="2026-02-03T04:05:06Z",
-            issue_number=10,
-            effort_arm="arm-a",
-            effort_used="high",
-            turn_cap=40,
-        ),
-        id="claimed",
-    ),
-    *REFUND_STEPS,
 )
 
 
@@ -80,27 +64,7 @@ def test_refund_never_creates_the_count_key(refund_step: Any) -> None:
     assert "review_dispatch_attempt_count" not in merged
 
 
-def test_claimed_then_launch_abandoned_restores_the_count() -> None:
-    record = {"review_dispatch_attempt_count": 2}
-
-    claimed = step(
-        record,
-        Claimed(
-            at="2026-02-03T04:05:06Z",
-            issue_number=10,
-            effort_arm=None,
-            effort_used="",
-            turn_cap=40,
-        ),
-    ).over(record)
-    assert claimed["review_dispatch_attempt_count"] == 3
-
-    restored = step(claimed, LaunchAbandoned()).over(claimed)
-
-    assert restored["review_dispatch_attempt_count"] == 2
-
-
-@pytest.mark.parametrize("claim_step", ALL_STEPS)
+@pytest.mark.parametrize("claim_step", REFUND_STEPS)
 def test_step_never_mutates_its_input(claim_step: Any) -> None:
     record = {"review_dispatch_attempt_count": 2, "nested": {"kept": True}}
     before = {"review_dispatch_attempt_count": 2, "nested": {"kept": True}}
@@ -110,7 +74,7 @@ def test_step_never_mutates_its_input(claim_step: Any) -> None:
     assert record == before
 
 
-@pytest.mark.parametrize("claim_step", ALL_STEPS)
+@pytest.mark.parametrize("claim_step", REFUND_STEPS)
 def test_over_returns_a_new_dict(claim_step: Any) -> None:
     record = {"review_dispatch_attempt_count": 2, "unrelated": "kept"}
     before = dict(record)
@@ -122,27 +86,11 @@ def test_over_returns_a_new_dict(claim_step: Any) -> None:
     assert merged["unrelated"] == "kept"
 
 
-@pytest.mark.parametrize("claim_step", ALL_STEPS)
+@pytest.mark.parametrize("claim_step", REFUND_STEPS)
 def test_every_written_key_is_owned(claim_step: Any) -> None:
     change = step({"review_dispatch_attempt_count": 2}, claim_step)
 
-    assert set(change.fields) <= CLAIM_FIELDS | {"issue_number"}
-
-
-def test_policy_from_config_maps_the_four_knobs() -> None:
-    cfg = ReviewDispatchConfig(
-        max_review_dispatch_attempts=7,
-        max_consecutive_turn_limit_misses=6,
-        max_consecutive_review_log_unreadable=5,
-        max_consecutive_review_api_errors=4,
-    )
-
-    assert ClaimPolicy.from_config(cfg) == ClaimPolicy(
-        max_attempts=7,
-        max_turn_limit_misses=6,
-        max_log_unreadable=5,
-        max_api_errors=4,
-    )
+    assert set(change.fields) <= CLAIM_FIELDS
 
 
 def test_decide_imports_only_model_and_state() -> None:
