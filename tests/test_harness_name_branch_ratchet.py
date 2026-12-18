@@ -43,12 +43,13 @@ from charlie_work import (
     harnesses,
     opencode_worker,
 )
-from _src_ast import source_files, source_text
+from _src_ast import source_files
 
 PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 
 SUBJECT = "adapter_kind"
 RECORD_KINDS = "CLAUDE_RECORD_KINDS"
+_SUBJECT_BYTES = SUBJECT.encode("ascii")
 assert isinstance(getattr(claude_code, RECORD_KINDS), frozenset)  # the name still exists
 
 # Both spellings name a harness: the registry key ("devin-shell") and the
@@ -252,11 +253,14 @@ def _sites(root: Path) -> dict[str, list[int]]:
     sites: dict[str, list[int]] = {}
     for path in source_files(root):
         relative = path.relative_to(root).as_posix()
-        # A comparison of ``adapter_kind`` cannot exist in a file whose text
-        # lacks the identifier; the filter keeps untouched files out of the scan.
-        if relative in ALLOWED or SUBJECT not in source_text(path):
+        if relative in ALLOWED:
             continue
-        lines = _branch_lines_in_source(source_text(path))
+        data = path.read_bytes()
+        # The ASCII byte filter avoids decoding files the scan never uses; a
+        # comparison of ``adapter_kind`` cannot exist without those bytes.
+        if _SUBJECT_BYTES not in data:
+            continue
+        lines = _branch_lines_in_source(data.decode("utf-8"))
         if lines:
             sites[relative] = lines
     return sites
