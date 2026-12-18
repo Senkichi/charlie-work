@@ -346,37 +346,20 @@ def reclaim_superseded_main_ci_runs(
             fetch_attempts=fetch_attempts,
         )
 
-    runs_result = gh.run(
-        [
-            "api",
-            f"repos/{{owner}}/{{repo}}/actions/workflows/{workflow_filename}/runs"
-            f"?branch={default_branch}&event=push&per_page={max_runs_scanned}",
-        ],
-        json_output=True,
-        allow_failure=True,
+    runs_result = gh.workflow_runs_on_branch(
+        workflow_filename,
+        default_branch,
+        event="push",
+        limit=max_runs_scanned,
     )
-    if isinstance(runs_result, GitHubRunResult):
-        if not runs_result.ok or not isinstance(runs_result.value, dict):
-            return MainCiReclaimResult(
-                ok=False,
-                error=f"failed to list workflow runs: {runs_result.error}",
-                tip_sha=tip_sha,
-                fetch_attempts=fetch_attempts,
-            )
-        runs_payload = runs_result.value
-    elif isinstance(runs_result, dict):
-        runs_payload = runs_result
-    else:
+    if not runs_result.ok or not isinstance(runs_result.value, list):
         return MainCiReclaimResult(
             ok=False,
-            error=f"unexpected response listing workflow runs: {type(runs_result).__name__}",
+            error=f"failed to list workflow runs: {runs_result.error}",
             tip_sha=tip_sha,
             fetch_attempts=fetch_attempts,
         )
-
-    workflow_runs = runs_payload.get("workflow_runs")
-    if not isinstance(workflow_runs, list):
-        workflow_runs = []
+    workflow_runs = runs_result.value
 
     candidates_checked = 0
     cancelled: list[ReclaimedRun] = []
@@ -387,10 +370,10 @@ def reclaim_superseded_main_ci_runs(
     for run in workflow_runs:
         if not isinstance(run, dict):
             continue
-        run_id = run.get("id")
-        head_sha = run.get("head_sha")
+        run_id = run.get("databaseId")
+        head_sha = run.get("headSha")
         status = run.get("status")
-        created_at = run.get("created_at", "")
+        created_at = run.get("createdAt", "")
         if not isinstance(run_id, int) or not isinstance(head_sha, str):
             continue
         # Never touch the run for main's current tip -- it must always be
