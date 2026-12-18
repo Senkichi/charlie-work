@@ -28,7 +28,14 @@ from ..github import (
 )
 from ..host import current as _host_current
 from ..labels import TransitionOutcome
-from ..no_op_checkpoint import _paired_death_count
+from ..restart_intensity import (
+    Cap,
+    Moment,
+    RestartHistory,
+    judge_redispatch,
+    judge_stall,
+    restart_caps,
+)
 from ..review_decision import review_decision
 from ..rework_attempt_exemption import exempt_provider_throttle_rework_death
 from ..rework_prompts import _write_rework_prompt
@@ -291,7 +298,6 @@ def _reap_restore_rework_requested(
                 entry, window_minutes=config.watchdog.redispatch_window_minutes
             )
 
-        no_op_count = max(0, len(redispatch_at) - len(worker_death_at))
         death_count = len(worker_death_at)
         # Issue #1784 finding 3: paired against redispatch_at so a death
         # credited without a matching redispatch (the orphan sweep's
@@ -303,20 +309,20 @@ def _reap_restore_rework_requested(
         # it (2026-09-29: #1971 escalated worker_death_loop at count 3 on a
         # ``rate_limited`` death). A throttle death is never the one that
         # escalates; the next non-throttle death re-evaluates both caps.
-        death_loop = (
-            death_credited
-            and _paired_death_count(redispatch_at=redispatch_at, worker_death_at=worker_death_at)
-            > config.watchdog.max_auto_redispatch
+        verdict = judge_stall(
+            RestartHistory(
+                redispatch_at=tuple(redispatch_at),
+                worker_death_at=tuple(worker_death_at),
+            ),
+            restart_caps(config.watchdog),
+            moment=Moment.AFTER_THIS_ATTEMPT,
+            death_kind=failure_kind,
         )
-        no_op_loop = (
-            death_credited and not death_loop and no_op_count > config.watchdog.max_auto_redispatch
-        )
-        should_escalate = immediate_escalation or death_loop or no_op_loop
 
-        if should_escalate:
-            if immediate_escalation:
+        if verdict is not None:
+            if verdict.cap is Cap.DETERMINISTIC:
                 reason = failure_kind
-            elif death_loop:
+            elif verdict.cap is Cap.WORKER_DEATH_LOOP:
                 reason = "worker_death_loop"
             else:
                 reason = "redispatch_cap_exceeded"
@@ -340,7 +346,7 @@ def _reap_restore_rework_requested(
                 # the death still happened, and the consumption side
                 # (_dispatch_rework_impl) reads it from state.
                 issue_extra["worker_death_at"] = worker_death_at_raw
-            if death_loop:
+            if verdict.cap is Cap.WORKER_DEATH_LOOP:
                 event_payload["reason"] = "worker_death_loop"
                 event_payload["worker_death_count"] = death_count
                 # Issue #1134: probe the worktree for stranded commits —
@@ -424,11 +430,11 @@ def _reap_restore_rework_requested(
     # Issue #807: the edge must follow reason_class so a deterministic judgment
     # failure (genuine local commits) lands agent:human-needed, not
     # agent:operator-queue. reason_class is only assigned inside the
-    # should_escalate branch above, and this ternary only reads it when
-    # should_escalate is true, so it is always bound on this access.
+    # escalation branch above, and this ternary only reads it when
+    # verdict is not None, so it is always bound on this access.
     edge = (
         _escalation_edge("redispatch_escalated", reason_class)
-        if should_escalate
+        if verdict is not None
         else "rework_requested"
     )
     result = write_gate.transition(gh, config.labels, worker.issue_number, edge)
@@ -601,23 +607,26 @@ def _route_dead_worker_to_pre_review_rework(
         redispatch_at = _windowed_redispatch_at(
             entry, window_minutes=config.watchdog.redispatch_window_minutes
         )
+        verdict = judge_redispatch(
+            len(redispatch_at),
+            restart_caps(config.watchdog),
+            moment=Moment.BEFORE_NEXT_ATTEMPT,
+            failure_kind=failure_kind,
+            throttle_exempt=throttle_exempt,
+        )
         if not throttle_exempt:
             redispatch_at = redispatch_at + [
                 _host_current().clock.now().isoformat().replace("+00:00", "Z")
             ]
 
-        terminal_failure = failure_kind in DETERMINISTIC_ESCALATION_FAILURE_KINDS
         # Issue #807: a deterministic judgment failure escalates immediately
         # but as ``reason_class="judgment"`` so the de-escalation sweep
         # never auto-clears it.
         deterministic_judgment = failure_kind in DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS
-        immediate_escalation = terminal_failure or deterministic_judgment
         # A throttle death is never the one that escalates (the same rule the
         # restore lane applies, #1993); the next non-throttle death re-evaluates
         # the cap against the refunded history.
-        if immediate_escalation or (
-            not throttle_exempt and len(redispatch_at) > config.watchdog.max_auto_redispatch
-        ):
+        if verdict is not None:
             # Issue #783: merge conflict / rework-branch conflict / stale-CI
             # redispatch cap are all process failures, not judgment calls.
             # Issue #807: a deterministic judgment failure (genuine local
@@ -626,7 +635,9 @@ def _route_dead_worker_to_pre_review_rework(
             state = _escalate_issue(
                 state,
                 issue_number,
-                reason=(failure_kind if immediate_escalation else "redispatch_cap_exceeded"),
+                reason=(
+                    failure_kind if verdict.cap is Cap.DETERMINISTIC else "redispatch_cap_exceeded"
+                ),
                 reason_class=reason_class,
                 issue_extra={
                     "redispatch_at": redispatch_at,
