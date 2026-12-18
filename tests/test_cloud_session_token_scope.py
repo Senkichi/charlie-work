@@ -8,6 +8,7 @@ starts.
 
 from __future__ import annotations
 
+import os
 import subprocess
 from collections.abc import Mapping
 from pathlib import Path
@@ -109,8 +110,6 @@ def test_the_driver_without_a_token_fires_nothing(tmp_path: Path) -> None:
 
 def _effective(env: Mapping[str, str] | None) -> Mapping[str, str]:
     """What a child started with ``env`` sees: None means the parent's own environment."""
-    import os
-
     return os.environ if env is None else env
 
 
@@ -125,8 +124,10 @@ def _holds_token(env: Mapping[str, str] | None) -> bool:
 def started_watcher(tmp_path_factory: pytest.TempPathFactory):
     """Run ``watch.main`` against a real origin with an earlier unfinished session.
 
-    Returns the git environments, the CLI environments, the fire headers and the
-    visibility lookup's environments the run produced. The session never reports, so the run ends at its deadline.
+    Returns the git environments, the CLI environments, the fire headers, the
+    visibility lookup's environments, and whether the watcher had removed the token
+    from its own process environment when it returned. The session never reports, so
+    the run ends at its deadline.
 
     Module-scoped: the six consumers only read the one run's artifacts, so the
     arrangement and the deadline run are paid once per module instead of once
@@ -216,7 +217,8 @@ def _started_watcher_run(
         "--max-session-minutes", "0.0002",
     ]  # fmt: skip
     code = watch.main(argv)
-    return code, git_envs, cli_envs, fires, gh_envs
+    token_removed = TOKEN_ENV not in os.environ
+    return code, git_envs, cli_envs, fires, gh_envs, token_removed
 
 
 def test_started_watcher_is_module_scoped() -> None:
@@ -226,7 +228,7 @@ def test_started_watcher_is_module_scoped() -> None:
 
 
 def test_the_watcher_ran_the_session_to_its_deadline(started_watcher) -> None:
-    code, git_envs, cli_envs, fires, gh_envs = started_watcher
+    code, git_envs, cli_envs, fires, gh_envs, _token_removed = started_watcher
 
     assert code == watch.EXIT_TIMEOUT
     assert len(gh_envs) == 1
@@ -236,33 +238,33 @@ def test_the_watcher_ran_the_session_to_its_deadline(started_watcher) -> None:
 
 
 def test_no_git_child_inherits_the_token(started_watcher) -> None:
-    _code, git_envs, _cli, _fires, _gh = started_watcher
+    _code, git_envs, _cli, _fires, _gh, _token_removed = started_watcher
 
     assert [env for env in git_envs if _holds_token(env)] == []
 
 
 def test_no_cli_child_inherits_the_token(started_watcher) -> None:
-    _code, _git_envs, cli_envs, _fires, _gh = started_watcher
+    _code, _git_envs, cli_envs, _fires, _gh, _token_removed = started_watcher
 
     assert [env for env in cli_envs if _holds_token(env)] == []
 
 
 def test_the_visibility_lookup_does_not_inherit_the_token(started_watcher) -> None:
-    _code, _git, _cli, _fires, gh_envs = started_watcher
+    _code, _git, _cli, _fires, gh_envs, _token_removed = started_watcher
 
     assert gh_envs and all(env and not _holds_token(env) for env in gh_envs)
 
 
 def test_the_fire_still_carries_the_token(started_watcher) -> None:
-    _code, _git, _cli, fires, _gh = started_watcher
+    _code, _git, _cli, fires, _gh, _token_removed = started_watcher
 
     assert fires[0]["Authorization"] == f"Bearer {TOKEN}"
 
 
 def test_the_watchers_own_environment_no_longer_holds_the_token(started_watcher) -> None:
-    import os
+    _code, _git, _cli, _fires, _gh, token_removed = started_watcher
 
-    assert TOKEN_ENV not in os.environ
+    assert token_removed
 
 
 def test_git_children_get_an_explicit_environment_without_billing_variables(
