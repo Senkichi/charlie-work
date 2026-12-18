@@ -11,10 +11,10 @@ re-attaches each function onto ``OrchestratorApp`` as a class attribute, so
 with no change at any call site (``cli.py``, the test suite).
 
 Names reached through ``_wf.`` (module-object seam, design Section 3.1 rule 2,
-#1627): ``charlie_work.workflow``'s ``CommandResult`` and the Tier-D names the
-suite patches on it (``is_claim_stale``, ``load_state_locked``)
--- the same convention ``state_operator_commands.py`` documents for its own
-sibling delegates. Reviewer liveness reads go through ``self.host.probe``.
+#1627): ``charlie_work.workflow``'s ``CommandResult`` and the Tier-D
+``load_state_locked`` seam -- the same convention
+``state_operator_commands.py`` documents for its own sibling delegates.
+Reviewer liveness reads go through ``self.host.probe``.
 """
 
 from __future__ import annotations
@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import Any
 
 from charlie_work import layout
-from charlie_work.state import _REVIEW_STALE_CLAIM_TIMEOUT_MINUTES
+from charlie_work.review_claim import reap_view
 import charlie_work.workflow as _wf
 from charlie_work.command_result import CommandResult
 
@@ -36,18 +36,13 @@ def _open_review_claims(self, now: datetime) -> list[dict[str, Any]]:
     applies, so ``--dry-run`` can show which claims a reap would act on
     without mutating state, checkouts, or sidecars.
 
-    ``would_reap`` mirrors the sweep's state-level predicates in
-    ``_detect_and_handle_stalled_reviews``: a ``pending`` claim reaps once
-    ``review_dispatch_pending_at`` is past the stale-claim timeout; a
-    ``dispatched`` claim reaps once its reviewer pid is dead AND
-    ``review_dispatched_at`` is stale. The sweep's sidecar-driven branch can
-    additionally reap on the sidecar's own ``started_at`` clock — this scan
-    is the claim-level view, not a prediction of every branch outcome.
+    ``would_reap`` comes from ``review_claim.decide.reap_view`` with
+    ``sidecar_fresh=False``, so it ignores the sweep's fresh-Sidecar exemption
+    (issue 2162) and its Sidecar-driven branch.
 
-    ``is_claim_stale``/``load_state_locked`` are reached
-    through ``_wf`` because the suite patches them on ``charlie_work.workflow``
-    (the Tier-D convention documented in this module's sibling delegates);
-    reviewer liveness reads ``self.host.probe`` instead.
+    ``load_state_locked`` is reached through ``_wf`` because the suite patches
+    it on ``charlie_work.workflow`` (the Tier-D convention documented in this
+    module's sibling delegates); reviewer liveness reads ``self.host.probe``.
     """
     state = _wf.load_state_locked(self.paths.state_file)
     claims: list[dict[str, Any]] = []
@@ -56,44 +51,26 @@ def _open_review_claims(self, now: datetime) -> list[dict[str, Any]]:
             continue
         status = entry.get("review_dispatch_status")
         pr_number: Any = int(pr_key) if str(pr_key).isdigit() else pr_key
-        if status == "review_dispatch_pending":
-            claim_at = entry.get("review_dispatch_pending_at")
-            stale = _wf.is_claim_stale(
-                claim_at,
-                timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES,
-                now=now,
-            )
-            claims.append(
-                {
-                    "pr": pr_number,
-                    "status": "pending",
-                    "claim_at": claim_at,
-                    "stale": stale,
-                    "would_reap": stale,
-                }
-            )
-        elif status == "review_dispatch_dispatched":
+        pid = None
+        pid_alive = False
+        if status == "review_dispatch_dispatched":
             pid = entry.get("reviewer_pid")
             pid_alive = pid is not None and self.host.probe.is_alive(
                 pid, entry.get("reviewer_process_start_time")
             )
-            claim_at = entry.get("review_dispatched_at")
-            stale = _wf.is_claim_stale(
-                claim_at,
-                timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES,
-                now=now,
-            )
-            claims.append(
-                {
-                    "pr": pr_number,
-                    "status": "dispatched",
-                    "reviewer_pid": pid,
-                    "pid_alive": pid_alive,
-                    "claim_at": claim_at,
-                    "stale": stale,
-                    "would_reap": stale and not pid_alive,
-                }
-            )
+            view = reap_view(entry, now=now, is_alive=lambda: pid_alive)
+        else:
+            view = reap_view(entry, now=now, is_alive=lambda: False)
+        if view is None:
+            continue
+        row = {"pr": pr_number, "status": view.stage}
+        if view.stage == "dispatched":
+            row["reviewer_pid"] = pid
+            row["pid_alive"] = pid_alive
+        row["claim_at"] = view.claim_at
+        row["stale"] = view.stale
+        row["would_reap"] = view.would_reap
+        claims.append(row)
     return claims
 
 

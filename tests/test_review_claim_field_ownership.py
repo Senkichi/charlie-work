@@ -39,7 +39,7 @@ PINNED: dict[str, int] = {
     # Verdict recording clears or resets the claim for a completed review.
     "verdict_rules.py": 7,
     # Packet bookkeeping, pending claims, launch settle literals, and telemetry.
-    "workflow.py": 40,
+    "workflow.py": 34,
 }
 
 

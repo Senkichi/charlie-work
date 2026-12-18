@@ -24,11 +24,7 @@ from .restart_intensity import (  # noqa: F401  (deliberate re-export)
     _windowed_worker_death_at,
 )
 from . import host as _host
-from .state import (
-    _REVIEW_DEAD_CLAIM_BACKSTOP_TIMEOUT_MINUTES,
-    _REVIEW_STALE_CLAIM_TIMEOUT_MINUTES,
-    is_claim_stale,
-)
+from .review_claim import ClaimPolicy, claimable
 
 if TYPE_CHECKING:
     from .review_fleet_gate import FleetReviewCap
@@ -427,83 +423,17 @@ def _is_review_dispatchable(
     now: datetime | None = None,
     max_consecutive_turn_limit_misses: int = 0,
 ) -> bool:
-    """Return True if ``pr_number`` is free to receive a new reviewer dispatch.
-
-    A PR is dispatchable when:
-    - No prior review dispatch claim exists.
-    - A prior claim is terminal (completed or stale-failed) and the stale timeout
-      has elapsed, allowing retry.
-    - A dispatched reviewer is no longer alive and its claim has gone stale.
-    - The per-PR dispatch attempt count has not reached ``max_attempts``.
-    - The per-PR consecutive turn-limit miss streak has not reached
-      ``max_consecutive_turn_limit_misses`` (issue #1439). 0 disables this
-      backstop.
-
-    This reuses ``is_claim_stale`` for the timeout and ``_reviewer_pid_alive``
-    for liveness, avoiding a parallel mechanism.
-
-    ``now`` is the injectable clock (issue #828), forwarded to every
-    ``is_claim_stale`` call below: defaults to ``datetime.now(UTC)`` there
-    when not supplied, so production behavior is byte-identical. Callers
-    evaluating a whole candidate list against one shared instant (e.g.
-    ``dispatch_reviews``) should sample ``now`` once and pass the same value
-    to each ``_is_review_dispatchable`` call.
-    """
+    """Thin wrapper over ``review_claim.decide.claimable`` for this PR record."""
     pr_state = state["prs"].get(str(pr_number), {})
-    status = pr_state.get("review_dispatch_status")
-
-    # Per-PR dispatch attempt cap: a PR that has been dispatched max_attempts
-    # times without producing a verdict is stuck (e.g. every reviewer hits the
-    # session limit). Escalation is handled by the caller; here we just block
-    # further dispatch.
-    attempt_count = int(pr_state.get("review_dispatch_attempt_count", 0))
-    if attempt_count >= max_attempts:
-        return False
-
-    # Issue #1439: turn-limit miss backstop. A PR that has hit the turn limit
-    # ``max_consecutive_turn_limit_misses`` times in a row (with the cap
-    # already maxed at ``turn_cap_max_multiplier``) is not going to converge
-    # on another identical session -- escalate instead of redispatching. The
-    # caller escalates; here we just block further dispatch. 0 disables.
-    if max_consecutive_turn_limit_misses > 0:
-        miss_streak = int(pr_state.get("review_turn_limit_miss_streak", 0))
-        if miss_streak >= max_consecutive_turn_limit_misses:
-            return False
-
-    if status is None or status == "review_dispatch_completed":
-        return True
-
-    if status == "review_dispatch_pending":
-        pending_at = pr_state.get("review_dispatch_pending_at")
-        return pending_at is None or is_claim_stale(
-            pending_at, timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES, now=now
-        )
-
-    if status == "review_dispatch_dispatched":
-        if _reviewer_pid_alive(pr_state):
-            return False
-        # Dead reviewer: the stalled-review sweep must disposition this claim
-        # first — it classifies throttle tails, counts probe failures, reaps
-        # the sidecar, and emits events; freeing here does none of that.
-        # Racing the sweep on the same 5-minute timeout measured later in the
-        # pass livelocked probes during closed quota windows (issue #571):
-        # each silent relaunch reset the clock just after the sweep looked,
-        # so backoff never engaged and a 429'd probe launched every pass.
-        # The longer backstop frees only true orphans the sweep cannot see
-        # (e.g. died before its sidecar was written).
-        dispatched_at = pr_state.get("review_dispatched_at")
-        return dispatched_at is None or is_claim_stale(
-            dispatched_at, timeout_minutes=_REVIEW_DEAD_CLAIM_BACKSTOP_TIMEOUT_MINUTES, now=now
-        )
-
-    if status == "review_dispatch_failed":
-        failed_at = pr_state.get("review_dispatch_failed_at")
-        return failed_at is None or is_claim_stale(
-            failed_at, timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES, now=now
-        )
-
-    # Unknown status: treat as free so we don't silently orphan PRs.
-    return True
+    return claimable(
+        pr_state,
+        ClaimPolicy(
+            max_attempts=max_attempts,
+            max_turn_limit_misses=max_consecutive_turn_limit_misses,
+        ),
+        now=now,
+        is_alive=lambda: _reviewer_pid_alive(pr_state),
+    )
 
 
 def _select_review_dispatch_candidates(

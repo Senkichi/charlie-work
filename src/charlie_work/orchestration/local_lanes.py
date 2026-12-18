@@ -76,7 +76,7 @@ from charlie_work.local_lane import (
 )
 from charlie_work.local_work_park import publishes_pull_requests
 from charlie_work.prompts import prompt_template_digest
-from charlie_work.review_claim import LaunchAbandoned, step
+from charlie_work.review_claim import ClaimPolicy, LaunchAbandoned, cap_reached, step
 from charlie_work.review_decision import record_decision
 from charlie_work.review_series_context import (
     build_series_context,
@@ -774,11 +774,12 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         "escalated": [],
     }
     cfg = self.config.review_dispatch
+    policy = ClaimPolicy.from_config(cfg)
     reviews_dir = self._layout.reviews_dir
 
     state = _wf.load_state_locked(self.paths.state_file)
     selected: list[int] = []
-    escalated: list[tuple[int, bool]] = []
+    escalated: list[int] = []
     in_flight = 0
     for pr_key, record in sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0])):
         if record.get("status") != "reviewing":
@@ -805,11 +806,8 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         prompt_path = self.paths.prs / f"pr-{pr_key}" / "review-prompt.md"
         if not prompt_path.exists():
             continue
-        miss_streak = int(record.get("review_turn_limit_miss_streak", 0))
-        at_miss_backstop = 0 < cfg.max_consecutive_turn_limit_misses <= miss_streak
-        attempt_count = int(record.get("review_dispatch_attempt_count", 0))
-        if at_miss_backstop or attempt_count >= cfg.max_review_dispatch_attempts:
-            escalated.append((int(pr_key), at_miss_backstop))
+        if cap_reached(record, policy) is not None:
+            escalated.append(int(pr_key))
             continue
         selected.append(int(pr_key))
 
@@ -819,11 +817,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         result["skipped"] = selected[capacity:]
         selected = selected[:capacity]
 
-    for pr_number, at_miss_backstop in escalated:
-        escalation_reason = "max_review_dispatch_attempts_exceeded"
-        if at_miss_backstop:
-            escalation_reason = "max_consecutive_turn_limit_misses_exceeded"
+    for pr_number in escalated:
         record = state["prs"].get(str(pr_number), {})
+        escalation_reason = cap_reached(record, policy)
         issue_number = int(record.get("issue_number") or pr_number)
         with _wf.state_lock(self.paths.state_file):
             locked = _wf.load_state(self.paths.state_file)
