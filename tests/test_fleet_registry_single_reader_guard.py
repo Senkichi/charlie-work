@@ -114,6 +114,7 @@ APP_BUILDERS: dict[str, str] = {
     "src/charlie_work/fleet_lanes.py::_run_fleet_reap_sweep": (
         "keeps its own construction by decision"
     ),
+    "src/charlie_work/fleet_lanes.py::open_lane": "the Lane opener",
     "src/charlie_work/fleet_dispatch.py::fleet_loop": (
         "transitional; the Lane opener replaces it"
     ),
