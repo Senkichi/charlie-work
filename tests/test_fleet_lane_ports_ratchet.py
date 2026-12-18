@@ -2,8 +2,8 @@
 
 ``LATE_BOUND_CALL_SITES`` is the exact number of calls to
 ``late_bound_ports`` in ``src/charlie_work/`` (an AST count of a Name or
-Attribute call func). The transitional late binding has one owner; the count
-may leave that number only when the series' cleanup changes the contract.
+Attribute call func). The late binding is removed; the count may leave zero
+only if a later series deliberately reintroduces one.
 
 ``LANE_PATCH_ALLOWLIST`` is the exact set of test files that may still steer
 a Lane through string patches on ``charlie_work.fleet_dispatch``. A test file
@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src" / "charlie_work"
 TESTS_ROOT = REPO_ROOT / "tests"
 
-LATE_BOUND_CALL_SITES = 1
+LATE_BOUND_CALL_SITES = 0
 
 PORT_NAMES = (
     "load_layered_config",

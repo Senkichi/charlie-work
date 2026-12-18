@@ -45,8 +45,13 @@ def _run(fleet_command: str, fleet_dir_override: str | None):
     )
 
     with ExitStack() as stack:
+        stack.enter_context(
+            patch(
+                "charlie_work.registered_repos.load_layered_config",
+                return_value=OrchestratorConfig(),
+            )
+        )
         for patcher in (
-            patch(f"{module}.load_layered_config", return_value=OrchestratorConfig()),
             patch(f"{module}.runtime_paths", return_value=MagicMock()),
             patch(f"{module}.github_client_for", return_value=MagicMock()),
             patch(f"{module}.GitHub"),

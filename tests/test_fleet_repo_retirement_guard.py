@@ -2,7 +2,7 @@
 
 Issue #2754. Retirement is only enforced if every function that builds a
 per-repo ``OrchestratorApp`` from the fleet registry also goes through
-``_select_repos`` (which derives ``retired``) or
+``FleetRegistry.select`` or
 ``_iter_registered_repo_contexts`` (which skips retired repos), *and* the
 lane itself acts on the flag. A new lane that re-reads ``fleet.json`` and
 constructs an app directly would silently reintroduce the defect this issue
@@ -37,14 +37,12 @@ from charlie_work.fleet_registry import (
     FleetRegistry,
     RegisteredRepo,
     _iter_registered_repo_contexts,
-    _select_repos,
     read_fleet_registry,
 )
 from _src_ast import parsed, source_files, source_text
 
 PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 SELECTORS = {
-    _select_repos.__name__,
     _iter_registered_repo_contexts.__name__,
     FleetRegistry.select.__name__,
 }
@@ -59,7 +57,6 @@ RETIREMENT_CALLS = {
     "entry_is_retired",
     "config_is_retired",
     "touched_retired_flag",
-    "mark_selection_retired",
     "active_registry_repos",
 }
 
@@ -375,7 +372,7 @@ def test_every_per_repo_lane_uses_retirement_aware_selection(lane_scopes) -> Non
     ]
     assert not offenders, (
         "per-repo lane(s) construct OrchestratorApp from the fleet registry "
-        "without going through _select_repos/_iter_registered_repo_contexts, "
+        "without going through FleetRegistry.select/_iter_registered_repo_contexts, "
         "bypassing repo retirement (issue #2754):\n  " + "\n  ".join(offenders)
     )
 
@@ -383,7 +380,7 @@ def test_every_per_repo_lane_uses_retirement_aware_selection(lane_scopes) -> Non
 def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
     """Removing a lane's own skip/wind-down check must fail this guard.
 
-    Selecting a retired repo through ``_select_repos`` only labels it; each
+    Selecting a retired repo through ``FleetRegistry.select`` only labels it; each
     lane still needs its own early return (the full-loop skip, the reap
     sweep's skip, the queue commands' skip). The selector-only guard passed
     even when every one of those checks was deleted.

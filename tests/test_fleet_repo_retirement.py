@@ -31,7 +31,6 @@ from charlie_work.fleet_dispatch import (
 )
 from charlie_work.fleet_lanes import REAL_LANE_PORTS, _run_fleet_reap_sweep, open_lane
 from charlie_work.fleet_registry import (
-    _select_repos,
     count_fleet_live_reviews,
     count_fleet_live_sessions,
     managed_repo_names,
@@ -465,9 +464,11 @@ def test_select_repos_exposes_the_derived_retired_field(tmp_path: Path) -> None:
     entry = _repo_entry(repo, config_path)
     registry = {"repos": {"local/localrepo": entry}}
 
-    selected = _select_repos(registry, None)
+    selected = parse_registry(
+        json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+    ).select(None)
 
-    assert selected[0][1]["retired"] is True
+    assert selected[0].read_retired() is True
     assert entry_is_retired(entry) is True
 
 
@@ -506,9 +507,13 @@ def test_enumerations_keep_going_when_one_repo_config_is_garbage(
     )
     monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(fleet_dir))
 
-    selected = _select_repos({"repos": {"owner/bad": bad_entry, "owner/good": good_entry}}, None)
+    selected = parse_registry(
+        json.dumps({"repos": {"owner/bad": bad_entry, "owner/good": good_entry}}),
+        path=Path("fleet.json"),
+        fleet_dir_override=None,
+    ).select(None)
 
-    assert {key for key, _entry in selected} == {"owner/bad", "owner/good"}
+    assert {repo.key for repo in selected} == {"owner/bad", "owner/good"}
     assert managed_repo_names(None) == frozenset({"bad", "good"})
     assert set(managed_repo_roots(None)) == {"bad", "good"}
 

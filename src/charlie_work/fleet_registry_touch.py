@@ -31,7 +31,7 @@ def _touch_registry_last_seen(
 ) -> None:
     """Bump ``last_seen`` for every repo actually attempted this fleet pass.
 
-    Issue #1832: ``_select_repos`` orders an implicit (no explicit ``repos``)
+    Issue #1832: ``FleetRegistry.select`` orders an implicit (no explicit ``repos``)
     pass by oldest ``last_seen`` first, but nothing previously bumped
     ``last_seen`` after a fleet pass ran a repo's lane -- only the
     single-repo CLI's ``fleet_registry.touch_repo`` did (cli.py), which a

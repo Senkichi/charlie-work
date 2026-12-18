@@ -42,9 +42,9 @@ from .fleet_registry import (
     Unresolved,
     UnresolvedReason,
     _load_registry,
-    _select_repos,  # noqa: F401  (deliberate re-export)
     count_fleet_live_sessions,
     count_fleet_runners,
+    read_fleet_registry,
 )
 from .fleet_registry_touch import (  # noqa: F401  (deliberate re-export)
     _parse_registry_timestamp,
@@ -57,7 +57,7 @@ from .fleet_lanes import (
     LanePolicy,
     LaneSkip,
     LaneSkipped,
-    late_bound_ports,
+    REAL_LANE_PORTS,
     open_lane,
 )
 
@@ -486,7 +486,7 @@ def compute_api_worker_fleet_report(
             continue
         config = preloaded_configs.get(repo.key) if preloaded_configs else None
         if config is None:
-            loaded = repo.load_config(load=load_layered_config)
+            loaded = repo.load_config()
             if isinstance(loaded, Unresolved):
                 continue
             config = loaded
@@ -933,7 +933,7 @@ def _run_fleet_autoscale_prologue(
             continue
 
         # Load per-repo config to check if runner_scaling is enabled
-        config = repo.load_config(load=load_layered_config)
+        config = repo.load_config()
         if isinstance(config, Unresolved):
             if config.error is None or isinstance(config.error, (ConfigError, GitHubError)):
                 continue
@@ -1826,7 +1826,7 @@ def fleet_loop(
 
     # Load the pass-start fleet registry once, as the typed read-only view.
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _typed_registry(fleet_dir_override)
+    registry = read_fleet_registry(fleet_dir_override)
     selected = registry.select(repos)
 
     per_repo_results: dict[str, CommandResult] = {}
@@ -1860,7 +1860,7 @@ def fleet_loop(
     opener = lane_opener or partial(
         open_lane,
         fleet_state_path=fleet_state_path,
-        ports=late_bound_ports(__name__),
+        ports=REAL_LANE_PORTS,
     )
 
     # Issue #1859: dead-man's switch for the notify file sink, checked at the

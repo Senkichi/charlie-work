@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
 from dataclasses import dataclass, field
 from enum import StrEnum
 from pathlib import Path
@@ -12,8 +11,6 @@ from pathlib import Path
 from . import layout, repo_retirement
 from .config import OrchestratorConfig
 from .global_config import load_layered_config
-
-ConfigLoader = Callable[..., OrchestratorConfig]
 
 logger = logging.getLogger(__name__)
 _fleet_registry_logger = logging.getLogger("charlie_work.fleet_registry")
@@ -49,16 +46,14 @@ class RegisteredRepo:
     last_seen: str
     fleet_dir_override: str | None
 
-    def load_config(
-        self, *, load: ConfigLoader = load_layered_config
-    ) -> OrchestratorConfig | Unresolved:
+    def load_config(self) -> OrchestratorConfig | Unresolved:
         """Load this repo's layered config, or report why it cannot be loaded."""
         if self.repo_root is None:
             return Unresolved(UnresolvedReason.NO_REPO_ROOT, "repo_root not recorded")
         if not self.repo_root.is_dir():
             return Unresolved(UnresolvedReason.REPO_ROOT_MISSING, str(self.repo_root))
         try:
-            return load(
+            return load_layered_config(
                 self.repo_root,
                 self.config_path,
                 fleet_dir_override=self.fleet_dir_override,

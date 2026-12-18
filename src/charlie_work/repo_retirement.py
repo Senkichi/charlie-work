@@ -11,7 +11,7 @@ heartbeat script, ``fleet status``) see it without maintaining a list by
 hand, and this module is the one place that derives it from config.
 
 Retirement is enforced at the three per-repo pass-context builders named in
-the issue: ``_select_repos``, ``_iter_registered_repo_contexts`` and
+the issue: ``FleetRegistry.select``, ``_iter_registered_repo_contexts`` and
 ``fleet_loop``. A retired repo that still has live work runs in wind-down --
 reap and verdict ingestion only -- and is skipped entirely once quiescent.
 """
@@ -82,7 +82,7 @@ def repo_retirement_state(repo_root: Path, explicit: Path | None = None) -> bool
 
     Only the repo layer is consulted -- never ``<fleet_dir>/config.yaml``.
     The file is read as raw YAML rather than through ``load_config``: this
-    runs in read-only fleet enumerations (``_select_repos``,
+    runs in read-only fleet enumerations (``FleetRegistry.select``,
     ``managed_repo_names``/``managed_repo_roots``,
     ``_take_fleet_snapshot``) on every pass, so it must not re-validate the
     whole config, emit ``config_key_deprecated_read`` events, or raise on a
@@ -271,13 +271,6 @@ def config_is_retired(config: Any) -> bool:
     """Whether a loaded config's ``fleet.retired`` is on."""
     fleet = getattr(config, "fleet", None)
     return bool(getattr(fleet, RETIRED_FIELD, False))
-
-
-def mark_selection_retired(selected: list[tuple[str, dict[str, Any]]]) -> None:
-    """Annotate a ``_select_repos`` result with the derived ``retired`` field."""
-    for _key, entry in selected:
-        if isinstance(entry, dict):
-            entry[RETIRED_FIELD] = entry_is_retired(entry)
 
 
 def touched_retired_flag(entry: Mapping[str, Any]) -> bool:

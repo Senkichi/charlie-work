@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import json
-import sys
 from collections.abc import Callable, Iterator
 from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import fields, replace
+from dataclasses import replace
 from pathlib import Path
-from types import ModuleType
 from unittest.mock import MagicMock
 
 import pytest
@@ -24,11 +22,9 @@ from charlie_work.fleet_dispatch import fleet_loop
 from charlie_work.fleet_lanes import (
     Lane,
     LanePolicy,
-    LanePorts,
     LaneSkip,
     LaneSkipped,
     REAL_LANE_PORTS,
-    late_bound_ports,
     open_lane,
 )
 from charlie_work.fleet_stop import apply_fleet_drain_config
@@ -403,46 +399,15 @@ def test_open_lane_call_shapes(tmp_path: Path) -> None:
         assert opened.app is fake_app
 
 
-def test_late_bound_ports_resolve_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = ModuleType("lane_ports_fake")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    ports = late_bound_ports(module.__name__)
-    calls: dict[str, list[tuple[tuple[object, ...], dict[str, object]]]] = {}
+def test_late_bound_ports_resolve_at_call_time() -> None:
+    import charlie_work.fleet_lanes as fleet_lanes
 
-    for port_field in fields(LanePorts):
-        name = port_field.name
-
-        def fake(
-            *args: object,
-            _name: str = name,
-            **kwargs: object,
-        ) -> tuple[str, tuple[object, ...], dict[str, object]]:
-            calls.setdefault(_name, []).append((args, kwargs))
-            return _name, args, kwargs
-
-        setattr(module, name, fake)
-
-    for port_field in fields(LanePorts):
-        marker = object()
-        result = getattr(ports, port_field.name)("positional", marker=marker)
-        assert result == (port_field.name, ("positional",), {"marker": marker})
-
-    assert set(calls) == {port_field.name for port_field in fields(LanePorts)}
-
-    def replacement(*_args: object, **_kwargs: object) -> str:
-        return "replacement"
-
-    module.load_layered_config = replacement
-    assert ports.load_layered_config("anything") == "replacement"
+    assert not hasattr(fleet_lanes, "late_bound_ports")
 
 
-def test_late_bound_ports_missing_name_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = ModuleType("lane_ports_missing_fake")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    ports = late_bound_ports(module.__name__)
-
-    with pytest.raises(AttributeError):
-        ports.load_layered_config()
+def test_late_bound_ports_missing_name_raises() -> None:
+    assert open_lane.__kwdefaults__ is not None
+    assert open_lane.__kwdefaults__["ports"] is REAL_LANE_PORTS
 
 
 def _write_fleet_json(fleet_dir: Path, entries: dict[str, dict[str, object]]) -> None:
