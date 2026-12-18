@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import ast
-import sys
 from pathlib import Path
 from typing import Any
 
@@ -151,19 +150,19 @@ def test_decide_imports_only_model_and_state() -> None:
         Path(__file__).resolve().parents[1] / "src" / "charlie_work" / "review_claim" / "decide.py"
     )
     tree = parsed(decide_path)
-    project_imports: set[str] = set()
+    imports: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             modules = {alias.name for alias in node.names}
         elif isinstance(node, ast.ImportFrom):
-            if node.level:
-                modules = {node.module or ""}
+            if node.level and (node.module or "") == "model":
+                modules = {"charlie_work.review_claim.model"}
+            elif node.level:
+                modules = {f"{'.' * node.level}{node.module or ''}"}
             else:
                 modules = {node.module or ""}
         else:
             continue
-        project_imports.update(
-            module for module in modules if module.split(".", 1)[0] not in sys.stdlib_module_names
-        )
+        imports.update(modules)
 
-    assert project_imports == {"charlie_work.review_claim.model", "charlie_work.state"}
+    assert imports == {"charlie_work.review_claim.model", "charlie_work.state"}

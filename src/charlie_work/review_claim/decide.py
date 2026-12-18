@@ -5,12 +5,9 @@ no I/O and reads no clock; callers supply both the record projection and any
 timestamps inside the step value.
 """
 
-from __future__ import annotations
-
-from collections.abc import Mapping
-from typing import Any
-
 from charlie_work.review_claim.model import (
+    Any,
+    Mapping,
     ClaimChange,
     ClaimPolicy,
     ClaimStage,
