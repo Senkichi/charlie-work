@@ -27,19 +27,13 @@ from .capacity_starvation_escalation import (
     build_capacity_starvation_attention_entry,
     detect_capacity_starvation_escalation,
 )
-from .fleet_health_baseline import (
-    _filter_fleet_health_transitions,
-    _fleet_health_state_path,
-)
+from .fleet_health_baseline import _filter_fleet_health_transitions, _fleet_health_state_path
 
 # Re-exported so the extraction (issue #1755 round-2 review) keeps the
 # ``fleet_dispatch.<name>`` facade intact for existing callers/tests; the
 # implementations live in the fleet_health_baseline domain module.
-from .fleet_health_baseline import (  # noqa: F401  (deliberate re-export)
-    _load_fleet_health_state,
-    _save_fleet_health_state,
-    reconcile_fleet_health_baselines,
-)
+from .fleet_health_baseline import _load_fleet_health_state, _save_fleet_health_state  # noqa: F401
+from .fleet_health_baseline import reconcile_fleet_health_baselines  # noqa: F401
 from .fleet_paths import fleet_dir, warn_fleet_dir_virtualization_on_write
 from .fleet_registry import (
     FleetRegistry,
@@ -51,6 +45,7 @@ from .fleet_registry import (
     count_fleet_runners,
 )
 from .fleet_registry_touch import _touch_registry_last_seen
+from .fleet_lanes import Lane, LanePolicy
 
 # Re-exported so the issue #1934 extraction keeps the
 # ``fleet_dispatch.<name>`` facade intact for existing callers/tests; the
@@ -99,16 +94,9 @@ from .notify_freshness import (
     resolve_fleet_notify,
 )
 from .paths import runtime_paths, worktree_roots
-from .pending_sync import (
-    BOOT_SYNC_EXIT_REASON,
-    boot_sync_restart_result,
-    heal_pending_sync_at_boot,
-)
-from .repo_retirement import (
-    entry_config_path,
-    retired_pass_disposition,
-    retired_repo_is_quiescent,
-)
+from .pending_sync import BOOT_SYNC_EXIT_REASON, boot_sync_restart_result
+from .pending_sync import heal_pending_sync_at_boot
+from .repo_retirement import entry_config_path, retired_pass_disposition, retired_repo_is_quiescent
 from .venv_anchor import verify_interpreter_anchored_editables
 from .ci_fleet_anchor import ci_fleet_provenance_payload, ci_fleet_provenance_snapshot
 from .ci_fleet_provisioning_client import ProvisioningGitHubClient
@@ -1891,6 +1879,10 @@ def fleet_loop(
     # Load fleet registry with state_lock guard
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
     registry = _load_registry(fleet_json_path)
+    typed_registry = FleetRegistry.from_mapping(
+        registry, path=fleet_json_path, fleet_dir_override=fleet_dir_override
+    )
+    policy = LanePolicy(dry_run=dry_run, drain=drain, ignore_pause=ignore_pause)
 
     # Select repos in the appropriate order
     selected = _select_repos(registry, repos)
@@ -2300,21 +2292,29 @@ def fleet_loop(
                         fleet_dir_override=fleet_dir_override,
                         ignore_pause=ignore_pause,
                     )
+                    repo = typed_registry.get(repo_key)
+                    if repo is None:
+                        raise LookupError(repo_key)
+                    lane = Lane.adopt(
+                        repo,
+                        app,
+                        gh,
+                        config,
+                        policy=policy,
+                        fleet_state_path=fleet_state_path,
+                        lock=lock,
+                        retired=retired_by_key.get(repo_key, False),
+                        raw_config=loaded_configs[repo_key],
+                    )
                     future = lane_pool.submit(
                         _run_fleet_repo_lane,
-                        repo_key,
-                        app,
-                        config,
-                        lock,
+                        lane,
                         work_only=work_only,
-                        drain=drain,
                         limit=limit,
                         merge=merge,
                         ensure_labels=ensure_labels,
                         # Issue #1948: thread the pass deadline into the lane.
                         deadline_exceeded=_deadline_exceeded,
-                        fleet_state_path=fleet_state_path,
-                        retired=retired_by_key.get(repo_key, False),
                     )
                 except BaseException:
                     lock.release()
