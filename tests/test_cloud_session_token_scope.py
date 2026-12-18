@@ -121,13 +121,32 @@ def _holds_token(env: Mapping[str, str] | None) -> bool:
     )
 
 
-@pytest.fixture
-def started_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+@pytest.fixture(scope="module")
+def started_watcher(tmp_path_factory: pytest.TempPathFactory):
     """Run ``watch.main`` against a real origin with an earlier unfinished session.
 
     Returns the git environments, the CLI environments, the fire headers and the
     visibility lookup's environments the run produced. The session never reports, so the run ends at its deadline.
+
+    Module-scoped: the six consumers only read the one run's artifacts, so the
+    arrangement and the deadline run are paid once per module instead of once
+    per test (ledger #3827). Module fixtures run outside the function-scoped
+    git-isolation fixture, so apply its ``GIT_CONFIG_*`` values here; otherwise
+    deep Windows basetemp paths can fail object writes.
     """
+    with pytest.MonkeyPatch.context() as monkeypatch:
+        result = _started_watcher_run(tmp_path_factory, monkeypatch)
+    yield result
+
+
+def _started_watcher_run(
+    tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+):
+    from _git_templates import GIT_CONFIG_ENV
+
+    for key, value in GIT_CONFIG_ENV.items():
+        monkeypatch.setenv(key, value)
+    tmp_path = tmp_path_factory.mktemp("started-watcher")
     origin = tmp_path / "origin.git"
     worktree = tmp_path / "worktree"
     _git(tmp_path, "init", "--quiet", "--bare", "--initial-branch=main", str(origin))
@@ -198,6 +217,12 @@ def started_watcher(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     ]  # fmt: skip
     code = watch.main(argv)
     return code, git_envs, cli_envs, fires, gh_envs
+
+
+def test_started_watcher_is_module_scoped() -> None:
+    """One deadline run serves every consumer; function scope would re-run it per test."""
+    marker = getattr(started_watcher, "_fixture_function_marker", None)
+    assert marker is not None and marker.scope == "module"
 
 
 def test_the_watcher_ran_the_session_to_its_deadline(started_watcher) -> None:
