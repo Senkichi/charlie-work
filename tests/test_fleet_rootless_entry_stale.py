@@ -283,7 +283,7 @@ def test_autoscale_prologue_rootless_registry_finds_no_representative(
 
     with (
         patch(
-            "charlie_work.fleet_dispatch.load_layered_config", return_value=repo_config
+            "charlie_work.registered_repos.load_layered_config", return_value=repo_config
         ) as mock_cfg,
         patch("charlie_work.fleet_dispatch.runtime_paths") as mock_paths,
         patch("charlie_work.fleet_dispatch.GitHub") as mock_gh,
@@ -338,7 +338,7 @@ def test_fleet_reap_sweep_skips_rootless_entry_never_sweeps_cwd(
     }
 
     with (
-        patch("charlie_work.fleet_lanes.load_layered_config") as mock_cfg,
+        patch("charlie_work.registered_repos.load_layered_config") as mock_cfg,
         patch("charlie_work.fleet_lanes.runtime_paths") as mock_paths,
         patch("charlie_work.fleet_lanes.GitHub"),
         patch("charlie_work.fleet_lanes.OrchestratorApp", return_value=app) as mock_app,

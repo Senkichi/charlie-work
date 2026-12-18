@@ -69,7 +69,9 @@ def _fleet_env(
 
     key_by_root = {entry["repo_root"]: key for key, entry in entries.items()}
 
-    monkeypatch.setattr(fleet_status, "load_layered_config", lambda *a, **k: OrchestratorConfig())
+    monkeypatch.setattr(
+        "charlie_work.registered_repos.load_layered_config", lambda *a, **k: OrchestratorConfig()
+    )
     monkeypatch.setattr(fleet_status, "runtime_paths", lambda *a, **k: MagicMock())
     monkeypatch.setattr(fleet_status, "github_client_for", lambda *a, **k: MagicMock())
 

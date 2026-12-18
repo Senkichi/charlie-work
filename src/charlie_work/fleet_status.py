@@ -49,7 +49,6 @@ from .fleet_dispatch import compute_api_worker_fleet_report
 from .fleet_pause import fleet_pause_status
 from .fleet_registry import RegisteredRepo, Unresolved, read_fleet_registry
 from .github import GitHub
-from .global_config import load_layered_config
 from .local_issues import github_client_for
 from .paths import RepoNotFoundError, runtime_paths
 from .command_result import CommandResult
@@ -72,7 +71,7 @@ def _fleet_status_repo(fut: Future[CommandResult], repo: RegisteredRepo, use_cac
     failure surface the serial loop used to produce.
     """
     try:
-        config = repo.load_config(load=load_layered_config)
+        config = repo.load_config()
         if isinstance(config, Unresolved):
             if config.error is not None:
                 raise config.error
