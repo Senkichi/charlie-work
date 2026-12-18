@@ -11,8 +11,9 @@ and the dependency points one way. So ``ci_fleet.env_strip`` takes a source, and
 **Every registered repo, plus the global layer.** One supervisor serves every
 repo and one environment reaches every listener, so a name any single repo
 configures has to go. The global layer is read on its own as well, so the
-fleet-wide names survive a missing or unreadable registry. The registry is read
-directly because ``managed_repo_roots`` collapses two repos that share a name.
+fleet-wide names survive a missing or unreadable registry. The typed registry
+reader is used directly because ``managed_repo_roots`` collapses two repos that
+share a name.
 
 **Called per launch, never cached.** ``ci_fleet`` asks again for each listener,
 so a config change needs no restart here. A running listener keeps the
@@ -36,11 +37,11 @@ from __future__ import annotations
 import logging
 from collections.abc import Callable
 from functools import partial
-from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .config import OrchestratorConfig
+    from .registered_repos import RegisteredRepo
 
 logger = logging.getLogger(__name__)
 
@@ -59,23 +60,27 @@ def _names_from(label: object, load: Callable[[], OrchestratorConfig]) -> tuple[
         return ()
 
 
-def _registered_repos(registry_path: Path) -> dict[str, Any]:
-    """Return the registry's repo entries, or none if it can't be read.
+def _registered_repos(fleet_dir_override: str | None) -> tuple[RegisteredRepo, ...]:
+    """Return the registry's repo entries, or none if it can't be read."""
+    from . import layout
+    from .fleet_registry import RegistryLoad, read_fleet_registry
 
-    ``_load_registry`` turns a corrupt file into an empty registry and says
-    nothing, so an empty result from a file that exists gets its own warning.
-    """
-    from .fleet_registry import _load_registry
-
+    registry_path = layout.fleet_registry_path(override=fleet_dir_override)
     try:
-        repos = dict(_load_registry(registry_path)["repos"])
-        if not repos and registry_path.exists():
+        registry = read_fleet_registry(fleet_dir_override)
+        for key in registry.malformed_keys:
+            logger.warning(
+                "env strip: skipped %s, its provider key names stay in listener "
+                "environments: entry is not a JSON object",
+                key,
+            )
+        if not registry.repos and registry.load is not RegistryLoad.MISSING:
             logger.warning(
                 "env strip: %s lists no repos, so repo-level provider key names "
                 "stay in listener environments",
-                registry_path,
+                registry.path,
             )
-        return repos
+        return registry.repos
     except Exception as exc:  # see "A failure costs only" in the module docstring
         logger.warning(
             "env strip: skipped %s, repo-level provider key names stay in listener "
@@ -83,21 +88,27 @@ def _registered_repos(registry_path: Path) -> dict[str, Any]:
             registry_path,
             type(exc).__name__,
         )
-        return {}
+        return ()
 
 
-def _load_repo_config(entry: dict[str, Any], fleet_dir_override: str | None) -> OrchestratorConfig:
+def _load_repo_config(repo: RegisteredRepo) -> OrchestratorConfig:
+    from .fleet_registry import Unresolved
     from .global_config import load_layered_config
-    from .repo_retirement import entry_config_path
 
-    root = Path(entry["repo_root"])
-    explicit = entry_config_path(root, entry)
     # A missing path loads as plain defaults, which would look like a repo that
     # configures no keys rather than one whose names couldn't be read.
-    for path in (root, explicit):
-        if path is not None and not path.exists():
-            raise FileNotFoundError(path)
-    return load_layered_config(root, explicit, fleet_dir_override=fleet_dir_override)
+    if repo.repo_root is None:
+        raise FileNotFoundError("repo_root not recorded")
+    if not repo.repo_root.exists():
+        raise FileNotFoundError(repo.repo_root)
+    if repo.config_path is not None and not repo.config_path.exists():
+        raise FileNotFoundError(repo.config_path)
+    config = repo.load_config(load=load_layered_config)
+    if isinstance(config, Unresolved):
+        if config.error is not None:
+            raise config.error
+        raise NotADirectoryError(config.detail)
+    return config
 
 
 def fleet_provider_key_names(fleet_dir_override: str | None = None) -> frozenset[str]:
@@ -114,7 +125,6 @@ def fleet_provider_key_names(fleet_dir_override: str | None = None) -> frozenset
     global_path = layout.global_config_path(override=fleet_dir_override)
     names = set(_names_from(global_path, partial(load_config, global_path)))
 
-    registry_path = layout.fleet_registry_path(override=fleet_dir_override)
-    for name, entry in _registered_repos(registry_path).items():
-        names.update(_names_from(name, partial(_load_repo_config, entry, fleet_dir_override)))
+    for repo in _registered_repos(fleet_dir_override):
+        names.update(_names_from(repo.key, partial(_load_repo_config, repo)))
     return frozenset(names)
