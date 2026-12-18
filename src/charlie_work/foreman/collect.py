@@ -40,10 +40,10 @@ from .. import layout
 from ..config import LabelConfig, OrchestratorConfig
 from ..config_validation import ConfigError
 from ..github import label_names
-from ..global_config import load_layered_config
 from ..instrumentation import query_events
 from ..iso_timestamp import parse_iso_timestamp
 from ..labels import _label_state_map, _state_for_labels
+from ..registered_repos import Unresolved, read_fleet_registry
 from ..review_decision import resolve_decision_payload
 from ..state_snapshot import read_state_snapshot as read_hub_state
 from . import Result, briefing_sections
@@ -82,19 +82,6 @@ class Foreman:
     config: OrchestratorConfig
 
 
-def _registry_entry(fleet_dir: Path, key: str) -> dict[str, Any] | None:
-    """The ``repos[key]`` entry of ``fleet.json``, or None."""
-    try:
-        raw: Any = json.loads(
-            (Path(fleet_dir) / layout.FLEET_REGISTRY_FILENAME).read_text(encoding="utf-8")
-        )
-    except (OSError, ValueError):
-        return None
-    repos = raw.get("repos") if isinstance(raw, dict) else None
-    entry = repos.get(key) if isinstance(repos, dict) else None
-    return entry if isinstance(entry, dict) else None
-
-
 def load_foreman(fleet_dir: Path, name: str) -> Result[Foreman]:
     """Resolve ``foremen/<name>`` into the context Collect runs against.
 
@@ -113,21 +100,18 @@ def load_foreman(fleet_dir: Path, name: str) -> Result[Foreman]:
         return Result(error=charter_result.error)
     charter = charter_result.value
     repo_key = charter.repos[0]
-    entry = _registry_entry(fleet_dir, repo_key)
-    if entry is None:
+    repo = read_fleet_registry(str(fleet_dir)).get(repo_key)
+    if repo is None:
         return Result(error=f"{repo_key}: no fleet registry entry at {fleet_dir}")
-    repo_root_raw, state_root_raw = entry.get("repo_root"), entry.get("state_dir")
-    if not isinstance(repo_root_raw, str) or not isinstance(state_root_raw, str):
+    if repo.repo_root is None or repo.state_dir is None:
         return Result(error=f"{repo_key}: registry entry lacks repo_root/state_dir")
-    repo_root, state_root = Path(repo_root_raw), Path(state_root_raw)
-    config_path = entry.get("config_path")
-    explicit = (
-        Path(config_path) if isinstance(config_path, str) and Path(config_path).is_file() else None
-    )
+    repo_root, state_root = repo.repo_root, repo.state_dir
     try:
-        config = load_layered_config(repo_root, explicit, fleet_dir_override=str(fleet_dir))
+        config = repo.load_config()
     except (ConfigError, OSError, yaml.YAMLError) as exc:
         return Result(error=f"{repo_key}: config failed to load: {exc}")
+    if isinstance(config, Unresolved):
+        return Result(error=f"{repo_key}: config failed to load: {config.error or config.detail}")
     return Result(
         value=Foreman(
             name=name,
