@@ -150,6 +150,18 @@ def sweep_unreadable_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> Cl
     )
 
 
+def sweep_harness_auth_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the harness-authentication rollback/refund branch."""
+    fixture = Path(__file__).parent / "fixtures" / "claude_code_auth_failed_stream.jsonl"
+    return _run_sweep(
+        tmp_path,
+        fake_host,
+        ("review_dispatch_stalled",),
+        log_text=fixture.read_text(encoding="utf-8"),
+        seeds={"review_miss_summary_posted": True},
+    )
+
+
 def sweep_not_throttled(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
     """Drive the definitive non-throttle dead-Sidecar counted-failure branch."""
     return _run_sweep(
