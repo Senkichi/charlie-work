@@ -64,6 +64,7 @@ from charlie_work.review_fleet_gate import (
 )
 from charlie_work.janitor import check_operator_containment, check_test_adequacy
 from charlie_work.local_approval_carry import approval_survives_head_move
+from charlie_work.local_gate.model import PASSED_KEYS
 from charlie_work.local_lane import (
     LOCAL_PENDING_STATUS,
     branch_diff,
@@ -317,6 +318,19 @@ def _local_review_packets(self) -> dict[str, Any]:
         branch = str(record.get("branch") or record.get("headRefName") or "")
         head = branch_head_sha(self.repo_root, branch) if branch else None
         if head is None:
+            if (
+                status == "approved"
+                and self.config.auto_merge.enabled
+                and all(record.get(field) for field in PASSED_KEYS)
+            ):
+                # The merge gate owns approved records: a post-merge crash can
+                # leave exactly this shape (branch deleted, green pairing still
+                # recorded), and only the gate can distinguish that landed state
+                # from a genuinely missing branch.
+                results["skipped"].append(
+                    {"issue": issue_number, "reason": "local_merge_gate_branch_missing"}
+                )
+                continue
             # The branch the record points at is gone (operator deleted it, or
             # adoption recorded a bogus name). Fail closed toward a human:
             # without the branch there is nothing to review or merge.

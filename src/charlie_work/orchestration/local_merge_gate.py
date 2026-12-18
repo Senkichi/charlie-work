@@ -33,7 +33,10 @@ via the pid file instead of launching a second one, and a supervisor that
 dies mid-suite resumes from the persisted claim + result file. A result file
 is accepted only when its ``head_sha`` matches the head under test -- a
 stale artifact is indistinguishable from a missing one, and a missing one is
-never green.
+never green. A supervisor that dies after the merge but before the terminal
+save recovers only when the retained green pairing proves that exact tested
+head is already on the base; every other missing branch keeps the ordinary
+resolution error.
 
 **One gate per repo.** Base merges serialize anyway, so at most one suite is
 in flight: other approved records get a ``local_merge_deferred`` event and
@@ -83,6 +86,7 @@ from charlie_work.local_lane import (
     branch_diff,
     branch_head_sha,
     ensure_branch_worktree,
+    is_ancestor,
     local_base_branch,
     local_pr_records,
     resolve_ref_sha,
@@ -197,6 +201,38 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                     branch=branch,
                     reason=f"branch {branch!r} does not resolve",
                 )
+            else:
+                passed_head = record.get("local_suite_passed_head")
+                passed_base = record.get("local_suite_passed_base")
+                base_sha = resolve_ref_sha(self.repo_root, base_ref)
+                if (
+                    isinstance(passed_head, str)
+                    and isinstance(passed_base, str)
+                    and isinstance(reviewed_head, str)
+                    and isinstance(base_sha, str)
+                    # The passed head is the gate's base-sync integration of
+                    # the reviewed head: identical when no sync was needed,
+                    # otherwise a merge commit descending from it. Requiring
+                    # that chain keeps recovery pinned to the approved review.
+                    and (
+                        reviewed_head == passed_head
+                        or is_ancestor(self.repo_root, reviewed_head, passed_head)
+                    )
+                    and is_ancestor(self.repo_root, passed_base, passed_head)
+                    and is_ancestor(self.repo_root, passed_head, base_sha)
+                ):
+                    self._local_gate_finalize_merge(
+                        pr_key=pr_key,
+                        record=record,
+                        entry=entry,
+                        branch=branch,
+                        base_ref=base_ref,
+                        live_head=passed_head,
+                        decision=decision,
+                        recovered_head=passed_head,
+                    )
+                    results.append(entry)
+                    continue
             entry["outcome"] = "error"
             entry["detail"] = f"branch {branch!r} does not resolve"
             results.append(entry)
