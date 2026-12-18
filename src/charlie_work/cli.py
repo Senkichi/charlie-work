@@ -94,7 +94,7 @@ from .scheme_command import (
     run_scheme_command,
 )
 from .fleet_queue_render import render_fleet_queue
-from .fleet_registry import _load_registry, _select_repos, touch_repo
+from .fleet_registry import read_fleet_registry, touch_repo
 from .fleet_status import (  # noqa: F401  (deliberate re-export)
     FLEET_STATUS_REPO_TIMEOUT_SECONDS,
     run_fleet_status,
@@ -780,16 +780,11 @@ def _assert_not_sibling_clone(ctx: CommandContext, args: argparse.Namespace) -> 
         return
     name_with_owner = f"{owner}/{name}"
 
-    fleet_json_path = layout.fleet_registry_path(override=args.fleet_dir)
-    registry = _load_registry(fleet_json_path)
-    entry = registry.get("repos", {}).get(name_with_owner)
-    if not entry:
+    repo = read_fleet_registry(args.fleet_dir).get(name_with_owner)
+    if repo is None or repo.repo_root is None:
         return
 
-    registered_root_str = entry.get("repo_root")
-    if not registered_root_str:
-        return
-    registered_root = Path(registered_root_str)
+    registered_root = repo.repo_root
     if not registered_root.exists():
         return
 
@@ -1451,20 +1446,17 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
     - Aggregates per-repo queue entries keyed by repo_key (nameWithOwner)
     - Isolates per-repo errors (missing/broken repos) without aborting aggregation
     """
-    fleet_json_path = layout.fleet_registry_path(override=args.fleet_dir)
-    registry = _load_registry(fleet_json_path)
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
 
-    for repo_key, entry in _select_repos(registry, None):
+    for repo in read_fleet_registry(args.fleet_dir).select():
         # Issue #2754: retired repos are not part of fleet-wide enumeration.
-        if entry.get("retired"):
+        if repo.read_retired():
             continue
         try:
-            repo_root_str = entry.get("repo_root")
-            if not repo_root_str:
-                raise RepoNotFoundError(f"Repo root not recorded for {repo_key}")
-            repo_root = Path(repo_root_str)
+            if repo.repo_root is None:
+                raise RepoNotFoundError(f"Repo root not recorded for {repo.key}")
+            repo_root = repo.repo_root
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
@@ -1473,9 +1465,9 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
             gh = github_client_for(repo_root, config, github=GitHub, dry_run=True)
             app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
             result = app.review_queue()
-            per_repo[repo_key] = result.data
+            per_repo[repo.key] = result.data
         except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row
-            errors.append({"repo_key": repo_key, "error": str(exc)})
+            errors.append({"repo_key": repo.key, "error": str(exc)})
 
     return CommandResult(
         ok=not errors,
@@ -1493,20 +1485,17 @@ def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
     per-repo queue entries keyed by repo_key (nameWithOwner), and isolates
     per-repo errors without aborting aggregation.
     """
-    fleet_json_path = layout.fleet_registry_path(override=args.fleet_dir)
-    registry = _load_registry(fleet_json_path)
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
 
-    for repo_key, entry in _select_repos(registry, None):
+    for repo in read_fleet_registry(args.fleet_dir).select():
         # Issue #2754: retired repos are not part of fleet-wide enumeration.
-        if entry.get("retired"):
+        if repo.read_retired():
             continue
         try:
-            repo_root_str = entry.get("repo_root")
-            if not repo_root_str:
-                raise RepoNotFoundError(f"Repo root not recorded for {repo_key}")
-            repo_root = Path(repo_root_str)
+            if repo.repo_root is None:
+                raise RepoNotFoundError(f"Repo root not recorded for {repo.key}")
+            repo_root = repo.repo_root
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
@@ -1515,9 +1504,9 @@ def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
             gh = github_client_for(repo_root, config, github=GitHub, dry_run=True)
             app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
             result = app.operator_queue()
-            per_repo[repo_key] = result.data
+            per_repo[repo.key] = result.data
         except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row
-            errors.append({"repo_key": repo_key, "error": str(exc)})
+            errors.append({"repo_key": repo.key, "error": str(exc)})
 
     return CommandResult(
         ok=not errors,
