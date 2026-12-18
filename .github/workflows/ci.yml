@@ -228,9 +228,11 @@ jobs:
           restore-keys: test-durations-
           enableCrossOsArchive: true
       - name: Run test shard
-        # duration_based_chunks keeps collection order, so each shard is a
-        # contiguous run of files (module/class fixtures stay local).
-        # -n auto / --dist=load as before (2 workers on windows-latest).
+        # duration_based_chunks keeps collection order, so each shard selects a
+        # contiguous run of files. --dist=loadfile keeps each file on one xdist
+        # worker, so a module/class fixture is built once in that shard rather
+        # than once per worker.
+        # -n auto as before (2 workers on windows-latest).
         # The nightly runs in map mode (`map prepare` is
         # idempotent and prints the pytest arguments, CRLF under Git Bash; a
         # failure there costs tonight's map, never the run). Shard 1 of a PR
@@ -258,7 +260,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -uo pipefail
-          cmd=(uv run --no-sync pytest --tb=short -n auto --dist=load
+          cmd=(uv run --no-sync pytest --tb=short -n auto --dist=loadfile
             --splits "$SPLITS" --group "$GROUP"
             --splitting-algorithm duration_based_chunks
             --durations-path .test_durations
@@ -302,7 +304,7 @@ jobs:
           CI_FLEET_LEDGER: "off"
         run: |
           set -uo pipefail
-          exec uv run --no-sync pytest --tb=short -n auto --dist=load \
+          exec uv run --no-sync pytest --tb=short -n auto --dist=loadfile \
             --splits "$SPLITS" --group "$GROUP" \
             --splitting-algorithm duration_based_chunks \
             --durations-path .test_durations --store-durations

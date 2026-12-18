@@ -171,8 +171,8 @@ def warm_repo_template() -> None:
     """Build ``_repo_template()`` during fixture setup, not a test's call phase.
 
     ``_fresh_repo`` builds the ~12-subprocess template on the first call in each
-    pytest process (~0.5 s on the CI host). Under ``--dist=load`` and shard
-    splits any consumer can be a worker's first caller, and the test ledger
+    pytest process (~0.5 s on the CI host). xdist scheduling and shard
+    splits decide which worker pays that per-process cost, and the test ledger
     samples call time only (issue #3188). ``_isolate_git_env``'s GIT_CONFIG_*
     trio is function-scoped, so it is applied here for the module-setup build to
     land under the call-phase fingerprint -- the issue-#2565 rule
