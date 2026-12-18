@@ -9,6 +9,8 @@ from typing import Any
 
 import pytest
 
+from _src_ast import parsed
+
 from charlie_work.config import ReviewDispatchConfig
 from charlie_work.review_claim import (
     CLAIM_FIELDS,
@@ -148,7 +150,7 @@ def test_decide_imports_only_model_and_state() -> None:
     decide_path = (
         Path(__file__).resolve().parents[1] / "src" / "charlie_work" / "review_claim" / "decide.py"
     )
-    tree = ast.parse(decide_path.read_text(encoding="utf-8"), filename=str(decide_path))
+    tree = parsed(decide_path)
     project_imports: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
