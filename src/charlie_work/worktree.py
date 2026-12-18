@@ -36,6 +36,7 @@ from .config import (
     RuntimeConfig,
     WORKER_OUTCOME_FILENAME,
 )
+from . import git_probes
 from . import git_pull_blockers
 from .git_retry import run_remote_read
 from .issue_linking import linked_issue_number
@@ -51,7 +52,7 @@ from .subprocess_runner import RunResult, command_failure_message, run_captured
 from . import state as _state
 from .worktree_archive import (
     _archive_unreachable_tip_if_applicable,
-    _is_confirmed_missing_ref,
+    _is_confirmed_missing_ref,  # noqa: F401  (deliberate re-export)
 )
 from .worktree_closed_reclaim import issue_confirmed_closed, reclaim_closed_issue_worktree
 from .worktree_pr_lanes import pr_lane_verdict
@@ -122,6 +123,13 @@ def _run_remote_captured(
         run_command=_run_captured_late,
         extra_env=extra_env,
     )
+
+
+_GIT = git_probes.GitExec(
+    run=_run_captured_late,
+    local_seconds=_DEFAULT_TIMEOUT_SECONDS,
+    remote_read_seconds=_REMOTE_TIMEOUT_SECONDS,
+)
 
 
 class WorktreeUnsafeError(RuntimeError):
@@ -1218,16 +1226,12 @@ def salvage_push_stranded_commits(
                 skip_reason="remote_head_not_local",
                 old_remote_sha=old_remote_sha,
             )
-        ancestry = run_captured(
-            ["git", "merge-base", "--is-ancestor", old_remote_sha, local_sha],
-            cwd=worktree_path,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
-        if ancestry.returncode == 1:  # git's "not an ancestor": a real divergence
+        ancestry = git_probes.is_ancestor(worktree_path, old_remote_sha, local_sha, via=_GIT)
+        if ancestry.no:  # git's "not an ancestor": a real divergence
             return SalvagePushResult(
                 pushed=False, skip_reason="diverged", old_remote_sha=old_remote_sha
             )
-        if not ancestry.ok:  # timeout, lock, exit 128: the probe could not answer
+        if ancestry.inconclusive:  # timeout, lock, exit 128: the probe could not answer
             return SalvagePushResult(
                 pushed=False, skip_reason="ancestry_failed", old_remote_sha=old_remote_sha
             )
@@ -1309,31 +1313,20 @@ def _object_exists(repo_root: Path, sha: str) -> bool:
     for "I have never heard of that object", and conflating the two produces a
     correct-by-accident decision attached to a false reason string.
     """
-    result = run_captured(
-        ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    return result.ok
+    return git_probes.commit_exists(repo_root, sha, via=_GIT).yes
 
 
 def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
     """Return True if ``ancestor`` is an ancestor of ``descendant``."""
-    result = run_captured(
-        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    return result.ok
+    return git_probes.is_ancestor(repo_root, ancestor, descendant, via=_GIT).yes
 
 
 def _ancestry_or_raise(repo_root: Path, ancestor: str, descendant: str) -> bool:
     """``_is_ancestor`` that raises ``WorktreeProbeFailedError`` unless git answered 0 or 1."""
-    argv = ["git", "merge-base", "--is-ancestor", ancestor, descendant]
-    result = run_captured(argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS)
-    if result.returncode not in (0, 1):
-        raise WorktreeProbeFailedError(command_failure_message(argv, result, "probe failed"))
-    return result.returncode == 0
+    answer = git_probes.is_ancestor(repo_root, ancestor, descendant, via=_GIT)
+    if answer.inconclusive:
+        raise WorktreeProbeFailedError(answer.failure.message)
+    return answer.yes
 
 
 def _resolve_merge_base_ref(repo_root: Path, base_ref: str) -> str:
@@ -2207,46 +2200,29 @@ def _worktree_refuse_to_reset_reason(
             confirmed-dirty worktree — see the class docstring for why callers
             must not conflate the two under the same ``failure_kind``. The
             local-tip ``rev-parse --verify`` only counts as "nothing to lose"
-            (returns ``None``) when it confirms the ref is genuinely absent —
-            see ``_is_confirmed_missing_ref``; any other failure (index lock,
-            AV-held handle, timeout, missing git binary) refuses instead.
+            (returns ``None``) when ``ref_tip`` answers absent; any other
+            failure (index lock, AV-held handle, timeout, missing git binary)
+            refuses instead.
     """
     # Uncommitted modifications are only meaningful when the worktree directory exists.
     if worktree_path is not None and worktree_path.is_dir():
         dirty_paths = _worker_authored_dirty_paths(worktree_path, injected_paths, materialize_dirs)
         if dirty_paths:
             return _dirty_reason_for_paths(dirty_paths)
-        local_tip_result = run_captured(
-            ["git", "rev-parse", "--verify", "-q", "HEAD"],
-            cwd=worktree_path,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
+        tip = git_probes.ref_tip(worktree_path, "HEAD", via=_GIT)
     else:
-        local_tip_result = run_captured(
-            ["git", "rev-parse", "--verify", "-q", branch],
-            cwd=repo_root,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
+        tip = git_probes.ref_tip(repo_root, branch, via=_GIT)
 
-    if not local_tip_result.ok:
-        if _is_confirmed_missing_ref(local_tip_result):
-            # Confirmed: no branch or no commit exists to lose.
-            return None
-        detail = local_tip_result.error or local_tip_result.stderr.strip() or "unknown error"
+    if tip.absent:
+        # Confirmed: no branch or no commit exists to lose.
+        return None
+    if tip.inconclusive:
         raise WorktreeProbeFailedError(
             f"git rev-parse --verify local-tip probe failed (not a confirmed-"
-            f"missing ref): {detail}"
+            f"missing ref): {tip.failure.error_text or 'unknown error'}"
         )
 
-    if not local_tip_result.stdout.strip():
-        # `rev-parse --verify` succeeded (exit 0) but produced no sha. Not
-        # reachable in practice -- a successful verify always prints the
-        # resolved revision -- but if it ever happens, git did not error at
-        # all, so there is no ambiguity to fail closed on: no sha means
-        # nothing to compare against, so nothing to lose.
-        return None
-
-    local_sha = local_tip_result.stdout.strip()
+    local_sha = tip.sha
 
     # Resolve the dispatch base ref locally. If the local tip is the base commit
     # or an ancestor of it, the worktree has no commits beyond the base and is
@@ -2261,12 +2237,7 @@ def _worktree_refuse_to_reset_reason(
         base_sha = base_sha_result.stdout.strip()
         if local_sha == base_sha:
             return None
-        ancestor_result = run_captured(
-            ["git", "merge-base", "--is-ancestor", local_sha, base_sha],
-            cwd=repo_root,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
-        if ancestor_result.ok:
+        if git_probes.is_ancestor(repo_root, local_sha, base_sha, via=_GIT).yes:
             return None
 
     # The local tip has commits beyond the base (or the base is unresolvable),
@@ -2331,24 +2302,20 @@ def _worktree_refuse_to_reset_reason(
     if local_sha == remote_sha:
         return None
 
-    # local_sha != remote_sha. The ancestry probe has three outcomes: exit 0
-    # means local is an ancestor of remote (behind origin, nothing to lose);
-    # exit 1 means both objects are local and local is not an ancestor (a
-    # confirmed divergence); anything else means git could not answer -- a
-    # probe failure when remote_sha is in the local object store, or an
-    # unfetched origin tip when it is not.
-    ancestor_result = run_captured(
-        ["git", "merge-base", "--is-ancestor", local_sha, remote_sha],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if ancestor_result.ok:
+    # local_sha != remote_sha. The typed ancestry probe answers yes when local
+    # is an ancestor of remote (behind origin, nothing to lose), no when both
+    # objects are local and local is not an ancestor (a confirmed divergence),
+    # and inconclusive when git could not answer -- a probe failure when
+    # remote_sha is in the local object store, or an unfetched origin tip when
+    # it is not.
+    answer = git_probes.is_ancestor(repo_root, local_sha, remote_sha, via=_GIT)
+    if answer.yes:
         return None
-    if ancestor_result.returncode != 1:
+    if answer.inconclusive:
         if _object_exists(repo_root, remote_sha):
             raise WorktreeProbeFailedError(
                 f"git merge-base --is-ancestor {local_sha[:12]} {remote_sha[:12]} probe failed: "
-                f"{ancestor_result.error or ancestor_result.stderr.strip()}"
+                f"{answer.failure.error_text}"
             )
         return (
             f"worktree has local commits not confirmed on origin (refs/heads/{branch} @ "
@@ -2459,12 +2426,7 @@ def _is_pristine_orchestrator_worktree(
         return True
 
     # If the worktree is behind the fetched base, reset it in-place.
-    ancestor_result = run_captured(
-        ["git", "merge-base", "--is-ancestor", head_sha, base_sha],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if ancestor_result.ok:
+    if git_probes.is_ancestor(repo_root, head_sha, base_sha, via=_GIT).yes:
         reset_result = run_captured(
             ["git", "reset", "--hard", base_sha],
             cwd=worktree_path,
@@ -4076,15 +4038,10 @@ def create_worktree(
                 # branch is behind or diverged; trust origin and reset the ref.
                 # An absent local branch is created from origin; a probe that
                 # cannot answer between two present tips refuses (no move).
-                local_argv = ["git", "rev-parse", "--verify", "-q", f"refs/heads/{branch}"]
-                local_ref = run_captured(
-                    local_argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS
-                )
-                local_absent = _is_confirmed_missing_ref(local_ref)
-                if not local_absent and not local_ref.ok:
-                    raise WorktreeProbeFailedError(
-                        command_failure_message(local_argv, local_ref, "probe failed")
-                    )
+                local_tip = git_probes.ref_tip(repo_root, f"refs/heads/{branch}", via=_GIT)
+                local_absent = local_tip.absent
+                if local_tip.inconclusive:
+                    raise WorktreeProbeFailedError(local_tip.failure.message)
                 origin_is_ancestor = branch_is_ancestor = False
                 if not local_absent:
                     origin_is_ancestor = _ancestry_or_raise(repo_root, f"origin/{branch}", branch)
@@ -4459,12 +4416,7 @@ def remove_worktree(
 
 def _commit_exists_locally(repo_root: Path, sha: str) -> bool:
     """True if ``sha`` resolves to a commit object already present locally."""
-    result = run_captured(
-        ["git", "cat-file", "-e", f"{sha}^{{commit}}"],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    return result.ok
+    return git_probes.commit_exists(repo_root, sha, via=_GIT).yes
 
 
 def inspect_worktree_state(
