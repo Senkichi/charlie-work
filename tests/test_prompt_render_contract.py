@@ -47,6 +47,10 @@ from charlie_work.prompts import (
 )
 from charlie_work.workflow import OrchestratorApp, _write_rework_prompt
 
+from _prompt_render_contract_fixtures import (
+    REVIEW_LOCAL_MD_SUPPLIED_KEYS,
+    REVIEW_MD_SUPPLIED_KEYS,
+)
 from _prompt_sections_fixtures import unresolved_rendered_identifiers
 
 # Templates that are never passed through render_prompt at all: grepping
@@ -591,57 +595,10 @@ def test_rework_writer_rejects_flat_override_without_scratch_dir(
 # can't hide behind the subset assertion alone.
 # ---------------------------------------------------------------------------
 
-# workflow.py::OrchestratorApp.review, the literal `values` dict passed to
-# `self._render("review.md", {...})`.
-REVIEW_MD_SUPPLIED_KEYS = {
-    "pr_number",
-    "pr_title",
-    "pr_url",
-    "issue_number",
-    "issue_title",
-    "issue_url",
-    "pr_json_path",
-    "diff_path",
-    "janitor_section",
-    "test_adequacy_section",
-    "static_probe_section",
-    "series_units_section",
-    "production_caller_rule",
-    "diff_size_section",
-    "ci_status_section",
-    "collect_gate_exemption_section",
-    "over_cap_section",
-    "attachment_budget_section",
-    "prior_review_section",
-    "incremental_review_procedure",
-}
-
-# orchestration/local_lanes.py::_local_build_packet, the literal values dict
-# passed to ``self._render("review_local.md", {...})`` -- the local
-# (no-remote) review packet's prompt (issue #1844). Same packet-section
-# seams as review.md minus the GitHub-only fields (no pr_url/issue_url/ci
-# status), plus the local-only branch/base pinning keys.
-REVIEW_LOCAL_MD_SUPPLIED_KEYS = {
-    "pr_number",
-    "issue_number",
-    "issue_title",
-    "branch_name",
-    "head_sha",
-    "base_ref",
-    "pr_json_path",
-    "diff_path",
-    "diff_size_section",
-    "janitor_section",
-    "test_adequacy_section",
-    "static_probe_section",
-    "series_units_section",
-    "production_caller_rule",
-    "over_cap_section",
-    "attachment_budget_section",
-    "prior_review_section",
-    "incremental_review_procedure",
-}
-
+# workflow.py::OrchestratorApp.review supplies REVIEW_MD_SUPPLIED_KEYS to
+# `self._render("review.md", {...})`; orchestration/local_lanes.py's
+# `_local_build_packet` supplies REVIEW_LOCAL_MD_SUPPLIED_KEYS to
+# `self._render("review_local.md", {...})`.
 _PINNED_KEY_SETS = {
     "review.md": REVIEW_MD_SUPPLIED_KEYS,
     "review_local.md": REVIEW_LOCAL_MD_SUPPLIED_KEYS,
