@@ -4,11 +4,13 @@ Only the registry modules may read ``fleet.json``. Every other reader site
 must be allowlisted as permanent or unconverted, and every construction of
 ``OrchestratorApp`` must be one of the exact scopes listed here.
 
-Scanned set: every ``.py`` under ``src/charlie_work/``, read through
-``tests/_src_ast.py``'s ``source_files``, ``source_text`` and ``parsed``
-helpers. A file whose text contains none of the scan tokens is skipped
-before parsing; the scan tokens are the three reader names, ``fleet.json``
-and ``OrchestratorApp``.
+Scanned set: every ``.py`` under ``src/charlie_work/``. ``source_files``
+enumerates the tree and ``parsed`` parses candidates through
+``tests/_src_ast.py``. The byte prefilter reads each file but skips decoding
+and parsing it unless the file contains one of the lexical scan cues: a
+reader name, a quoted ``fleet.json`` literal, or a possible
+``OrchestratorApp`` construction (the name followed by ``(``, with
+whitespace and comments tolerated).
 
 A reader site is an ``ast.Name`` id or ``ast.Attribute`` attr equal to
 ``_load_registry``, ``fleet_registry_path`` or ``FLEET_REGISTRY_FILENAME``;
@@ -47,11 +49,14 @@ The exact ``OrchestratorApp`` builders:
 from __future__ import annotations
 
 import ast
-from collections.abc import Iterator
+import re
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from _src_ast import parsed, parsed_source, source_files, source_text
+import pytest
+
+from _src_ast import parsed, parsed_source, source_files
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 PACKAGE_ROOT = REPO_ROOT / "src" / "charlie_work"
@@ -64,7 +69,12 @@ REGISTRY_MODULES = frozenset(
     }
 )
 READER_NAMES = frozenset({"_load_registry", "fleet_registry_path", "FLEET_REGISTRY_FILENAME"})
-SCAN_TOKENS = (*READER_NAMES, "fleet.json", "OrchestratorApp")
+READER_NAME_BYTES = tuple(name.encode("ascii") for name in READER_NAMES)
+FLEET_JSON_LITERAL_BYTES = (b'"fleet.json"', b"'fleet.json'")
+
+# Python permits whitespace between a callable and its opening parenthesis;
+# inside brackets, newlines and comments may separate them too.
+APP_CONSTRUCTION_PREFILTER = re.compile(rb"\bOrchestratorApp\b(?:\s|#[^\n]*(?:\n|$))*\(")
 
 PERMANENT_SITES: dict[str, str] = {
     "src/charlie_work/ci_fleet_env_strip.py::_registered_repos": (
@@ -197,30 +207,45 @@ def _find_reader_sites(tree: ast.Module, rel_path: str) -> tuple[ReaderSite, ...
     return _scan_tree(tree, rel_path)[0]
 
 
-_SCAN_CACHE: tuple[tuple[ReaderSite, ...], frozenset[str]] | None = None
+def _may_contain_scan_subject(data: bytes) -> bool:
+    """Whether raw source bytes can contain a scan subject."""
+    if any(token in data for token in READER_NAME_BYTES):
+        return True
+    if any(token in data for token in FLEET_JSON_LITERAL_BYTES):
+        return True
+    return b"OrchestratorApp" in data and APP_CONSTRUCTION_PREFILTER.search(data) is not None
 
 
-def _scan_package() -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
-    """Scan the package once per pytest process."""
-    global _SCAN_CACHE
-    if _SCAN_CACHE is not None:
-        return _SCAN_CACHE
+def _scan_paths(
+    paths: Iterable[tuple[Path, str]],
+) -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
     sites: list[ReaderSite] = []
     app_builders: set[str] = set()
-    for path in source_files(PACKAGE_ROOT):
-        text = source_text(path)
-        if not any(token in text for token in SCAN_TOKENS):
+    for path, rel_path in paths:
+        if not _may_contain_scan_subject(path.read_bytes()):
             continue
-        rel_path = path.relative_to(REPO_ROOT).as_posix()
         file_sites, file_app_builders = _scan_tree(parsed(path), rel_path)
         sites.extend(file_sites)
         app_builders.update(file_app_builders)
-    _SCAN_CACHE = (tuple(sites), frozenset(app_builders))
-    return _SCAN_CACHE
+    return tuple(sites), frozenset(app_builders)
 
 
-def test_only_registry_modules_read_fleet_json() -> None:
-    sites, _app_builders = _scan_package()
+def _scan_package() -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
+    return _scan_paths(
+        (path, path.relative_to(REPO_ROOT).as_posix()) for path in source_files(PACKAGE_ROOT)
+    )
+
+
+@pytest.fixture(scope="module")
+def package_scan() -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
+    """The one package scan, charged to setup rather than the ledger-timed call phase."""
+    return _scan_package()
+
+
+def test_only_registry_modules_read_fleet_json(
+    package_scan: tuple[tuple[ReaderSite, ...], frozenset[str]],
+) -> None:
+    sites, _app_builders = package_scan
     offenders = []
     for site in sites:
         if site.path in REGISTRY_MODULES:
@@ -234,8 +259,10 @@ def test_only_registry_modules_read_fleet_json() -> None:
     )
 
 
-def test_allowlisted_reader_scopes_still_read_fleet_json() -> None:
-    sites, _app_builders = _scan_package()
+def test_allowlisted_reader_scopes_still_read_fleet_json(
+    package_scan: tuple[tuple[ReaderSite, ...], frozenset[str]],
+) -> None:
+    sites, _app_builders = package_scan
     present = {site.scope_key for site in sites}
     missing = [scope for scope in (*PERMANENT_SITES, *UNCONVERTED_SITES) if scope not in present]
     assert not missing, (
@@ -249,8 +276,10 @@ def test_allowlists_do_not_overlap() -> None:
     assert not overlap, "reader scope(s) are both permanent and unconverted: " + ", ".join(overlap)
 
 
-def test_app_builders_are_exactly_the_listed_scopes() -> None:
-    _sites, found = _scan_package()
+def test_app_builders_are_exactly_the_listed_scopes(
+    package_scan: tuple[tuple[ReaderSite, ...], frozenset[str]],
+) -> None:
+    _sites, found = package_scan
     expected = set(APP_BUILDERS)
     missing = sorted(expected - found)
     unexpected = sorted(found - expected)
@@ -282,3 +311,64 @@ def plant():
         {"import-as", "string", "attribute"},
         {"_load_registry", "fleet.json", "fleet_registry_path"},
     )
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "OrchestratorApp()\n",
+        "OrchestratorApp   ()\n",
+        "registry.OrchestratorApp()\n",
+        "value = (\n    OrchestratorApp\n    # construct\n    ()\n)\n",
+    ],
+)
+def test_app_construction_prefilter_accepts_call_spellings(source: str) -> None:
+    _sites, builders = _scan_tree(parsed_source(source), "planted.py")
+
+    assert builders == frozenset({"planted.py::<module>"})
+    assert _may_contain_scan_subject(source.encode("utf-8"))
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "_load_registry\n",
+        "layout.fleet_registry_path()\n",
+        "FLEET_REGISTRY_FILENAME\n",
+        '"fleet.json"\n',
+        "'fleet.json'\n",
+    ],
+)
+def test_scan_prefilter_accepts_reader_and_literal_spellings(source: str) -> None:
+    assert _may_contain_scan_subject(source.encode("utf-8"))
+
+
+def test_scan_prefilter_skips_type_references_and_prose() -> None:
+    source = '''"""A type-only consumer.
+
+fleet.json appears in prose, but no registry literal does.
+"""
+
+from .workflow import OrchestratorApp
+
+
+def close(app: OrchestratorApp) -> OrchestratorApp | None:
+    return app
+'''
+    data = source.encode("utf-8")
+
+    assert b"fleet.json" in data
+    assert b"OrchestratorApp" in data
+    assert not _may_contain_scan_subject(data)
+
+
+def test_scan_does_not_parse_files_without_a_scan_cue(tmp_path: Path) -> None:
+    without_cue = tmp_path / "without_cue.py"
+    without_cue.write_bytes(b"def (:\n")
+    with_cue = tmp_path / "with_cue.py"
+    with_cue.write_text("OrchestratorApp()\n", encoding="utf-8")
+
+    sites, builders = _scan_paths(((without_cue, "without_cue.py"), (with_cue, "with_cue.py")))
+
+    assert sites == ()
+    assert builders == frozenset({"with_cue.py::<module>"})
