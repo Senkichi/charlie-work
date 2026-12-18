@@ -11,25 +11,35 @@ patch seams keep resolving on the ``fleet_dispatch.<name>`` facade.
 from __future__ import annotations
 
 import datetime
+import importlib
 import logging
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, fields, replace
+from enum import StrEnum
 from pathlib import Path
 from typing import Any, Protocol
 
 from . import layout, markdown_guard
 from .config import OrchestratorConfig
 from .fleet_paths import fleet_dir
-from .fleet_registry import RegisteredRepo, _load_registry, _select_repos
+from .fleet_registry import (
+    RegisteredRepo,
+    Unresolved,
+    UnresolvedReason,
+    _load_registry,
+    _select_repos,
+)
+from .fleet_stop import apply_fleet_drain_config
 from .github import GitHub, GitHubLike
 from .github_transport.budget_pass import emit_github_budget_pass
 from .global_config import load_layered_config
 from .instrumentation import log_event
 from .local_issues import github_client_for
 from .pass_deadline import PassDeadlineExceeded, set_pass_deadline_exceeded
-from .paths import runtime_paths
-from .repo_retirement import entry_config_path, run_wind_down
+from .paths import RuntimePaths, runtime_paths
+from .repo_retirement import entry_config_path, retired_pass_disposition, run_wind_down
+from .supervise import try_acquire_supervisor_lock
 from .command_result import CommandResult
 from .budget_gates import budget_deferral
 from .workflow import OrchestratorApp
@@ -65,6 +75,61 @@ class LanePolicy:
     dry_run: bool = False
     drain: bool = False
     ignore_pause: bool = False
+
+
+class LaneSkip(StrEnum):
+    STALE = "stale"
+    RETIRED_QUIESCENT = "retired_quiescent"
+    LOCK_HELD = "supervisor_lock_held"
+    OPEN_FAILED = "open_failed"
+
+
+@dataclass(frozen=True)
+class LaneSkipped:
+    repo: RegisteredRepo
+    reason: LaneSkip
+    unresolved: Unresolved | None = None
+    error: Exception | None = field(default=None, compare=False)
+    raw_config: OrchestratorConfig | None = None
+    retired: bool | None = None
+
+
+@dataclass(frozen=True)
+class LanePorts:
+    load_layered_config: Callable[..., OrchestratorConfig]
+    runtime_paths: Callable[..., RuntimePaths]
+    github_client_for: Callable[..., GitHubLike]
+    GitHub: Callable[..., GitHubLike]
+    OrchestratorApp: Callable[..., OrchestratorApp]
+    try_acquire_supervisor_lock: Callable[[Path], Any]
+
+
+REAL_LANE_PORTS = LanePorts(
+    load_layered_config,
+    runtime_paths,
+    github_client_for,
+    GitHub,
+    OrchestratorApp,
+    try_acquire_supervisor_lock,
+)
+
+
+def _late_bound_lane_port(attr: str, module: str) -> Callable[..., Any]:
+    def call(*args: Any, **kwargs: Any) -> Any:
+        return getattr(importlib.import_module(module), attr)(*args, **kwargs)
+
+    call.__name__ = attr
+    return call
+
+
+def late_bound_ports(module: str) -> LanePorts:
+    """Ports that resolve every collaborator on *module* at call time."""
+    return LanePorts(
+        **{port.name: _late_bound_lane_port(port.name, module) for port in fields(LanePorts)}
+    )
+
+
+LaneOpener = Callable[[RegisteredRepo, LanePolicy], "Lane | LaneSkipped"]
 
 
 class _LaneLock(Protocol):
@@ -160,6 +225,101 @@ class Lane:
 
     def __exit__(self, *exc_info: object) -> None:
         self.close()
+
+
+def open_lane(
+    repo: RegisteredRepo,
+    policy: LanePolicy,
+    *,
+    fleet_state_path: Path,
+    ports: LanePorts = REAL_LANE_PORTS,
+) -> Lane | LaneSkipped:
+    """Open one registered repo's Lane, or return why it has none this pass."""
+    if repo.repo_root is None:
+        return LaneSkipped(
+            repo,
+            LaneSkip.STALE,
+            unresolved=Unresolved(UnresolvedReason.NO_REPO_ROOT, "repo_root not recorded"),
+        )
+    if not repo.repo_root.is_dir():
+        return LaneSkipped(
+            repo,
+            LaneSkip.STALE,
+            unresolved=Unresolved(UnresolvedReason.REPO_ROOT_MISSING, str(repo.repo_root)),
+        )
+
+    raw = repo.load_config(load=ports.load_layered_config)
+    if isinstance(raw, Unresolved):
+        if raw.reason is UnresolvedReason.CONFIG_ERROR:
+            return LaneSkipped(repo, LaneSkip.OPEN_FAILED, error=raw.error)
+        return LaneSkipped(repo, LaneSkip.STALE, unresolved=raw)
+
+    retired_by_key: dict[str, bool] = {}
+    retired: bool | None = None
+    try:
+        config = replace(raw, notify=replace(raw.notify, enabled=False))
+        if policy.drain:
+            config = apply_fleet_drain_config(config)
+        paths = ports.runtime_paths(repo.repo_root, config.runtime.state_dir)
+
+        if retired_pass_disposition(repo.key, repo.repo_root, config, paths.root, retired_by_key):
+            return LaneSkipped(
+                repo,
+                LaneSkip.RETIRED_QUIESCENT,
+                raw_config=raw,
+                retired=True,
+            )
+        retired = retired_by_key.get(repo.key, False)
+
+        lock = ports.try_acquire_supervisor_lock(layout.supervisor_lock_path(paths.root))
+        if lock is None:
+            return LaneSkipped(
+                repo,
+                LaneSkip.LOCK_HELD,
+                raw_config=raw,
+                retired=retired,
+            )
+
+        try:
+            gh = ports.github_client_for(
+                repo.repo_root,
+                config,
+                github=ports.GitHub,
+                dry_run=policy.dry_run,
+            )
+            app = ports.OrchestratorApp(
+                repo.repo_root,
+                paths,
+                config,
+                gh,
+                dry_run=policy.dry_run,
+                fleet_dir_override=repo.fleet_dir_override,
+                ignore_pause=policy.ignore_pause,
+            )
+            return Lane.adopt(
+                repo,
+                app,
+                gh,
+                config,
+                policy=policy,
+                fleet_state_path=fleet_state_path,
+                lock=lock,
+                retired=retired,
+                raw_config=raw,
+            )
+        except BaseException:
+            lock.release()
+            raise
+    except Exception as exc:
+        if retired is None:
+            retired = retired_by_key.get(repo.key)
+        return LaneSkipped(
+            repo,
+            LaneSkip.OPEN_FAILED,
+            error=exc,
+            raw_config=raw,
+            retired=retired,
+        )
 
 
 def _run_fleet_repo_lane(

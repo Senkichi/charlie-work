@@ -222,6 +222,10 @@ One round across every registered repo in the fleet, made up of one repo pass pe
 One repo's share of a fleet pass, run alongside the other repos' lanes.
 _Avoid_: Using "lane" for the local path or the merge path
 
+**Lane opener**:
+The one step that turns a registered repo into a Lane for a fleet pass, or into the reason it gets none this pass. It holds the repo's supervisor lock from opening until the Lane closes.
+_Avoid_: Lane factory, lane builder
+
 **Fleet registry**:
 The fleet's record of every registered repo, kept in `fleet.json` in the fleet directory: each repo's root, state directory, config path, last-seen time and recorded retirement. Code reads it through one typed reader.
 _Avoid_: fleet.json (that is the file), registry dict
