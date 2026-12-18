@@ -296,6 +296,14 @@ def _patch_ci_fleet_dirty_for_hermetic_tests(monkeypatch: Any) -> None:
     )
 
 
+def _stub_fleet_config_retirement_sweep(monkeypatch: Any) -> None:
+    """Keep fleet-pass tests focused on their lane fixture instead of the sweep's repo reads."""
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args, **_kwargs: [],
+    )
+
+
 def _per_repo_runtime_paths(repo_root: Any, _state_dir: Any = None, **_kwargs: Any) -> MagicMock:
     """RuntimePaths-shaped mock whose ``root`` is unique per repo (issue #1934).
 
