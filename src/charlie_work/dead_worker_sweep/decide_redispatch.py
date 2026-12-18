@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
+from ..restart_intensity import Moment, over_cap
 from ..worker_fate import persisted_failure
 from .decide_common import orphan_head_fingerprint, windowed_orphan_redispatch_at
 
@@ -55,7 +56,8 @@ def decide_redispatch_cap(
         history = history + [stamp]
     count = len(history)
     return RedispatchVerdict(
-        exceeded=count > max_auto_redispatch and not head_changed,
+        exceeded=over_cap(count, max_auto_redispatch, moment=Moment.AFTER_THIS_ATTEMPT)
+        and not head_changed,
         redispatch_count=count,
         orphan_redispatch_at=tuple(history),
         current_head=current_head,

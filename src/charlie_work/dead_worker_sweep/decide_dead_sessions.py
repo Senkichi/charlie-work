@@ -9,9 +9,9 @@ pass's own sample, handed in.
 
 Decisions:
 
-* ``escalation_class``: is a failure kind a deterministic one (escalate on the
-  first occurrence, never redispatch), and which ``reason_class`` does it carry
-  (issue #783 mechanical vs issue #807 judgment).
+* ``escalation_class``: now lives in ``restart_intensity``; it answers whether
+  a failure kind is deterministic (escalate on the first occurrence, never
+  redispatch), and which ``reason_class`` it carries.
 * ``launch_failure_redispatch_at`` / ``launch_failure_escalates``: the
   launch-failed branch's bookkeeping (issue #266).
 * ``dead_fallback_kind``: the fallback failure kind when the sidecar carries no
@@ -29,37 +29,12 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
 
-from ..config import (
-    DETERMINISTIC_ESCALATION_FAILURE_KINDS,
-    DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS,
-)
+from ..restart_intensity import Moment, RestartCaps, escalation_class, judge_redispatch
+from ..restart_intensity import EscalationClass  # noqa: F401 (deliberate re-export)
 from ..throttle_signatures import is_provider_throttle_failure
 from ..worktree import WORKTREE_UNSAFE_KINDS
 
 REDISPATCH_CAP_REASON = "redispatch_cap_exceeded"
-
-
-@dataclass(frozen=True)
-class EscalationClass:
-    """Whether a failure kind escalates on first sight, and as which reason class."""
-
-    immediate: bool
-    reason_class: str  # "judgment" | "mechanical"
-
-
-def escalation_class(failure_kind: str | None) -> EscalationClass:
-    """Classify ``failure_kind`` against the two deterministic-escalation sets.
-
-    Issue #783: a deterministic launch/process failure is mechanical. Issue
-    #807: a deterministic judgment failure (genuine local commits) is judgment,
-    and wins when a kind is in both sets.
-    """
-    terminal = failure_kind in DETERMINISTIC_ESCALATION_FAILURE_KINDS
-    judgment = failure_kind in DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS
-    return EscalationClass(
-        immediate=terminal or judgment,
-        reason_class="judgment" if judgment else "mechanical",
-    )
 
 
 def stamp(now: datetime) -> str:
@@ -172,7 +147,22 @@ def redispatch_verdict(
     if not is_provider_throttle_failure(failure_kind):
         redispatch_at = (*redispatch_at, stamp(now))
     cls = escalation_class(failure_kind)
-    escalate = cls.immediate or len(redispatch_at) > max_auto_redispatch
+    # The two zero RestartCaps fields are unused by judge_redispatch;
+    # throttle_exempt=False keeps today's throttle reading at this site.
+    escalate = (
+        judge_redispatch(
+            len(redispatch_at),
+            RestartCaps(
+                max_auto_redispatch=max_auto_redispatch,
+                max_foreign_writer_reaps=0,
+                window_minutes=0,
+            ),
+            moment=Moment.AFTER_THIS_ATTEMPT,
+            failure_kind=failure_kind,
+            throttle_exempt=False,
+        )
+        is not None
+    )
     reason = None
     if escalate:
         reason = (

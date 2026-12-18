@@ -52,7 +52,7 @@ def test_other_kinds_take_the_ordinary_cap_path(kind: str | None) -> None:
 
 
 def test_judgment_wins_when_a_kind_is_in_both_sets(monkeypatch: pytest.MonkeyPatch) -> None:
-    from charlie_work.dead_worker_sweep import decide_dead_sessions as mod
+    from charlie_work import restart_intensity as mod
 
     monkeypatch.setattr(
         mod,
