@@ -1,4 +1,5 @@
-11
+10
+# Issue #3500: the stale-entry prune moved into fleet_registry_touch.py.
 # Issue #1372: +3 log_event calls in fleet_loop's stale-entry handling
 # (stale detection warning, prune warning, and the existing lane-completed
 # events). These are out-of-wave raw sites in unconverted territory, same
