@@ -34,6 +34,7 @@ from charlie_work.fleet_registry import (
     count_fleet_live_sessions,
     managed_repo_names,
     managed_repo_roots,
+    parse_registry,
     touch_repo,
 )
 from charlie_work.fleet_live_counts import count_fleet_live_sessions_with_adapter_kinds
@@ -629,7 +630,11 @@ def test_config_retirement_sweep_skips_retired_repo_layers(
     repo = tmp_path / "repo"
     repo.mkdir()
     entry = _repo_entry(repo, _write_config(repo, retired=True))
-    selected = _select_repos({"repos": {"owner/retired": entry}}, None)
+    selected = parse_registry(
+        json.dumps({"version": 1, "repos": {"owner/retired": entry}}),
+        path=tmp_path / "fleet" / "fleet.json",
+        fleet_dir_override=str(tmp_path / "fleet"),
+    ).select()
 
     def _must_not_run(*_a: object, **_k: object) -> object:
         raise AssertionError("retired repo layers must not be enumerated")
