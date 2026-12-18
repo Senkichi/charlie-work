@@ -193,6 +193,9 @@ class FakeGitHub(NamedOpsFake):
                 return issue
         raise ValueError(f"Issue {number} not found")
 
+    def issue_timeline_events(self, number: int) -> list[dict[str, Any]] | None:
+        return self.ops.resolve("issue_timeline_events", (number,), {}, default=lambda: [])
+
     def pr_list(self):
         return [pr for pr in self.prs if pr.get("state", "OPEN").upper() == "OPEN"]
 

@@ -62,6 +62,7 @@ from .github_capabilities import (
     RECONCILE_PR_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
     RUN_LIST_FIELDS,
     RepoMetaLike,
+    TimelineLike,
     WorkflowRunsLike,
     _ADMIN_FLAG,
     _STRATEGY_FLAGS,
@@ -377,6 +378,7 @@ class GitHubLike(
     PullRequestsLike,
     IssuesLike,
     MergeBranchLike,
+    TimelineLike,
     WorkflowRunsLike,
     Protocol,
 ):
