@@ -224,6 +224,9 @@ _DESKTOP_SEVERITIES = frozenset(
         # other members of this set -- it belongs in the desktop-toast path,
         # not filtered out of it.
         "OPERATOR_QUEUE_IMPACT",
+        # Issue #3838: a long-parked dependency root silently idles otherwise
+        # available worker capacity; edge-triggered, so it is toast-worthy.
+        "PARKED_ROOT_STALL",
         # Issue #1505: an outbound body write refused on a credential-pattern
         # match means live secret material exists in the pipeline -- the
         # operator needs to rotate it, so the alert belongs on the

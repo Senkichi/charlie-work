@@ -1,0 +1,5 @@
+warning
+# Issue #3838: a long-parked sink root transitively blocks automated-ready
+# work while worker capacity is free. Edge-triggered through the durable
+# signature marker, so warning volume is bounded by first observation,
+# root-set changes, and the configured low-rate reminder.

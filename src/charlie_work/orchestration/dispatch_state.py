@@ -1698,6 +1698,7 @@ def _dispatch_impl(
             for issue_number, blockers in sorted(blocked_issues.items())
         ],
         "operator_claimed_ready": sorted(operator_claimed_ready),
+        "backlog_reachability": backlog_reachability,
     }
     if gov.any_term_enabled:
         data.update(gov.report_fields())
