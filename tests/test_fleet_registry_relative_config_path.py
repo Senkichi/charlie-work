@@ -70,7 +70,7 @@ def test_retirement_sweep_enumerates_the_anchored_repo_slot(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo, entry = _retired_repo(tmp_path)
-    entry.pop("retired", None)
+    (repo / "orchestrator.config.yaml").write_text("fleet:\n  retired: false\n", encoding="utf-8")
     fleet_dir = _write_fleet(tmp_path, {"owner/r": entry})
     _chdir_elsewhere(tmp_path, monkeypatch)
 
@@ -78,7 +78,9 @@ def test_retirement_sweep_enumerates_the_anchored_repo_slot(
         return SimpleNamespace(ok=False)
 
     slots, blocked = _enumerate_layer_slots(
-        [("owner/r", entry)], fleet_dir_override=str(fleet_dir), run_git=run_git
+        read_fleet_registry(str(fleet_dir)).select(),
+        fleet_dir_override=str(fleet_dir),
+        run_git=run_git,
     )
 
     assert blocked == []

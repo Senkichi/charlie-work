@@ -28,9 +28,10 @@ import datetime
 import json
 import logging
 import tempfile
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any
 
 import yaml
 
@@ -43,12 +44,11 @@ from .config_deprecations import (
     deprecated_keys_in,
 )
 from .fleet_paths import fleet_dir, warn_fleet_dir_virtualization_on_write
-from .fleet_registry import _load_registry, _select_repos
+from .fleet_registry import RegisteredRepo, read_fleet_registry
 from .global_config import config_layer_paths, describe_config_file
 from .instrumentation import log_event
 from .labels import transition
 from .local_issue_files import write_text_atomic
-from .repo_retirement import entry_config_path
 from .state import utc_now
 from .subprocess_runner import run_captured
 
@@ -138,12 +138,12 @@ def _repo_layer_kind(repo_root: Path, path: Path, run_git: Callable[..., Any]) -
 
 
 def _enumerate_layer_slots(
-    selected: list[tuple[str, dict[str, Any]]],
+    selected: Sequence[RegisteredRepo],
     *,
     fleet_dir_override: str | None,
     run_git: Callable[..., Any],
 ) -> tuple[list[_LayerSlot], list[dict[str, str]]]:
-    """Every (repo, layer, path) slot the sweep inspects this pass.
+    """Every (repo, layer, path) slot the selected ``RegisteredRepo`` values feed this pass.
 
     Returns ``(slots, blocked)``. The user-global fleet layer is host-wide --
     one slot for the whole pass. Repo layers come from ``config_layer_paths``,
@@ -163,23 +163,22 @@ def _enumerate_layer_slots(
         _LayerSlot(None, "user-global", layout.global_config_path(override=fleet_dir_override))
     ]
     blocked: list[dict[str, str]] = []
-    for repo_key, entry in selected:
+    for repo in selected:
         # Issue #2754: a retired repo is out of the fleet, so its config
         # layers must not block (or arm) a deprecated-key retirement.
-        if entry.get("retired"):
+        if repo.read_retired():
             continue
-        repo_root_str = entry.get("repo_root")
-        if not repo_root_str:
+        repo_root = repo.repo_root
+        if repo_root is None:
             blocked.append(
                 {
-                    "repo": repo_key,
+                    "repo": repo.key,
                     "layer": "repo",
-                    "path": str(entry.get("config_path") or "<unset>"),
+                    "path": "<unset>",
                     "error": "registry entry has no repo_root",
                 }
             )
             continue
-        repo_root = Path(repo_root_str)
         try:
             root_is_dir = repo_root.is_dir()
         except (OSError, ValueError):
@@ -187,7 +186,7 @@ def _enumerate_layer_slots(
         if not root_is_dir:
             blocked.append(
                 {
-                    "repo": repo_key,
+                    "repo": repo.key,
                     "layer": "repo",
                     "path": str(repo_root),
                     "error": (
@@ -199,12 +198,12 @@ def _enumerate_layer_slots(
             continue
         for layer, path in config_layer_paths(
             repo_root,
-            entry_config_path(repo_root, entry),
+            repo.config_path,
             fleet_dir_override=fleet_dir_override,
         ):
             if layer == "user-global":
                 continue  # the host-wide slot was already enumerated once
-            slots.append(_LayerSlot(repo_key, _repo_layer_kind(repo_root, path, run_git), path))
+            slots.append(_LayerSlot(repo.key, _repo_layer_kind(repo_root, path, run_git), path))
     return slots, blocked
 
 
@@ -476,10 +475,9 @@ def run_config_retirement_sweep(
                 github=github or GitHub,
                 dry_run=dry_run,
             )
-        registry_json = _load_registry(layout.fleet_registry_path(override=fleet_dir_override))
         # All registered repos, not the pass's --repos subset: a filtered pass
         # must still see a repo where the key remains set.
-        selected = _select_repos(registry_json, None)
+        selected = read_fleet_registry(fleet_dir_override).select()
         slots, blocked = _enumerate_layer_slots(
             selected, fleet_dir_override=fleet_dir_override, run_git=run_git
         )
