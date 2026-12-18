@@ -1,0 +1,2 @@
+info
+# Routine recovery bookkeeping: the stale gate is excluded for one pass while its exempted re-run executes.
