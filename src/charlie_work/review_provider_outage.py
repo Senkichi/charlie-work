@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Callable, NamedTuple
 
 from .config import OrchestratorConfig
-from .review_claim import LaunchAbandoned, step
+from .review_claim import ClaimPolicy, DeathCause, ReviewerDied, step
 from .state import reviewer_quota_last_probe_cleared_at
 from .verdict_parsing import _extract_terminating_cause
 from .worker import WorkerView
@@ -104,46 +104,38 @@ def apply_provider_api_error(
     attempt cap. ``backoff_armed`` is the sweep's once-per-sweep latch.
     """
     pr_state = state["prs"].get(pr_key, {})
-    streak = int(pr_state.get("review_api_error_streak", 0)) + 1
-    counted = streak > config.review_dispatch.max_consecutive_review_api_errors
+    change = step(
+        pr_state,
+        ReviewerDied(DeathCause.PROVIDER_API_ERROR, failed_at=worker.started_at),
+        ClaimPolicy.from_config(config.review_dispatch),
+    )
+    counted = change.counted
+    streak = change.streak
+    if not counted and not backoff_armed and not _probe_cleared_since_death(state, log_mtime_dt):
+        state, quota_record = arm_backoff(state)
+        backoff_armed = True
+        state = write_gate.append_event(
+            state,
+            "review_provider_outage",
+            {
+                "api_error_status": api_error_status,
+                "pr_number": worker.issue_number,
+                "throttled_until": quota_record.get("throttled_until"),
+                "probe_after": quota_record.get("probe_after"),
+                "consecutive_probe_failures": quota_record.get("consecutive_probe_failures"),
+                "source": "stalled_review_sweep",
+            },
+            level="warning",
+        )
+    new_pr = change.over(pr_state)
     if counted:
-        new_pr = {
-            **pr_state,
-            "number": worker.issue_number,
-            "review_dispatch_status": "review_dispatch_failed",
-            "review_dispatch_failed_at": worker.started_at,
-            "review_dispatch_pending_at": None,
-            "review_dispatched_at": None,
-            "reviewer_pid": None,
-            "reviewer_process_start_time": None,
-        }
-    else:
-        if not backoff_armed and not _probe_cleared_since_death(state, log_mtime_dt):
-            state, quota_record = arm_backoff(state)
-            backoff_armed = True
-            state = write_gate.append_event(
-                state,
-                "review_provider_outage",
-                {
-                    "api_error_status": api_error_status,
-                    "pr_number": worker.issue_number,
-                    "throttled_until": quota_record.get("throttled_until"),
-                    "probe_after": quota_record.get("probe_after"),
-                    "consecutive_probe_failures": quota_record.get("consecutive_probe_failures"),
-                    "source": "stalled_review_sweep",
-                },
-                level="warning",
-            )
-        change = step(pr_state, LaunchAbandoned())
-        new_pr = change.over(pr_state)
-    new_pr["review_log_unreadable_streak"] = 0
-    new_pr["review_api_error_streak"] = streak
+        new_pr["number"] = worker.issue_number
     state["prs"][pr_key] = new_pr
     event_payload = {
         "pr_number": worker.issue_number,
         "pid": worker.pid,
         "started_at": worker.started_at,
-        "reason": "provider_api_error_counted" if counted else "provider_api_error",
+        "reason": change.reason,
         "api_error_status": api_error_status,
         "streak": streak,
     }

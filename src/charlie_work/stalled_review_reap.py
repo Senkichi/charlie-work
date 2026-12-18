@@ -50,7 +50,7 @@ from .config import OrchestratorConfig
 from .github import GitHubLike
 from . import host as _host
 from .instrumentation import log_event
-from .review_claim import LaunchAbandoned, step
+from .review_claim import ClaimPolicy, DeathCause, ReviewerDied, WentStale, reap_view, step
 from .review_decision import resolve_decision_payload
 from .state import (
     _REVIEW_STALE_CLAIM_TIMEOUT_MINUTES,
@@ -403,6 +403,7 @@ def _detect_and_handle_stalled_reviews(
     """
     write_gate = require_write_gate(write_gate)
     resolved_now = now if now is not None else datetime.now(UTC)
+    policy = ClaimPolicy.from_config(config.review_dispatch)
     kw = review_checkout_kwargs(reviews_dir, review_checkouts, legacy_review_checkouts)
     stalled: list[dict[str, Any]] = []
     sweep_events: list[tuple[str, dict[str, Any]]] = []
@@ -664,79 +665,20 @@ def _detect_and_handle_stalled_reviews(
                     )
                 throttled_until = state.get("reviewer_quota", {}).get("throttled_until")
                 _ledger_record(reviews_dir, w, throttled_until, "stalled_review_sweep", write_gate)
-            # A session that exhausted its full turn budget did real
-            # PR-specific work -- its death is a PR-level outcome (the
-            # review didn't fit the budget) regardless of what killed the
-            # final API call. Only sessions that died WITHOUT such work
-            # qualify for the provider-throttle rollback. _reap_review_verdicts
-            # (which runs before this sweep) sets
-            # review_turn_limit_summary_posted on the pr-state when it
-            # extracted a turn-limit miss from this same dead session, and
-            # that flag is reset to False on every new claim -- so it is the
-            # single source of truth for "this dispatch lifecycle's session
-            # did substantial work then died". When it is set, still apply
-            # the global quota backoff (the throttle signal itself is real)
-            # but treat the death as a normal counted failure so the per-PR
-            # attempt cap can converge (issue #583: without this guard a PR
-            # whose reviews deterministically hit the turn cap got unlimited
-            # free retries whenever the account was near its limit, and the
-            # 3-attempt cap never fired).
-            if pr_state.get("review_turn_limit_summary_posted"):
-                state["prs"][pr_key] = {
-                    **pr_state,
-                    "number": w.issue_number,
-                    "review_dispatch_status": "review_dispatch_failed",
-                    "review_dispatch_failed_at": w.started_at,
-                    "review_dispatch_pending_at": None,
-                    "review_dispatched_at": None,
-                    "reviewer_pid": None,
-                    "reviewer_process_start_time": None,
-                    "review_log_unreadable_streak": 0,
-                    "review_api_error_streak": 0,
-                }
-                event_payload = {
-                    "pr_number": w.issue_number,
-                    "pid": w.pid,
-                    "started_at": w.started_at,
-                    "reason": "provider_throttled_turn_limit_counted",
-                    "throttled_until": throttled_until,
-                    "backoff_suppressed": backoff_suppressed,
-                }
-                state = write_gate.append_event(
-                    state,
-                    "review_dispatch_stalled",
-                    event_payload,
-                    level=_classify_review_dispatch_stalled_level(event_payload),
-                )
-                changed = True
-                stalled.append(
-                    {
-                        "pr": w.issue_number,
-                        "pid": w.pid,
-                        "started_at": w.started_at,
-                        "reason": event_payload["reason"],
-                    }
-                )
-                remove_review_checkout(repo_root, w.issue_number, reviews_dir=reviews_dir, **kw)
-                w.reap_sidecar(reviews_dir)
-                continue
-            # Roll back (not fail) the claim: this is a global condition, not
-            # a defect in this PR's review, so it should be immediately
-            # re-dispatchable once the quota gate clears -- mirroring the
-            # launch-time quota_hit rollback in dispatch_reviews. Also
-            # decrement the attempt counter: the reviewer hit a provider
-            # limit, not a PR-specific failure, so this must not consume the
-            # per-PR dispatch attempt budget.
-            change = step(pr_state, LaunchAbandoned())
-            rolled_back = change.over(pr_state)
-            rolled_back["review_log_unreadable_streak"] = 0
-            rolled_back["review_api_error_streak"] = 0
-            state["prs"][pr_key] = rolled_back
+            change = step(
+                pr_state,
+                ReviewerDied(DeathCause(classification.value), failed_at=w.started_at),
+                policy,
+            )
+            record = change.over(pr_state)
+            if change.counted:
+                record["number"] = w.issue_number
+            state["prs"][pr_key] = record
             event_payload = {
                 "pr_number": w.issue_number,
                 "pid": w.pid,
                 "started_at": w.started_at,
-                "reason": "provider_throttled",
+                "reason": change.reason,
                 "throttled_until": throttled_until,
                 "backoff_suppressed": backoff_suppressed,
             }
@@ -815,102 +757,21 @@ def _detect_and_handle_stalled_reviews(
             continue
 
         if classification is _ThrottleClassification.UNDETERMINED:
-            # The reviewer's log could not be read (OSError) or was empty
-            # (0-byte, died before first flush). We cannot tell whether the
-            # provider was throttled, so this is neither a counted PR-level
-            # failure (which would burn the attempt budget for a death that
-            # may not be the PR's fault) nor a confirmed throttle (which
-            # would arm fleet-wide backoff with no evidence -- this file was
-            # burned by over-applying backoff before).
-            #
-            # Review finding on PR #1161: the original fix rolled back the
-            # claim and decremented the attempt counter on every UNDETERMINED
-            # death, exactly like the throttle path. But unlike the throttle
-            # path it did NOT arm fleet-wide backoff, so nothing stopped the
-            # redispatch loop: dispatch increments the counter, UNDETERMINED
-            # decrements it, net zero per cycle, and the
-            # ``max_review_dispatch_attempts`` cap never fired -- an
-            # unbounded, unthrottled redispatch loop for any PR whose
-            # reviewer log stays persistently unreadable/empty, the same
-            # outage shape as #1342-1346 via a new path.
-            #
-            # The bound: track a per-PR ``review_log_unreadable_streak``
-            # across sweeps. The first N consecutive UNDETERMINED deaths
-            # (``max_consecutive_review_log_unreadable``, default 3) are
-            # treated as transient I/O hiccups -- roll back the claim and
-            # decrement the attempt counter, exactly like the throttle path
-            # but without arming backoff. Once the streak exceeds N the
-            # condition is persistent, not transient: subsequent UNDETERMINED
-            # deaths become counted failures (attempt counter NOT
-            # decremented, status set to ``review_dispatch_failed``) so the
-            # existing ``max_review_dispatch_attempts`` cap converges and
-            # escalates instead of looping forever. The streak resets on any
-            # definitive outcome (throttled, not-throttled, verdict recorded,
-            # new packet, operator unescalate).
-            max_unreadable_streak = config.review_dispatch.max_consecutive_review_log_unreadable
-            prev_streak = int(pr_state.get("review_log_unreadable_streak", 0))
-            streak = prev_streak + 1
-            if max_unreadable_streak > 0 and streak > max_unreadable_streak:
-                # Persistent unreadable-log condition: stop preserving the
-                # attempt budget. This is a counted failure (like the
-                # NOT_THROTTLED path below) -- the attempt counter is NOT
-                # decremented so the existing ``max_review_dispatch_attempts``
-                # cap can fire and escalate. A distinct event reason keeps
-                # the persistent condition diagnosable separately from a
-                # one-off unreadable death (issue #1069).
-                state["prs"][pr_key] = {
-                    **pr_state,
-                    "number": w.issue_number,
-                    "review_dispatch_status": "review_dispatch_failed",
-                    "review_dispatch_failed_at": w.started_at,
-                    "review_dispatch_pending_at": None,
-                    "review_dispatched_at": None,
-                    "reviewer_pid": None,
-                    "reviewer_process_start_time": None,
-                    "review_log_unreadable_streak": streak,
-                }
-                event_payload = {
-                    "pr_number": w.issue_number,
-                    "pid": w.pid,
-                    "started_at": w.started_at,
-                    "reason": "review_log_persistently_unreadable",
-                    "streak": streak,
-                }
-                state = write_gate.append_event(
-                    state,
-                    "review_dispatch_stalled",
-                    event_payload,
-                    level=_classify_review_dispatch_stalled_level(event_payload),
-                )
-                changed = True
-                stalled.append(
-                    {
-                        "pr": w.issue_number,
-                        "pid": w.pid,
-                        "started_at": w.started_at,
-                        "reason": event_payload["reason"],
-                    }
-                )
-                remove_review_checkout(repo_root, w.issue_number, reviews_dir=reviews_dir, **kw)
-                w.reap_sidecar(reviews_dir)
-                continue
-            # Transient unreadable-log death (streak <= N): roll back the
-            # claim and decrement the attempt counter exactly like the
-            # throttle path, but do NOT arm the reviewer-quota backoff. If
-            # the provider IS throttled, the next dispatch launches a new
-            # reviewer whose readable log will classify correctly and arm
-            # backoff on the next sweep; if it is not, the PR re-dispatches
-            # without burning its budget (issue #1069).
-            change = step(pr_state, LaunchAbandoned())
-            rolled_back = change.over(pr_state)
-            rolled_back["review_log_unreadable_streak"] = streak
-            state["prs"][pr_key] = rolled_back
+            change = step(
+                pr_state,
+                ReviewerDied(DeathCause(classification.value), failed_at=w.started_at),
+                policy,
+            )
+            record = change.over(pr_state)
+            if change.counted:
+                record["number"] = w.issue_number
+            state["prs"][pr_key] = record
             event_payload = {
                 "pr_number": w.issue_number,
                 "pid": w.pid,
                 "started_at": w.started_at,
-                "reason": "review_log_unreadable",
-                "streak": streak,
+                "reason": change.reason,
+                "streak": change.streak,
             }
             state = write_gate.append_event(
                 state,
@@ -928,25 +789,21 @@ def _detect_and_handle_stalled_reviews(
                 }
             )
             remove_review_checkout(repo_root, w.issue_number, reviews_dir=reviews_dir, **kw)
-            # Reap the sidecar: the rolled-back claim is non-terminal, so
-            # neither terminal guard above will ever reap it -- without this
-            # the same dead reviewer resurfaces every sweep (same rationale
-            # as the throttle path's reap above).
+            # Reap the sidecar: a rolled-back claim is non-terminal, so
+            # neither terminal guard above will ever reap it and the same dead
+            # reviewer would resurface every sweep.
             w.reap_sidecar(reviews_dir)
             continue
 
-        state["prs"][pr_key] = {
-            **pr_state,
-            "number": w.issue_number,
-            "review_dispatch_status": "review_dispatch_failed",
-            "review_dispatch_failed_at": w.started_at,
-            "review_dispatch_pending_at": None,
-            "review_dispatched_at": None,
-            "reviewer_pid": None,
-            "reviewer_process_start_time": None,
-            "review_log_unreadable_streak": 0,
-            "review_api_error_streak": 0,  # issue #1808: definitive non-api death
-        }
+        change = step(
+            pr_state,
+            ReviewerDied(DeathCause(classification.value), failed_at=w.started_at),
+            policy,
+        )
+        record = change.over(pr_state)
+        if change.counted:
+            record["number"] = w.issue_number
+        state["prs"][pr_key] = record
         sweep_events.append(
             (
                 "review_dispatch_stalled",
@@ -981,18 +838,18 @@ def _detect_and_handle_stalled_reviews(
 
         status = pr_state.get("review_dispatch_status")
         if status == "review_dispatch_pending":
-            pending_at = pr_state.get("review_dispatch_pending_at")
-            if pending_at and is_claim_stale(
-                pending_at, timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES, now=now
-            ):
-                state["prs"][pr_key] = {
-                    **pr_state,
-                    "review_dispatch_status": "review_dispatch_failed",
-                    "review_dispatch_failed_at": pending_at,
-                    "review_dispatch_pending_at": None,
-                    "reviewer_pid": None,
-                    "reviewer_process_start_time": None,
-                }
+            view = reap_view(
+                pr_state,
+                now=now,
+                is_alive=lambda: False,
+                sidecar_fresh=False,
+            )
+            if view is not None and view.would_reap:
+                pending_at = view.claim_at
+                state["prs"][pr_key] = step(
+                    pr_state,
+                    WentStale(view.stage, failed_at=view.claim_at),
+                ).over(pr_state)
                 sweep_events.append(
                     (
                         "review_dispatch_stalled",
@@ -1020,31 +877,28 @@ def _detect_and_handle_stalled_reviews(
                         state_file=state_file,
                         **kw,
                     )
+
         elif status == "review_dispatch_dispatched":
             reviewer_pid = pr_state.get("reviewer_pid")
             process_start_time = pr_state.get("reviewer_process_start_time")
-            pid_alive = reviewer_pid is not None and _host.current().probe.is_alive(
-                reviewer_pid, process_start_time
+            # A Sidecar newer than the claim belongs to a resumed review
+            # (issue #2162): leave its log and claim for the next pass's
+            # verdict harvest.
+            view = reap_view(
+                pr_state,
+                now=now,
+                is_alive=lambda: (
+                    reviewer_pid is not None
+                    and _host.current().probe.is_alive(reviewer_pid, process_start_time)
+                ),
+                sidecar_fresh=pr_key in fresh_sidecar_pr_keys,
             )
-            if pid_alive:
-                continue
-            if pr_key in fresh_sidecar_pr_keys:
-                # The sidecar is newer than the claim (resumed review): leave
-                # the log and claim for the next pass's verdict harvest, which
-                # runs before this sweep and reaps the sidecar once stale.
-                continue
-            dispatched_at = pr_state.get("review_dispatched_at")
-            if dispatched_at and is_claim_stale(
-                dispatched_at, timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES, now=now
-            ):
-                state["prs"][pr_key] = {
-                    **pr_state,
-                    "review_dispatch_status": "review_dispatch_failed",
-                    "review_dispatch_failed_at": dispatched_at,
-                    "review_dispatched_at": None,
-                    "reviewer_pid": None,
-                    "reviewer_process_start_time": None,
-                }
+            if view is not None and view.would_reap:
+                dispatched_at = view.claim_at
+                state["prs"][pr_key] = step(
+                    pr_state,
+                    WentStale(view.stage, failed_at=view.claim_at),
+                ).over(pr_state)
                 sweep_events.append(
                     (
                         "review_dispatch_stalled",
@@ -1072,6 +926,7 @@ def _detect_and_handle_stalled_reviews(
                         state_file=state_file,
                         **kw,
                     )
+
         elif status is None and pr_state.get("status") == "reviewing":
             # Issue #487: a review packet was generated but was never claimed or
             # dispatched at all. If the packet is past the stale-claim timeout,
@@ -1179,16 +1034,9 @@ def _detect_and_handle_stalled_reviews(
                 )
                 continue
 
-            state["prs"][pr_key] = {
-                **pr_state,
-                "number": int(pr_key) if pr_key.isdigit() else pr_state.get("number"),
-                "review_dispatch_status": "review_dispatch_failed",
-                "review_dispatch_failed_at": packet_age,
-                "review_dispatch_pending_at": None,
-                "review_dispatched_at": None,
-                "reviewer_pid": None,
-                "reviewer_process_start_time": None,
-            }
+            record = step(pr_state, WentStale("unclaimed", failed_at=packet_age)).over(pr_state)
+            record["number"] = int(pr_key) if pr_key.isdigit() else pr_state.get("number")
+            state["prs"][pr_key] = record
             # Issue #748: an unclaimed packet is a transient startup race, not
             # a terminal failure. ``review()`` generated the packet but
             # ``dispatch_reviews`` has not claimed it yet; this sweep marks it
