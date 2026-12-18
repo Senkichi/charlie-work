@@ -10,6 +10,7 @@ import subprocess
 from collections.abc import Callable, Mapping
 from pathlib import Path
 
+import _git_templates
 from charlie_work.cloud_session import aux_branch, watch
 from charlie_work.cloud_session.driver import CloudStart
 
@@ -51,19 +52,75 @@ class FakeDriver:
         return self._delivers
 
 
+def _build_repos(root: Path) -> None:
+    """The spawn path: seven git children build the arrangement in place."""
+    origin = root / "origin.git"
+    git(root, "init", "--quiet", "--bare", "--initial-branch=main", str(origin))
+    worktree = root / "worktree"
+    git(root, "clone", "--quiet", str(origin), str(worktree))
+    (worktree / "README.md").write_text("seed\n", encoding="utf-8")
+    git(worktree, "add", "README.md")
+    git(worktree, "commit", "--quiet", "-m", "seed")
+    git(worktree, "push", "--quiet", "origin", "HEAD:refs/heads/main")
+    git(worktree, "checkout", "--quiet", "-b", BRANCH)
+
+
+def _materialize_repos(root: Path) -> bool:
+    """Copy the per-process rig template into ``root``; False means "take the spawn path".
+
+    The arrangement is deterministic -- same seed content, same branch checkout --
+    so one template build per xdist worker serves every test through
+    ``shutil.copytree`` plus the ``url =`` rewrite the clone shapes use
+    (``tests/_git_templates.py``). The template root holds both repos, so one
+    copytree lands the pair; only the worktree's clone config and reflogs point
+    back at the template's own ``origin.git`` path and need the rewrite.
+    """
+    if not _git_templates.reuse_enabled():
+        return False
+    if not root.is_absolute() or not all(
+        _git_templates._config_safe(form) for form in _git_templates._forms(root)
+    ):
+        return False
+    if root.exists() and (not root.is_dir() or any(root.iterdir())):
+        return False
+
+    def _build(template_root: Path) -> _git_templates._Template:
+        _build_repos(template_root)
+        config = (template_root / "worktree" / ".git" / "config").read_bytes()
+        form = _git_templates._recorded_form(config, template_root / "origin.git")
+        return _git_templates._Template(
+            repo=template_root,
+            url=_git_templates._forms(template_root / "origin.git")[form],
+            url_form=form,
+        )
+
+    template = _git_templates._REGISTRY.template("cloud-watch-rig", _build)
+    if template is None or template.url is None:
+        return False
+    _git_templates._copy_tree(template.repo, root)
+    gitdir = root / "worktree" / ".git"
+    new_url = _git_templates._forms(root / "origin.git")[template.url_form]
+    _git_templates._rewrite_url(gitdir / "config", template.url, new_url)
+    _git_templates._rewrite_logs(gitdir, template.url, new_url)
+    if _git_templates._refs_fingerprint(
+        template.repo / "origin.git"
+    ) != _git_templates._refs_fingerprint(root / "origin.git"):
+        raise AssertionError(
+            f"git template copy mismatch: refs in {root / 'origin.git'} differ from the template"
+        )
+    _git_templates._verify_copy(template.repo / "worktree" / ".git", gitdir)
+    _git_templates._REGISTRY.materialized["cloud-watch-rig"] += 1
+    return True
+
+
 class Rig:
     """An origin, the fleet's worktree on the dispatched branch, and the session's own clone."""
 
     def __init__(self, root: Path) -> None:
+        if not _materialize_repos(root):
+            _build_repos(root)
         origin = root / "origin.git"
-        git(root, "init", "--quiet", "--bare", "--initial-branch=main", str(origin))
         self.worktree = root / "worktree"
-        git(root, "clone", "--quiet", str(origin), str(self.worktree))
-        (self.worktree / "README.md").write_text("seed\n", encoding="utf-8")
-        git(self.worktree, "add", "README.md")
-        git(self.worktree, "commit", "--quiet", "-m", "seed")
-        git(self.worktree, "push", "--quiet", "origin", "HEAD:refs/heads/main")
-        git(self.worktree, "checkout", "--quiet", "-b", BRANCH)
         self.vm = root / "vm"
         self.sessions = root / "sessions"
         self.log: list[str] = []

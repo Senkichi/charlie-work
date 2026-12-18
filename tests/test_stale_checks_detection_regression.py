@@ -360,6 +360,10 @@ def test_workflow_runs_for_head_call_sites_are_the_registered_ones() -> None:
                 call_sites.append((py_file.name, enclosing))
 
     assert call_sites == [
+        # #3824: the exemption-rerun decision reads the containing run's
+        # start time/status; it is neither a stale-check retrigger probe nor
+        # a post-merge outcome probe, so it is registered explicitly.
+        ("collect_gate_exemption_rerun.py", "prepare_collect_gate_exemption_rerun"),
         ("misc_checks.py", "_drive_infra_rerun_or_escalate"),
         ("reap_dispatch.py", "_detect_ci_absence"),
         # #1717: the post-merge outcome scanner probes the merged PR's

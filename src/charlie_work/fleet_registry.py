@@ -13,7 +13,6 @@ from typing import TYPE_CHECKING, Any
 
 from . import layout
 from .config import DEFAULT_CONFIG_FILENAME
-from .global_config import load_layered_config
 from .file_lock import ByteRangeFileLock, try_acquire_byte_range_lock
 from .fleet_paths import warn_fleet_dir_virtualization_on_write
 
@@ -113,54 +112,6 @@ def _load_registry(fleet_json_path: Path) -> dict[str, Any]:
     data.setdefault("version", FLEET_REGISTRY_VERSION)
     data.setdefault("repos", {})
     return data
-
-
-def _well_formed_entries(repos: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
-    """Registry entries that are JSON objects; warn once for each one that is not."""
-    entries: dict[str, dict[str, Any]] = {}
-    for key, entry in repos.items():
-        if isinstance(entry, dict):
-            entries[key] = entry
-        else:
-            logger.warning(
-                "fleet registry entry %r is not a JSON object (%s); skipping it",
-                key,
-                type(entry).__name__,
-            )
-    return entries
-
-
-def _select_repos(
-    registry: dict[str, Any],
-    repos: tuple[str, ...] | None,
-) -> list[tuple[str, dict[str, Any]]]:
-    """Select and order repos for a fleet pass.
-
-    Explicit selections keep their requested order; otherwise repos sort by
-    oldest ``last_seen`` first.
-    """
-    repos_map = _well_formed_entries(registry.get("repos", {}))
-    if repos:
-        # Explicit subset: use exactly the given keys in the given order
-        # Skip keys that don't exist in the registry
-        selected = [(key, repos_map[key]) for key in repos if key in repos_map]
-    else:
-        # All repos: sort by oldest last_seen first
-        all_repos = list(repos_map.items())
-
-        # Sort by last_seen ascending (oldest first)
-        # Repos without last_seen go last (treated as newest)
-        def last_seen_key(item: tuple[str, dict[str, Any]]) -> tuple[bool, str]:
-            key, entry = item
-            last_seen = entry.get("last_seen", "")
-            # Repos with last_seen sort before those without
-            # (False < True, so False comes first)
-            has_last_seen = last_seen != ""
-            return (not has_last_seen, last_seen)
-
-        selected = sorted(all_repos, key=last_seen_key)
-    _retirement.mark_selection_retired(selected)
-    return selected
 
 
 def _resolved_canonical_root(path: Path) -> Path | None:
@@ -415,7 +366,7 @@ def _iter_registered_repo_contexts(
         # "devin"). Use load_layered_config so both layers are merged and an
         # explicit override is resolved against repo_root via the single
         # sentinel resolver in layout.py.
-        config = repo.load_config(load=load_layered_config)
+        config = repo.load_config()
         if isinstance(config, Unresolved):
             exc = config.error if config.error is not None else config.detail
             logger.warning(
@@ -654,7 +605,7 @@ def count_fleet_runners(
         # fleet's global layer, because a bare load_config on the repo path
         # can return defaults that read as "disabled" when the knob lives in
         # the fleet layer.
-        config = repo.load_config(load=load_layered_config)
+        config = repo.load_config()
         repo_config: OrchestratorConfig | None
         if isinstance(config, Unresolved):
             # An unreadable config cannot prove the repo is local, so fall
