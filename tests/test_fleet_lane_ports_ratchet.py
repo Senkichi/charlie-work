@@ -44,7 +44,6 @@ LANE_PATCH_ALLOWLIST = frozenset(
         "tests/test_config_deprecations_wiring.py",
         "tests/test_fleet_dispatch_concurrency.py",
         "tests/test_fleet_dispatch_deadline.py",
-        "tests/test_fleet_dispatch_loop.py",
         "tests/test_fleet_dispatch_loop_errors.py",
         "tests/test_fleet_dispatch_loop_pass.py",
         "tests/test_fleet_dispatch_notify_freshness.py",
