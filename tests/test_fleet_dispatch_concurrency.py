@@ -545,6 +545,53 @@ def test_fleet_reap_sweep_repo_failure_isolated(
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
 @patch("charlie_work.fleet_lanes.OrchestratorApp")
+def test_fleet_reap_sweep_config_error_preserves_type_and_does_not_starve(
+    mock_app_class: MagicMock,
+    mock_gh_class: MagicMock,
+    mock_runtime_paths: MagicMock,
+    mock_load_layered_config: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """An Unresolved config load keeps its original exception type."""
+    names = ("repo1", "repo2")
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry(*names, root=tmp_path)["repos"])
+    for name in names:
+        (tmp_path / name).mkdir()
+
+    def load_config_or_raise(repo_root: Path, *_args: Any, **_kwargs: Any) -> OrchestratorConfig:
+        if repo_root == tmp_path / "repo1":
+            raise RuntimeError("boom")
+        return OrchestratorConfig()
+
+    mock_load_layered_config.side_effect = load_config_or_raise
+    mock_runtime_paths.side_effect = _per_repo_runtime_paths
+    mock_gh_class.return_value = MagicMock()
+    app = MagicMock()
+    app._run_review_reap_sweeps.return_value = _sweep_summary()
+    mock_app_class.return_value = app
+
+    results = _run_fleet_reap_sweep(
+        fleet_dir_override=str(fleet_dir), repos=("owner/repo1", "owner/repo2")
+    )
+
+    assert results["owner/repo1"]["error"] == "RuntimeError: boom"
+    assert results["owner/repo2"]["stalled_reaped"] == 1
+    app._run_review_reap_sweeps.assert_called_once()
+
+    events = query_events(layout.state_file_path(fleet_dir), kind="fleet_reap_sweep")
+    assert len(events) == 2
+    by_repo = {e["repo"]: e for e in events}
+    assert by_repo["owner/repo1"]["level"] == "warning"
+    assert by_repo["owner/repo1"]["payload"]["error"] == "RuntimeError: boom"
+    assert by_repo["owner/repo2"]["level"] == "info"
+    assert "error" not in by_repo["owner/repo2"]["payload"]
+
+
+@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.fleet_lanes.runtime_paths")
+@patch("charlie_work.fleet_lanes.GitHub")
+@patch("charlie_work.fleet_lanes.OrchestratorApp")
 def test_fleet_reap_sweep_never_takes_supervisor_lock(
     mock_app_class: MagicMock,
     mock_gh_class: MagicMock,

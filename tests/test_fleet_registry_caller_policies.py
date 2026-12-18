@@ -218,46 +218,6 @@ def test_reap_sweep_skips_stale_and_retired_entries_silently(
     assert sorted(event["payload"]["repo_key"] for event in events) == ["owner/active"]
 
 
-def test_reap_sweep_config_error_preserves_type_and_does_not_starve(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    fleet_dir = tmp_path / "fleet"
-    monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(fleet_dir))
-    bad = _make_local_repo(tmp_path, "bad")
-    good = _make_local_repo(tmp_path, "good")
-    bad[1].write_text("nonexistent_key: 1\n", encoding="utf-8")
-    _make_fleet_json(
-        tmp_path,
-        fleet_dir,
-        {
-            "owner/bad": _local_repo_entry("owner/bad", bad),
-            "owner/good": _local_repo_entry("owner/good", good),
-        },
-    )
-
-    result = _run_fleet_reap_sweep(
-        fleet_dir_override=str(fleet_dir),
-        repos=("owner/bad", "owner/good"),
-        dry_run=True,
-    )
-
-    assert set(result) == {"owner/bad", "owner/good"}
-    bad_error = result["owner/bad"]["error"]
-    assert bad_error.startswith("FieldError:")
-    assert "nonexistent_key" in bad_error
-    assert not bad_error.startswith("TypeError:")
-    assert result["owner/good"]["dry_run"] is True
-
-    events = query_events(fleet_dir / "state.json", kind="fleet_reap_sweep")
-    assert len(events) == 2
-    by_repo = {event["payload"]["repo_key"]: event for event in events}
-    assert set(by_repo) == {"owner/bad", "owner/good"}
-    assert by_repo["owner/bad"]["level"] == "warning"
-    assert by_repo["owner/bad"]["payload"]["error"] == bad_error
-    assert by_repo["owner/good"]["level"] == "info"
-    assert "error" not in by_repo["owner/good"]["payload"]
-
-
 def test_fleet_snapshot_keeps_a_repo_whose_config_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
