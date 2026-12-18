@@ -31,6 +31,7 @@ from _fleet_dispatch_fixtures import (
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
     _per_repo_runtime_paths,
+    scripted_lanes,
 )
 from charlie_work import fleet_dispatch, layout
 from charlie_work.config import (
@@ -45,23 +46,27 @@ from charlie_work.fleet_dispatch import (
     fleet_loop,
     run_fleet_supervise,
 )
+from charlie_work.fleet_lanes import Lane, LanePolicy, LaneSkip
 from charlie_work.instrumentation import query_events
+from charlie_work.registered_repos import RegisteredRepo
 from charlie_work.supervise import try_acquire_supervisor_lock
 from charlie_work.command_result import CommandResult
 
 _LANE_GATE_TIMEOUT = 15.0
 
 
-def _registry(*names: str, root: Path) -> dict[str, Any]:
+def _registry_entries(*names: str, root: Path) -> dict[str, dict[str, str]]:
     return {
-        "repos": {
-            f"owner/{name}": {
-                "repo_root": str(root / name),
-                "config_path": "orchestrator.config.yaml",
-            }
-            for name in names
+        f"owner/{name}": {
+            "repo_root": str(root / name),
+            "config_path": "orchestrator.config.yaml",
         }
+        for name in names
     }
+
+
+def _registry(*names: str, root: Path) -> dict[str, Any]:
+    return {"repos": _registry_entries(*names, root=root)}
 
 
 def _gated_app(
@@ -93,48 +98,43 @@ def _gated_app(
     return app
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_runs_repo_lanes_concurrently(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """Three lanes must be simultaneously in flight inside one pass.
 
-    Each mocked ``loop()`` blocks until all three lanes have entered it; a
+    Each scripted ``loop()`` blocks until all three lanes have entered it; a
     serial pass would sit at the gate until the timeout and report peak==1.
     """
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("repo1", "repo2", "repo3")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry_entries(*names, root=tmp_path))
     for name in names:
         (tmp_path / name).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
     live: dict[str, int] = {"n": 0}
     peak: dict[str, int] = {"n": 0}
     gate = threading.Event()
     guard = threading.Lock()
-    mock_app_class.side_effect = [
-        _gated_app(name, live, peak, gate, guard, trip_at=3) for name in names
-    ]
+    apps = {
+        f"owner/{name}": _gated_app(name, live, peak, gate, guard, trip_at=3) for name in names
+    }
+    opener = scripted_lanes(apps, fleet_dir=fleet_dir)
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     assert result.ok is True
@@ -143,28 +143,21 @@ def test_fleet_loop_runs_repo_lanes_concurrently(
         assert result.data["repos"][f"owner/{name}"]["ok"] is True
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_lane_concurrency_is_bounded(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """``fleet_supervisor.fleet_lane_concurrency`` caps live lanes; a cap of 2
     across 4 repos peaks at exactly 2 live lanes."""
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("repo1", "repo2", "repo3", "repo4")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry_entries(*names, root=tmp_path))
     for name in names:
         (tmp_path / name).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
     live: dict[str, int] = {"n": 0}
     peak: dict[str, int] = {"n": 0}
@@ -172,12 +165,13 @@ def test_fleet_loop_lane_concurrency_is_bounded(
     guard = threading.Lock()
     # trip_at=2: the gate releases once the cap is reached, so the remaining
     # lanes can be admitted as pool slots free up.
-    mock_app_class.side_effect = [
-        _gated_app(name, live, peak, gate, guard, trip_at=2) for name in names
-    ]
+    apps = {
+        f"owner/{name}": _gated_app(name, live, peak, gate, guard, trip_at=2) for name in names
+    }
+    opener = scripted_lanes(apps, fleet_dir=fleet_dir)
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=OrchestratorConfig(
             fleet_supervisor=FleetSupervisorConfig(fleet_lane_concurrency=2)
         ),
@@ -186,6 +180,7 @@ def test_fleet_loop_lane_concurrency_is_bounded(
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     assert result.ok is True
@@ -195,50 +190,37 @@ def test_fleet_loop_lane_concurrency_is_bounded(
         assert result.data["repos"][f"owner/{name}"]["ok"] is True
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_deadline_defers_lanes_waiting_on_a_full_pool(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """#1832 under #1934: a lane whose turn arrives past the deadline is
     deferred before its prep runs -- it is never queued on a full pool.
 
-    ``fleet_lane_concurrency=2`` across 4 selected repos. The step clock
-    keeps repo1/repo2/repo3's top-of-loop deadline checks under budget, then
-    jumps past it for the re-check repo3 makes after the throttle collects
-    repo1's finished lane -- waiting for a pool slot consumed the rest of
-    the budget. repo3 and repo4 must land in ``deferred`` with no app built
-    for either (a third OrchestratorApp construction would mean a lane was
-    submitted), while the two in-flight lanes finish cooperatively. On the
-    unthrottled submit-all-upfront shape this replaces, every repo's prep
-    ran before the first deadline check could trip, so all four lanes
-    executed to completion past ``max_pass_runtime_seconds``.
+    ``fleet_lane_concurrency=2`` across 4 selected repos. The budget flips on
+    a named happens-before edge: repo2's dispatch marks it spent, and repo1's
+    dispatch blocks until that mark -- so repo1's collection (the throttle's
+    slot-wait) cannot complete before the flag is set, and repo3's post-wait
+    re-check observes it deterministically. repo3 and repo4 must land in
+    ``deferred`` without reaching the Lane opener, while the two in-flight
+    lanes finish cooperatively. On the unthrottled submit-all-upfront shape
+    this replaces, every repo's prep ran before the first deadline check
+    could trip, so all four lanes executed to completion past
+    ``max_pass_runtime_seconds``.
     """
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("repo1", "repo2", "repo3", "repo4")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry_entries(*names, root=tmp_path))
     for name in names:
         (tmp_path / name).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
-    # Issue #1948: the deadline predicate is now also invoked from lane
-    # threads, so a call-order step clock would be consumed in a
-    # nondeterministic interleaving between the submitting thread and the
-    # lanes. The budget instead flips on a named happens-before edge:
-    # repo2's dispatch marks it spent, and repo1's dispatch blocks until
-    # that mark -- so repo1's collection (the throttle's slot-wait) cannot
-    # complete before the flag is set, and repo3's post-wait re-check
-    # observes it deterministically. Before repo1's collect returns, every
-    # in-lane check (repo1/repo2's own yield checks) already ran False.
+    # Issue #1948: the deadline predicate is also invoked from lane threads,
+    # so a call-order step clock would be consumed in a nondeterministic
+    # interleaving between the submitting thread and the lanes.
     budget_spent = threading.Event()
     clock = lambda: 10000.0 if budget_spent.is_set() else 0.0  # noqa: E731
 
@@ -258,10 +240,13 @@ def test_fleet_loop_deadline_defers_lanes_waiting_on_a_full_pool(
         return CommandResult(True, "repo2 dispatch complete", {})
 
     app2.dispatch.side_effect = _dispatch_then_spend
-    mock_app_class.side_effect = [app1, app2]
+    opener = scripted_lanes(
+        {"owner/repo1": app1, "owner/repo2": app2},
+        fleet_dir=fleet_dir,
+    )
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=OrchestratorConfig(
             fleet_supervisor=FleetSupervisorConfig(fleet_lane_concurrency=2)
         ),
@@ -270,18 +255,19 @@ def test_fleet_loop_deadline_defers_lanes_waiting_on_a_full_pool(
         work_only=True,
         deadline_seconds=100,
         pass_clock=clock,
+        lane_opener=opener,
     )
 
     assert result.ok is True
     assert set(result.data["repos"]) == {"owner/repo1", "owner/repo2"}
     assert result.data["deferred"] == ["owner/repo3", "owner/repo4"]
-    assert mock_app_class.call_count == 2
+    assert [key for key, _policy in opener.calls] == ["owner/repo1", "owner/repo2"]
     for app in (app1, app2):
         app.dispatch.assert_called_once_with(3)
 
-    from charlie_work.fleet_paths import fleet_dir
+    from charlie_work.fleet_paths import fleet_dir as resolved_fleet_dir
 
-    fleet_state_path = layout.state_file_path(fleet_dir(override=str(tmp_path / "fleet")))
+    fleet_state_path = layout.state_file_path(resolved_fleet_dir(override=str(fleet_dir)))
     deferred_events = query_events(fleet_state_path, kind="fleet_pass_deadline_deferred")
     assert len(deferred_events) == 1
     assert deferred_events[0]["payload"]["deferred_repo_keys"] == [
@@ -290,34 +276,25 @@ def test_fleet_loop_deadline_defers_lanes_waiting_on_a_full_pool(
     ]
 
 
-@patch("charlie_work.fleet_dispatch.try_acquire_supervisor_lock")
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_results_follow_selection_order_not_completion_order(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
-    mock_try_acquire: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """repo1 finishes last but stays first in ``result.data["repos"]``.
 
-    repo2's lock is held externally, so its skip result is recorded during
-    submission -- before either sibling lane finishes. Selection order, not
-    record order, must win.
+    repo2's scripted lock-held skip is recorded during submission -- before
+    either sibling lane finishes. Selection order, not record order, must
+    win.
     """
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("repo1", "repo2", "repo3")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry_entries(*names, root=tmp_path))
     for name in names:
         (tmp_path / name).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
     other_lane_done = threading.Event()
     finished: list[str] = []
@@ -340,20 +317,24 @@ def test_fleet_loop_results_follow_selection_order_not_completion_order(
         app.loop.side_effect = _loop
         return app
 
-    mock_app_class.side_effect = [_app_for("repo1"), _app_for("repo3")]
-
-    # repo1 -> lock granted, repo2 -> held externally (skipped), repo3 ->
-    # lock granted.
-    mock_try_acquire.side_effect = [MagicMock(), None, MagicMock()]
+    opener = scripted_lanes(
+        {
+            "owner/repo1": _app_for("repo1"),
+            "owner/repo2": LaneSkip.LOCK_HELD,
+            "owner/repo3": _app_for("repo3"),
+        },
+        fleet_dir=fleet_dir,
+    )
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=("owner/repo1", "owner/repo2", "owner/repo3"),
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     assert finished == ["repo3", "repo1"]  # repo1 really did finish last
@@ -365,44 +346,65 @@ def test_fleet_loop_results_follow_selection_order_not_completion_order(
     ]
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_fleet_loop_lane_exception_isolated_and_lock_released(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
+    monkeypatch: Any,
 ) -> None:
     """A lane body raising mid-pool produces the same per-repo error result
     the serial loop produced, does not poison sibling lanes, and still
-    releases the supervisor lock its prep acquired."""
+    releases the supervisor lock its Lane owns."""
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("repo1", "repo2")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry_entries(*names, root=tmp_path))
     for name in names:
         (tmp_path / name).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
     app1 = MagicMock()
     app1.loop.side_effect = RuntimeError("lane exploded")
     app2 = MagicMock()
     app2.loop.return_value = CommandResult(True, "repo2 loop complete", {})
-    mock_app_class.side_effect = [app1, app2]
+    config = OrchestratorConfig()
+    lock1 = MagicMock(name="repo1-lock")
+    lock2 = MagicMock(name="repo2-lock")
+
+    def _adopting_outcome(app: MagicMock, lock: MagicMock):
+        def _open(repo: RegisteredRepo, policy: LanePolicy) -> Lane:
+            return Lane.adopt(
+                repo,
+                app,
+                app.gh,
+                config,
+                policy=policy,
+                fleet_state_path=layout.state_file_path(fleet_dir),
+                lock=lock,
+                retired=False,
+                raw_config=config,
+            )
+
+        return _open
+
+    opener = scripted_lanes(
+        {
+            "owner/repo1": _adopting_outcome(app1, lock1),
+            "owner/repo2": _adopting_outcome(app2, lock2),
+        },
+        fleet_dir=fleet_dir,
+        config=config,
+    )
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         repos=None,
         limit=3,
         merge=True,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
 
     repo1 = result.data["repos"]["owner/repo1"]
@@ -411,16 +413,8 @@ def test_fleet_loop_lane_exception_isolated_and_lock_released(
     assert "fleet pass error" in repo1["message"]
     assert "RuntimeError" in repo1["message"]
     assert result.data["repos"]["owner/repo2"]["ok"] is True
-
-    # The lane's supervisor lock was released: a fresh acquire on repo1's
-    # lock file succeeds after the pass.
-    lock_path = layout.supervisor_lock_path(tmp_path / "repo1" / ".var" / "charlie-work")
-    freed = try_acquire_supervisor_lock(lock_path)
-    try:
-        assert freed is not None
-    finally:
-        if freed is not None:
-            freed.release()
+    lock1.release.assert_called_once_with()
+    lock2.release.assert_called_once_with()
 
 
 def test_resolve_fleet_lane_concurrency_defaults_and_overrides() -> None:

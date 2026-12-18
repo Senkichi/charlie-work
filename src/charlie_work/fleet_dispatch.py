@@ -46,7 +46,11 @@ from .fleet_registry import (
     count_fleet_live_sessions,
     count_fleet_runners,
 )
-from .fleet_registry_touch import _touch_registry_last_seen
+from .fleet_registry_touch import (  # noqa: F401  (deliberate re-export)
+    _parse_registry_timestamp,
+    _prune_stale_registry_entries,
+    _touch_registry_last_seen,
+)
 from .fleet_lanes import (
     Lane,
     LaneOpener,
@@ -135,7 +139,7 @@ from ci_fleet.charlie_work_adapter import (
 )
 from ci_fleet.github import GitHubClient
 
-from .state import save_state, state_lock, utc_now
+from .state import utc_now
 from .subprocess_runner import RunResult, no_console_window_kwargs, run_captured
 from .preflight import PreflightPaths, run_preflight
 from .supervise_loop import (
@@ -1701,76 +1705,6 @@ def _record_lane_failure_event(
         {"repo_key": repo_key, "error": error_message},
         repo=repo_key,
     )
-
-
-def _parse_registry_timestamp(ts: str | None) -> datetime.datetime | None:
-    """Parse a fleet registry ISO-8601 timestamp into a timezone-aware datetime.
-
-    Registry timestamps are written by ``touch_repo`` as
-    ``datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")``
-    — e.g. ``"2026-08-21T12:00:00Z"``. Returns ``None`` for a missing or
-    unparseable value so the caller can treat it as "not old enough to prune"
-    rather than crashing the pass.
-    """
-    if not ts:
-        return None
-    try:
-        # fromisoformat handles the "Z" suffix from Python 3.11+; for older
-        # versions the +00:00 form is used. Both produce a tz-aware datetime.
-        normalized = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-        return datetime.datetime.fromisoformat(normalized)
-    except (ValueError, TypeError):
-        return None
-
-
-def _prune_stale_registry_entries(
-    fleet_json_path: Path,
-    stale_keys: list[str],
-    grace_days: int,
-    now: datetime.datetime,
-) -> list[str]:
-    """Prune stale registry entries past their grace period from fleet.json.
-
-    Issue #1372: a stale entry (repo_root no longer exists) is skipped every
-    pass and reported separately, but it should not live in the registry
-    forever. After ``grace_days`` without a successful ``touch_repo`` (i.e.
-    ``last_seen`` older than ``now - grace_days``), the entry is removed from
-    fleet.json under ``state_lock``. The write is atomic (``save_state`` uses
-    temp-file + ``replace()``).
-
-    ``grace_days == 0`` disables pruning: stale entries are skipped but never
-    removed. Returns the list of repo keys actually pruned (for event logging).
-    Never raises — a prune failure is logged and the pass continues.
-    """
-    if not stale_keys or grace_days <= 0:
-        return []
-
-    cutoff = now - datetime.timedelta(days=grace_days)
-    pruned: list[str] = []
-
-    try:
-        with state_lock(fleet_json_path):
-            data = _load_registry(fleet_json_path)
-            repos = data.get("repos", {})
-            for key in stale_keys:
-                entry = repos.get(key)
-                if entry is None:
-                    continue
-                last_seen = _parse_registry_timestamp(entry.get("last_seen"))
-                # No last_seen or unparseable -> treat as not old enough to
-                # prune (conservative: never prune what we cannot date).
-                if last_seen is None or last_seen > cutoff:
-                    continue
-                del repos[key]
-                pruned.append(key)
-            if pruned:
-                data["repos"] = repos
-                save_state(fleet_json_path, data)
-    except Exception:
-        logger.exception("Failed to prune stale fleet registry entries")
-        return []
-
-    return pruned
 
 
 def _fleet_notify_config(global_config: Any) -> Any:

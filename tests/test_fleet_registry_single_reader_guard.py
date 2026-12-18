@@ -36,7 +36,6 @@ Permanent sites, left alone on purpose:
 Unconverted sites, with the conversion that removes each:
 
 * ``src/charlie_work/fleet_dispatch.py::_typed_registry`` -- transitional until its patching tests are converted outside this series.
-* ``src/charlie_work/fleet_dispatch.py::_prune_stale_registry_entries`` -- moves into ``fleet_registry_touch.py``.
 * ``src/charlie_work/foreman/collect.py::_registry_entry`` and ``src/charlie_work/foreman/store.py::registered_repo_keys`` -- the foreman conversion.
 
 The exact ``OrchestratorApp`` builders:
@@ -93,9 +92,6 @@ UNCONVERTED_SITES: dict[str, str] = {
         "transitional late-bound read for the config-only walkers, kept so tests that "
         "patch charlie_work.fleet_dispatch._load_registry keep intercepting; it stays "
         "until those tests are converted, which no issue of this series does"
-    ),
-    "src/charlie_work/fleet_dispatch.py::_prune_stale_registry_entries": (
-        "moves into fleet_registry_touch.py"
     ),
     "src/charlie_work/foreman/collect.py::_registry_entry": "the foreman conversion",
     "src/charlie_work/foreman/store.py::registered_repo_keys": "the foreman conversion",
