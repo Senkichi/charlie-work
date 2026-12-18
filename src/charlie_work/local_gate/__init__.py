@@ -1,7 +1,6 @@
 """The Local merge gate's pure surface.
 
-Modules in this package import only the standard library and each other at
-module top. Nothing in this package imports ``charlie_work.workflow`` or
+Nothing in this package imports ``charlie_work.workflow`` or
 ``charlie_work.orchestration`` at module top -- the partial-import hazard of
 issue #1798.
 """
@@ -28,7 +27,24 @@ from charlie_work.local_gate.model import (
     counter_updates,
     decode_gate,
 )
-from charlie_work.local_gate.decide import AbortStep, decide_left_approved
+from charlie_work.local_gate.decide import (
+    NOT_GATHERED,
+    AbortStep,
+    ClaimEnd,
+    ClaimedFacts,
+    FactNotGathered,
+    GateStep,
+    NotGathered,
+    RunnerFileFact,
+    StepKind,
+    SuiteResultFact,
+    decide_claim,
+    decide_left_approved,
+    heal_updates,
+    needs_liveness,
+    needs_reread,
+    needs_runner_file,
+)
 from charlie_work.local_gate.outcome import (
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,
     SuiteOutcome,
@@ -47,20 +63,34 @@ __all__ = [
     "LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES",
     "MAX_ORPHANS",
     "MAX_RESYNCS",
+    "NOT_GATHERED",
     "PASSED_KEYS",
     "AbortStep",
     "AbortStreak",
+    "ClaimEnd",
+    "ClaimedFacts",
+    "FactNotGathered",
     "GateBounds",
     "GateClaim",
     "GateCounters",
     "GateState",
+    "GateStep",
+    "NotGathered",
     "RelaunchReason",
+    "RunnerFileFact",
+    "StepKind",
     "SuiteOutcome",
+    "SuiteResultFact",
     "abort_streak_updates",
     "claim_updates",
     "classify_suite_outcome",
     "counter_updates",
+    "decide_claim",
     "decide_left_approved",
     "decode_gate",
     "has_pytest_summary",
+    "heal_updates",
+    "needs_liveness",
+    "needs_reread",
+    "needs_runner_file",
 ]
