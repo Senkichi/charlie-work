@@ -39,13 +39,7 @@ PORT_NAMES = (
 LANE_PATCH_NAMES = (*PORT_NAMES, "_load_registry")
 PATCH_TARGETS = frozenset(f"charlie_work.fleet_dispatch.{name}" for name in LANE_PATCH_NAMES)
 
-LANE_PATCH_ALLOWLIST = frozenset(
-    {
-        "tests/test_fleet_dispatch_notify_freshness.py",
-        "tests/test_fleet_pause_launch_override.py",
-        "tests/test_fleet_stop.py",
-    }
-)
+LANE_PATCH_ALLOWLIST = frozenset()
 
 
 def _is_function(node: ast.AST) -> bool:
