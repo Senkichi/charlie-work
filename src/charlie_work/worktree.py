@@ -944,17 +944,11 @@ def _remote_branch_exists(repo_root: Path, branch: str) -> bool | None:
     Uses the shorter network timeout so a stalled probe cannot consume the full
     local dispatch budget.
     """
-    result = _run_remote_captured(
-        ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
-        cwd=repo_root,
-    )
-    if not result.ok:
-        # Probe failed (network error, auth failure, etc.)
+    tip = git_probes.remote_branch_tip(repo_root, branch, via=_GIT)
+    if tip.inconclusive:
         return None
-    if result.stdout.strip():
-        # Branch exists
+    if tip.present:
         return True
-    # Branch does not exist (exit 0 with empty stdout)
     return False
 
 
@@ -964,17 +958,10 @@ def _remote_branch_head_sha(repo_root: Path, branch: str) -> str | None:
     A probe failure is also returned as ``None``; call ``_remote_branch_exists``
     if you need to distinguish a missing ref from a broken remote.
     """
-    result = _run_remote_captured(
-        ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
-        cwd=repo_root,
-    )
-    if not result.ok:
-        return None
-    stdout = result.stdout.strip()
-    if not stdout:
-        return None
-    # ls-remote output: "<sha>\trefs/heads/<name>"
-    return stdout.split()[0]
+    tip = git_probes.remote_branch_tip(repo_root, branch, via=_GIT)
+    if tip.present:
+        return tip.sha
+    return None
 
 
 def remote_branch_head_sha(repo_root: Path, branch: str) -> str | None:
@@ -2201,22 +2188,20 @@ def _worktree_refuse_to_reset_reason(
     # so we must ask the remote whether those commits are already pushed.
     remote_sha: str | None = None
     if _has_origin_remote(repo_root):
-        ls_remote_result = _run_remote_captured(
-            ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
-            cwd=repo_root,
-        )
-        if ls_remote_result.timed_out:
+        tip = git_probes.remote_branch_tip(repo_root, branch, via=_GIT)
+        if tip.inconclusive:
+            failure = tip.failure
+            assert failure is not None
+            if failure.timed_out:
+                raise WorktreeProbeFailedError(
+                    f"git ls-remote origin refs/heads/{branch} timed out after "
+                    f"{_REMOTE_TIMEOUT_SECONDS}s"
+                )
             raise WorktreeProbeFailedError(
-                f"git ls-remote origin refs/heads/{branch} timed out after "
-                f"{_REMOTE_TIMEOUT_SECONDS}s"
+                f"git ls-remote origin refs/heads/{branch} failed: {failure.error_text}"
             )
-        if not ls_remote_result.ok:
-            raise WorktreeProbeFailedError(
-                f"git ls-remote origin refs/heads/{branch} failed: "
-                f"{ls_remote_result.error or ls_remote_result.stderr}"
-            )
-        if ls_remote_result.stdout.strip():
-            remote_sha = ls_remote_result.stdout.strip().split()[0]
+        if tip.present:
+            remote_sha = tip.sha
 
     if remote_sha is None:
         # Branch does not exist on origin (or the probe failed). Any commits beyond
