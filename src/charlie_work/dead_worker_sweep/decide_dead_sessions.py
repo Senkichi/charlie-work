@@ -138,16 +138,17 @@ def redispatch_verdict(
 ) -> RedispatchVerdict:
     """Count this relabel as a redispatch event and decide whether the cap is blown.
 
-    Issue #1684: a provider-throttle death is a global condition, not a
-    worker-quality signal, so it does not consume the cap. Issue #261/#807: a
-    deterministic failure bypasses the cap and escalates on first occurrence.
+    Issues #1684/#1993: a provider-throttle death is a global condition, not a
+    worker-quality signal, so it neither consumes nor trips the cap. Issue
+    #261/#807: a deterministic failure bypasses the cap and escalates on first
+    occurrence.
     """
     redispatch_at = tuple(windowed)
     if not is_provider_throttle_failure(failure_kind):
         redispatch_at = (*redispatch_at, stamp(now))
     cls = escalation_class(failure_kind)
-    # The two zero RestartCaps fields are unused by judge_redispatch;
-    # throttle_exempt=False keeps today's throttle reading at this site.
+    # The two zero RestartCaps fields are unused by judge_redispatch; issue #1993's
+    # rule is that a provider-throttle death never escalates on this cap.
     escalate = (
         judge_redispatch(
             len(redispatch_at),
@@ -158,7 +159,7 @@ def redispatch_verdict(
             ),
             moment=Moment.AFTER_THIS_ATTEMPT,
             failure_kind=failure_kind,
-            throttle_exempt=False,
+            throttle_exempt=is_provider_throttle_failure(failure_kind),
         )
         is not None
     )

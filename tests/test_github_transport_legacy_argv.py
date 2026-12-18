@@ -19,8 +19,8 @@ from charlie_work.github_transport.legacy_argv import request_for_argv
 from _fake_transport import FakeAdapter, failure, gh_kill_switch_runtime, make_github, ok
 
 # Translated shapes: the REST GET row, the ``--json`` issue/pr dialect row
-# and the ``run list --json`` row.
-ROW_COUNT = 4
+# and the gh-local CLI row.
+ROW_COUNT = 3
 
 
 def test_rest_get_row_translates_to_a_typed_request() -> None:
@@ -48,6 +48,7 @@ def test_job_log_route_translates_with_redirect_following() -> None:
         ["api", "graphql", "-f", "query=query { a }"],
         ["issue", "list", "--json", "number", "--assignee", "me"],
         ["api", "repos/o/r/pulls", "-H", "X-Other: 1"],
+        ["run", "list", "--user", "me", "--json", "databaseId"],
         ["run", "cancel", "7"],
         ["run", "rerun", "7"],
         ["run", "rerun", "7", "--failed"],
@@ -75,7 +76,6 @@ def test_row_count_ratchet() -> None:
         for argv in (
             ["api", "repos/o/r/pulls"],
             ["pr", "view", "1", "--json", "state"],
-            ["run", "list", "--json", "databaseId"],
             ["auth", "status"],
         )
     }
@@ -111,15 +111,6 @@ def test_row_count_ratchet() -> None:
              "--json", "number"],
             JsonRead("pr", "search", "number", state="merged", search='"#9"', limit=20),
         ),
-        (
-            ["run", "list", "--workflow", "CI", "--branch", "main", "--status", "queued",
-             "--limit", "100", "--json", "databaseId"],
-            RunListRead("databaseId", workflow="CI", branch="main", status="queued", limit=100),
-        ),
-        (
-            ["run", "list", "--event", "push", "--json", "databaseId"],
-            RunListRead("databaseId", event="push"),
-        ),
     ],
 )  # fmt: skip
 def test_json_rows_translate_to_dialect_reads(argv: list[str], expected: object) -> None:
@@ -136,7 +127,6 @@ def test_json_rows_translate_to_dialect_reads(argv: list[str], expected: object)
         ["issue", "list", "--label", "a", "--label", "b", "--json", "number"],
         ["pr", "list", "--state", "bogus", "--json", "number"],
         ["pr", "list", "--limit", "0", "--json", "number"],
-        ["run", "list", "--user", "me", "--json", "databaseId"],
     ],
 )
 def test_json_rows_fail_closed_to_passthrough(argv: list[str]) -> None:
@@ -213,36 +203,6 @@ def test_shim_dry_run_does_not_suppress_a_dialect_read(tmp_path: Path) -> None:
 
     assert gh.run(["pr", "view", "7", "--json", "state"], json_output=True) == {"state": "OPEN"}
     assert len(http.api_requests) == 1
-
-
-def test_shim_serves_run_list_over_rest(tmp_path: Path) -> None:
-    """A workflow name is resolved, then its own runs route is read with the filters."""
-    workflows = {
-        "workflows": [{"id": 5, "name": "CI", "state": "active"}, {"id": 6, "name": "Other"}]
-    }
-    runs = {"workflow_runs": [
-        {"id": 1, "name": "CI", "status": "queued", "created_at": "t1", "head_branch": "main"},
-    ]}  # fmt: skip
-    gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok(workflows), ok(runs)]))
-
-    result = gh.run(
-        ["run", "list", "--workflow", "CI", "--branch", "main", "--status", "queued",
-         "--limit", "100", "--json", "databaseId,status,createdAt,headBranch"],
-        json_output=True,
-    )  # fmt: skip
-
-    assert result == [
-        {"databaseId": 1, "status": "queued", "createdAt": "t1", "headBranch": "main"}
-    ]
-    lookup, request = http.api_requests
-    assert lookup.route == "repos/octo/hello/actions/workflows"
-    assert request.route == "repos/octo/hello/actions/workflows/5/runs"
-    assert dict(request.query) == {
-        "per_page": "100",
-        "exclude_pull_requests": "true",
-        "branch": "main",
-        "status": "queued",
-    }
 
 
 def test_shim_refuses_an_argv_with_no_row(tmp_path: Path) -> None:

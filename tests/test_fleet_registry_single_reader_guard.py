@@ -31,21 +31,17 @@ Permanent sites, left alone on purpose:
 * ``src/charlie_work/merge_preflight_hook.py::_load_fleet_roots`` -- the hook must not import the hub's loader.
 * ``src/charlie_work/dashboard/sources.py::fleet_sources`` and ``src/charlie_work/dashboard/sources.py::load_repos`` -- the dashboard is read-only (ADR-0008).
 * ``src/charlie_work/doctor.py::_check_fleet_dir_virtualization`` -- compares a file name, reads nothing.
+* ``src/charlie_work/fleet_dispatch.py::fleet_loop`` -- hands fleet.json's path to the stale-entry prune and the last_seen writer; reads through the typed registry.
 
 Unconverted sites, with the conversion that removes each:
 
-* ``src/charlie_work/fleet_dispatch.py::fleet_loop`` -- the Lane opener adoption.
 * ``src/charlie_work/fleet_dispatch.py::_typed_registry`` -- transitional until its patching tests are converted outside this series.
-* ``src/charlie_work/fleet_dispatch.py::_prune_stale_registry_entries`` -- moves into ``fleet_registry_touch.py``.
-* ``src/charlie_work/fleet_lanes.py::_run_fleet_reap_sweep`` -- the Reap sweep conversion.
-* ``src/charlie_work/foreman/collect.py::_registry_entry`` and ``src/charlie_work/foreman/store.py::registered_repo_keys`` -- the foreman conversion.
 
 The exact ``OrchestratorApp`` builders:
 
 * ``src/charlie_work/cli.py::build_app`` -- one repo from the working tree, not the registry.
 * ``src/charlie_work/cli.py::run_fleet_review_queue``, ``src/charlie_work/cli.py::run_fleet_operator_queue`` and ``src/charlie_work/fleet_status.py::_fleet_status_repo`` -- the three read-only commands.
 * ``src/charlie_work/fleet_lanes.py::_run_fleet_reap_sweep`` -- keeps its own construction by decision.
-* ``src/charlie_work/fleet_dispatch.py::fleet_loop`` -- transitional; the Lane opener replaces it.
 """
 
 from __future__ import annotations
@@ -84,24 +80,18 @@ PERMANENT_SITES: dict[str, str] = {
     "src/charlie_work/doctor.py::_check_fleet_dir_virtualization": (
         "compares a file name, reads nothing"
     ),
+    "src/charlie_work/fleet_dispatch.py::fleet_loop": (
+        "hands fleet.json's path to the stale-entry prune and the last_seen writer; "
+        "reads through the typed registry"
+    ),
 }
 
 UNCONVERTED_SITES: dict[str, str] = {
-    "src/charlie_work/fleet_dispatch.py::fleet_loop": (
-        "raw pass-start read; the Lane opener adoption moves it to the typed read, "
-        "and its path hand-off to the prune and last_seen writers then becomes permanent"
-    ),
     "src/charlie_work/fleet_dispatch.py::_typed_registry": (
         "transitional late-bound read for the config-only walkers, kept so tests that "
         "patch charlie_work.fleet_dispatch._load_registry keep intercepting; it stays "
         "until those tests are converted, which no issue of this series does"
     ),
-    "src/charlie_work/fleet_dispatch.py::_prune_stale_registry_entries": (
-        "moves into fleet_registry_touch.py"
-    ),
-    "src/charlie_work/fleet_lanes.py::_run_fleet_reap_sweep": "the Reap sweep conversion",
-    "src/charlie_work/foreman/collect.py::_registry_entry": "the foreman conversion",
-    "src/charlie_work/foreman/store.py::registered_repo_keys": "the foreman conversion",
 }
 
 APP_BUILDERS: dict[str, str] = {
@@ -115,9 +105,6 @@ APP_BUILDERS: dict[str, str] = {
         "keeps its own construction by decision"
     ),
     "src/charlie_work/fleet_lanes.py::open_lane": "the Lane opener",
-    "src/charlie_work/fleet_dispatch.py::fleet_loop": (
-        "transitional; the Lane opener replaces it"
-    ),
 }
 
 

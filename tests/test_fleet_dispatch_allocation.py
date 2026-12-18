@@ -621,7 +621,7 @@ def test_allocation_prologue_warns_when_the_config_lacks_the_section(
 @patch("charlie_work.fleet_dispatch.count_fleet_runners")
 @patch("charlie_work.fleet_dispatch.GitHub")
 @patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_dispatch._load_registry")
 def test_autoscale_prologue_up_forwards_affinity_knobs(
     mock_load_registry: MagicMock,

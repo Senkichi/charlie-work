@@ -15,6 +15,8 @@ Three layers of defense, each guarding a different failure mode:
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import hashlib
 import json
 import os
@@ -25,11 +27,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from _fleet_dispatch_fixtures import _make_fleet_json
 from charlie_work.fleet_dispatch import (
     _parse_registry_timestamp,
     _prune_stale_registry_entries,
     fleet_loop,
 )
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, open_lane
 from charlie_work.fleet_registry import _load_registry, touch_repo
 from charlie_work.github import GitHub
 from charlie_work.instrumentation import query_events
@@ -312,31 +316,34 @@ def test_fleet_loop_stale_entry_skipped_and_warned_to_daemon(
             "last_seen": now.isoformat().replace("+00:00", "Z"),
         },
     }
-    _write_fleet_json(fleet_dir, entries)
+    _make_fleet_json(tmp_path, fleet_dir, entries)
 
-    # Mock the per-repo machinery so only the stale-handling path is exercised.
-    with (
-        patch("charlie_work.fleet_dispatch.load_layered_config") as mock_cfg,
-        patch("charlie_work.fleet_dispatch.runtime_paths") as mock_paths,
-        patch("charlie_work.fleet_dispatch.GitHub") as mock_gh,
-        patch("charlie_work.fleet_dispatch.OrchestratorApp") as mock_app,
-    ):
-        from charlie_work.config import OrchestratorConfig
+    from charlie_work.config import OrchestratorConfig
 
-        mock_cfg.return_value = OrchestratorConfig()
-        mock_p = MagicMock()
-        mock_p.root = valid_state
-        mock_paths.return_value = mock_p
-        mock_gh.return_value = MagicMock()
-        mock_a = MagicMock()
-        mock_a.loop.return_value = MagicMock(ok=True, message="ok", data={})
-        mock_app.return_value = mock_a
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    mock_a = MagicMock()
+    mock_a.loop.return_value = MagicMock(ok=True, message="ok", data={})
+    ports = dataclasses.replace(
+        REAL_LANE_PORTS,
+        load_layered_config=lambda *_args, **_kwargs: OrchestratorConfig(),
+        GitHub=MagicMock(),
+        OrchestratorApp=MagicMock(return_value=mock_a),
+    )
+    opener = functools.partial(
+        open_lane,
+        fleet_state_path=fleet_dir / "state.json",
+        ports=ports,
+    )
 
-        result = fleet_loop(
-            fleet_dir_override=str(fleet_dir),
-            global_config=None,
-            work_only=False,
-        )
+    result = fleet_loop(
+        fleet_dir_override=str(fleet_dir),
+        global_config=None,
+        work_only=False,
+        lane_opener=opener,
+    )
 
     # The pass completes successfully — one corpse does not degrade it.
     assert result.ok is True
@@ -415,7 +422,7 @@ def test_run_fleet_status_stale_does_not_flip_exit_code(
     # The seam lives on fleet_status since the #1941 rework extracted the
     # fan-out; cli.run_fleet_status is a re-export.
     with (
-        patch("charlie_work.fleet_status.load_layered_config") as mock_cfg,
+        patch("charlie_work.registered_repos.load_layered_config") as mock_cfg,
         patch("charlie_work.fleet_status.runtime_paths") as mock_paths,
         patch("charlie_work.fleet_status.GitHub") as mock_gh,
         patch("charlie_work.fleet_status.OrchestratorApp") as mock_app,

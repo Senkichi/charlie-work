@@ -2,7 +2,7 @@
 
 Issue #2754. Retirement is only enforced if every function that builds a
 per-repo ``OrchestratorApp`` from the fleet registry also goes through
-``_select_repos`` (which derives ``retired``) or
+``FleetRegistry.select`` or
 ``_iter_registered_repo_contexts`` (which skips retired repos), *and* the
 lane itself acts on the flag. A new lane that re-reads ``fleet.json`` and
 constructs an app directly would silently reintroduce the defect this issue
@@ -37,14 +37,12 @@ from charlie_work.fleet_registry import (
     FleetRegistry,
     RegisteredRepo,
     _iter_registered_repo_contexts,
-    _select_repos,
     read_fleet_registry,
 )
 from _src_ast import parsed, source_files, source_text
 
 PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 SELECTORS = {
-    _select_repos.__name__,
     _iter_registered_repo_contexts.__name__,
     FleetRegistry.select.__name__,
 }
@@ -59,7 +57,6 @@ RETIREMENT_CALLS = {
     "entry_is_retired",
     "config_is_retired",
     "touched_retired_flag",
-    "mark_selection_retired",
     "active_registry_repos",
 }
 
@@ -67,10 +64,11 @@ RETIREMENT_CALLS = {
 # site. ``call`` requires a direct call to that helper (fleet_loop's
 # wind-down dispatch must not be able to disappear behind a helper that is
 # merely imported); ``field`` requires branching on the derived registry
-# field. Keyed by ``module:qualname`` so a rename fails loudly instead of
-# silently shrinking the checked set.
+# field or the typed registry's retirement reader. Keyed by
+# ``module:qualname`` so a rename fails loudly instead of silently shrinking
+# the checked set.
 REQUIRED_EVIDENCE: dict[str, tuple[str, str]] = {
-    "charlie_work.fleet_dispatch:fleet_loop": ("call", "retired_pass_disposition"),
+    "charlie_work.fleet_lanes:open_lane": ("call", "retired_pass_disposition"),
     "charlie_work.fleet_lanes:_run_fleet_reap_sweep": ("field", "retired"),
     "charlie_work.cli:run_fleet_review_queue": ("field", "retired"),
     "charlie_work.cli:run_fleet_operator_queue": ("field", "retired"),
@@ -346,9 +344,9 @@ def lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
 
 
 def test_scan_sees_the_known_lane(lane_scopes) -> None:
-    """Positive control: the scan must find ``fleet_loop``'s app construction."""
+    """Positive control: the typed registry read keeps the Reap sweep scanned."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
-    assert ("charlie_work.fleet_dispatch", "fleet_loop") in scopes
+    assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
 
 
 def test_scan_sees_the_typed_registry_lanes(lane_scopes) -> None:
@@ -374,7 +372,7 @@ def test_every_per_repo_lane_uses_retirement_aware_selection(lane_scopes) -> Non
     ]
     assert not offenders, (
         "per-repo lane(s) construct OrchestratorApp from the fleet registry "
-        "without going through _select_repos/_iter_registered_repo_contexts, "
+        "without going through FleetRegistry.select/_iter_registered_repo_contexts, "
         "bypassing repo retirement (issue #2754):\n  " + "\n  ".join(offenders)
     )
 
@@ -382,7 +380,7 @@ def test_every_per_repo_lane_uses_retirement_aware_selection(lane_scopes) -> Non
 def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
     """Removing a lane's own skip/wind-down check must fail this guard.
 
-    Selecting a retired repo through ``_select_repos`` only labels it; each
+    Selecting a retired repo through ``FleetRegistry.select`` only labels it; each
     lane still needs its own early return (the full-loop skip, the reap
     sweep's skip, the queue commands' skip). The selector-only guard passed
     even when every one of those checks was deleted.
@@ -402,10 +400,11 @@ def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
 def test_required_lanes_prove_their_retirement_evidence() -> None:
     """Pin the exact AST evidence for every known consumer.
 
-    ``fleet_loop`` must call ``retired_pass_disposition``; the reap sweep,
-    queue commands, status and config sweep must branch on the retired
-    field. A bare ``"retired"`` string constant or a ``retired=`` keyword
-    does not count (see the module docstring).
+    ``open_lane`` must call ``retired_pass_disposition``; the reap sweep
+    branches on ``repo.read_retired()`` while the queue commands, status and
+    config sweep branch on the retired field. A bare ``"retired"`` string
+    constant or a ``retired=`` keyword does not count (see the module
+    docstring).
     """
     failures: list[str] = []
     for symbol, (kind, expected) in REQUIRED_EVIDENCE.items():

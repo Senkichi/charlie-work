@@ -152,6 +152,28 @@ def test_a_provider_throttle_death_never_consumes_the_cap(kind: str) -> None:
     assert v.escalate is False
 
 
+@pytest.mark.parametrize(
+    ("windowed", "cap"),
+    [(["a", "b", "c", "d"], 3), (["a"], 0)],
+    ids=["over-cap", "zero-cap"],
+)
+@pytest.mark.parametrize("kind", sorted(PROVIDER_THROTTLE_FAILURE_KINDS))
+def test_a_provider_throttle_death_over_the_cap_does_not_escalate(
+    windowed: list[str], cap: int, kind: str
+) -> None:
+    v = _verdict(windowed, kind, cap=cap)
+    assert v.redispatch_at == tuple(windowed)
+    assert v.escalate is False
+    assert v.reason is None
+    assert v.reason_class == "mechanical"
+
+
+def test_a_non_throttle_death_over_the_cap_still_escalates() -> None:
+    v = _verdict(["a", "b", "c", "d"], "stalled", cap=3)
+    assert v.redispatch_at == ("a", "b", "c", "d", STAMP)
+    assert (v.escalate, v.reason) == (True, REDISPATCH_CAP_REASON)
+
+
 def test_a_deterministic_kind_bypasses_the_cap_and_names_itself() -> None:
     v = _verdict(kind="worker_blocked")
     assert (v.escalate, v.reason, v.reason_class) == (True, "worker_blocked", "mechanical")

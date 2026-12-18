@@ -11,22 +11,28 @@ These tests pin the three hops: ``cli.main`` -> ``fleet_loop`` / ``build_app`` -
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import functools
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 from _fleet_dispatch_fixtures import (
+    _make_fleet_json,
+    _make_repo,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
-    _per_repo_runtime_paths,
 )
-from charlie_work import cli
+from charlie_work import cli, layout
 from charlie_work.command_result import CommandResult
-from charlie_work.config import OrchestratorConfig
 from charlie_work.fleet_dispatch import fleet_loop
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, open_lane
+from charlie_work.fleet_paths import fleet_dir
 from charlie_work.fleet_pause import ignore_pause_requested, write_fleet_pause
 from charlie_work.supervise import SelfDeployResult
+
+_RETIREMENT_SWEEP_PATCH_TARGET = "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep"
 
 
 def test_ignore_pause_requested_reads_only_the_flag() -> None:
@@ -84,43 +90,36 @@ def test_build_app_carries_the_override_onto_the_app(monkeypatch: pytest.MonkeyP
     assert app_class.call_args.kwargs["ignore_pause"] is False
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 @pytest.mark.parametrize("override", [None, True, False])
 def test_fleet_loop_builds_each_lane_app_with_the_override(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     override: bool | None,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``None`` is the supervisor's call (it never passes the flag): the gate stays armed."""
-    names = ("repo1", "repo2")
-    mock_load_registry.return_value = {
-        "repos": {
-            f"owner/{name}": {
-                "repo_root": str(tmp_path / name),
-                "config_path": "orchestrator.config.yaml",
-            }
-            for name in names
-        }
+    fleet_root = tmp_path / "fleet"
+    repo1 = _make_repo(tmp_path, "repo1", api_worker=None)
+    repo2 = _make_repo(tmp_path, "repo2", api_worker=None)
+    repos = {
+        "owner/repo1": {"repo_root": str(repo1), "config_path": "orchestrator.config.yaml"},
+        "owner/repo2": {"repo_root": str(repo2), "config_path": "orchestrator.config.yaml"},
     }
-    for name in names:
-        (tmp_path / name).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_app_class.return_value.loop.return_value = CommandResult(True, "loop complete", {})
-    mock_gh_class.return_value = MagicMock()
+    _make_fleet_json(tmp_path, fleet_root, repos)
+    monkeypatch.setattr(_RETIREMENT_SWEEP_PATCH_TARGET, lambda *_args: [])
+    app_class = MagicMock(name="OrchestratorApp")
+    app_class.return_value.loop.return_value = CommandResult(True, "loop complete", {})
     extra: dict[str, Any] = {} if override is None else {"ignore_pause": override}
+    state_path = layout.state_file_path(fleet_dir(override=str(fleet_root)))
+    ports = dataclasses.replace(REAL_LANE_PORTS, GitHub=MagicMock(), OrchestratorApp=app_class)
+    opener = functools.partial(open_lane, fleet_state_path=state_path, ports=ports)
 
-    fleet_loop(fleet_dir_override=str(tmp_path / "fleet"), merge=True, **extra)
+    fleet_loop(
+        fleet_dir_override=str(fleet_root),
+        merge=True,
+        lane_opener=opener,
+        **extra,
+    )
 
-    assert mock_app_class.call_count == len(names)
-    assert [c.kwargs["ignore_pause"] for c in mock_app_class.call_args_list] == [
-        bool(override)
-    ] * len(names)
+    assert app_class.call_count == 2
+    ignore_pause = [c.kwargs["ignore_pause"] for c in app_class.call_args_list]
+    assert ignore_pause == [bool(override)] * len(repos)

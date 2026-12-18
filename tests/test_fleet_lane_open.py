@@ -3,27 +3,28 @@
 from __future__ import annotations
 
 import json
-import sys
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import Future
 from contextlib import contextmanager
-from dataclasses import fields, replace
+from dataclasses import replace
 from pathlib import Path
-from types import ModuleType
+from unittest.mock import MagicMock
 
 import pytest
 
 from _fake_transport import make_github
+from _fleet_dispatch_fixtures import scripted_lanes
 from _local_lane_fixtures import _init_repo
 from charlie_work import layout
-from charlie_work.config import ConfigError
+from charlie_work.command_result import CommandResult
+from charlie_work.config import ConfigError, OrchestratorConfig
+from charlie_work.fleet_dispatch import fleet_loop
 from charlie_work.fleet_lanes import (
     Lane,
     LanePolicy,
-    LanePorts,
     LaneSkip,
     LaneSkipped,
     REAL_LANE_PORTS,
-    late_bound_ports,
     open_lane,
 )
 from charlie_work.fleet_stop import apply_fleet_drain_config
@@ -398,43 +399,223 @@ def test_open_lane_call_shapes(tmp_path: Path) -> None:
         assert opened.app is fake_app
 
 
-def test_late_bound_ports_resolve_at_call_time(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = ModuleType("lane_ports_fake")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    ports = late_bound_ports(module.__name__)
-    calls: dict[str, list[tuple[tuple[object, ...], dict[str, object]]]] = {}
+def test_late_bound_ports_resolve_at_call_time() -> None:
+    import charlie_work.fleet_lanes as fleet_lanes
 
-    for port_field in fields(LanePorts):
-        name = port_field.name
-
-        def fake(
-            *args: object,
-            _name: str = name,
-            **kwargs: object,
-        ) -> tuple[str, tuple[object, ...], dict[str, object]]:
-            calls.setdefault(_name, []).append((args, kwargs))
-            return _name, args, kwargs
-
-        setattr(module, name, fake)
-
-    for port_field in fields(LanePorts):
-        marker = object()
-        result = getattr(ports, port_field.name)("positional", marker=marker)
-        assert result == (port_field.name, ("positional",), {"marker": marker})
-
-    assert set(calls) == {port_field.name for port_field in fields(LanePorts)}
-
-    def replacement(*_args: object, **_kwargs: object) -> str:
-        return "replacement"
-
-    module.load_layered_config = replacement
-    assert ports.load_layered_config("anything") == "replacement"
+    assert not hasattr(fleet_lanes, "late_bound_ports")
 
 
-def test_late_bound_ports_missing_name_raises(monkeypatch: pytest.MonkeyPatch) -> None:
-    module = ModuleType("lane_ports_missing_fake")
-    monkeypatch.setitem(sys.modules, module.__name__, module)
-    ports = late_bound_ports(module.__name__)
+def test_late_bound_ports_missing_name_raises() -> None:
+    assert open_lane.__kwdefaults__ is not None
+    assert open_lane.__kwdefaults__["ports"] is REAL_LANE_PORTS
 
-    with pytest.raises(AttributeError):
-        ports.load_layered_config()
+
+def _write_fleet_json(fleet_dir: Path, entries: dict[str, dict[str, object]]) -> None:
+    fleet_dir.mkdir(parents=True, exist_ok=True)
+    (fleet_dir / "fleet.json").write_text(
+        json.dumps({"version": 1, "repos": entries}), encoding="utf-8"
+    )
+
+
+def _pass_entries(*repo_roots: Path) -> dict[str, dict[str, object]]:
+    return {
+        f"owner/{root.name}": {
+            "repo_root": str(root),
+            "name_with_owner": f"owner/{root.name}",
+            "state_dir": str(root / ".var" / "charlie-work"),
+        }
+        for root in repo_roots
+    }
+
+
+def test_fleet_loop_uses_the_given_lane_opener(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet_dir = tmp_path / "fleet"
+    repo_one = tmp_path / "repo-one"
+    repo_two = tmp_path / "repo-two"
+    repo_one.mkdir()
+    repo_two.mkdir()
+    _write_fleet_json(fleet_dir, _pass_entries(repo_one, repo_two))
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    app = MagicMock()
+    app.gh = MagicMock()
+    app.loop.return_value = CommandResult(True, "loop complete", {})
+    key_one = "owner/repo-one"
+    key_two = "owner/repo-two"
+    opener = scripted_lanes(
+        {key_one: app, key_two: LaneSkip.LOCK_HELD},
+        fleet_dir=fleet_dir,
+    )
+
+    result = fleet_loop(
+        fleet_dir_override=str(fleet_dir),
+        global_config=None,
+        dry_run=True,
+        drain=True,
+        ignore_pause=True,
+        lane_opener=opener,
+    )
+
+    policy = LanePolicy(dry_run=True, drain=True, ignore_pause=True)
+    assert opener.calls == [(key_one, policy), (key_two, policy)]
+    assert app.loop.call_count == 1
+    assert result.data["repos"][key_two]["reason"] == "supervisor_lock_held"
+
+
+class _RecordingLock:
+    def __init__(self) -> None:
+        self.releases = 0
+
+    def release(self) -> None:
+        self.releases += 1
+
+
+def test_fleet_loop_closes_a_lane_whose_submit_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet_dir = tmp_path / "fleet"
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _write_fleet_json(fleet_dir, _pass_entries(repo_root))
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+
+    class FailingPool:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+        def submit(self, *_args: object, **_kwargs: object) -> object:
+            raise RuntimeError("submit boom")
+
+        def shutdown(self, *_args: object, **_kwargs: object) -> None:
+            pass
+
+    monkeypatch.setattr("charlie_work.fleet_dispatch.ThreadPoolExecutor", FailingPool)
+    lane_github, _http, _gh = make_github(repo_root)
+    app = MagicMock()
+    app.gh = lane_github
+    lock = _RecordingLock()
+    config = OrchestratorConfig()
+
+    def open_with_recording_lock(repo: RegisteredRepo, policy: LanePolicy) -> Lane:
+        return Lane.adopt(
+            repo,
+            app,
+            lane_github,
+            config,
+            policy=policy,
+            fleet_state_path=layout.state_file_path(fleet_dir),
+            lock=lock,
+            retired=False,
+            raw_config=config,
+        )
+
+    key = "owner/repo"
+    opener = scripted_lanes({key: open_with_recording_lock}, fleet_dir=fleet_dir)
+
+    result = fleet_loop(
+        fleet_dir_override=str(fleet_dir),
+        global_config=None,
+        lane_opener=opener,
+    )
+
+    row = result.data["repos"][key]
+    assert row["ok"] is False
+    assert row["errored"] is True
+    assert row["message"] == "fleet pass error: RuntimeError: submit boom"
+    assert lock.releases == 1
+    state_path = layout.state_file_path(fleet_dir)
+    try:
+        events = query_events(state_path, kind="github_budget_pass")
+    finally:
+        close_db(state_path)
+    assert len(events) == 1
+    payload = events[0]["payload"]
+    assert payload["pass_kind"] == "lane"
+    assert payload["repo_key"] == key
+    assert payload["requests"] == 0
+
+
+def test_fleet_loop_pool_shutdown_never_cancels_futures(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet_dir = tmp_path / "fleet"
+    repo_root = tmp_path / "repo"
+    repo_root.mkdir()
+    _write_fleet_json(fleet_dir, _pass_entries(repo_root))
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+    app = MagicMock()
+    app.gh = MagicMock()
+    app.loop.return_value = CommandResult(True, "loop complete", {})
+    opener = scripted_lanes({"owner/repo": app}, fleet_dir=fleet_dir)
+    pools = []
+
+    class RecordingPool:
+        def __init__(self, *_args: object, **_kwargs: object) -> None:
+            self.shutdown_kwargs: dict[str, object] = {}
+            pools.append(self)
+
+        def submit(
+            self, fn: Callable[..., CommandResult], *args: object, **kwargs: object
+        ) -> Future[CommandResult]:
+            future: Future[CommandResult] = Future()
+            try:
+                future.set_result(fn(*args, **kwargs))
+            except Exception as exc:
+                future.set_exception(exc)
+            return future
+
+        def shutdown(self, *_args: object, **kwargs: object) -> None:
+            self.shutdown_kwargs = dict(kwargs)
+
+    monkeypatch.setattr("charlie_work.fleet_dispatch.ThreadPoolExecutor", RecordingPool)
+
+    result = fleet_loop(
+        fleet_dir_override=str(fleet_dir),
+        global_config=None,
+        lane_opener=opener,
+    )
+
+    assert result.ok
+    assert pools[0].shutdown_kwargs == {"wait": False}
+
+
+def test_fleet_loop_marks_a_truthy_non_string_repo_root_stale(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fleet_dir = tmp_path / "fleet"
+    fleet_dir.mkdir()
+    (fleet_dir / "fleet.json").write_text(
+        json.dumps(
+            {
+                "version": 1,
+                "repos": {
+                    "owner/non-string": {
+                        "repo_root": 5,
+                        "name_with_owner": "owner/non-string",
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
+
+    result = fleet_loop(fleet_dir_override=str(fleet_dir), global_config=None)
+
+    row = result.data["repos"]["owner/non-string"]
+    assert row["stale"] is True
+    assert row["pass_skipped"] is True
+    assert "repo_root missing, stale entry skipped: 5" in row["message"]

@@ -6,6 +6,9 @@ and issue #2754's retirement wiring needs a few more lines there. Moving this
 registry write out keeps the monolith under its mark. ``fleet_dispatch``
 re-imports the name so ``fleet_dispatch._touch_registry_last_seen`` stays a
 valid import path for ``fleet_loop`` and existing callers.
+
+It also holds the stale-entry prune for fleet registry entries past their
+grace period (issue #1372).
 """
 
 from __future__ import annotations
@@ -28,7 +31,7 @@ def _touch_registry_last_seen(
 ) -> None:
     """Bump ``last_seen`` for every repo actually attempted this fleet pass.
 
-    Issue #1832: ``_select_repos`` orders an implicit (no explicit ``repos``)
+    Issue #1832: ``FleetRegistry.select`` orders an implicit (no explicit ``repos``)
     pass by oldest ``last_seen`` first, but nothing previously bumped
     ``last_seen`` after a fleet pass ran a repo's lane -- only the
     single-repo CLI's ``fleet_registry.touch_repo`` did (cli.py), which a
@@ -76,3 +79,74 @@ def _touch_registry_last_seen(
                 save_state(fleet_json_path, data)
     except Exception:
         logger.exception("Failed to bump fleet registry last_seen for touched repos")
+
+
+def _parse_registry_timestamp(ts: str | None) -> datetime.datetime | None:
+    """Parse a fleet registry ISO-8601 timestamp into a timezone-aware datetime.
+
+    Registry timestamps are written by ``touch_repo`` as
+    ``datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")``
+    — e.g. ``"2026-08-21T12:00:00Z"``. Returns ``None`` for a missing or
+    unparseable value so the caller can treat it as "not old enough to prune"
+    rather than crashing the pass.
+    """
+    if not ts:
+        return None
+    try:
+        # fromisoformat handles the "Z" suffix from Python 3.11+; for older
+        # versions the +00:00 form is used. Both produce a tz-aware datetime.
+        normalized = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
+        return datetime.datetime.fromisoformat(normalized)
+    except (ValueError, TypeError):
+        return None
+
+
+def _prune_stale_registry_entries(
+    fleet_json_path: Path,
+    stale_keys: list[str],
+    grace_days: int,
+    now: datetime.datetime,
+) -> list[str]:
+    """Prune stale registry entries past their grace period from fleet.json.
+
+    Issue #1372: a stale entry (repo_root no longer exists) is skipped every
+    pass and reported separately, but it should not live in the registry
+    forever. After ``grace_days`` without a successful ``touch_repo`` (i.e.
+    ``last_seen`` older than ``now - grace_days``), the entry is removed from
+    fleet.json under ``state_lock``. The write is atomic (``save_state`` uses
+    temp-file + ``replace()``).
+
+    ``grace_days == 0`` disables pruning: stale entries are skipped but never
+    removed. Returns the list of repo keys actually pruned (for event logging).
+    Never raises — a prune failure is logged and the pass continues.
+    """
+    if not stale_keys or grace_days <= 0:
+        return []
+
+    cutoff = now - datetime.timedelta(days=grace_days)
+    pruned: list[str] = []
+
+    try:
+        with state_lock(fleet_json_path):
+            data = _load_registry(fleet_json_path)
+            repos = data.get("repos", {})
+            for key in stale_keys:
+                entry = repos.get(key)
+                if entry is None:
+                    continue
+                last_seen = _parse_registry_timestamp(entry.get("last_seen"))
+                # No last_seen or unparseable -> treat as not old enough to
+                # prune (conservative: never prune what we cannot date).
+                if last_seen is None or last_seen > cutoff:
+                    continue
+                del repos[key]
+                pruned.append(key)
+            if pruned:
+                data["repos"] = repos
+                # write-gate-exempt(issue=1372): standalone bookkeeping predates the WriteGate wave
+                save_state(fleet_json_path, data)
+    except Exception:
+        logger.exception("Failed to prune stale fleet registry entries")
+        return []
+
+    return pruned

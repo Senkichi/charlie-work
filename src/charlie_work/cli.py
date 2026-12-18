@@ -94,7 +94,7 @@ from .scheme_command import (
     run_scheme_command,
 )
 from .fleet_queue_render import render_fleet_queue
-from .fleet_registry import read_fleet_registry, touch_repo
+from .fleet_registry import Unresolved, read_fleet_registry, touch_repo
 from .fleet_status import (  # noqa: F401  (deliberate re-export)
     FLEET_STATUS_REPO_TIMEOUT_SECONDS,
     run_fleet_status,
@@ -1438,14 +1438,7 @@ def run_fleet_supervise_command(args: argparse.Namespace) -> CommandResult:
 
 
 def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
-    """Run fleet review-queue aggregation across all registered repos.
-
-    This is a read-only command that:
-    - Loads the fleet registry from fleet.json
-    - For each registered repo, calls OrchestratorApp.review_queue() with dry_run=True
-    - Aggregates per-repo queue entries keyed by repo_key (nameWithOwner)
-    - Isolates per-repo errors (missing/broken repos) without aborting aggregation
-    """
+    """Aggregate read-only review queues across registered repos, isolating per-repo errors."""
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
 
@@ -1460,10 +1453,16 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
-            config = load_layered_config(repo_root, None, fleet_dir_override=args.fleet_dir)
+            config = repo.load_config()
+            if isinstance(config, Unresolved):
+                if config.error is not None:
+                    raise config.error
+                raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
             paths = runtime_paths(repo_root, config.runtime.state_dir)
             gh = github_client_for(repo_root, config, github=GitHub, dry_run=True)
-            app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
+            app = OrchestratorApp(
+                repo_root, paths, config, gh, dry_run=True, fleet_dir_override=args.fleet_dir
+            )
             result = app.review_queue()
             per_repo[repo.key] = result.data
         except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row
@@ -1477,14 +1476,7 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
 
 
 def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
-    """Run fleet operator-queue aggregation across all registered repos.
-
-    Issue #1314 item 1. This is a read-only command that mirrors
-    ``run_fleet_review_queue``: for each registered repo, calls
-    ``OrchestratorApp.operator_queue()`` with ``dry_run=True``, aggregates
-    per-repo queue entries keyed by repo_key (nameWithOwner), and isolates
-    per-repo errors without aborting aggregation.
-    """
+    """Read-only operator-queue aggregation across the fleet, isolating errors (issue #1314)."""
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
 
@@ -1499,10 +1491,16 @@ def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
             if not repo_root.exists():
                 raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
 
-            config = load_layered_config(repo_root, None, fleet_dir_override=args.fleet_dir)
+            config = repo.load_config()
+            if isinstance(config, Unresolved):
+                if config.error is not None:
+                    raise config.error
+                raise RepoNotFoundError(f"Repo root does not exist: {repo_root}")
             paths = runtime_paths(repo_root, config.runtime.state_dir)
             gh = github_client_for(repo_root, config, github=GitHub, dry_run=True)
-            app = OrchestratorApp(repo_root, paths, config, gh, dry_run=True)
+            app = OrchestratorApp(
+                repo_root, paths, config, gh, dry_run=True, fleet_dir_override=args.fleet_dir
+            )
             result = app.operator_queue()
             per_repo[repo.key] = result.data
         except Exception as exc:  # noqa: BLE001 - one repo's failure is its error row

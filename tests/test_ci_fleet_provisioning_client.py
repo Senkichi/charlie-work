@@ -106,7 +106,10 @@ def _prologue(action: ScaleAction) -> Callable[..., list[Any]]:
             "record_scale_event": lambda *a, **k: None,
         }
         for name, value in patches.items():
-            monkeypatch.setattr(fleet_dispatch, name, value)
+            if name == "load_layered_config":
+                monkeypatch.setattr("charlie_work.registered_repos.load_layered_config", value)
+            else:
+                monkeypatch.setattr(fleet_dispatch, name, value)
         global_config = SimpleNamespace(
             runners=SimpleNamespace(fleet_autoscale_prologue=True),
             runner_scaling=SimpleNamespace(enabled=True),

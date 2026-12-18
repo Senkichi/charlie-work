@@ -7,8 +7,10 @@ fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
 
 from __future__ import annotations
 
-import pytest
+import json
 import json as _json
+
+import pytest
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -29,12 +31,12 @@ from charlie_work.fleet_dispatch import (
     _has_fleet_delta,
     _is_fleet_pass_active,
     _lane_failure_state_path,
-    _select_repos,
     _ci_fleet_worktree_dirty as _real_ci_fleet_worktree_dirty,
     _take_fleet_snapshot,
 )
 from charlie_work.subprocess_runner import RunResult
 from charlie_work.fleet_registry import count_fleet_runners
+from charlie_work.registered_repos import parse_registry
 from charlie_work.github import GitHubError
 
 
@@ -195,7 +197,7 @@ def test_count_fleet_runners_propagates_runtime_config(
     mock_load_registry.return_value = registry
 
     mock_gh = MagicMock()
-    mock_gh.run.return_value = {"runners": [{"busy": False}, {"busy": True}]}
+    mock_gh.self_hosted_runners.return_value = {"runners": [{"busy": False}, {"busy": True}]}
     mock_gh_class.return_value = mock_gh
 
     runtime = RuntimeConfig(gh_max_retries=7, gh_retry_base_seconds=0.5)
@@ -214,9 +216,9 @@ def test_count_fleet_runners_skips_repo_on_unreadable_response(
     mock_load_registry: MagicMock,
     tmp_path: Path,
 ) -> None:
-    """Issue #756: a repo whose runner query is unreadable (gh.run raises
-    GitHubError, e.g. because github.py's own boundary fix now raises on
-    empty-stdout-success) must land in skipped_repos, not silently contribute
+    """Issue #756: a repo whose runner query is unreadable (the
+    self-hosted-runners read raises GitHubError, e.g. because the boundary
+    raises on empty-stdout-success) must land in skipped_repos, not silently contribute
     0 to total_runners/total_busy_runners.
 
     Before the #756 fix, ``GitHub.run()`` could return a bare ``None`` for
@@ -242,7 +244,7 @@ def test_count_fleet_runners_skips_repo_on_unreadable_response(
     mock_load_registry.return_value = registry
 
     mock_gh = MagicMock()
-    mock_gh.run.side_effect = GitHubError(
+    mock_gh.self_hosted_runners.side_effect = GitHubError(
         "gh exited 0 with empty stdout for command: gh api ...; "
         "cannot distinguish an empty result from an unreadable one"
     )
@@ -375,7 +377,7 @@ def test_probe_fleet_watchdog_unknown_on_missing_field_and_non_windows() -> None
 
 
 def test_select_repos_all_sorted_by_last_seen() -> None:
-    """_select_repos returns all repos sorted by oldest last_seen first."""
+    """All repos sort by oldest last_seen first."""
     registry = {
         "repos": {
             "owner/repo1": {
@@ -393,25 +395,26 @@ def test_select_repos_all_sorted_by_last_seen() -> None:
         }
     }
 
-    selected = _select_repos(registry, None)
+    selected = parse_registry(
+        json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+    ).select(None)
 
-    assert len(selected) == 3
-    assert selected[0][0] == "owner/repo2"  # Oldest first
-    assert selected[1][0] == "owner/repo1"
-    assert selected[2][0] == "owner/repo3"
+    assert [repo.key for repo in selected] == ["owner/repo2", "owner/repo1", "owner/repo3"]
 
 
 def test_select_repos_empty_registry() -> None:
-    """_select_repos with empty registry returns empty list."""
+    """An empty registry selects no repos."""
     registry = {"repos": {}}
 
-    selected = _select_repos(registry, None)
+    selected = parse_registry(
+        json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+    ).select(None)
 
-    assert selected == []
+    assert selected == ()
 
 
 def test_select_repos_explicit_subset() -> None:
-    """_select_repos with explicit repos returns exactly that subset in given order."""
+    """Explicit repos return exactly that subset in given order."""
     registry = {
         "repos": {
             "owner/repo1": {"repo_root": "/path/to/repo1", "last_seen": "2026-07-07T10:00:00Z"},
@@ -420,15 +423,15 @@ def test_select_repos_explicit_subset() -> None:
         }
     }
 
-    selected = _select_repos(registry, ("owner/repo3", "owner/repo1"))
+    selected = parse_registry(
+        json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+    ).select(("owner/repo3", "owner/repo1"))
 
-    assert len(selected) == 2
-    assert selected[0][0] == "owner/repo3"  # Explicit order
-    assert selected[1][0] == "owner/repo1"
+    assert [repo.key for repo in selected] == ["owner/repo3", "owner/repo1"]
 
 
 def test_select_repos_explicit_subset_skips_missing() -> None:
-    """_select_repos skips keys that don't exist in the registry."""
+    """Selection skips keys that don't exist in the registry."""
     registry = {
         "repos": {
             "owner/repo1": {"repo_root": "/path/to/repo1", "last_seen": "2026-07-07T10:00:00Z"},
@@ -436,10 +439,11 @@ def test_select_repos_explicit_subset_skips_missing() -> None:
         }
     }
 
-    selected = _select_repos(registry, ("owner/repo3", "owner/repo1"))
+    selected = parse_registry(
+        json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+    ).select(("owner/repo3", "owner/repo1"))
 
-    assert len(selected) == 1
-    assert selected[0][0] == "owner/repo1"  # owner/repo3 doesn't exist, skipped
+    assert [repo.key for repo in selected] == ["owner/repo1"]
 
 
 def test_select_repos_without_last_seen_goes_last() -> None:
@@ -461,12 +465,11 @@ def test_select_repos_without_last_seen_goes_last() -> None:
         }
     }
 
-    selected = _select_repos(registry, None)
+    selected = parse_registry(
+        json.dumps(registry), path=Path("fleet.json"), fleet_dir_override=None
+    ).select(None)
 
-    assert len(selected) == 3
-    assert selected[0][0] == "owner/repo3"  # Oldest with last_seen
-    assert selected[1][0] == "owner/repo1"
-    assert selected[2][0] == "owner/repo2"  # No last_seen, goes last
+    assert [repo.key for repo in selected] == ["owner/repo3", "owner/repo1", "owner/repo2"]
 
 
 def test_take_fleet_snapshot_detects_delta_with_devin_sessions_dir_override(
@@ -694,3 +697,19 @@ def test_snapshot_config_cache_sees_a_same_size_same_mtime_replacement(
 
     fleet_dispatch._snapshot_config(repo, None, None)
     assert len(loads) == 2
+
+
+def test_stale_entry_prune_lives_in_fleet_registry_touch() -> None:
+    from charlie_work import fleet_dispatch, fleet_registry_touch
+
+    assert (
+        fleet_dispatch._prune_stale_registry_entries
+        is fleet_registry_touch._prune_stale_registry_entries
+    )
+    assert (
+        fleet_dispatch._parse_registry_timestamp is fleet_registry_touch._parse_registry_timestamp
+    )
+    assert (
+        fleet_dispatch._prune_stale_registry_entries.__module__
+        == "charlie_work.fleet_registry_touch"
+    )

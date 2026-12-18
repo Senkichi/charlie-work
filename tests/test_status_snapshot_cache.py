@@ -479,7 +479,7 @@ def _mock_fleet_status_deps():
     extracted (#1941 rework); ``cli.run_fleet_status`` is a re-export.
     """
     with (
-        patch("charlie_work.fleet_status.load_layered_config") as mock_cfg,
+        patch("charlie_work.registered_repos.load_layered_config") as mock_cfg,
         patch("charlie_work.fleet_status.runtime_paths") as mock_paths,
         patch("charlie_work.fleet_status.GitHub") as mock_gh,
         patch("charlie_work.fleet_status.OrchestratorApp") as mock_app,

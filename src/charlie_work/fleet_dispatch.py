@@ -11,6 +11,7 @@ import time
 from collections.abc import Sequence
 from concurrent.futures import FIRST_COMPLETED, Future, ThreadPoolExecutor, wait
 from dataclasses import dataclass, replace
+from functools import partial
 from pathlib import Path
 from typing import Any, Callable
 
@@ -39,13 +40,26 @@ from .fleet_registry import (
     FleetRegistry,
     RegisteredRepo,
     Unresolved,
+    UnresolvedReason,
     _load_registry,
-    _select_repos,
     count_fleet_live_sessions,
     count_fleet_runners,
+    read_fleet_registry,
 )
-from .fleet_registry_touch import _touch_registry_last_seen
-from .fleet_lanes import Lane, LanePolicy
+from .fleet_registry_touch import (  # noqa: F401  (deliberate re-export)
+    _parse_registry_timestamp,
+    _prune_stale_registry_entries,
+    _touch_registry_last_seen,
+)
+from .fleet_lanes import (
+    Lane,
+    LaneOpener,
+    LanePolicy,
+    LaneSkip,
+    LaneSkipped,
+    REAL_LANE_PORTS,
+    open_lane,
+)
 
 # Re-exported so the issue #1934 extraction keeps the
 # ``fleet_dispatch.<name>`` facade intact for existing callers/tests; the
@@ -62,7 +76,6 @@ from .fleet_lanes import (  # noqa: F401  (deliberate re-export)
 from .fleet_pause import fleet_pause_pending
 from .fleet_stop import (
     FleetStopState,
-    apply_fleet_drain_config,
     fleet_stop_pending,
     supervise_loop_interrupted_result,
 )
@@ -85,7 +98,6 @@ from .global_config import (
     peek_runtime_state_dir,
 )
 from .instrumentation import log_event
-from .local_issues import github_client_for
 from .main_sync import format_pass_lines, health_entries, run_main_sync_pass
 from .notify import AttentionDigest, AttentionEntry, emit_digest
 from .notify_freshness import (
@@ -96,7 +108,7 @@ from .notify_freshness import (
 from .paths import runtime_paths, worktree_roots
 from .pending_sync import BOOT_SYNC_EXIT_REASON, boot_sync_restart_result
 from .pending_sync import heal_pending_sync_at_boot
-from .repo_retirement import entry_config_path, retired_pass_disposition, retired_repo_is_quiescent
+from .repo_retirement import retired_repo_is_quiescent
 from .venv_anchor import verify_interpreter_anchored_editables
 from .ci_fleet_anchor import ci_fleet_provenance_payload, ci_fleet_provenance_snapshot
 from .ci_fleet_provisioning_client import ProvisioningGitHubClient
@@ -126,7 +138,7 @@ from ci_fleet.charlie_work_adapter import (
 )
 from ci_fleet.github import GitHubClient
 
-from .state import save_state, state_lock, utc_now
+from .state import utc_now
 from .subprocess_runner import RunResult, no_console_window_kwargs, run_captured
 from .preflight import PreflightPaths, run_preflight
 from .supervise_loop import (
@@ -151,7 +163,7 @@ from .supervisor_lifecycle import (
 )
 from .wedge_watchdog import WedgeWatchdog
 from .command_result import CommandResult
-from .workflow import DEFERRED_BY_CONCURRENCY_REASON_PREFIX, OrchestratorApp
+from .workflow import DEFERRED_BY_CONCURRENCY_REASON_PREFIX
 
 logger = logging.getLogger(__name__)
 
@@ -472,7 +484,7 @@ def compute_api_worker_fleet_report(
             continue
         config = preloaded_configs.get(repo.key) if preloaded_configs else None
         if config is None:
-            loaded = repo.load_config(load=load_layered_config)
+            loaded = repo.load_config()
             if isinstance(loaded, Unresolved):
                 continue
             config = loaded
@@ -919,7 +931,7 @@ def _run_fleet_autoscale_prologue(
             continue
 
         # Load per-repo config to check if runner_scaling is enabled
-        config = repo.load_config(load=load_layered_config)
+        config = repo.load_config()
         if isinstance(config, Unresolved):
             if config.error is None or isinstance(config.error, (ConfigError, GitHubError)):
                 continue
@@ -1693,76 +1705,6 @@ def _record_lane_failure_event(
     )
 
 
-def _parse_registry_timestamp(ts: str | None) -> datetime.datetime | None:
-    """Parse a fleet registry ISO-8601 timestamp into a timezone-aware datetime.
-
-    Registry timestamps are written by ``touch_repo`` as
-    ``datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")``
-    — e.g. ``"2026-08-21T12:00:00Z"``. Returns ``None`` for a missing or
-    unparseable value so the caller can treat it as "not old enough to prune"
-    rather than crashing the pass.
-    """
-    if not ts:
-        return None
-    try:
-        # fromisoformat handles the "Z" suffix from Python 3.11+; for older
-        # versions the +00:00 form is used. Both produce a tz-aware datetime.
-        normalized = ts.replace("Z", "+00:00") if ts.endswith("Z") else ts
-        return datetime.datetime.fromisoformat(normalized)
-    except (ValueError, TypeError):
-        return None
-
-
-def _prune_stale_registry_entries(
-    fleet_json_path: Path,
-    stale_keys: list[str],
-    grace_days: int,
-    now: datetime.datetime,
-) -> list[str]:
-    """Prune stale registry entries past their grace period from fleet.json.
-
-    Issue #1372: a stale entry (repo_root no longer exists) is skipped every
-    pass and reported separately, but it should not live in the registry
-    forever. After ``grace_days`` without a successful ``touch_repo`` (i.e.
-    ``last_seen`` older than ``now - grace_days``), the entry is removed from
-    fleet.json under ``state_lock``. The write is atomic (``save_state`` uses
-    temp-file + ``replace()``).
-
-    ``grace_days == 0`` disables pruning: stale entries are skipped but never
-    removed. Returns the list of repo keys actually pruned (for event logging).
-    Never raises — a prune failure is logged and the pass continues.
-    """
-    if not stale_keys or grace_days <= 0:
-        return []
-
-    cutoff = now - datetime.timedelta(days=grace_days)
-    pruned: list[str] = []
-
-    try:
-        with state_lock(fleet_json_path):
-            data = _load_registry(fleet_json_path)
-            repos = data.get("repos", {})
-            for key in stale_keys:
-                entry = repos.get(key)
-                if entry is None:
-                    continue
-                last_seen = _parse_registry_timestamp(entry.get("last_seen"))
-                # No last_seen or unparseable -> treat as not old enough to
-                # prune (conservative: never prune what we cannot date).
-                if last_seen is None or last_seen > cutoff:
-                    continue
-                del repos[key]
-                pruned.append(key)
-            if pruned:
-                data["repos"] = repos
-                save_state(fleet_json_path, data)
-    except Exception:
-        logger.exception("Failed to prune stale fleet registry entries")
-        return []
-
-    return pruned
-
-
 def _fleet_notify_config(global_config: Any) -> Any:
     """Return the fleet supervisor's effective notify config (issue #1899).
 
@@ -1807,6 +1749,7 @@ def fleet_loop(
     deadline_seconds: int | None = None,
     pass_clock: Callable[[], float] = time.monotonic,
     ignore_pause: bool = False,
+    lane_opener: LaneOpener | None = None,
 ) -> CommandResult:
     """Run a fleet pass across all (or selected) registered repos.
 
@@ -1862,6 +1805,8 @@ def fleet_loop(
             app skips the worker-launch pause gate. Only the one-shot CLI
             entrypoints set it; the supervisor never does, so a pause written
             part-way through a fleet pass stops its remaining launches.
+        lane_opener: Optional Lane opener seam. Tests pass a scripted opener;
+            production uses ``open_lane`` with ``REAL_LANE_PORTS``.
 
     Returns:
         A CommandResult with per-repo results and the consolidated digest.
@@ -1876,16 +1821,10 @@ def fleet_loop(
     if now is None:
         now = datetime.datetime.now(datetime.UTC)
 
-    # Load fleet registry with state_lock guard
+    # Load the pass-start fleet registry once, as the typed read-only view.
     fleet_json_path = layout.fleet_registry_path(override=fleet_dir_override)
-    registry = _load_registry(fleet_json_path)
-    typed_registry = FleetRegistry.from_mapping(
-        registry, path=fleet_json_path, fleet_dir_override=fleet_dir_override
-    )
-    policy = LanePolicy(dry_run=dry_run, drain=drain, ignore_pause=ignore_pause)
-
-    # Select repos in the appropriate order
-    selected = _select_repos(registry, repos)
+    registry = read_fleet_registry(fleet_dir_override)
+    selected = registry.select(repos)
 
     per_repo_results: dict[str, CommandResult] = {}
     attention_events: list[dict[str, Any]] = []
@@ -1901,8 +1840,8 @@ def fleet_loop(
     # Collect each selected repo's raw layered config so the api-worker fleet
     # report below can reuse it instead of re-loading every config each pass
     # (issue #483 review: redundant per-repo config reload each fleet pass).
-    # The raw config is captured before the notify-silencing replace() below;
-    # the report only reads api_worker fields, which that replace never touches.
+    # The raw config is captured before the Lane opener's notify-silencing
+    # replace(); the report only reads api_worker fields, which that replace never touches.
     loaded_configs: dict[str, OrchestratorConfig] = {}
     retired_by_key: dict[str, bool] = {}
     retired_quiescent_keys: list[str] = []
@@ -1914,6 +1853,12 @@ def fleet_loop(
     # fleet log shows no lines for a repo whose lane is merely late.
     resolved_fleet_dir = fleet_dir(override=fleet_dir_override)
     fleet_state_path = layout.state_file_path(resolved_fleet_dir)
+    policy = LanePolicy(dry_run=dry_run, drain=drain, ignore_pause=ignore_pause)
+    opener = lane_opener or partial(
+        open_lane,
+        fleet_state_path=fleet_state_path,
+        ports=REAL_LANE_PORTS,
+    )
 
     # Issue #1859: dead-man's switch for the notify file sink, checked at the
     # top of every pass. Cheap (one stat) and edge-latched inside the helper;
@@ -1989,69 +1934,62 @@ def fleet_loop(
                 pass_clock() - autoscale_lane_start,
             )
 
-    def _record_repo_lane_error(
-        repo_key: str,
-        repo_root: Path,
-        entry: dict[str, Any],
-        exc: Exception,
-    ) -> None:
-        """Render a lane exception into the same per-repo error shape the
-        pre-#1934 serial loop produced (issues #738, #6-G).
+    def _record_repo_lane_error(repo: RegisteredRepo, exc: Exception) -> None:
+        """Render a lane exception into the per-repo error shape (issues #738, #6-G).
 
         Per-repo isolation: catch any provider/logic failure at the lane
         boundary and continue. Keep the rest of the fleet pass alive instead
         of crashing on one unclassified exception. The exception type is part
-        of the message and the full traceback goes to the log — an
+        of the message and the full traceback goes to the log -- an
         unclassified failure must stay diagnosable.
 
-        Issue #738: this is the only per-repo construction site that
-        represents a genuine lane crash (app.loop() never ran to
-        completion). Mark it distinctly from the non-fatal ok=False
+        Issue #738: this result shape marks a genuine lane crash
+        (app.loop() never ran to completion). Mark it distinctly from the non-fatal ok=False
         conditions app.loop() returns for (PR errors, the unauthorized-
         merge tripwire, etc.) so the supervisor headline can split
         "errored" from "completed with conditions" instead of painting
         both red under one "failed" count.
         """
         error_message = f"{type(exc).__name__}: {exc}"
-        per_repo_results[repo_key] = CommandResult(
+        per_repo_results[repo.key] = CommandResult(
             False, f"fleet pass error: {error_message}", {"errored": True}
         )
         try:
             raise exc
         except Exception:
-            logger.exception("Error processing repo %s", repo_key)
+            logger.exception("Error processing repo %s", repo.key)
         # #6-G: the two lines above are an in-process dict and a line in a
-        # dated flat-text log — neither reaches events.db, state.json, or
+        # dated flat-text log -- neither reaches events.db, state.json, or
         # the fleet digest, since _extract_attention_events() below only
-        # runs for a lane that returned a result. A repo whose lane fails on
-        # every pass (e.g. a config-load ConfigError, cw#... 2026-07-29)
-        # was previously invisible to everything except that log line.
-        # Reuse the existing "error" AttentionEntry branch (health=ERROR,
-        # already desktop-toast-eligible via _DESKTOP_SEVERITIES) so this
-        # works on exactly the path where app.loop() never ran, and
-        # durably record it so `charlie doctor` and
-        # query_events(level="error") can see it even after the digest's
-        # cross-pass dedup stops re-emitting the same standing failure.
-        attention_events.append({"repo_key": repo_key, "type": "error", "error": error_message})
-        _record_lane_failure_event(repo_root, repo_key, entry, error_message)
+        # runs for a lane that returned a result. Reuse the existing
+        # "error" AttentionEntry branch (health=ERROR, already desktop-
+        # toast-eligible via _DESKTOP_SEVERITIES) so this works on exactly
+        # the path where app.loop() never ran, and durably record it so
+        # `charlie doctor` and query_events(level="error") can see it even
+        # after the digest's cross-pass dedup stops re-emitting the same
+        # standing failure.
+        attention_events.append({"repo_key": repo.key, "type": "error", "error": error_message})
+        if repo.repo_root is not None:
+            _record_lane_failure_event(
+                repo.repo_root,
+                repo.key,
+                {"state_dir": str(repo.state_dir)} if repo.state_dir is not None else {},
+                error_message,
+            )
 
-    # Issue #1934: two-phase lane execution. Phase 1 (this loop) does each
-    # repo's deterministic prep on the calling thread -- deadline check,
-    # stale-entry handling, config load, lock acquisition, GitHub client /
-    # OrchestratorApp construction -- then submits the lane body
-    # (_run_fleet_repo_lane) to a bounded pool and keeps every shared
-    # aggregate (per_repo_results, attention_events, loaded_configs,
+    # Issue #1934: two-phase lane execution. The opener does each repo's
+    # deterministic prep on the calling thread, then fleet_loop submits the
+    # lane body (_run_fleet_repo_lane) to a bounded pool and keeps every
+    # shared aggregate (per_repo_results, attention_events, loaded_configs,
     # observed/touched/deferred lists) single-threaded in selection order.
     # Futures are resolved strictly in selection order -- either while
     # throttling a full pool mid-submission or in the post-loop drain -- so
     # result ordering and instrumentation are identical to the serial loop.
-    # The supervisor lock a lane acquires in phase 1 stays held until its
-    # lane body returns, exactly as before.
     lane_concurrency = max(1, min(len(selected), _resolve_fleet_lane_concurrency(global_config)))
     # Issue #2142: outstanding lane futures, harvested in COMPLETION order via
     # concurrent.futures.wait so one slow lane cannot hold back the rest. The
     # _selected_order sort below restores selection order for the results.
-    outstanding: dict[Future[CommandResult], tuple[str, dict[str, Any], Path, float]] = {}
+    outstanding: dict[Future[CommandResult], tuple[RegisteredRepo, float]] = {}
 
     def _wait_budget() -> float | None:
         """Seconds a lane wait may block: the remaining pass budget plus a
@@ -2064,9 +2002,7 @@ def fleet_loop(
 
     def _harvest_lane(
         future: Future[CommandResult],
-        repo_key: str,
-        entry: dict[str, Any],
-        repo_root: Path,
+        repo: RegisteredRepo,
         repo_lane_start: float,
     ) -> None:
         """Fold one FINISHED lane future into the pass aggregates.
@@ -2076,10 +2012,11 @@ def fleet_loop(
         running past the drain deadline can never write into it later.
         """
         nonlocal orphan_sweep_calls
+        repo_key = repo.key
         try:
             result = future.result()
         except Exception as exc:
-            _record_repo_lane_error(repo_key, repo_root, entry, exc)
+            _record_repo_lane_error(repo, exc)
         else:
             per_repo_results[repo_key] = result
             attention_events.extend(_extract_attention_events(repo_key, result))
@@ -2108,8 +2045,8 @@ def fleet_loop(
         then harvest every finished one. Returns False if none finished."""
         done, _not_done = wait(list(outstanding), timeout=timeout, return_when=FIRST_COMPLETED)
         for future in done:
-            repo_key, entry, repo_root, repo_lane_start = outstanding.pop(future)
-            _harvest_lane(future, repo_key, entry, repo_root, repo_lane_start)
+            repo, repo_lane_start = outstanding.pop(future)
+            _harvest_lane(future, repo, repo_lane_start)
         return bool(done)
 
     def _record_lane_overruns() -> None:
@@ -2119,7 +2056,8 @@ def fleet_loop(
         lock-held skip keeps the next pass out of that repo) and is recorded
         as deadline-partial, never as observed.
         """
-        for future, (repo_key, _entry, _root, repo_lane_start) in outstanding.items():
+        for future, (repo, repo_lane_start) in outstanding.items():
+            repo_key = repo.key
             elapsed = pass_clock() - repo_lane_start
             deadline_partial_repo_keys.append(repo_key)
             logger.warning(
@@ -2139,7 +2077,8 @@ def fleet_loop(
 
     lane_pool = ThreadPoolExecutor(max_workers=lane_concurrency, thread_name_prefix="fleet-lane")
     try:
-        for repo_key, entry in selected:
+        for repo in selected:
+            repo_key = repo.key
             if _deadline_exceeded():
                 # Issue #1832: stop starting new repo lanes once the pass is
                 # over its cooperative budget. The remaining repos are
@@ -2181,31 +2120,34 @@ def fleet_loop(
                 continue
 
             repo_lane_start = pass_clock()
-            # Issue #3348: an entry with no recorded repo_root (absent, null or
-            # blank) is stale too -- Path("") resolves to the process cwd, which
-            # always passes is_dir(), so a missing root must be detected before
-            # the path check, never defaulted into a lane against the cwd.
-            repo_root_str = entry.get("repo_root")
-            repo_root = Path(repo_root_str or "")
-            if not repo_root_str or not repo_root.is_dir():
+            try:
+                opened = opener(repo, policy)
+            except Exception as exc:
+                opened = LaneSkipped(repo, LaneSkip.OPEN_FAILED, error=exc)
+
+            lane_submitted = False
+            if isinstance(opened, LaneSkipped) and opened.reason is LaneSkip.STALE:
                 # Issue #1372: a registry entry whose repo_root no longer exists is
                 # STALE, not a live failing lane. Emit ONE warning-level
                 # fleet_registry_stale_entry event into the DAEMON's own events.db
                 # (fleet_state_path), never into the dead entry's recorded
-                # state_dir — _record_lane_failure_event resolves the event state
+                # state_dir -- _record_lane_failure_event resolves the event state
                 # path from the registry's recorded state_dir, and log_event
                 # auto-mkdirs (#746), which resurrects a zombie directory under
                 # %TEMP% on every pass. Skip the lane without making the pass fail
                 # (ok=True, pass_skipped=True) so one corpse cannot degrade
                 # fleet-wide tooling. The entry is collected for prune-after-grace.
-                if repo_root_str:
-                    stale_message = f"repo_root missing, stale entry skipped: {repo_root}"
-                    stale_reason = "repo_root_missing"
-                    stale_repo_root = str(repo_root)
-                else:
+                stale_repo_root = str(repo.repo_root) if repo.repo_root is not None else ""
+                if (
+                    opened.unresolved is not None
+                    and opened.unresolved.reason is UnresolvedReason.NO_REPO_ROOT
+                ):
                     stale_message = f"repo_root not recorded, stale entry skipped: {repo_key}"
                     stale_reason = "repo_root_unrecorded"
                     stale_repo_root = ""
+                else:
+                    stale_message = f"repo_root missing, stale entry skipped: {stale_repo_root}"
+                    stale_reason = "repo_root_missing"
                 per_repo_results[repo_key] = CommandResult(
                     True, stale_message, {"stale": True, "pass_skipped": True}
                 )
@@ -2223,122 +2165,66 @@ def fleet_loop(
                     )
                 except Exception:
                     logger.debug("Failed to record fleet_registry_stale_entry for %s", repo_key)
+            else:
+                touched_repo_keys.append(repo_key)
+                if opened.raw_config is not None:
+                    loaded_configs[repo_key] = opened.raw_config
+                if opened.retired is not None:
+                    retired_by_key[repo_key] = opened.retired
+
+                if isinstance(opened, LaneSkipped):
+                    if opened.reason is LaneSkip.RETIRED_QUIESCENT:
+                        retired_quiescent_keys.append(repo_key)
+                    elif opened.reason is LaneSkip.LOCK_HELD:
+                        per_repo_results[repo_key] = CommandResult(
+                            True,
+                            "supervisor lock held, skipped",
+                            {"pass_skipped": True, "reason": "supervisor_lock_held"},
+                        )
+                        attention_events.append(
+                            {
+                                "repo_key": repo_key,
+                                "type": "skipped",
+                                "reason": "supervisor_lock_held",
+                            }
+                        )
+                    elif opened.reason is LaneSkip.OPEN_FAILED:
+                        _record_repo_lane_error(
+                            repo, opened.error or RuntimeError("lane open failed")
+                        )
+                elif isinstance(opened, Lane):
+                    try:
+                        future = lane_pool.submit(
+                            _run_fleet_repo_lane,
+                            opened,
+                            work_only=work_only,
+                            limit=limit,
+                            merge=merge,
+                            ensure_labels=ensure_labels,
+                            # Issue #1948: thread the pass deadline into the lane.
+                            deadline_exceeded=_deadline_exceeded,
+                        )
+                    except BaseException as exc:
+                        opened.close()
+                        if not isinstance(exc, Exception):
+                            raise
+                        _record_repo_lane_error(repo, exc)
+                    else:
+                        outstanding[future] = (repo, repo_lane_start)
+                        lane_submitted = True
+
+            # Issue #1832: logged on every path that actually attempted this
+            # repo's lane on this thread -- the non-fatal construction
+            # failure branch and the supervisor-lock-held skip. A submitted
+            # lane logs its own elapsed line at collection time below, since
+            # it is still running here. Not logged for a deadline-deferred
+            # repo -- that never started a lane.
+            if not lane_submitted:
                 logger.info(
                     "fleet pass lane elapsed: lane=%s elapsed_seconds=%.1f",
                     repo_key,
                     pass_clock() - repo_lane_start,
                 )
-                continue
-
-            touched_repo_keys.append(repo_key)
-            lane_submitted = False
-            try:
-                # Load per-repo config through the global fleet layer so a fleet-wide
-                # default (e.g. fleet.global_max_concurrent_sessions, watchdog knobs)
-                # set once in <fleet_dir>/config.yaml applies here too; the per-repo
-                # orchestrator.config.yaml still wins on any overlapping key.
-                config = load_layered_config(
-                    repo_root,
-                    entry_config_path(repo_root, entry),
-                    fleet_dir_override=fleet_dir_override,
-                )
-                # Cache the raw layered config for the api-worker fleet report
-                # (captured before the notify-silencing replace below).
-                loaded_configs[repo_key] = config
-                # Fleet mode is the single notification authority: the aggregate
-                # digest below emits once for the whole pass. Silence per-repo
-                # dispatch()/loop() emission so one health transition doesn't fire
-                # both a per-repo and a fleet-level notification.
-                config = replace(config, notify=replace(config.notify, enabled=False))
-                if drain:
-                    config = apply_fleet_drain_config(config)
-                paths = runtime_paths(repo_root, config.runtime.state_dir)
-
-                # Issue #2754: a retired repo with live work runs wind-down
-                # only; once quiescent it is skipped with no lane or event.
-                if retired_pass_disposition(
-                    repo_key, repo_root, config, paths.root, retired_by_key
-                ):
-                    retired_quiescent_keys.append(repo_key)
-                    continue
-
-                # Non-blocking supervisor lock: fleet passes must be mutually exclusive
-                # with a supervised bash-rats loop on the same repo to avoid double-
-                # dispatching through the governor's read-then-launch window.
-                lock = try_acquire_supervisor_lock(layout.supervisor_lock_path(paths.root))
-                if lock is None:
-                    per_repo_results[repo_key] = CommandResult(
-                        True,
-                        "supervisor lock held, skipped",
-                        {"pass_skipped": True, "reason": "supervisor_lock_held"},
-                    )
-                    attention_events.append(
-                        {
-                            "repo_key": repo_key,
-                            "type": "skipped",
-                            "reason": "supervisor_lock_held",
-                        }
-                    )
-                    continue
-
-                try:
-                    gh = github_client_for(repo_root, config, github=GitHub, dry_run=dry_run)
-                    app = OrchestratorApp(
-                        repo_root,
-                        paths,
-                        config,
-                        gh,
-                        dry_run=dry_run,
-                        fleet_dir_override=fleet_dir_override,
-                        ignore_pause=ignore_pause,
-                    )
-                    repo = typed_registry.get(repo_key)
-                    if repo is None:
-                        raise LookupError(repo_key)
-                    lane = Lane.adopt(
-                        repo,
-                        app,
-                        gh,
-                        config,
-                        policy=policy,
-                        fleet_state_path=fleet_state_path,
-                        lock=lock,
-                        retired=retired_by_key.get(repo_key, False),
-                        raw_config=loaded_configs[repo_key],
-                    )
-                    future = lane_pool.submit(
-                        _run_fleet_repo_lane,
-                        lane,
-                        work_only=work_only,
-                        limit=limit,
-                        merge=merge,
-                        ensure_labels=ensure_labels,
-                        # Issue #1948: thread the pass deadline into the lane.
-                        deadline_exceeded=_deadline_exceeded,
-                    )
-                except BaseException:
-                    lock.release()
-                    raise
-                outstanding[future] = (repo_key, entry, repo_root, repo_lane_start)
-                lane_submitted = True
-
-            except Exception as exc:
-                _record_repo_lane_error(repo_key, repo_root, entry, exc)
-            finally:
-                # Issue #1832: logged on every path that actually attempted this
-                # repo's lane on this thread -- the non-fatal construction
-                # failure branch and the supervisor-lock-held skip (its
-                # `continue` still runs this `finally`). A submitted lane logs
-                # its own elapsed line at collection time below, since it is
-                # still running here. Not logged for a stale entry or a
-                # deadline-deferred repo -- those never started a lane and
-                # have their own (or no) elapsed line.
-                if not lane_submitted:
-                    logger.info(
-                        "fleet pass lane elapsed: lane=%s elapsed_seconds=%.1f",
-                        repo_key,
-                        pass_clock() - repo_lane_start,
-                    )
 
         # Final drain (issue #2142): harvest lanes as they finish, bounded by
         # the remaining pass budget. A lane still running at expiry is
@@ -2362,7 +2248,7 @@ def fleet_loop(
     # during submission and lane completions during collection -- so restore
     # strict selection order (the serial loop's insertion order) before the
     # per-repo instrumentation and result consumers below.
-    _selected_order = {key: i for i, (key, _entry) in enumerate(selected)}
+    _selected_order = {repo.key: i for i, repo in enumerate(selected)}
     per_repo_results = dict(
         sorted(per_repo_results.items(), key=lambda kv: _selected_order[kv[0]])
     )
@@ -2478,21 +2364,17 @@ def fleet_loop(
     if notify_config is not None and getattr(notify_config, "enabled", False):
         health_state_file = _fleet_health_state_path(fleet_dir_override)
         # Issue #1755 (round-2 review): derive the registered-repo set from
-        # the pass-start registry snapshot minus entries pruned this pass --
-        # not a second, unlocked _load_registry re-read. Fail CLOSED:
-        # _load_registry collapses a missing, corrupt, or empty fleet.json
-        # into {"repos": {}}, so an empty registry is indistinguishable from
-        # an unreadable one. Handing the filter frozenset() would delete
-        # every repo-shaped baseline key; pass None instead, which disables
-        # the membership GC outright (reconcile_fleet_health_baselines treats
-        # an empty set identically, so the boundary is defended at both
-        # layers).
-        registry_repos = registry.get("repos")
+        # the pass-start typed-registry snapshot minus entries pruned this
+        # pass -- not a second, unlocked registry re-read. Fail CLOSED: a
+        # missing, corrupt, or empty fleet.json has no typed repos or
+        # malformed keys, so an empty registry is indistinguishable from an
+        # unreadable one. Handing the filter frozenset() would delete every
+        # repo-shaped baseline key; pass None instead, which disables the
+        # membership GC outright (reconcile_fleet_health_baselines treats an
+        # empty set identically, so the boundary is defended at both layers).
         live_repo_keys = (
-            frozenset(registry_repos) - frozenset(pruned_keys)
-            if isinstance(registry_repos, dict)
-            else frozenset()
-        )
+            frozenset(repo.key for repo in registry.repos) | frozenset(registry.malformed_keys)
+        ) - frozenset(pruned_keys)
         attention_digest = _build_fleet_attention_digest(
             attention_events,
             state_file=health_state_file,

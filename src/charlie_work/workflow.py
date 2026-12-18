@@ -23,6 +23,7 @@ from .opencode_worker import launch_opencode_worker  # noqa: F401  (deliberate r
 from .checks import (
     summarize_checks,
 )
+from .collect_gate_exemption_rerun import prepare_collect_gate_exemption_rerun
 from .config import (
     OrchestratorConfig,
 )
@@ -119,6 +120,12 @@ from .review_interdiff import (
     base_turn_cap,
     packet_round_facts,
     round_info_from_record,
+)
+from .review_series_context import (
+    build_series_context,
+    issue_may_be_series,
+    render_production_caller_rule,
+    render_series_units_section,
 )
 from .worktree import (
     _reap_idle_foreign_writer,
@@ -1587,29 +1594,21 @@ def _gh_api_list(gh: GitHubLike, path: str) -> list[dict[str, Any]]:
 
 
 def _actions_job_log_text(gh: GitHubLike, job_id: int) -> str | None:
-    """Fetch an Actions job's plaintext log via ``gh api`` (issue #1686).
+    """Fetch an Actions job's plaintext log (issue #1686).
 
     ``repos/{owner}/{repo}/actions/jobs/{id}/logs`` is the read-only channel
     the collect-gate exemption evidence rides: the gate prints a
     ``COLLECT-GATE-EXEMPTION`` marker to stdout, the Actions job log
-    preserves it, and the review packet parses it back out. ``{owner}`` and
-    ``{repo}`` are literal ``gh api`` placeholders substituted from the
-    checkout remote -- the same pattern ``fleet_registry.py`` already uses.
-    The endpoint redirects to a signed download URL, which ``gh api``
-    follows automatically.
+    preserves it, and the review packet parses it back out. The named
+    operation resolves the checkout remote and follows the endpoint's
+    redirect to a signed download URL.
 
     Returns ``None`` on any failure (endpoint needs ``actions: read``, which
     the orchestrator token already holds for ``actions_job``) -- the caller
     renders "evidence unavailable" rather than treating a missing log as a
     waiver.
     """
-    result = gh.run(
-        ["api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
-        allow_failure=True,
-    )
-    if isinstance(result, GitHubRunResult):
-        return result.value if result.ok and isinstance(result.value, str) else None
-    return result if isinstance(result, str) else None
+    return gh.actions_job_log(job_id)
 
 
 def _commit_timestamp(gh: GitHubLike, sha: str | None) -> str | None:
@@ -2535,6 +2534,24 @@ class OrchestratorApp:
                 state = load_state(self.paths.state_file)
                 pr_state = state["prs"].get(str(pr_number), {})
 
+        collect_gate_exemption = prepare_collect_gate_exemption_rerun(
+            config=self.config,
+            state_file=self.paths.state_file,
+            write_gate=self.write_gate,
+            gh=self.gh,
+            pr=pr,
+            pr_number=pr_number,
+            issue_number=issue_number,
+            checks=checks,
+            pr_state=pr_state,
+            now=self.host.clock.now(),
+        )
+        janitor_config = self.config
+        if collect_gate_exemption.checks is not None:
+            checks = collect_gate_exemption.checks
+        if collect_gate_exemption.janitor_config is not None:
+            janitor_config = collect_gate_exemption.janitor_config
+
         # Fetch diff for patch-id based no-op rework detection (issue #222)
         # This is needed before the janitor gate to detect actual content changes
         # Issue #1807: a None here is a *fetch failure*, not an empty diff
@@ -2576,7 +2593,7 @@ class OrchestratorApp:
         verdict = run_janitor(
             pr,
             checks,
-            self.config,
+            janitor_config,
             pr_state=pr_state,
             repo_root=self.repo_root,
             pr_diff=diff,
@@ -2584,6 +2601,27 @@ class OrchestratorApp:
             issue_labels=_hm_issue_labels,
             pr_commits=pr_commits,
         )
+
+        if collect_gate_exemption.suppress_check and verdict.ok:
+            data = {
+                "pr": pr_number,
+                "issue": issue_number,
+                "run_id": collect_gate_exemption.run_id,
+                "checks_unavailable": checks is None,
+            }
+            if collect_gate_exemption.triggered:
+                data["collect_gate_exemption_rerun"] = True
+                message = (
+                    f"Collect-only gate failure on PR #{pr_number} is stale under the "
+                    f"exemption label; re-run requested for run "
+                    f"{collect_gate_exemption.run_id} (deferring to next pass)"
+                )
+            else:
+                data["collect_gate_exemption_rerun_in_progress"] = True
+                message = (
+                    f"Collect-only gate exemption re-run for PR #{pr_number} is still in progress"
+                )
+            return _CommandResult(False, message, data)
 
         # Issue #1116: the stale-CI skip let a reworked-but-unchanged PR
         # through the gate it was permanently wedged behind. Record it so the
@@ -3689,6 +3727,10 @@ class OrchestratorApp:
             pr_dir, existing_decision, pr.get("headRefOid"), cfg=self.config.review_dispatch
         )
 
+        series_context = None
+        if issue and issue_may_be_series(issue):
+            series_context = build_series_context(issue, self.gh.issue_list(state="open"))
+
         prompt = self._render(
             "review.md",
             {
@@ -3703,6 +3745,8 @@ class OrchestratorApp:
                 "janitor_section": _janitor_section(merged_warnings),
                 "test_adequacy_section": test_adequacy_section,
                 "static_probe_section": static_probe_section,
+                "series_units_section": render_series_units_section(series_context),
+                "production_caller_rule": render_production_caller_rule(series_context),
                 "diff_size_section": diff_size_section,
                 "ci_status_section": ci_status_section,
                 "collect_gate_exemption_section": collect_gate_exemption_section,

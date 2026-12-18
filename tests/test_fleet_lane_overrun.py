@@ -9,21 +9,24 @@ supervisor lock is still held. Shared hermeticity fixtures live in
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import threading
 import time
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 from _fleet_dispatch_fixtures import (
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests as _patch_self_deploy_for_fleet_tests,
-    _per_repo_runtime_paths,
 )
 from charlie_work import fleet_dispatch, layout
 from charlie_work.config import FleetSupervisorConfig, OrchestratorConfig
 from charlie_work.fleet_dispatch import fleet_loop
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, Lane, LaneSkipped, open_lane
 from charlie_work.instrumentation import query_events
 from charlie_work.command_result import CommandResult
 
@@ -77,42 +80,59 @@ def _tick_clock() -> Callable[[], float]:
     return _clock
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
+def _real_lane_opener(
+    apps: dict[str, MagicMock], fleet_dir: Path
+) -> Callable[..., Lane | LaneSkipped]:
+    """Open through the real lock path while substituting the test's apps."""
+
+    def _app_for_root(
+        root: Path, _paths: object, _config: object, gh: object, **_kwargs: object
+    ) -> MagicMock:
+        app = apps[Path(root).name]
+        app.gh = gh
+        return app
+
+    ports = dataclasses.replace(
+        REAL_LANE_PORTS,
+        load_layered_config=lambda *_args, **_kwargs: OrchestratorConfig(),
+        GitHub=lambda **_kwargs: MagicMock(),
+        OrchestratorApp=_app_for_root,
+    )
+    return functools.partial(
+        open_lane,
+        fleet_state_path=layout.state_file_path(fleet_dir),
+        ports=ports,
+    )
+
+
 def test_blocked_lane_overruns_without_blocking_pass(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
     monkeypatch.setattr(fleet_dispatch, "_LANE_DRAIN_GRACE_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("slow", "fast")
-    mock_load_registry.return_value = {
-        "repos": {
-            f"owner/{n}": {"repo_root": str(tmp_path / n), "config_path": "c.yaml"} for n in names
-        }
-    }
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {f"owner/{n}": {"repo_root": str(tmp_path / n), "config_path": "c.yaml"} for n in names},
+    )
     for n in names:
         (tmp_path / n).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
     release = threading.Event()
     slow_finished = threading.Event()
     apps = {"slow": _app("slow", release, finished=slow_finished), "fast": _app("fast", None)}
-    mock_app_class.side_effect = lambda root, *a, **k: apps[Path(root).name]
-    fleet_dir = str(tmp_path / "fleet")
+    opener = _real_lane_opener(apps, fleet_dir)
+    fleet_dir_override = str(fleet_dir)
 
     def _run_pass() -> Any:
         return fleet_loop(
-            fleet_dir_override=fleet_dir,
+            fleet_dir_override=fleet_dir_override,
             global_config=None,
             repos=None,
             limit=1,
@@ -121,6 +141,7 @@ def test_blocked_lane_overruns_without_blocking_pass(
             work_only=False,
             deadline_seconds=1,
             pass_clock=_tick_clock(),
+            lane_opener=opener,
         )
 
     try:
@@ -136,7 +157,9 @@ def test_blocked_lane_overruns_without_blocking_pass(
         assert result.data["repos"]["owner/fast"]["ok"] is True
         assert "owner/slow" not in result.data["repos"]
         assert "owner/slow" in result.data["deadline_partial_repo_keys"]
-        fleet_state_path = layout.state_file_path(fleet_dispatch.fleet_dir(override=fleet_dir))
+        fleet_state_path = layout.state_file_path(
+            fleet_dispatch.fleet_dir(override=fleet_dir_override)
+        )
         overruns = query_events(fleet_state_path, kind="fleet_lane_overrun")
         assert len(overruns) == 1
         assert overruns[0]["payload"]["repo_key"] == "owner/slow"
@@ -151,17 +174,7 @@ def test_blocked_lane_overruns_without_blocking_pass(
         release.set()
 
 
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_wedged_lane_on_full_pool_defers_waiting_repo_and_returns_bounded(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
@@ -169,28 +182,30 @@ def test_wedged_lane_on_full_pool_defers_waiting_repo_and_returns_bounded(
     so the submission throttle times out and the waiting repo is deferred
     (never prepped, no supervisor lock taken) while the pass returns bounded."""
     monkeypatch.setattr(fleet_dispatch, "_LANE_DRAIN_GRACE_SECONDS", 0.2, raising=False)
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     names = ("a", "b")
-    mock_load_registry.return_value = {
-        "repos": {
-            f"owner/{n}": {"repo_root": str(tmp_path / n), "config_path": "c.yaml"} for n in names
-        }
-    }
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {f"owner/{n}": {"repo_root": str(tmp_path / n), "config_path": "c.yaml"} for n in names},
+    )
     for n in names:
         (tmp_path / n).mkdir()
-    mock_load_layered_config.return_value = OrchestratorConfig()
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
 
     release = threading.Event()
     lane_finished = threading.Event()
     apps = {n: _app(n, release, finished=lane_finished) for n in names}
-    mock_app_class.side_effect = lambda root, *a, **k: apps[Path(root).name]
-    fleet_dir = str(tmp_path / "fleet")
+    opener = _real_lane_opener(apps, fleet_dir)
+    fleet_dir_override = str(fleet_dir)
 
     try:
         started = time.monotonic()
         result = fleet_loop(
-            fleet_dir_override=fleet_dir,
+            fleet_dir_override=fleet_dir_override,
             global_config=OrchestratorConfig(
                 fleet_supervisor=FleetSupervisorConfig(fleet_lane_concurrency=1)
             ),
@@ -201,6 +216,7 @@ def test_wedged_lane_on_full_pool_defers_waiting_repo_and_returns_bounded(
             work_only=False,
             deadline_seconds=1,
             pass_clock=_tick_clock(),
+            lane_opener=opener,
         )
         elapsed = time.monotonic() - started
 
@@ -217,9 +233,11 @@ def test_wedged_lane_on_full_pool_defers_waiting_repo_and_returns_bounded(
         assert wedged != waiting
         assert result.data["repos"] == {}
         # The deferred repo's lane body and prep never ran.
+        assert apps[wedged.split("/")[1]].loop.call_count == 1
         assert apps[waiting.split("/")[1]].loop.call_count == 0
-        assert mock_app_class.call_count == 1
-        fleet_state_path = layout.state_file_path(fleet_dispatch.fleet_dir(override=fleet_dir))
+        fleet_state_path = layout.state_file_path(
+            fleet_dispatch.fleet_dir(override=fleet_dir_override)
+        )
         deferred = query_events(fleet_state_path, kind="fleet_pass_deadline_deferred")
         assert len(deferred) == 1
         assert deferred[0]["payload"]["deferred_repo_keys"] == [waiting]

@@ -1008,6 +1008,18 @@ def worktree_head_sha(worktree_path: Path) -> str | None:
     return result.stdout.strip() or None
 
 
+def _ahead_count_result(ahead: git_probes.CommitCount) -> tuple[int | None, str | None]:
+    if not ahead.inconclusive:
+        return ahead.count, None
+    failure = ahead.failure
+    assert failure is not None  # CommitCount sets failure exactly when inconclusive
+    if failure.stage == "rev_list":
+        if failure.unparsed_output is not None:
+            return None, f"rev-list returned non-integer: {failure.unparsed_output!r}"
+        return None, f"rev-list failed: {failure.error_text}"
+    return None, f"merge-base failed: {failure.error_text}"
+
+
 def remote_branch_ahead_count(
     repo_root: Path, branch: str, base_ref: str = ""
 ) -> tuple[int | None, str | None]:
@@ -1053,26 +1065,8 @@ def remote_branch_ahead_count(
             )
     base_sha = base_result.stdout.strip()
 
-    merge_base_result = run_captured(
-        ["git", "merge-base", base_sha, head_sha],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not merge_base_result.ok:
-        return None, f"merge-base failed: {merge_base_result.error or merge_base_result.stderr}"
-    merge_base = merge_base_result.stdout.strip()
-
-    count_result = run_captured(
-        ["git", "rev-list", "--count", f"{merge_base}..{head_sha}"],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not count_result.ok:
-        return None, f"rev-list failed: {count_result.error or count_result.stderr}"
-    try:
-        return int(count_result.stdout.strip()), None
-    except ValueError:
-        return None, f"rev-list returned non-integer: {count_result.stdout!r}"
+    ahead = git_probes.commits_ahead(repo_root, base_sha, head_sha, via=_GIT)
+    return _ahead_count_result(ahead)
 
 
 def worktree_ahead_of_sha(worktree_path: Path, base_sha: str) -> tuple[int | None, str | None]:
@@ -1100,26 +1094,8 @@ def worktree_ahead_of_sha(worktree_path: Path, base_sha: str) -> tuple[int | Non
     if not _object_exists(worktree_path, base_sha):
         return None, f"base sha not in worktree object store: {base_sha}"
 
-    merge_base_result = run_captured(
-        ["git", "merge-base", base_sha, head_sha],
-        cwd=worktree_path,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not merge_base_result.ok:
-        return None, f"merge-base failed: {merge_base_result.error or merge_base_result.stderr}"
-    merge_base = merge_base_result.stdout.strip()
-
-    count_result = run_captured(
-        ["git", "rev-list", "--count", f"{merge_base}..{head_sha}"],
-        cwd=worktree_path,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not count_result.ok:
-        return None, f"rev-list failed: {count_result.error or count_result.stderr}"
-    try:
-        return int(count_result.stdout.strip()), None
-    except ValueError:
-        return None, f"rev-list returned non-integer: {count_result.stdout!r}"
+    ahead = git_probes.commits_ahead(worktree_path, base_sha, head_sha, via=_GIT)
+    return _ahead_count_result(ahead)
 
 
 @dataclass(frozen=True)
@@ -1235,27 +1211,18 @@ def salvage_push_stranded_commits(
             return SalvagePushResult(
                 pushed=False, skip_reason="ancestry_failed", old_remote_sha=old_remote_sha
             )
-        count_result = run_captured(
-            ["git", "rev-list", "--count", f"{old_remote_sha}..{local_sha}"],
-            cwd=worktree_path,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
-        if not count_result.ok:
+        count = git_probes.count_commits(worktree_path, old_remote_sha, local_sha, via=_GIT)
+        if count.inconclusive:
             return SalvagePushResult(
                 pushed=False, skip_reason="count_failed", old_remote_sha=old_remote_sha
             )
-        try:
-            commit_count = int(count_result.stdout.strip())
-        except ValueError:
-            return SalvagePushResult(
-                pushed=False, skip_reason="count_failed", old_remote_sha=old_remote_sha
-            )
-        if commit_count == 0:
+        if count.zero:
             return SalvagePushResult(
                 pushed=False,
                 skip_reason="no_stranded_commits",
                 old_remote_sha=old_remote_sha,
             )
+        commit_count = count.count
     else:
         # Branch never made it to origin. Only publish it when the worktree
         # actually carries commits beyond the base branch -- creating an empty
@@ -1268,26 +1235,16 @@ def salvage_push_stranded_commits(
         )
         if not base_result.ok:
             return SalvagePushResult(pushed=False, skip_reason="base_unresolvable")
-        merge_base_result = run_captured(
-            ["git", "merge-base", base_result.stdout.strip(), local_sha],
-            cwd=worktree_path,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
+        ahead = git_probes.commits_ahead(
+            worktree_path, base_result.stdout.strip(), local_sha, via=_GIT
         )
-        if not merge_base_result.ok:
+        if ahead.inconclusive:
+            if ahead.failure is not None and ahead.failure.stage == "rev_list":
+                return SalvagePushResult(pushed=False, skip_reason="count_failed")
             return SalvagePushResult(pushed=False, skip_reason="base_unresolvable")
-        count_result = run_captured(
-            ["git", "rev-list", "--count", f"{merge_base_result.stdout.strip()}..{local_sha}"],
-            cwd=worktree_path,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
-        if not count_result.ok:
-            return SalvagePushResult(pushed=False, skip_reason="count_failed")
-        try:
-            commit_count = int(count_result.stdout.strip())
-        except ValueError:
-            return SalvagePushResult(pushed=False, skip_reason="count_failed")
-        if commit_count == 0:
+        if ahead.zero:
             return SalvagePushResult(pushed=False, skip_reason="no_commits_beyond_base")
+        commit_count = ahead.count
 
     ok, push_error = push_branch(repo_root, branch, worktree_path, dry_run=dry_run)
     if not ok:
@@ -2264,38 +2221,28 @@ def _worktree_refuse_to_reset_reason(
     if remote_sha is None:
         # Branch does not exist on origin (or the probe failed). Any commits beyond
         # the base ref are unpushed and must not be discarded.
-        merge_base_result = run_captured(
-            ["git", "merge-base", base, local_sha],
-            cwd=repo_root,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
-        if not merge_base_result.ok:
+        ahead = git_probes.commits_ahead(repo_root, base, local_sha, via=_GIT)
+        if ahead.inconclusive:
+            failure = ahead.failure
+            assert failure is not None
+            if failure.stage == "rev_list":
+                raise WorktreeProbeFailedError(
+                    f"git rev-list --count probe failed: {failure.message}"
+                )
             return (
                 f"worktree has local commits not on remote branch "
                 f"(refs/heads/{branch} @ {local_sha[:12]}); push to a "
                 f"salvage ref with: git push origin "
                 f"{local_sha}:{salvage_ref_for_branch(branch)}"
             )
-        merge_base = merge_base_result.stdout.strip()
-        rev_list_result = run_captured(
-            ["git", "rev-list", "--count", f"{merge_base}..{local_sha}"],
-            cwd=repo_root,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
+        if ahead.zero:
+            return None
+        return (
+            f"worktree has {ahead.count} local commit(s) not on remote branch "
+            f"(refs/heads/{branch} @ {local_sha[:12]}); push to a "
+            f"salvage ref with: git push origin "
+            f"{local_sha}:{salvage_ref_for_branch(branch)}"
         )
-        count = rev_list_result.stdout.strip()
-        if not (rev_list_result.ok and count.isdigit()):
-            raise WorktreeProbeFailedError(
-                f"git rev-list --count {merge_base[:12]}..{local_sha[:12]} probe failed: "
-                f"{rev_list_result.error or rev_list_result.stderr.strip() or repr(count)}"
-            )
-        if int(count) > 0:
-            return (
-                f"worktree has {count} local commit(s) not on remote branch "
-                f"(refs/heads/{branch} @ {local_sha[:12]}); push to a "
-                f"salvage ref with: git push origin "
-                f"{local_sha}:{salvage_ref_for_branch(branch)}"
-            )
-        return None
 
     # Remote branch exists. If local tip matches the remote tip, there are no
     # local-only commits.
@@ -2483,22 +2430,17 @@ def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str 
             # Using the remote-tracking ref (e.g., "origin/master") is the correct salvage
             # semantic — we want to know if there are commits beyond what is actually on
             # the shared default branch. No local-name conversion is needed.
-            merge_base_result = run_captured(
-                ["git", "merge-base", "HEAD", default_ref],
-                cwd=worktree_path,
-                timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-            )
-            if merge_base_result.ok:
-                merge_base = merge_base_result.stdout.strip()
-                rev_list_result = run_captured(
-                    ["git", "rev-list", "--count", f"{merge_base}..HEAD"],
-                    cwd=worktree_path,
-                    timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-                )
-                has_unpushed = rev_list_result.ok and int(rev_list_result.stdout.strip()) > 0
+            ahead = git_probes.commits_ahead(worktree_path, default_ref, "HEAD", via=_GIT)
+            if ahead.inconclusive:
+                failure = ahead.failure
+                assert failure is not None
+                if failure.stage == "rev_list":
+                    has_unpushed = False
+                else:
+                    # If the merge base cannot be determined, assume has commits to be safe
+                    has_unpushed = True
             else:
-                # If merge-base fails, assume has commits to be safe
-                has_unpushed = True
+                has_unpushed = ahead.positive
 
     if not has_dirty and not has_unpushed:
         return None
@@ -3683,23 +3625,9 @@ def create_worktree(
                     has_dirty = True
 
                 # Check for commits beyond merge-base with resolved_base_ref
-                merge_base_result = run_captured(
-                    ["git", "merge-base", resolved_base_ref, branch],
-                    cwd=repo_root,
-                    timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-                )
-                if merge_base_result.ok:
-                    merge_base = merge_base_result.stdout.strip()
-                    # Count commits from merge-base to branch tip
-                    rev_list_result = run_captured(
-                        ["git", "rev-list", "--count", f"{merge_base}..{branch}"],
-                        cwd=repo_root,
-                        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-                    )
-                    has_commits = rev_list_result.stdout.strip() != "0" or not rev_list_result.ok
-                else:
-                    # If merge-base fails, assume has commits to be safe
-                    has_commits = True
+                ahead = git_probes.commits_ahead(repo_root, resolved_base_ref, branch, via=_GIT)
+                # An undetermined count reads as "has commits".
+                has_commits = not ahead.zero
 
                 if has_commits or has_dirty:
                     # Has work: reuse via rework-style attach
@@ -3747,23 +3675,11 @@ def create_worktree(
                     )
                     if branch_result.ok and branch_result.stdout.strip():
                         # Branch exists without worktree: check commits and reuse or delete
-                        merge_base_result = run_captured(
-                            ["git", "merge-base", resolved_base_ref, branch],
-                            cwd=repo_root,
-                            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
+                        ahead = git_probes.commits_ahead(
+                            repo_root, resolved_base_ref, branch, via=_GIT
                         )
-                        if merge_base_result.ok:
-                            merge_base = merge_base_result.stdout.strip()
-                            rev_list_result = run_captured(
-                                ["git", "rev-list", "--count", f"{merge_base}..{branch}"],
-                                cwd=repo_root,
-                                timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-                            )
-                            has_commits = (
-                                rev_list_result.stdout.strip() != "0" or not rev_list_result.ok
-                            )
-                        else:
-                            has_commits = True
+                        # An undetermined count reads as "has commits".
+                        has_commits = not ahead.zero
 
                         if has_commits:
                             # Has commits: reuse via rework-style attach
@@ -4502,36 +4418,26 @@ def inspect_worktree_state(
             )
         comparison_ref = main_head
 
-    merge_base_result = run_captured(
-        ["git", "merge-base", comparison_ref, "HEAD"],
-        cwd=worktree_path,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not merge_base_result.ok:
+    ahead = git_probes.commits_ahead(worktree_path, comparison_ref, "HEAD", via=_GIT)
+    if ahead.inconclusive:
+        failure = ahead.failure
+        assert failure is not None
+        if failure.stage != "rev_list":
+            return WorktreeInspection(
+                WorktreeState.UNKNOWN,
+                error=failure.error_text or "merge-base failed",
+            )
+        if failure.unparsed_output is not None:
+            return WorktreeInspection(
+                WorktreeState.UNKNOWN,
+                error=f"invalid rev-list count: {failure.unparsed_output!r}",
+            )
         return WorktreeInspection(
             WorktreeState.UNKNOWN,
-            error=merge_base_result.error or merge_base_result.stderr or "merge-base failed",
+            error=failure.error_text or "rev-list failed",
         )
 
-    merge_base = merge_base_result.stdout.strip()
-    rev_list_result = run_captured(
-        ["git", "rev-list", "--count", f"{merge_base}..HEAD"],
-        cwd=worktree_path,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not rev_list_result.ok:
-        return WorktreeInspection(
-            WorktreeState.UNKNOWN,
-            error=rev_list_result.error or rev_list_result.stderr or "rev-list failed",
-        )
-
-    try:
-        ahead_count = int(rev_list_result.stdout.strip())
-    except ValueError:
-        return WorktreeInspection(
-            WorktreeState.UNKNOWN,
-            error=f"invalid rev-list count: {rev_list_result.stdout!r}",
-        )
+    ahead_count = ahead.count
 
     if ahead_count > 0 and not dirty:
         return WorktreeInspection(

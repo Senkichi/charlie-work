@@ -26,6 +26,7 @@ from _worktree_fixtures import (
 
 from charlie_work import instrumentation
 from charlie_work.config import OrchestratorConfig
+from charlie_work.fleet_registry import read_fleet_registry
 from charlie_work.foreman import briefing, collect
 from charlie_work.layout import status_snapshot_path
 from charlie_work.paths import runtime_paths
@@ -452,3 +453,98 @@ def test_load_foreman_bad_charter_is_error_value(
     result = collect.load_foreman(world.fleet_dir, FOREMAN_NAME)
     assert not result.ok
     assert "charter" in result.error
+
+
+def _rewrite_entry(fleet_dir: Path, **changes: object) -> None:
+    path = fleet_dir / "fleet.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["repos"][REPO_KEY].update(changes)
+    path.write_text(json.dumps(data), encoding="utf-8")
+
+
+def test_load_foreman_blank_repo_root_is_error_value(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _build_world(tmp_path, wt_scratch, monkeypatch)
+    _rewrite_entry(world.fleet_dir, repo_root="")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = collect.load_foreman(world.fleet_dir, FOREMAN_NAME)
+
+    assert not result.ok
+    assert "lacks repo_root/state_dir" in result.error
+
+
+def test_load_foreman_blank_state_dir_is_error_value(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _build_world(tmp_path, wt_scratch, monkeypatch)
+    _rewrite_entry(world.fleet_dir, state_dir="")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = collect.load_foreman(world.fleet_dir, FOREMAN_NAME)
+
+    assert not result.ok
+    assert "lacks repo_root/state_dir" in result.error
+
+
+def test_load_foreman_reads_relative_config_path_from_repo_root(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _build_world(tmp_path, wt_scratch, monkeypatch)
+    (world.repo_root / "custom.config.yaml").write_text(
+        "supervisor:\n  full_pass_interval_seconds: 1234\n", encoding="utf-8"
+    )
+    _rewrite_entry(world.fleet_dir, config_path="custom.config.yaml")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = collect.load_foreman(world.fleet_dir, FOREMAN_NAME)
+
+    assert result.ok, result.error
+    assert result.value.config.supervisor.full_pass_interval_seconds == 1234
+
+
+def test_load_foreman_missing_repo_root_is_error_value(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _build_world(tmp_path, wt_scratch, monkeypatch)
+    _rewrite_entry(world.fleet_dir, repo_root=str(tmp_path / "missing-repo"))
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = collect.load_foreman(world.fleet_dir, FOREMAN_NAME)
+
+    assert not result.ok
+    assert "config failed to load" in result.error
+
+
+def test_load_foreman_config_matches_the_registry_load(
+    tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world = _build_world(tmp_path, wt_scratch, monkeypatch)
+    (world.repo_root / "orchestrator.config.yaml").write_text(
+        "supervisor:\n  full_pass_interval_seconds: 1234\n", encoding="utf-8"
+    )
+    _rewrite_entry(world.fleet_dir, config_path="gone.yaml")
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+
+    result = collect.load_foreman(world.fleet_dir, FOREMAN_NAME)
+
+    assert result.ok, result.error
+    repo = read_fleet_registry(str(world.fleet_dir)).get(REPO_KEY)
+    assert repo is not None
+    registry_config = repo.load_config()
+    assert isinstance(registry_config, OrchestratorConfig)
+    assert (
+        result.value.config.supervisor.full_pass_interval_seconds
+        == registry_config.supervisor.full_pass_interval_seconds
+    )
