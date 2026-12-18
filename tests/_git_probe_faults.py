@@ -14,6 +14,7 @@ PROBE_ARGV_PREFIXES: dict[str, tuple[str, ...]] = {
     "is_ancestor": ("git", "merge-base", "--is-ancestor"),
     "merge_base": ("git", "merge-base"),
     "rev_list_count": ("git", "rev-list", "--count"),
+    "rev_list_left_right_count": ("git", "rev-list", "--left-right", "--count"),
     "rev_parse_verify": ("git", "rev-parse", "--verify"),
     "cat_file_exists": ("git", "cat-file", "-e"),
     "ls_remote_origin": ("git", "ls-remote", "origin"),
