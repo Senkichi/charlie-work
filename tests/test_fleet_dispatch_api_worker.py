@@ -394,16 +394,11 @@ def test_compute_api_worker_fleet_report_skips_repo_with_null_repo_root(
     assert report is None
 
 
-def test_compute_api_worker_fleet_report_uses_preloaded_configs(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """preloaded_configs skips load_layered_config for those repos (no redundant reload).
+def test_compute_api_worker_fleet_report_uses_preloaded_configs(tmp_path: Path) -> None:
+    """A preloaded config is not reloaded even when the repo file becomes unreadable.
 
-    Review finding: fleet_loop reloaded every repo's config each pass even
-    though it had already loaded the selected repos' configs for dispatch.
-    This test verifies the optimization: a repo present in preloaded_configs
-    reuses that config and load_layered_config is NOT called for it, while a
-    repo absent from the map still falls back to load_layered_config.
+    The malformed-file control proves that a reload would skip repo0; the
+    preloaded call still counts it.
     """
     from charlie_work.global_config import load_layered_config as real_load
 
@@ -428,21 +423,17 @@ def test_compute_api_worker_fleet_report_uses_preloaded_configs(
     preloaded = {
         "owner/repo0": real_load(repo0, repo0 / "orchestrator.config.yaml"),
     }
-
-    calls: list[str] = []
-
-    def _spy(repo_root: Path, explicit: Path | None, *, fleet_dir_override: str | None = None):
-        calls.append(str(repo_root))
-        return real_load(repo_root, explicit, fleet_dir_override=fleet_dir_override)
-
-    monkeypatch.setattr("charlie_work.fleet_dispatch.load_layered_config", _spy)
+    (repo0 / "orchestrator.config.yaml").write_text(
+        "devin:\n  sessions_dir: [unclosed\n",
+        encoding="utf-8",
+    )
 
     report = compute_api_worker_fleet_report(
         fleet_dir_override=str(fleet_dir), preloaded_configs=preloaded
     )
+    control = compute_api_worker_fleet_report(fleet_dir_override=str(fleet_dir))
 
     assert report is not None
-    assert report.enabled_m == 2
-    assert report.enabled_k == 2
-    # load_layered_config called only for repo1 (repo0 was preloaded).
-    assert calls == [str(repo1)]
+    assert (report.enabled_k, report.enabled_m) == (2, 2)
+    assert control is not None
+    assert (control.enabled_k, control.enabled_m) == (1, 1)

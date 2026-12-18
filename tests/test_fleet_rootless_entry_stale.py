@@ -11,6 +11,8 @@ pruned after grace) in ``fleet_loop``, ``fleet status``, and the heartbeat's
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import json
 import logging
 from collections.abc import Iterator
@@ -42,6 +44,7 @@ from charlie_work.fleet_dispatch import (
     _run_fleet_reap_sweep,
     fleet_loop,
 )
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, LaneOpener, open_lane
 from charlie_work.fleet_registry import _load_registry
 from charlie_work.instrumentation import query_events
 from ci_fleet.charlie_work_adapter import ScaleAction
@@ -76,24 +79,25 @@ def _supervisor_cwd(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 
 @contextmanager
-def _lane_stack(cwd_repo: Path) -> Iterator[MagicMock]:
+def _lane_stack(fleet_dir: Path) -> Iterator[tuple[LaneOpener, MagicMock]]:
+    app_class = MagicMock()
+    ports = dataclasses.replace(
+        REAL_LANE_PORTS,
+        load_layered_config=lambda *_args, **_kwargs: OrchestratorConfig(),
+        GitHub=MagicMock(),
+        OrchestratorApp=app_class,
+    )
+    opener = functools.partial(
+        open_lane,
+        fleet_state_path=fleet_dir / "state.json",
+        ports=ports,
+    )
     with (
-        patch("charlie_work.fleet_dispatch.load_layered_config") as mock_cfg,
-        patch("charlie_work.fleet_dispatch.runtime_paths") as mock_paths,
-        patch("charlie_work.fleet_dispatch.GitHub") as mock_gh,
-        patch("charlie_work.fleet_dispatch.OrchestratorApp") as mock_app,
         patch("charlie_work.fleet_dispatch._run_fleet_allocation_prologue", return_value=[]),
         patch("charlie_work.fleet_dispatch._run_fleet_autoscale_prologue", return_value=[]),
+        patch("charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep", return_value=[]),
     ):
-        mock_cfg.return_value = OrchestratorConfig()
-        mock_p = MagicMock()
-        mock_p.root = cwd_repo / ".var" / "charlie-work"
-        mock_paths.return_value = mock_p
-        mock_gh.return_value = MagicMock()
-        mock_a = MagicMock()
-        mock_a.loop.return_value = MagicMock(ok=True, message="ok", data={})
-        mock_app.return_value = mock_a
-        yield mock_app
+        yield opener, app_class
 
 
 @pytest.mark.parametrize("root_value", _ROOTLESS_VALUES)
@@ -102,13 +106,18 @@ def test_fleet_loop_treats_rootless_entry_as_stale_not_cwd(
 ) -> None:
     fleet_dir = tmp_path / "fleet"
     monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(fleet_dir))
-    cwd_repo = _supervisor_cwd(tmp_path, monkeypatch)
-    _write_fleet(fleet_dir, {"owner/rootless": _rootless_entry(root_value)})
+    _supervisor_cwd(tmp_path, monkeypatch)
+    _make_fleet_json(tmp_path, fleet_dir, {"owner/rootless": _rootless_entry(root_value)})
 
-    with _lane_stack(cwd_repo) as mock_app:
-        result = fleet_loop(fleet_dir_override=str(fleet_dir), global_config=None, work_only=False)
+    with _lane_stack(fleet_dir) as (opener, app_class):
+        result = fleet_loop(
+            fleet_dir_override=str(fleet_dir),
+            global_config=None,
+            work_only=False,
+            lane_opener=opener,
+        )
 
-    assert mock_app.call_count == 0
+    assert app_class.call_count == 0
     assert result.ok is True
     assert result.data["repos"]["owner/rootless"].get("stale") is True
     assert "owner/rootless" in result.data.get("stale", [])
@@ -126,23 +135,24 @@ def test_fleet_loop_prunes_dated_rootless_entry_after_grace(
 ) -> None:
     fleet_dir = tmp_path / "fleet"
     monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(fleet_dir))
-    cwd_repo = _supervisor_cwd(tmp_path, monkeypatch)
+    _supervisor_cwd(tmp_path, monkeypatch)
     now = datetime.now(UTC)
     dated = _rootless_entry(None)
     dated["last_seen"] = _iso(now - timedelta(days=10))
     undated = {"name_with_owner": "owner/undated", "repo_root": ""}
-    _write_fleet(fleet_dir, {"owner/rootless": dated, "owner/undated": undated})
+    _make_fleet_json(tmp_path, fleet_dir, {"owner/rootless": dated, "owner/undated": undated})
     global_config = OrchestratorConfig(runtime=RuntimeConfig(fleet_registry_stale_grace_days=7))
 
-    with _lane_stack(cwd_repo) as mock_app:
+    with _lane_stack(fleet_dir) as (opener, app_class):
         result = fleet_loop(
             fleet_dir_override=str(fleet_dir),
             global_config=global_config,
             work_only=False,
             now=now,
+            lane_opener=opener,
         )
 
-    assert mock_app.call_count == 0
+    assert app_class.call_count == 0
     assert result.data.get("pruned", []) == ["owner/rootless"]
     remaining = _load_registry(fleet_dir / "fleet.json")["repos"]
     assert list(remaining) == ["owner/undated"]
