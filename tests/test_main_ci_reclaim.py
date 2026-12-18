@@ -59,12 +59,10 @@ def _clone(origin: Path, repo_root: Path) -> None:
 class FakeGh:
     """Minimal GitHubLike double for main_ci_reclaim.py.
 
-    Only implements the methods main_ci_reclaim.py calls. ``run()`` always
-    returns ``GitHubRunResult`` for ``allow_failure=True`` calls, matching the
-    real ``GitHub.run()`` contract exactly (the module under test always passes
-    ``allow_failure=True``). ``commit()`` also returns ``GitHubRunResult``
-    to match the real ``GitHub.commit()`` contract (issue #1140): callers
-    read ``.value`` for the dict and ``.error`` for the failure reason.
+    Only implements the methods main_ci_reclaim.py calls. ``commit()`` and
+    ``workflow_runs_on_branch()`` return ``GitHubRunResult`` to match the real
+    ``GitHub`` contracts: callers read ``.value`` for the payload and
+    ``.error`` for the failure reason.
     """
 
     dry_run: bool = False
@@ -82,6 +80,8 @@ class FakeGh:
     cancel_ok_overrides: dict[int, bool] = field(default_factory=dict)
     cancel_calls: list[int] = field(default_factory=list)
     list_calls: int = 0
+    list_args: list[tuple[tuple[str, str], dict[str, Any]]] = field(default_factory=list)
+    list_error: str | None = None
     refetch_calls: list[int] = field(default_factory=list)
 
     def commit(self, sha: str) -> GitHubRunResult:
@@ -106,26 +106,54 @@ class FakeGh:
             )
         return GitHubRunResult(ok=True, returncode=0, stdout="", stderr="", value=commit)
 
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> Any:
-        assert allow_failure is True, "main_ci_reclaim.py must always pass allow_failure=True"
-        if args[0] == "api" and "/actions/workflows/" in args[1] and "/runs?" in args[1]:
-            self.list_calls += 1
+    def workflow_runs_on_branch(
+        self,
+        workflow: str,
+        branch: str,
+        *,
+        status: str | None = None,
+        event: str | None = None,
+        limit: int = 100,
+    ) -> GitHubRunResult:
+        self.list_calls += 1
+        self.list_args.append(
+            ((workflow, branch), {"status": status, "event": event, "limit": limit})
+        )
+        if self.list_error is not None:
             return GitHubRunResult(
-                ok=True,
-                returncode=0,
+                ok=False,
+                returncode=1,
                 stdout="",
-                stderr="",
-                value={"workflow_runs": self.workflow_runs},
+                stderr=self.list_error,
+                value=None,
+                error=self.list_error,
             )
-        raise AssertionError(f"unexpected gh.run call: {args}")
+        rows = []
+        for row in self.workflow_runs:
+            translated = {}
+            if "databaseId" in row or "id" in row:
+                translated["databaseId"] = row.get("databaseId", row.get("id"))
+            if "status" in row:
+                translated["status"] = row["status"]
+            if "createdAt" in row or "created_at" in row:
+                translated["createdAt"] = row.get("createdAt", row.get("created_at"))
+            if "headSha" in row or "head_sha" in row:
+                translated["headSha"] = row.get("headSha", row.get("head_sha"))
+            rows.append(translated)
+        return GitHubRunResult(ok=True, returncode=0, stdout="", stderr="", value=rows)
 
     def workflow_run(self, run_id: int) -> dict[str, Any] | None:
         self.refetch_calls.append(run_id)
         status = self.refetch_status_overrides.get(run_id)
         if status is None:
-            status = next((r["status"] for r in self.workflow_runs if r["id"] == run_id), "queued")
+            status = next(
+                (
+                    r["status"]
+                    for r in self.workflow_runs
+                    if r.get("id", r.get("databaseId")) == run_id
+                ),
+                "queued",
+            )
         return {"status": status}
 
     def workflow_run_command(self, run_id: int, command: str) -> GitHubRunResult:
@@ -226,6 +254,54 @@ def test_reclaim_cancels_strict_ancestor_queued_run(
     assert [r.run_id for r in result.cancelled] == [111]
     assert gh.cancel_calls == [111]
     assert gh.refetch_calls == [111]
+
+
+def test_reclaim_reads_gh_dialect_run_keys(
+    repo_with_history: tuple[Path, str, str, str, str],
+) -> None:
+    repo_root, c1, _c2, c3, _d1 = repo_with_history
+    gh = FakeGh(
+        tip_commits={"main": {"sha": c3}},
+        workflow_runs=[
+            {"databaseId": 111, "headSha": c1, "status": "queued", "createdAt": "t1"},
+            {"databaseId": 222, "headSha": c3, "status": "queued", "createdAt": "t2"},
+        ],
+    )
+
+    result = reclaim_superseded_main_ci_runs(gh, repo_root)
+
+    assert result.ok is True
+    assert len(result.cancelled) == 1
+    assert result.cancelled[0].run_id == 111
+    assert result.cancelled[0].head_sha == c1
+    assert result.cancelled[0].created_at == "t1"
+    assert gh.cancel_calls == [111]
+    assert gh.refetch_calls == [111]
+
+
+def test_reclaim_lists_push_runs_on_the_default_branch_through_workflow_runs_on_branch(
+    repo_with_history: tuple[Path, str, str, str, str],
+) -> None:
+    repo_root, _c1, _c2, c3, _d1 = repo_with_history
+    gh = FakeGh(tip_commits={"main": {"sha": c3}})
+
+    result = reclaim_superseded_main_ci_runs(gh, repo_root)
+
+    assert result.ok is True
+    assert gh.list_args == [(("ci.yml", "main"), {"status": None, "event": "push", "limit": 30})]
+
+
+def test_reclaim_list_failure_is_reported(
+    repo_with_history: tuple[Path, str, str, str, str],
+) -> None:
+    repo_root, _c1, _c2, c3, _d1 = repo_with_history
+    gh = FakeGh(tip_commits={"main": {"sha": c3}}, list_error="boom")
+
+    result = reclaim_superseded_main_ci_runs(gh, repo_root)
+
+    assert result.ok is False
+    assert result.error == "failed to list workflow runs: boom"
+    assert gh.cancel_calls == []
 
 
 def test_reclaim_never_cancels_main_tip_run(
