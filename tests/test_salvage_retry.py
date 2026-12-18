@@ -26,6 +26,7 @@ from typing import Any
 import pytest
 
 import _git_templates
+from _salvage_retry_fixtures import _warm_ebc_git_template  # noqa: F401 (module-scoped autouse)
 from _worktree_fixtures import (
     _clone_repo,
     _git,
@@ -165,36 +166,13 @@ def _patch_result(monkeypatch: pytest.MonkeyPatch, result: SalvagePushResult) ->
     return fake
 
 
-@pytest.fixture(scope="module", autouse=True)
-def _warm_ebc_git_template(
-    tmp_path_factory: pytest.TempPathFactory,
-) -> _git_templates.EnvKey | None:
-    """Build the bare-remote/clone template at module setup, not in a test row.
-
-    Every real-git arrangement here materializes the ``ebc`` shape. The first
-    materialization in an xdist worker otherwise runs the multi-spawn template
-    build inside whichever row runs first. Module fixtures run before the
-    function-scoped git isolation fixture, so apply its ``GIT_CONFIG_*`` values
-    here; otherwise the template is keyed under an environment the call phase
-    never looks up.
-    """
-    if not _git_templates.reuse_enabled():
-        return None
-    with pytest.MonkeyPatch.context() as mp:
-        for key, value in _git_templates.GIT_CONFIG_ENV.items():
-            mp.setenv(key, value)
-        _init_bare_remote_and_clone(tmp_path_factory.mktemp("ebc-template-warmup"))
-        if _git_templates._REGISTRY.lookup("ebc") is None:
-            return None
-        return _git_templates.env_fingerprint()
-
-
 @pytest.mark.skipif(
     not _git_templates.reuse_enabled(),
     reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
 )
 def test_ebc_template_stays_warm_in_stranded_bed_arrangement(
-    _warm_ebc_git_template: _git_templates.EnvKey | None, tmp_path: Path
+    _warm_ebc_git_template: _git_templates.EnvKey | None,  # noqa: F811 (fixture by name)
+    tmp_path: Path,
 ) -> None:
     """The stranded bed copies the bare-remote/clone template instead of rebuilding it."""
     warmed_env = _warm_ebc_git_template
