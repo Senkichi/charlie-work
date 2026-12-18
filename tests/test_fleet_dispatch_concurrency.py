@@ -455,7 +455,7 @@ def _sweep_summary() -> dict[str, Any]:
     }
 
 
-@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
 @patch("charlie_work.fleet_lanes.OrchestratorApp")
@@ -500,7 +500,7 @@ def test_fleet_reap_sweep_runs_once_per_repo_and_records_events(
     assert all(e["level"] == "info" for e in events)
 
 
-@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
 @patch("charlie_work.fleet_lanes.OrchestratorApp")
@@ -541,7 +541,7 @@ def test_fleet_reap_sweep_repo_failure_isolated(
     assert by_repo["owner/repo2"]["level"] == "info"
 
 
-@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
 @patch("charlie_work.fleet_lanes.OrchestratorApp")
@@ -588,7 +588,7 @@ def test_fleet_reap_sweep_config_error_preserves_type_and_does_not_starve(
     assert "error" not in by_repo["owner/repo2"]["payload"]
 
 
-@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
 @patch("charlie_work.fleet_lanes.OrchestratorApp")
@@ -636,7 +636,7 @@ def test_fleet_reap_sweep_never_takes_supervisor_lock(
     assert results["owner/repo1"]["stalled_reaped"] == 1
 
 
-@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
 @patch("charlie_work.fleet_lanes.OrchestratorApp")

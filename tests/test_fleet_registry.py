@@ -713,7 +713,7 @@ def test_count_fleet_runners_local_issues_enabled_via_fleet_layer(
     mock_gh_class.assert_not_called()
 
 
-@patch("charlie_work.fleet_registry.load_layered_config")
+@patch("charlie_work.registered_repos.load_layered_config")
 @patch("charlie_work.fleet_registry._load_registry")
 @patch("charlie_work.fleet_registry.GitHub")
 def test_count_fleet_runners_config_load_failure_falls_back_to_github(

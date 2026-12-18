@@ -2,8 +2,8 @@
 
 ``LATE_BOUND_CALL_SITES`` is the exact number of calls to
 ``late_bound_ports`` in ``src/charlie_work/`` (an AST count of a Name or
-Attribute call func). The transitional late binding has one owner; the count
-may leave that number only when the series' cleanup changes the contract.
+Attribute call func). The late binding is removed; the count may leave zero
+only if a later series deliberately reintroduces one.
 
 ``LANE_PATCH_ALLOWLIST`` is the exact set of test files that may still steer
 a Lane through string patches on ``charlie_work.fleet_dispatch``. A test file
@@ -26,7 +26,7 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC_ROOT = REPO_ROOT / "src" / "charlie_work"
 TESTS_ROOT = REPO_ROOT / "tests"
 
-LATE_BOUND_CALL_SITES = 1
+LATE_BOUND_CALL_SITES = 0
 
 PORT_NAMES = (
     "load_layered_config",
@@ -123,7 +123,37 @@ def _live_lane_patching_files() -> frozenset[str]:
     return frozenset(files)
 
 
+def _unused_late_binding_host_imports() -> tuple[str, ...]:
+    tree = parsed(SRC_ROOT / "fleet_dispatch.py")
+    host_imports = {
+        ("local_issues", "github_client_for"),
+        ("workflow", "OrchestratorApp"),
+    }
+    bound: dict[str, str] = {}
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.ImportFrom):
+            continue
+        for alias in node.names:
+            if (node.module, alias.name) in host_imports:
+                bound[alias.asname or alias.name] = f"{node.module}.{alias.name}"
+    used = {node.id for node in ast.walk(tree) if isinstance(node, ast.Name) and node.id in bound}
+    return tuple(sorted(label for binding, label in bound.items() if binding not in used))
+
+
+def _fleet_loop_docstring() -> str:
+    tree = parsed(SRC_ROOT / "fleet_dispatch.py")
+    for node in tree.body:
+        if _is_function(node) and node.name == "fleet_loop":
+            return ast.get_docstring(node) or ""
+    raise AssertionError("fleet_dispatch.fleet_loop not found")
+
+
 def test_late_bound_ports_has_exactly_one_src_call_site() -> None:
+    """Leaf name kept for the collect-only gate; covers late-binding residue."""
+    assert _unused_late_binding_host_imports() == ()
+    fleet_loop_docstring = _fleet_loop_docstring()
+    assert "transitional late-bound" not in fleet_loop_docstring
+    assert "``open_lane`` with ``REAL_LANE_PORTS``" in fleet_loop_docstring
     count = _live_late_bound_ports_call_sites()
     assert count == LATE_BOUND_CALL_SITES, (
         f"late_bound_ports call-site count is {count}, expected {LATE_BOUND_CALL_SITES}"
