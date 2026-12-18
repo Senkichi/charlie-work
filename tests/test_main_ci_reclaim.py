@@ -131,18 +131,19 @@ class FakeGh:
             return GitHubRunResult(
                 ok=True, returncode=0, stdout="", stderr="", value={"status": status}
             )
-        if args[0] == "run" and args[1] == "cancel":
-            run_id = int(args[2])
-            self.cancel_calls.append(run_id)
-            ok = self.cancel_ok_overrides.get(run_id, True)
-            return GitHubRunResult(
-                ok=ok,
-                returncode=0 if ok else 1,
-                stdout="",
-                stderr="",
-                error=None if ok else "cancel failed",
-            )
         raise AssertionError(f"unexpected gh.run call: {args}")
+
+    def workflow_run_command(self, run_id: int, command: str) -> GitHubRunResult:
+        assert command == "cancel"
+        self.cancel_calls.append(run_id)
+        ok = self.cancel_ok_overrides.get(run_id, True)
+        return GitHubRunResult(
+            ok=ok,
+            returncode=0 if ok else 1,
+            stdout="",
+            stderr="",
+            error=None if ok else "cancel failed",
+        )
 
 
 @pytest.fixture

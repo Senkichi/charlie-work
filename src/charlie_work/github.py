@@ -62,6 +62,7 @@ from .github_capabilities import (
     RECONCILE_PR_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
     RUN_LIST_FIELDS,
     RepoMetaLike,
+    WorkflowRunsLike,
     _ADMIN_FLAG,
     _STRATEGY_FLAGS,
 )
@@ -376,6 +377,7 @@ class GitHubLike(
     PullRequestsLike,
     IssuesLike,
     MergeBranchLike,
+    WorkflowRunsLike,
     Protocol,
 ):
     """Structural interface for the GitHub surface the orchestrator calls.
@@ -385,7 +387,7 @@ class GitHubLike(
     without subclassing the frozen dataclass (issue #593).
 
     Redeclared (Track 2, issue #1585; design doc Section 4.1) as the union of
-    the seven capability sub-protocols plus the members that stay on the
+    the capability sub-protocols plus the members that stay on the
     owner (``dry_run``, ``run``, ``ci_fleet_client``). Five members below are *also* inherited
     from a sub-protocol but are redeclared directly in this body: Protocol
     inheritance puts an inherited member in the *sub-protocol's* ``__dict__``,
@@ -714,15 +716,8 @@ def cancel_superseded_runs(
                 continue
 
             try:
-                cancel_result = gh.run(["run", "cancel", str(run_id)], allow_failure=True)
-                # With allow_failure=True, gh.run returns a structured result. A
-                # dry-run string is also truthy. Count as cancelled only when the
-                # result indicates success (or dry-run).
-                if isinstance(cancel_result, GitHubRunResult):
-                    cancelled = cancel_result.ok
-                else:
-                    cancelled = cancel_result is not None
-                if cancelled:
+                cancel_result = gh.workflow_run_command(run_id, "cancel")
+                if cancel_result.ok:
                     result["cancelled_run_ids"].append(run_id)
                     result["cancelled"] += 1
                 else:

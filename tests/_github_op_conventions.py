@@ -23,7 +23,9 @@ class OpConvention:
 
 # One row per named operation, keyed by its ``GitHubLike`` member name; each
 # later unit adds its own rows.
-OP_CONVENTIONS: dict[str, OpConvention] = {}
+OP_CONVENTIONS: dict[str, OpConvention] = {
+    "workflow_run_command": OpConvention("value", (7, "rerun")),
+}
 
 
 def check_convention(op: str, convention: Convention, call: Callable[[], Any]) -> None:

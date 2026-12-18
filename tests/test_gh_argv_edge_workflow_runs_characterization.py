@@ -499,19 +499,19 @@ def test_spend_label_today(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case
 
     rows = _capability_rows(http, capabilities)
     if case == "rerun-post":
-        assert [capability for _method, _route, capability in rows] == ["gh.run_rerun"]
+        assert [capability for _method, _route, capability in rows] == ["workflow_runs"]
     elif case == "cancel-superseded-cancel-post":
         assert [
             capability
             for method, route, capability in rows
             if method == "POST" and route.endswith("/cancel")
-        ] == ["gh.run_cancel", "gh.run_cancel"]
+        ] == ["workflow_runs", "workflow_runs"]
     elif case == "reclaim-cancel-post":
         assert [
             capability
             for method, route, capability in rows
             if method == "POST" and route.endswith("/cancel")
-        ] == ["gh.run_cancel"]
+        ] == ["workflow_runs"]
     elif case == "cancel-superseded-list-gets":
         assert [(route, capability) for method, route, capability in rows if method == "GET"] == [
             (WORKFLOWS, "gh.run_list"),

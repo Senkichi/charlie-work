@@ -38,7 +38,6 @@ from .closing_keyword_gate import (
 from .github import (
     CLOSING_KEYWORD_PR_FIELDS,
     GitHubError,
-    GitHubRunResult,
     defang_closing_keywords,
 )
 from .issue_linking import iter_unnegated_closing_keyword_matches, linked_issue_number
@@ -232,13 +231,11 @@ def autofix_closing_keyword_pr_body(
     errors: list[str] = []
     triggered: list[int] = []
     for run_id in run_ids:
-        result = gh.run(["run", "rerun", str(run_id), "--failed"], allow_failure=True)
-        if isinstance(result, GitHubRunResult) and not result.ok:
-            errors.append(result.error or f"gh run rerun {run_id} exited {result.returncode}")
-        elif isinstance(result, GitHubRunResult) or isinstance(result, str):
-            triggered.append(run_id)  # a str is the dry-run echo; treat as success
+        result = gh.workflow_run_command(run_id, "rerun_failed")
+        if result.ok:
+            triggered.append(run_id)
         else:
-            errors.append(f"unexpected result from gh run rerun {run_id}: {result!r}")
+            errors.append(result.error or f"gh run rerun {run_id} exited {result.returncode}")
     edited = bool(scan.body_findings)
     if errors and not triggered and all(rerun_already_running(e) for e in errors):
         return AutofixResult(AutofixOutcome.HELD, errors[0], edited, rewritten)

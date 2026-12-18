@@ -48,6 +48,7 @@ from .transport import (
     RECONCILE_PR_FIELDS,
     Transport,
 )
+from .workflow_runs import RunCommand, WorkflowRuns, WorkflowRunsLike
 
 __all__ = [
     "Checks",
@@ -78,7 +79,10 @@ __all__ = [
     "RUN_LIST_FIELDS",
     "RepoMeta",
     "RepoMetaLike",
+    "RunCommand",
     "Transport",
+    "WorkflowRuns",
+    "WorkflowRunsLike",
     "_ADMIN_FLAG",
     "_LIST_LIMIT",
     "_STRATEGY_FLAGS",

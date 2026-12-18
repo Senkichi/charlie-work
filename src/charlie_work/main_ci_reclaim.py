@@ -428,16 +428,9 @@ def reclaim_superseded_main_ci_runs(
             skipped_started_before_cancel += 1
             continue
 
-        cancel_result = gh.run(["run", "cancel", str(run_id)], allow_failure=True)
-        if isinstance(cancel_result, GitHubRunResult):
-            cancel_ok = cancel_result.ok
-            cancel_error = cancel_result.error
-        else:
-            # dry-run short-circuit returns a truthy non-GitHubRunResult value
-            cancel_ok = cancel_result is not None
-            cancel_error = None
-        if not cancel_ok:
-            cancel_errors.append(f"run {run_id}: {cancel_error or 'cancel failed'}")
+        cancel_result = gh.workflow_run_command(run_id, "cancel")
+        if not cancel_result.ok:
+            cancel_errors.append(f"run {run_id}: {cancel_result.error or 'cancel failed'}")
             continue
 
         cancelled.append(

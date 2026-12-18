@@ -2923,22 +2923,12 @@ class OrchestratorApp:
                 rerun_errors: list[str] = []
                 triggered_run_ids: list[int] = []
                 for run_id in verdict.rerun_run_ids:
-                    result = self.gh.run(
-                        ["run", "rerun", str(run_id), "--failed"], allow_failure=True
-                    )
-                    if isinstance(result, GitHubRunResult):
-                        if result.ok:
-                            triggered_run_ids.append(run_id)
-                        else:
-                            rerun_errors.append(
-                                result.error or f"gh run rerun {run_id} exited {result.returncode}"
-                            )
-                    elif isinstance(result, str):
-                        # Dry-run returns a descriptive string; treat as success.
+                    result = self.gh.workflow_run_command(run_id, "rerun_failed")
+                    if result.ok:
                         triggered_run_ids.append(run_id)
                     else:
                         rerun_errors.append(
-                            f"unexpected result from gh run rerun {run_id}: {result!r}"
+                            result.error or f"gh run rerun {run_id} exited {result.returncode}"
                         )
 
                 if triggered_run_ids and not rerun_errors:
