@@ -95,8 +95,6 @@ UNCONVERTED_SITES: dict[str, str] = {
         "until those tests are converted, which no issue of this series does"
     ),
     "src/charlie_work/fleet_lanes.py::_run_fleet_reap_sweep": "the Reap sweep conversion",
-    "src/charlie_work/foreman/collect.py::_registry_entry": "the foreman conversion",
-    "src/charlie_work/foreman/store.py::registered_repo_keys": "the foreman conversion",
 }
 
 APP_BUILDERS: dict[str, str] = {
