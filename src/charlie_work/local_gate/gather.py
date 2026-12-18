@@ -22,9 +22,12 @@ from charlie_work.local_gate.decide import (
     NotGathered,
     RunnerFileFact,
     SuiteResultFact,
+    needs_base_sha,
     needs_liveness,
+    needs_log_tail,
     needs_reread,
     needs_runner_file,
+    reused_result_facts,
 )
 from charlie_work.local_gate.model import GateClaim, GateCounters
 
@@ -65,6 +68,8 @@ def gather_claimed(
     read_result: Callable[[], Mapping[str, Any] | None],
     dispatches_dir: Path,
     state_file: Path,
+    repo_root: Path,
+    base_ref: str,
     probe: ProcessProbe,
     clock: Clock,
 ) -> ClaimedFacts:
@@ -80,6 +85,8 @@ def gather_claimed(
         timeout_seconds=NOT_GATHERED,
         runner_file=NOT_GATHERED,
         result_reread=NOT_GATHERED,
+        base_sha_now=NOT_GATHERED,
+        log_tail=NOT_GATHERED,
     )
 
     if needs_liveness(facts):
@@ -105,4 +112,40 @@ def gather_claimed(
             # land between the first read and the liveness probes (issue #3337).
             facts = replace(facts, result_reread=_result_fact(read_result()))
 
+    return _gather_result_facts(facts, paths=paths, repo_root=repo_root, base_ref=base_ref)
+
+
+def _gather_result_facts(
+    facts: ClaimedFacts,
+    *,
+    paths: local_suite_runner.SuiteGatePaths,
+    repo_root: Path,
+    base_ref: str,
+) -> ClaimedFacts:
+    if needs_base_sha(facts):
+        facts = replace(facts, base_sha_now=local_lane.resolve_ref_sha(repo_root, base_ref))
+        if needs_log_tail(facts):
+            facts = replace(facts, log_tail=local_suite_runner.read_log_tail(paths.log))
     return facts
+
+
+def gather_reused(
+    *,
+    pr_number: int,
+    claim: GateClaim,
+    counters: GateCounters,
+    result: Mapping[str, Any],
+    paths: local_suite_runner.SuiteGatePaths,
+    repo_root: Path,
+    base_ref: str,
+) -> ClaimedFacts:
+    """Read the live-base facts a reused passing suite result is checked against."""
+    facts = reused_result_facts(
+        pr_number=pr_number,
+        claim=claim,
+        counters=counters,
+        result=result,
+        base_sha_now=NOT_GATHERED,
+        log_tail=NOT_GATHERED,
+    )
+    return _gather_result_facts(facts, paths=paths, repo_root=repo_root, base_ref=base_ref)
