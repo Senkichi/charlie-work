@@ -1,0 +1,5 @@
+issue #3838: emits the edge-triggered long-parked dependency-root attention
+digest when a pass observes zero dispatchable issues with free worker
+capacity, installed from ``orchestration/parked_root_stall_ops.py``. Net-new
+OrchestratorApp member added after the Track 2 Phase B surface baseline was
+pinned.
