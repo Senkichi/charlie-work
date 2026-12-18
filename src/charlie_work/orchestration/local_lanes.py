@@ -75,8 +75,9 @@ from charlie_work.local_lane import (
 )
 from charlie_work.local_work_park import publishes_pull_requests
 from charlie_work.prompts import prompt_template_digest
+from charlie_work.review_claim import LaunchAbandoned, step
 from charlie_work.review_decision import record_decision
-from charlie_work.state import is_claim_stale, without_review_dispatch_claim
+from charlie_work.state import is_claim_stale
 from charlie_work.worker import iter_workers
 from charlie_work.worktree import list_worktrees
 
@@ -1025,14 +1026,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
                     "review_dispatch_error": info["error"],
                 }
             else:
-                # Quota rollback: release the claim and refund the attempt
-                # (same rule as the remote lane -- a global quota condition
-                # must not consume the per-record attempt budget).
-                rolled_back = without_review_dispatch_claim(record)
-                attempt_count = int(record.get("review_dispatch_attempt_count", 0))
-                if attempt_count > 0:
-                    rolled_back["review_dispatch_attempt_count"] = attempt_count - 1
-                state["prs"][str(pr_number)] = rolled_back
+                # Quota rollback: a global quota condition must not consume the attempt budget.
+                change = step(record, LaunchAbandoned())
+                state["prs"][str(pr_number)] = change.over(record)
         if launched:
             state = self._record_event(
                 state,

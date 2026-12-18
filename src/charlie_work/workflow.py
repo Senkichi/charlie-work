@@ -114,6 +114,7 @@ from .review_decision import (
     record_decision,
     review_decision,
 )
+from .review_claim import LaunchAbandoned, step
 from .review_interdiff import (
     base_turn_cap,
     packet_round_facts,
@@ -5109,11 +5110,8 @@ class OrchestratorApp:
                     # so this global condition must not consume the per-PR
                     # dispatch attempt budget (3 quota hits would otherwise
                     # escalate a PR that was never reviewed).
-                    rolled_back = without_review_dispatch_claim(pr_state)
-                    attempt_count = int(pr_state.get("review_dispatch_attempt_count", 0))
-                    if attempt_count > 0:
-                        rolled_back["review_dispatch_attempt_count"] = attempt_count - 1
-                    state["prs"][str(pr_number)] = rolled_back
+                    change = step(pr_state, LaunchAbandoned())
+                    state["prs"][str(pr_number)] = change.over(pr_state)
 
             if quota_hit:
                 now_dt = self.host.clock.now()
