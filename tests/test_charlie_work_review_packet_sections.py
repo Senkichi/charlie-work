@@ -401,3 +401,80 @@ def test_coverage_probe_never_called_when_disabled(tmp_path: Path, monkeypatch) 
 
     assert calls["n"] == 0
     assert result.ok is True
+
+
+def _review_packet_text(tmp_path: Path) -> str:
+    packet = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456" / "review-prompt.md"
+    return packet.read_text(encoding="utf-8")
+
+
+def test_series_unit_review_packet_lists_later_open_units_and_rewords_rule(
+    tmp_path: Path,
+) -> None:
+    config = OrchestratorConfig()
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    fake_gh = FakeGitHub()
+    fake_gh.issues[0].update(
+        {
+            "title": "git-probes 07: add git_probes local probes",
+            "body": (
+                "Unit 07 of the git probes series; the series replaces probe call sites "
+                "with typed results in later units."
+            ),
+        }
+    )
+    fake_gh.issues.extend(
+        [
+            {
+                "number": 124,
+                "title": "git-probes 08: adopt typed probes in the Local path",
+                "url": "https://example.test/issues/124",
+                "body": "Unit 08 of the git probes series.",
+                "labels": [],
+                "state": "OPEN",
+            },
+            {
+                "number": 125,
+                "title": "git-probes 09: move worktree ancestry probes",
+                "url": "https://example.test/issues/125",
+                "body": "Unit 09 of the git probes series.",
+                "labels": [],
+                "state": "CLOSED",
+            },
+        ]
+    )
+
+    app = OrchestratorApp(tmp_path, paths, config, fake_gh)
+    result = app.review(456)
+
+    assert result.ok is True
+    packet_text = _review_packet_text(tmp_path)
+    assert "### Later open units in this series" in packet_text
+    assert "unit 7 of `git-probes`" in packet_text
+    assert "#124" in packet_text
+    assert "git-probes 08: adopt typed probes in the Local path" in packet_text
+    assert "#125" not in packet_text
+    assert "**Name the production caller.**" in packet_text
+    assert (
+        "unless a later open unit of the same series names it as something that unit "
+        "will call or adopt" in packet_text
+    )
+    assert "cite that issue number next to the name" in packet_text
+    assert "A name no later open unit claims stays blocking." in packet_text
+
+
+def test_non_series_review_packet_omits_series_section_and_keeps_strict_rule(
+    tmp_path: Path,
+) -> None:
+    config = OrchestratorConfig()
+    paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
+
+    result = app.review(456)
+
+    assert result.ok is True
+    packet_text = _review_packet_text(tmp_path)
+    assert "### Later open units in this series" not in packet_text
+    assert "**Name the production caller.**" in packet_text
+    assert '"Tested but never called" is a blocking (Important-or-higher) finding' in packet_text
+    assert "unless a later open unit of the same series" not in packet_text

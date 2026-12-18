@@ -197,7 +197,7 @@ def test_count_fleet_runners_propagates_runtime_config(
     mock_load_registry.return_value = registry
 
     mock_gh = MagicMock()
-    mock_gh.run.return_value = {"runners": [{"busy": False}, {"busy": True}]}
+    mock_gh.self_hosted_runners.return_value = {"runners": [{"busy": False}, {"busy": True}]}
     mock_gh_class.return_value = mock_gh
 
     runtime = RuntimeConfig(gh_max_retries=7, gh_retry_base_seconds=0.5)
@@ -216,9 +216,9 @@ def test_count_fleet_runners_skips_repo_on_unreadable_response(
     mock_load_registry: MagicMock,
     tmp_path: Path,
 ) -> None:
-    """Issue #756: a repo whose runner query is unreadable (gh.run raises
-    GitHubError, e.g. because github.py's own boundary fix now raises on
-    empty-stdout-success) must land in skipped_repos, not silently contribute
+    """Issue #756: a repo whose runner query is unreadable (the
+    self-hosted-runners read raises GitHubError, e.g. because the boundary
+    raises on empty-stdout-success) must land in skipped_repos, not silently contribute
     0 to total_runners/total_busy_runners.
 
     Before the #756 fix, ``GitHub.run()`` could return a bare ``None`` for
@@ -244,7 +244,7 @@ def test_count_fleet_runners_skips_repo_on_unreadable_response(
     mock_load_registry.return_value = registry
 
     mock_gh = MagicMock()
-    mock_gh.run.side_effect = GitHubError(
+    mock_gh.self_hosted_runners.side_effect = GitHubError(
         "gh exited 0 with empty stdout for command: gh api ...; "
         "cannot distinguish an empty result from an unreadable one"
     )

@@ -60,7 +60,6 @@ from .github_capabilities import (
     PullRequestsLike,
     RECONCILE_ISSUE_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
     RECONCILE_PR_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
-    RUN_LIST_FIELDS,
     RepoMetaLike,
     TimelineLike,
     WorkflowRunsLike,
@@ -74,6 +73,7 @@ from .github_capabilities import (
 # deliberate re-export because ``reconcile.py`` (``from .github import
 # _LIST_LIMIT``) and the test suite (``test_reconcile.py``/``test_charlie_work.py``
 # via ``charlie_work.github._LIST_LIMIT``) still read it from here.
+from .workflow_run_plans import plan_superseded_cancels
 from .github_capabilities import _LIST_LIMIT  # noqa: F401  (deliberate re-export)
 from .github_capabilities import _job_id_from_link  # noqa: F401  (deliberate re-export)
 from .github_capabilities import _pr_number_from_url  # noqa: F401  (deliberate re-export)
@@ -211,10 +211,10 @@ PROBE_NUMBER_FIELDS = "number"
 # re-export -- nothing in this module uses them directly anymore, but
 # doctor.py still reads them via `from .github import RECONCILE_PR_FIELDS`.
 # RUN_LIST_FIELDS moved to github_capabilities/_base.py (Track 2, issue
-# #1593; design doc Section 5, L09) -- still used directly below by
-# cancel_superseded_runs. (MERGED_PR_LIST_FIELDS, once alongside it there,
-# moved on to github_capabilities/pull_requests.py in L06b -- see the comment
-# above.)
+# #1593; design doc Section 5, L09); workflow_runs.py derives
+# WORKFLOW_RUN_ROW_FIELDS from it there. (MERGED_PR_LIST_FIELDS, once
+# alongside it there, moved on to github_capabilities/pull_requests.py in
+# L06b -- see the comment above.)
 
 # Flag constants for merge_pr — single source of truth for both argv construction
 # and config validation. Derive ORCHESTRATOR_MANAGED_MERGE_FLAGS from these so that
@@ -663,23 +663,11 @@ def cancel_superseded_runs(
 
     try:
         # List queued runs for the workflow on the default branch
-        runs = gh.run(
-            [
-                "run",
-                "list",
-                "--workflow",
-                workflow_name,
-                "--branch",
-                default_branch,
-                "--status",
-                "queued",
-                "--limit",
-                "100",
-                "--json",
-                RUN_LIST_FIELDS,
-            ],
-            json_output=True,
-            allow_failure=True,
+        runs = gh.workflow_runs_on_branch(
+            workflow_name,
+            default_branch,
+            status="queued",
+            limit=100,
         )
 
         if isinstance(runs, GitHubRunResult):
@@ -695,23 +683,11 @@ def cancel_superseded_runs(
                 return result
             runs_list = runs
 
-        queued_runs = [r for r in runs_list if r.get("status") == "queued"]
-        result["total_queued"] = len(queued_runs)
+        superseded = plan_superseded_cancels(runs_list)
+        result["total_queued"] = superseded.total_queued
+        result["kept"] = 0 if superseded.keep is None else 1
 
-        if len(queued_runs) <= 1:
-            # 0 or 1 queued runs - nothing to cancel
-            result["kept"] = len(queued_runs)
-            return result
-
-        # Sort by createdAt (newest first) to keep the newest
-        queued_runs.sort(key=lambda r: r.get("createdAt", ""), reverse=True)
-
-        # Keep the newest, cancel the rest
-        to_cancel = queued_runs[1:]
-
-        result["kept"] = 1
-
-        for run in to_cancel:
+        for run in superseded.cancel:
             run_id = run.get("databaseId")
             if not isinstance(run_id, int):
                 result["errors"].append(f"Run missing databaseId: {run}")

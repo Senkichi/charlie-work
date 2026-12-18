@@ -77,6 +77,12 @@ from charlie_work.local_lane import (
 from charlie_work.local_work_park import publishes_pull_requests
 from charlie_work.prompts import prompt_template_digest
 from charlie_work.review_decision import record_decision
+from charlie_work.review_series_context import (
+    build_series_context,
+    issue_may_be_series,
+    render_production_caller_rule,
+    render_series_units_section,
+)
 from charlie_work.state import is_claim_stale, without_review_dispatch_claim
 from charlie_work.worker import iter_workers
 from charlie_work.worktree import list_worktrees
@@ -549,6 +555,11 @@ def _local_build_packet(
     round_facts = _review_interdiff.packet_round_facts(
         pr_dir, existing_decision, head, cfg=self.config.review_dispatch
     )
+    live_issue = self.gh.issue_view(issue_number)
+    series_issue = live_issue or {**issue_entry, "number": issue_number}
+    series_context = None
+    if series_issue and issue_may_be_series(series_issue):
+        series_context = build_series_context(series_issue, self.gh.issue_list(state="open"))
     prompt = self._render(
         "review_local.md",
         {
@@ -566,6 +577,8 @@ def _local_build_packet(
             "janitor_section": janitor_section,
             "test_adequacy_section": test_adequacy_section,
             "static_probe_section": static_probe_section,
+            "series_units_section": render_series_units_section(series_context),
+            "production_caller_rule": render_production_caller_rule(series_context),
             "over_cap_section": over_cap_section,
             "attachment_budget_section": attachment_budget_section,
             "prior_review_section": prior_review_section,

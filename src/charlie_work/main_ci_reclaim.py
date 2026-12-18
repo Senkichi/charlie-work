@@ -412,17 +412,7 @@ def reclaim_superseded_main_ci_runs(
         # kill a run that has since started -- exactly what must never
         # happen to a main run. Mirrors the workflow's getWorkflowRun
         # re-check.
-        fresh_result = gh.run(
-            ["api", f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"],
-            json_output=True,
-            allow_failure=True,
-        )
-        if isinstance(fresh_result, GitHubRunResult):
-            fresh = fresh_result.value if fresh_result.ok else None
-        elif isinstance(fresh_result, dict):
-            fresh = fresh_result
-        else:
-            fresh = None
+        fresh = gh.workflow_run(run_id)
         fresh_status = fresh.get("status") if isinstance(fresh, dict) else None
         if fresh_status not in _CANCELABLE_STATUSES:
             skipped_started_before_cancel += 1

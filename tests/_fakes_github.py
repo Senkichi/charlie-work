@@ -105,7 +105,7 @@ class FakeGitHub(NamedOpsFake):
         self.pr_comments_posted: list[tuple[int, str]] = []
         # Actions job-log responses keyed by job id (issue #1686): the review
         # packet's collect-gate exemption section reads the gate job's log
-        # via `gh api repos/{o}/{r}/actions/jobs/{id}/logs`.
+        # through the actions_job_log named operation.
         self.job_logs: dict[int, str] = {}
         self.closed_issues: list[int] = []
         self.commits: dict[str, dict[str, Any]] = {}
@@ -462,13 +462,6 @@ class FakeGitHub(NamedOpsFake):
             if hasattr(self, "dependencies_response"):
                 return self.dependencies_response
             return [] if json_output else ""
-        # Handle run list API calls
-        if "run" in args and "list" in args:
-            # Default: return empty list
-            # Tests can override this by setting runs_response
-            if hasattr(self, "runs_response"):
-                return self.runs_response
-            return [] if json_output else ""
         # Handle external findings API calls (issue #950).
         joined = " ".join(args)
         m = re.search(r"/issues/(\d+)/comments", joined)
@@ -480,30 +473,6 @@ class FakeGitHub(NamedOpsFake):
         m = re.search(r"/pulls/(\d+)/comments", joined)
         if m and "/reviews/" not in joined:
             return self.pr_external_review_comments.get(int(m.group(1)), [])
-        # Handle Actions job-log downloads (issue #1686): the review packet's
-        # collect-gate exemption section reads the gate job's log through
-        # `gh api repos/{o}/{r}/actions/jobs/{id}/logs`.
-        m = re.search(r"/actions/jobs/(\d+)/logs", joined)
-        if m:
-            job_id = int(m.group(1))
-            if job_id in self.job_logs:
-                text = self.job_logs[job_id]
-                return github_module.GitHubRunResult(
-                    ok=True,
-                    returncode=0,
-                    stdout=text,
-                    stderr="",
-                    value=text,
-                    error=None,
-                )
-            return github_module.GitHubRunResult(
-                ok=False,
-                returncode=1,
-                stdout="",
-                stderr="",
-                value=None,
-                error=f"job {job_id} log not found",
-            )
         # Handle paginated PR list REST API calls from reconcile.py.
         if args[0] == "api" and "pulls?state=all" in args[1]:
             url = args[1]

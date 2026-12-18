@@ -120,6 +120,12 @@ from .review_interdiff import (
     packet_round_facts,
     round_info_from_record,
 )
+from .review_series_context import (
+    build_series_context,
+    issue_may_be_series,
+    render_production_caller_rule,
+    render_series_units_section,
+)
 from .worktree import (
     _reap_idle_foreign_writer,
     remote_branch_ahead_count,  # noqa: F401  (deliberate re-export; dead_worker_sweep.ports resolves it here at call time)
@@ -1587,29 +1593,21 @@ def _gh_api_list(gh: GitHubLike, path: str) -> list[dict[str, Any]]:
 
 
 def _actions_job_log_text(gh: GitHubLike, job_id: int) -> str | None:
-    """Fetch an Actions job's plaintext log via ``gh api`` (issue #1686).
+    """Fetch an Actions job's plaintext log (issue #1686).
 
     ``repos/{owner}/{repo}/actions/jobs/{id}/logs`` is the read-only channel
     the collect-gate exemption evidence rides: the gate prints a
     ``COLLECT-GATE-EXEMPTION`` marker to stdout, the Actions job log
-    preserves it, and the review packet parses it back out. ``{owner}`` and
-    ``{repo}`` are literal ``gh api`` placeholders substituted from the
-    checkout remote -- the same pattern ``fleet_registry.py`` already uses.
-    The endpoint redirects to a signed download URL, which ``gh api``
-    follows automatically.
+    preserves it, and the review packet parses it back out. The named
+    operation resolves the checkout remote and follows the endpoint's
+    redirect to a signed download URL.
 
     Returns ``None`` on any failure (endpoint needs ``actions: read``, which
     the orchestrator token already holds for ``actions_job``) -- the caller
     renders "evidence unavailable" rather than treating a missing log as a
     waiver.
     """
-    result = gh.run(
-        ["api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
-        allow_failure=True,
-    )
-    if isinstance(result, GitHubRunResult):
-        return result.value if result.ok and isinstance(result.value, str) else None
-    return result if isinstance(result, str) else None
+    return gh.actions_job_log(job_id)
 
 
 def _commit_timestamp(gh: GitHubLike, sha: str | None) -> str | None:
@@ -3728,6 +3726,10 @@ class OrchestratorApp:
             pr_dir, existing_decision, pr.get("headRefOid"), cfg=self.config.review_dispatch
         )
 
+        series_context = None
+        if issue and issue_may_be_series(issue):
+            series_context = build_series_context(issue, self.gh.issue_list(state="open"))
+
         prompt = self._render(
             "review.md",
             {
@@ -3742,6 +3744,8 @@ class OrchestratorApp:
                 "janitor_section": _janitor_section(merged_warnings),
                 "test_adequacy_section": test_adequacy_section,
                 "static_probe_section": static_probe_section,
+                "series_units_section": render_series_units_section(series_context),
+                "production_caller_rule": render_production_caller_rule(series_context),
                 "diff_size_section": diff_size_section,
                 "ci_status_section": ci_status_section,
                 "collect_gate_exemption_section": collect_gate_exemption_section,
