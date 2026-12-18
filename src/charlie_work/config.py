@@ -978,6 +978,14 @@ class DeescalationConfig:
         NullIsDefault,
         Note("blocked-ready-issue count, not root-issue count -- see issue #1768"),
     ] = 5
+    # Issue #3838: minimum parked age for a sink root that transitively blocks
+    # automated-ready work before the operator digest fires. The alert is on by
+    # default at 24h; 0 disables the feature entirely.
+    parked_root_stall_threshold_hours: Annotated[float, Typed, NonNeg, NullIsDefault] = 24.0
+    # Low-rate unchanged-root-set reminder cadence for the same alert. 0
+    # disables reminders while preserving first-observation and root-set-change
+    # edges.
+    parked_root_stall_reminder_hours: Annotated[float, Typed, NonNeg, NullIsDefault] = 24.0
 
 
 @dataclass(frozen=True)

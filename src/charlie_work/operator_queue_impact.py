@@ -17,12 +17,20 @@ analysis and the design options considered.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any
 
 from .config import OrchestratorConfig
 from .github import GitHubError, GitHubLike, label_names, parse_blockers
+
+
+@dataclass(frozen=True)
+class OperatorQueueRootImpact:
+    """One sink root's own transitive automated-ready blast radius."""
+
+    root_issue_number: int
+    blocked_ready_issue_numbers: tuple[int, ...]
 
 
 @dataclass(frozen=True)
@@ -62,6 +70,7 @@ class OperatorQueueImpact:
     blocked_ready_count: int
     oldest_root_age_days: float | None
     observed: bool = True
+    root_impacts: tuple[OperatorQueueRootImpact, ...] = field(default_factory=tuple)
 
 
 def compute_operator_queue_impact(
@@ -130,19 +139,32 @@ def compute_operator_queue_impact(
         for blocker in parse_blockers(issue.get("body") or ""):
             dependents.setdefault(blocker, set()).add(number)
 
-    seen: set[int] = set()
-    frontier: list[int] = list(roots)
-    while frontier:
-        current = frontier.pop()
-        for dependent in dependents.get(current, ()):
-            if dependent in seen or dependent in roots:
-                continue
-            seen.add(dependent)
-            frontier.append(dependent)
+    def reachable_dependents(root: int) -> set[int]:
+        seen: set[int] = set()
+        frontier: list[int] = [root]
+        while frontier:
+            current = frontier.pop()
+            for dependent in dependents.get(current, ()):
+                if dependent in seen or dependent in roots:
+                    continue
+                seen.add(dependent)
+                frontier.append(dependent)
+        return seen
 
+    reached_by_root = {root: reachable_dependents(root) for root in sorted_roots}
+    seen = set().union(*reached_by_root.values()) if reached_by_root else set()
+    root_impacts = tuple(
+        OperatorQueueRootImpact(root, tuple(sorted(reached & ready_numbers)))
+        for root, reached in sorted(reached_by_root.items())
+    )
     blocked_ready = tuple(sorted(seen & ready_numbers))
     return OperatorQueueImpact(
-        sorted_roots, blocked_ready, len(blocked_ready), oldest_root_age_days, observed=True
+        sorted_roots,
+        blocked_ready,
+        len(blocked_ready),
+        oldest_root_age_days,
+        observed=True,
+        root_impacts=root_impacts,
     )
 
 

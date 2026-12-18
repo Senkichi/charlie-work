@@ -347,6 +347,7 @@ def nothing_to_dispatch(
         "stalled": stalled_entries,
         "blocked": [],
         "operator_claimed_ready": operator_claimed_ready,
+        "backlog_reachability": backlog_reachability,
     }
     return CommandResult(True, "dispatch complete", data)
 

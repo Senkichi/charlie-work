@@ -1,0 +1,5 @@
+warning
+# Issue #3838: the notification sink rejected or failed the parked-root
+# digest. The failure is warning-level because the supervision pass itself
+# completed and the durable marker is deliberately not written, making the
+# next pass eligible to retry.

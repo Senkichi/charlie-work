@@ -862,6 +862,23 @@ def _loop_impl(
                 correlation_id=cid,
                 level="warning",
             )
+        # Issue #3838: the parked-root alert consumes this pass's dispatch
+        # and concurrency readings, so it runs as a sibling epilogue check
+        # rather than inside ``_maybe_emit_operator_queue_impact`` (whose
+        # direct callers do not have a pass result). Same containment: an
+        # advisory notification path must never change the pass result.
+        try:
+            self._maybe_emit_parked_root_stall(result.data)
+        except Exception as exc:  # noqa: BLE001 - containment is deliberate; see comment above
+            # write-gate-exempt(issue=3838): sibling raw calls in _loop_impl are unconverted
+            log_event(
+                self.paths.state_file,
+                "parked_root_stall_check_failed",
+                {"error": f"{type(exc).__name__}: {exc}"},
+                repo=self.repo_root.name,
+                correlation_id=cid,
+                level="warning",
+            )
         # Issue #1505: surface refused outbound body writes (the
         # ``outbound_body_secret_refused`` events the API-boundary guard
         # emits) to the operator attention digest once per new batch. Same
