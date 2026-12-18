@@ -1,0 +1,3 @@
+warning
+# Issue #3838: containment record for an unexpected failure in the advisory
+# parked-root-stall epilogue check; the pass result is deliberately unchanged.

@@ -22,6 +22,7 @@ from typing import Any
 import charlie_work.workflow as _wf
 from charlie_work.labels import TransitionOutcome
 from charlie_work.local_lane import (
+    LocalMergeOutcome,
     branch_head_sha,
     local_base_branch,
     merge_branch_into_base,
@@ -78,6 +79,7 @@ def _local_gate_finalize_merge(
     base_ref: str,
     live_head: str,
     decision: dict[str, Any],
+    recovered_head: str | None = None,
 ) -> bool:
     """Green suite + stable pairing: advance the base and run terminal bookkeeping.
 
@@ -91,7 +93,20 @@ def _local_gate_finalize_merge(
     pr_number = int(pr_key)
     issue_number = int(record.get("issue_number") or pr_number)
     worktrees_dir = self._layout.worktrees
-    outcome = merge_branch_into_base(self.repo_root, base_ref, branch, worktrees_dir=worktrees_dir)
+    if recovered_head is None:
+        outcome = merge_branch_into_base(
+            self.repo_root, base_ref, branch, worktrees_dir=worktrees_dir
+        )
+    else:
+        # The missing-branch recovery path has already proven that the base
+        # contains this exact green head because the pre-crash merge put it
+        # there. Reconstruct the fast-forward outcome instead of merging again.
+        outcome = LocalMergeOutcome(
+            status="merged",
+            fast_forward=True,
+            merged_sha=recovered_head,
+            detail=f"fast-forwarded {base_ref!r} to {recovered_head[:12]}",
+        )
     if outcome.status == "deferred":
         entry["outcome"] = "deferred"
         entry["detail"] = outcome.detail
