@@ -115,7 +115,7 @@ from .review_decision import (
     record_decision,
     review_decision,
 )
-from .review_claim import LaunchAbandoned, step
+from .review_claim import CapExhausted, ClaimPolicy, LaunchAbandoned, cap_reached, step
 from .review_interdiff import (
     base_turn_cap,
     packet_round_facts,
@@ -4508,9 +4508,7 @@ class OrchestratorApp:
         # (``_route_janitor_gate_failure_to_rework`` with
         # ``reason="merge_conflict"``), including the same attempt cap and
         # escalation to ``agent:human-needed``.
-        max_attempts = self.config.review_dispatch.max_review_dispatch_attempts
-        # Issue #1439: backstop cap on consecutive turn-limit misses.
-        max_turn_limit_misses = self.config.review_dispatch.max_consecutive_turn_limit_misses
+        policy = ClaimPolicy.from_config(self.config.review_dispatch)
         # Issue #586's repair set used to be collected here, from the PRs this
         # candidate loop skipped. Issue #1088: that made the sweep unreachable,
         # because this loop runs below the ``review_dispatch.enabled`` early
@@ -4690,15 +4688,11 @@ class OrchestratorApp:
                 # "every reviewer died without a verdict". Both reasons route
                 # to ``agent:human-needed`` via the same mechanical edge below.
                 _turn_limit_streak = int(pr_state.get("review_turn_limit_miss_streak", 0))
-                _escalation_reason: str | None = None
-                if (
-                    max_turn_limit_misses > 0
-                    and _turn_limit_streak >= max_turn_limit_misses
-                    and pr_state.get("status") != "escalated"
-                ):
-                    _escalation_reason = "max_consecutive_turn_limit_misses_exceeded"
-                elif attempt_count >= max_attempts and pr_state.get("status") != "escalated":
-                    _escalation_reason = "max_review_dispatch_attempts_exceeded"
+                _escalation_reason = (
+                    cap_reached(pr_state, policy)
+                    if pr_state.get("status") != "escalated"
+                    else None
+                )
                 if _escalation_reason is not None:
                     issue_num = pr_state.get("issue_number") or c.get("issue")
                     state = _escalate_issue(
@@ -4707,14 +4701,7 @@ class OrchestratorApp:
                         reason=_escalation_reason,
                         reason_class="mechanical",
                         pr_number=int(c["pr"]),
-                        pr_extra={
-                            "review_dispatch_status": "review_dispatch_failed",
-                            "review_dispatch_failed_at": utc_now(),
-                            "review_dispatch_pending_at": None,
-                            "review_dispatched_at": None,
-                            "reviewer_pid": None,
-                            "reviewer_process_start_time": None,
-                        },
+                        pr_extra=dict(step({}, CapExhausted(utc_now())).fields),
                     )
                     state = self.write_gate.append_event(
                         state,
