@@ -78,9 +78,9 @@ def test_github_remove_issue_label_returns_true_on_success(tmp_path: Path) -> No
 def test_github_dry_run_skips_mutating_command(tmp_path: Path) -> None:
     gh, http, gh_adapter = make_github(tmp_path, dry_run=True)
 
-    out = gh.run(["run", "cancel", "7"])
+    out = gh.workflow_run_command(7, "cancel")
 
-    assert out.startswith("DRY-RUN:")
+    assert out.ok is True
     assert http.calls == [] and gh_adapter.calls == []  # nothing sent for a mutation
 
 
@@ -111,7 +111,7 @@ def test_is_mutating_classifies_readonly_and_mutating() -> None:
         assert request_for_argv(readonly).request.is_mutation is False
     for mutating in (["pr", "merge", "1"], ["issue", "edit", "1"], ["label", "create", "x"]):
         assert request_for_argv(mutating) is None
-    assert request_for_argv(["run", "cancel", "7"]).request.is_mutation is True
+    assert request_for_argv(["run", "cancel", "7"]) is None
 
 
 def test_is_mutating_blocks_the_argv_delete_branch_actually_builds(tmp_path: Path) -> None:

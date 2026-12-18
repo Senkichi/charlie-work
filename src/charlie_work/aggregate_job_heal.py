@@ -58,7 +58,7 @@ from typing import Any
 
 from .checks import _run_id_from_link
 from .config import OrchestratorConfig
-from .github import GitHubError, GitHubRunResult, label_names
+from .github import GitHubError, label_names
 from .host import current as _host_current
 from .infra_rerun_refusal import is_rerun_already_running
 from .local_work_park import publishes_pull_requests
@@ -254,14 +254,10 @@ def _open_prs(gh: Any) -> list[dict[str, Any]]:
 
 def _rerun_failed_jobs(gh: Any, run_id: int) -> tuple[bool, str | None]:
     """``gh run rerun <id> --failed`` (REST ``rerun-failed-jobs``): (accepted, error)."""
-    result = gh.run(["run", "rerun", str(run_id), "--failed"], allow_failure=True)
-    if isinstance(result, GitHubRunResult):
-        if result.ok:
-            return True, None
-        return False, result.error or f"gh run rerun {run_id} exited {result.returncode}"
-    if isinstance(result, str):  # the dry-run echo
+    result = gh.workflow_run_command(run_id, "rerun_failed")
+    if result.ok:
         return True, None
-    return False, f"unexpected result from gh run rerun {run_id}: {result!r}"
+    return False, result.error or f"gh run rerun {run_id} exited {result.returncode}"
 
 
 def _record_attempt(

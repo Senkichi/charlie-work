@@ -30,8 +30,12 @@ from charlie_work.github_transport.gh_adapter import GhAdapter
 
 
 _READ = ["api", "repos/{owner}/{repo}/issues"]
-_WRITE = ["run", "rerun", "123"]  # a REST POST: the modelled mutation under gh
 _TLS = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout'
+
+
+def _write(gh) -> github_module.GitHubRunResult:  # noqa: ANN001
+    """A REST POST mutation through its named operation."""
+    return gh.workflow_run_command(123, "rerun")
 
 
 def _proc(cmd, *, rc: int = 0, out: str = "", err: str = "") -> subprocess.CompletedProcess:
@@ -142,9 +146,9 @@ def test_run_mutating_post_send_timeout_not_retried(
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: None)
 
     gh = _gh(tmp_path, spawn, gh_max_retries=3)
-    with pytest.raises(github_module.GitHubError):
-        gh.run(_WRITE)
+    result = _write(gh)
 
+    assert result.ok is False
     assert len(spawn.calls) == 1
 
 
@@ -156,9 +160,9 @@ def test_run_mutating_pre_connection_failure_retried(monkeypatch, tmp_path: Path
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     gh = _gh(tmp_path, spawn, gh_max_retries=3)
-    result = gh.run(_WRITE)
+    result = _write(gh)
 
-    assert result == "merged #123"
+    assert result.ok is True
     assert len(spawn.calls) == 3
     assert len(sleeps) == 2
 
@@ -252,28 +256,29 @@ def test_run_mutating_command_timeout_not_retried(monkeypatch, tmp_path: Path) -
     """A mutating command that times out is NOT retried, even though retries
     remain -- retrying risks double-applying a mutation (double merge, double
     label write) because a timeout is not evidence the request never reached
-    GitHub. Exactly one attempt is made before GitHubError is raised."""
+    GitHub. Exactly one attempt is made before the error result is returned."""
     spawn = _Spawn(_timeout())
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: None)
 
     gh = _gh(tmp_path, spawn, gh_max_retries=3)
-    with pytest.raises(github_module.GitHubError, match="timed out"):
-        gh.run(_WRITE)
+    result = _write(gh)
 
+    assert result.ok is False
+    assert "timed out" in (result.error or "")
     assert len(spawn.calls) == 1
 
 
 def test_run_mutating_command_timeout_allow_failure_returns_error_result(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """allow_failure=True on a timed-out mutating command returns a structured
-    error result -- ok=False, returncode=124 (never 0, which callers read as
-    success) -- after exactly one attempt, no retry."""
+    """A timed-out mutating command returns a structured error result --
+    ok=False, returncode=124 (never 0, which callers read as success) -- after
+    exactly one attempt, no retry."""
     spawn = _Spawn(_timeout())
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: None)
 
     gh = _gh(tmp_path, spawn, gh_max_retries=3)
-    result = gh.run(_WRITE, allow_failure=True)
+    result = _write(gh)
 
     assert isinstance(result, github_module.GitHubRunResult)
     assert result.ok is False

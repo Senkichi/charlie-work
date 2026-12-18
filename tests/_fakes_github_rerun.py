@@ -13,7 +13,9 @@ from __future__ import annotations
 from typing import Any
 
 from _fakes_github import FakeGitHubWithChecks
-from charlie_work import github as github_module
+from _fakes_github_ops import op_failed, op_ok
+from charlie_work.github_capabilities._base import GitHubRunResult
+from charlie_work.github_capabilities.workflow_runs import RunCommand
 
 
 class FakeGitHubWithRerunCapture(FakeGitHubWithChecks):
@@ -42,17 +44,13 @@ class FakeGitHubWithRerunCapture(FakeGitHubWithChecks):
         self.workflow_runs_calls.append(head_sha)
         return self.workflow_runs
 
-    def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):  # noqa: ANN202
-        if len(args) >= 2 and args[0] == "run" and args[1] == "rerun":
-            self.rerun_calls.append(list(args))
+    def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
+        if command in ("rerun", "rerun_failed"):
+            argv = ["run", "rerun", str(run_id)]
+            if command == "rerun_failed":
+                argv.append("--failed")
+            self.rerun_calls.append(argv)
             if self.rerun_ok:
-                return "DRY-RUN: gh run rerun " + " ".join(args[2:])
-            return github_module.GitHubRunResult(
-                ok=False,
-                returncode=1,
-                stdout="",
-                stderr=self.rerun_error,
-                value=None,
-                error=self.rerun_error,
-            )
-        return super().run(args, json_output=json_output, allow_failure=allow_failure)
+                return op_ok("")
+            return op_failed(self.rerun_error)
+        return super().workflow_run_command(run_id, command)
