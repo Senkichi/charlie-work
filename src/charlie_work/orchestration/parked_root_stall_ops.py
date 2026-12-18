@@ -5,7 +5,6 @@ from __future__ import annotations
 from typing import Any
 
 import charlie_work.workflow as _wf
-from charlie_work.instrumentation import log_event
 from charlie_work.parked_root_stall import (
     clear_parked_root_stall_baseline,
     parked_root_stall_event_payload,
@@ -85,20 +84,16 @@ def _maybe_emit_parked_root_stall(
     try:
         notify_result = _wf.emit_digest(self._layout.notify, digest)
     except Exception as exc:  # noqa: BLE001 - a sink must never fail the supervision pass
-        log_event(
-            state_file,
-            "parked_root_stall_notify_failed",
-            {"error": f"{type(exc).__name__}: {exc}"},
-            repo=self.repo_root.name,
+        self.write_gate.log_event(
+            kind="parked_root_stall_notify_failed",
+            payload={"error": f"{type(exc).__name__}: {exc}"},
             level="warning",
         )
         return
     if not notify_result.ok:
-        log_event(
-            state_file,
-            "parked_root_stall_notify_failed",
-            {"error": notify_result.error or "notification sink failed"},
-            repo=self.repo_root.name,
+        self.write_gate.log_event(
+            kind="parked_root_stall_notify_failed",
+            payload={"error": notify_result.error or "notification sink failed"},
             level="warning",
         )
         return

@@ -25,6 +25,7 @@ from charlie_work.parked_root_stall import parked_root_stall_baseline
 from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, save_state, state_lock
 from charlie_work.workflow import OrchestratorApp
+from charlie_work.write_gate import WriteGate
 
 
 def _app(
@@ -360,6 +361,47 @@ def test_sink_exception_is_contained_and_recorded(
     assert "sink exploded" in failures[0]["payload"]["error"]
     with state_lock(app.paths.state_file):
         assert parked_root_stall_baseline(load_state(app.paths.state_file)) is None
+
+
+@pytest.mark.parametrize("failure_mode", ["rejected", "raised"])
+def test_sink_failure_event_is_written_through_write_gate(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_mode: str,
+) -> None:
+    config = OrchestratorConfig()
+    gh = _graph(config, 10, [11, 12, 13])
+    app = _app(
+        tmp_path,
+        gh=gh,
+        notify=NotifyConfig(enabled=True, sink="unknown") if failure_mode == "rejected" else None,
+    )
+    _seed_root(app, 10)
+    calls: list[tuple[str, str | None]] = []
+    real_log_event = WriteGate.log_event
+
+    def _spy(
+        self: WriteGate,
+        kind: str,
+        payload: dict[str, Any],
+        *,
+        correlation_id: str | None = None,
+        level: str | None = None,
+    ) -> None:
+        calls.append((kind, level))
+        real_log_event(self, kind, payload, correlation_id=correlation_id, level=level)
+
+    if failure_mode == "raised":
+        import charlie_work.workflow as _wf
+
+        def _raise(*args: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("sink exploded")
+
+        monkeypatch.setattr(_wf, "emit_digest", _raise)
+    monkeypatch.setattr(WriteGate, "log_event", _spy)
+    app._maybe_emit_parked_root_stall(_pass_data())
+
+    assert calls == [("parked_root_stall_notify_failed", "warning")]
 
 
 def test_threshold_zero_disables_feature(tmp_path: Path) -> None:

@@ -873,7 +873,7 @@ def _loop_impl(
             # write-gate-exempt(issue=3838): sibling raw calls in _loop_impl are unconverted
             log_event(
                 self.paths.state_file,
-                "parked_root_stall_check_failed",
+                "parked_root_stall_check_failed",  # event-consumer: audit-only -- containment record for issue #3838; the actionable behavior is the except block itself keeping the pass alive
                 {"error": f"{type(exc).__name__}: {exc}"},
                 repo=self.repo_root.name,
                 correlation_id=cid,
