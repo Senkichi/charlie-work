@@ -1,4 +1,6 @@
-6000
+5800
+# Issue #3516: the git_probes migration made each inlined probe one line;
+# live count fell to 5778. Lowered by refresh_file_size_ratchet.py.
 # Issue #3347: the rework attach ancestry probes grew the live count past
 # 5800. Reviewed hand-raise to the next MARK_QUANTUM multiple.
 # Issue #3224 rework: the review-checkout family (create/remove_review_checkout,
