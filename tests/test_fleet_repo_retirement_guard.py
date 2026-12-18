@@ -75,7 +75,7 @@ REQUIRED_EVIDENCE: dict[str, tuple[str, str]] = {
     "charlie_work.cli:run_fleet_review_queue": ("field", "retired"),
     "charlie_work.cli:run_fleet_operator_queue": ("field", "retired"),
     "charlie_work.fleet_status:run_fleet_status": ("field", "retired"),
-    # The config-retirement sweep consumes ``_select_repos`` output even
+    # The config-retirement sweep consumes ``FleetRegistry.select`` output even
     # though it builds no app; a retired repo must not arm or block a
     # deprecated-key retirement.
     "charlie_work.config_retirement_sweep:_enumerate_layer_slots": ("field", "retired"),
