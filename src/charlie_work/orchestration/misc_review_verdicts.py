@@ -27,7 +27,7 @@ from charlie_work.budget_gates import budget_deferral
 from charlie_work.devin_review_resume import resume_exec_rejected_review
 from charlie_work.harnesses import REVIEWER_ADAPTER_KINDS
 from charlie_work.process_utils import find_worker_terminal_status
-from charlie_work.review_claim import DeployInterrupted, step
+from charlie_work.review_claim import DeployInterrupted, VerdictMissed, reap_key, step
 from charlie_work.review_deploy_interruption import (
     deploy_interrupted_review,
     self_deploy_state_path,
@@ -38,7 +38,6 @@ from charlie_work.stalled_review_reap import (
     _reap_orphaned_review_checkouts,
 )
 from charlie_work.verdict_parsing import (
-    REVIEW_MISS_TURN_LIMIT,
     _extract_review_session_summary,
     _parse_review_verdict_from_events,
     _parse_review_verdict_from_files,
@@ -285,31 +284,8 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
                     with _wf.state_lock(self.paths.state_file):
                         state = _wf.load_state(self.paths.state_file)
                         ps = state["prs"].get(str(pr_number), {})
-                        # The turn-limit key means "this dispatch
-                        # lifecycle's session did substantial work then
-                        # died". The provider-throttle sweep reads it to
-                        # deny a rollback (#583) and #584 counts it as a
-                        # turn-limit death, so a session that never
-                        # reached turn 1 must not set it -- that death is
-                        # environmental and says nothing about this PR.
-                        # Issue #1439: a turn-limit death increments the
-                        # per-PR miss streak so the NEXT dispatch's cap
-                        # escalates one step instead of relaunching with
-                        # the identical flat budget. Non-turn-limit deaths
-                        # (launch_failed, died_mid_session) do NOT
-                        # increment -- those have disjoint remediations and
-                        # counting them here would conflate a quota/launch
-                        # outage with a genuine "reviewer ran out of
-                        # navigation budget" signal.
-                        _is_turn_limit_miss = outcome.reason == REVIEW_MISS_TURN_LIMIT
-                        _prior_streak = int(ps.get("review_turn_limit_miss_streak", 0))
-                        _new_streak = _prior_streak + 1 if _is_turn_limit_miss else _prior_streak
-                        state["prs"][str(pr_number)] = {
-                            **ps,
-                            "review_miss_summary_posted": True,
-                            "review_turn_limit_summary_posted": (outcome.did_substantial_work),
-                            "review_turn_limit_miss_streak": _new_streak,
-                        }
+                        miss_change = step(ps, VerdictMissed(outcome.reason))
+                        state["prs"][str(pr_number)] = {**ps, **miss_change.fields}
                         state = _wf.append_event(
                             state,
                             "review_verdict_missed",
@@ -336,7 +312,7 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
                                 # streak into the event so a downstream
                                 # query can reconstruct the cap escalation
                                 # history without a join back to state.
-                                "turn_limit_miss_streak": _new_streak,
+                                "turn_limit_miss_streak": miss_change.streak,
                             },
                             state_path=self.paths.state_file,
                         )
@@ -502,10 +478,7 @@ def _reap_review_verdicts(self, reviews_dir: Path) -> dict[str, Any]:
             # ``started_at``, which a #2090 resume re-stamps, so the resumed
             # session's own death is a fresh claim; the resume count keeps two
             # resumes inside one clock second distinct.
-            claim_key = (
-                f"{pr_state.get('review_dispatched_at')}|{w.started_at}"
-                f"|{pr_state.get('review_exec_resume_count') or 0}"
-            )
+            claim_key = reap_key(pr_state, w.started_at)
             if pr_state.get("review_reaped_for") == claim_key:
                 continue
             # ``w`` is an eager snapshot. Re-validate against the sidecar on

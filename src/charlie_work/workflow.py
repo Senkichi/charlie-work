@@ -115,7 +115,14 @@ from .review_decision import (
     record_decision,
     review_decision,
 )
-from .review_claim import CapExhausted, ClaimPolicy, LaunchAbandoned, cap_reached, step
+from .review_claim import (
+    CapExhausted,
+    ClaimPolicy,
+    LaunchAbandoned,
+    PacketBuilt,
+    cap_reached,
+    step,
+)
 from .review_interdiff import (
     base_turn_cap,
     packet_round_facts,
@@ -3783,29 +3790,7 @@ class OrchestratorApp:
         dispatch_disabled = not self.config.review_dispatch.enabled
         with state_lock(self.paths.state_file):
             state = load_state(self.paths.state_file)
-            # Issue #1351: the dispatch attempt counter is reset only for a
-            # genuinely new head, not on every packet write. ``review()`` is
-            # called every loop pass for a PR stuck on a stale
-            # ``decision``/``reviewed_head_sha`` pair (the ``already_approved``
-            # branch with ``head_matches=False``), so an unconditional reset
-            # raced with ``dispatch_reviews()``'s claim-time increment and the
-            # counter oscillated 1->0->1->0... never reaching
-            # ``max_review_dispatch_attempts`` -- the cap was silently inert and
-            # reviewers re-dispatched indefinitely with no escalation.
-            # ``review_dispatch_attempt_last_head`` baselines the head the
-            # current attempt count is counting against, mirroring the
-            # ``no_op_rework_attempts_last_head`` /
-            # ``conflict_rework_attempts_last_head`` pattern: the counter resets
-            # only when the packetized head advances past it.
             _existing_pr_state = state["prs"].get(str(pr_number), {})
-            _packet_head = pr.get("headRefOid")
-            _prior_attempt_last_head = _existing_pr_state.get("review_dispatch_attempt_last_head")
-            _fresh_dispatch_cycle = (
-                _prior_attempt_last_head is None or _prior_attempt_last_head != _packet_head
-            )
-            _preserved_attempt_count = int(
-                _existing_pr_state.get("review_dispatch_attempt_count", 0)
-            )
             # Issue #1340: the pending-reset decision-file write is inside the
             # state lock, and when a stale-head terminal verdict is voided the
             # state.json ``decision`` field is cleared in the same locked
@@ -3925,37 +3910,8 @@ class OrchestratorApp:
                 "janitor_warnings": list(merged_warnings),
                 "consecutive_failed_merge_attempts": 0,
                 "check_rerun_attempts": verdict.check_rerun_attempts,
-                # Issue #1351: reset the dispatch attempt counter only when
-                # the packet is for a genuinely new head. Rebuilding the
-                # packet for the same head (e.g. a stale already_approved /
-                # head_matches=False loop that calls review() every pass) must
-                # NOT zero the counter -- otherwise review()'s reset races
-                # with dispatch_reviews()'s claim-time increment and
-                # max_review_dispatch_attempts never fires. The companion
-                # ``review_dispatch_attempt_last_head`` baselines the head the
-                # count is against (mirroring no_op/conflict_rework_attempts_
-                # last_head); the counter resets only when the head advances.
-                "review_dispatch_attempt_count": (
-                    0 if _fresh_dispatch_cycle else _preserved_attempt_count
-                ),
-                "review_dispatch_attempt_last_head": _packet_head,
-                # Reset the unreadable-log streak: a new packet is a new
-                # review cycle, so a prior persistent-unreadable condition
-                # must not carry forward and immediately count against the
-                # fresh attempt budget (issue #1069).
-                "review_log_unreadable_streak": 0,
-                "review_api_error_streak": 0,  # issue #1808
-                # Issue #1439: reset the turn-limit miss streak on a fresh
-                # dispatch cycle (new head). A same-head rebuild must NOT zero
-                # it -- mirroring review_dispatch_attempt_count's same-head
-                # preservation (issue #1351) -- or the cap-aware backstop
-                # never converges and a PR that keeps hitting the turn limit
-                # on the same head redispatches forever at the base cap.
-                "review_turn_limit_miss_streak": (
-                    0
-                    if _fresh_dispatch_cycle
-                    else int(_existing_pr_state.get("review_turn_limit_miss_streak", 0))
-                ),
+                # Issues #1351/#1439: review_claim.step owns the same-head preservation rule.
+                **step(_existing_pr_state, PacketBuilt(pr.get("headRefOid"))).fields,
                 # A clean janitor pass ends the no-op-rework epoch (the
                 # janitor's no-op check passing means content actually
                 # moved): without this reset, attempts consumed by a long-

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from charlie_work.review_claim.decide import cap_reached, claimable, reap_view, step
+from charlie_work.review_claim.decide import cap_reached, claimable, reap_key, reap_view, step
 from charlie_work.review_claim.model import (
     CLAIM_FIELDS,
     REARM_FIELDS,
@@ -14,9 +14,12 @@ from charlie_work.review_claim.model import (
     DeathCause,
     DeployInterrupted,
     LaunchAbandoned,
+    PacketBuilt,
     PolicyRequired,
     ReapView,
     ReviewerDied,
+    VerdictMissed,
+    VerdictRecorded,
     WentStale,
 )
 
@@ -31,12 +34,16 @@ __all__ = [
     "DeathCause",
     "DeployInterrupted",
     "LaunchAbandoned",
+    "PacketBuilt",
     "PolicyRequired",
     "ReapView",
     "ReviewerDied",
+    "VerdictMissed",
+    "VerdictRecorded",
     "WentStale",
     "cap_reached",
     "claimable",
+    "reap_key",
     "reap_view",
     "step",
 ]

@@ -20,10 +20,10 @@ PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 PINNED: dict[str, int] = {
     # Resume metadata re-stamps the dispatched Reviewer identity.
     "devin_review_resume.py": 3,
-    # Local packet resets, pending claims, and launch settle literals.
-    "orchestration/local_lanes.py": 31,
-    # Verdict-reap miss bookkeeping and reap-claim markers.
-    "orchestration/misc_review_verdicts.py": 7,
+    # Local pending claims and launch settle literals.
+    "orchestration/local_lanes.py": 26,
+    # Review-effort telemetry and reap-claim markers.
+    "orchestration/misc_review_verdicts.py": 4,
     # The operator re-dispatch command resets the attempt count.
     "orchestration/state_operator_commands.py": 1,
     # The dry-run claim scan report literal names the Reviewer pid field.
@@ -36,10 +36,10 @@ PINNED: dict[str, int] = {
     "stalled_review_reap.py": 0,
     # The release primitive's six literal None writes.
     "state.py": 6,
-    # Verdict recording clears or resets the claim for a completed review.
-    "verdict_rules.py": 7,
-    # Packet bookkeeping, pending claims, launch settle literals, and telemetry.
-    "workflow.py": 34,
+    # Completed-verdict claim writes are owned by review_claim.step.
+    "verdict_rules.py": 0,
+    # Pending claims, launch settle literals, and telemetry.
+    "workflow.py": 29,
 }
 
 
