@@ -23,6 +23,7 @@ import pytest
 
 from _fleet_dispatch_fixtures import (  # noqa: F401  (autouse hermeticity)
     _allocation_config,
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests,
     _per_repo_runtime_paths,
@@ -307,12 +308,15 @@ def test_fleet_reap_sweep_skips_rootless_entry_never_sweeps_cwd(
     _supervisor_cwd(tmp_path, monkeypatch)
     live_root = tmp_path / "live"
     live_root.mkdir()
-    registry = {
-        "repos": {
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(
+        tmp_path,
+        fleet_dir,
+        {
             "owner/rootless": _rootless_entry(root_value),
             "owner/live": {"repo_root": str(live_root)},
-        }
-    }
+        },
+    )
 
     app = MagicMock()
     app._run_review_reap_sweeps.return_value = {
@@ -324,7 +328,6 @@ def test_fleet_reap_sweep_skips_rootless_entry_never_sweeps_cwd(
     }
 
     with (
-        patch("charlie_work.fleet_lanes._load_registry", return_value=registry),
         patch("charlie_work.fleet_lanes.load_layered_config") as mock_cfg,
         patch("charlie_work.fleet_lanes.runtime_paths") as mock_paths,
         patch("charlie_work.fleet_lanes.GitHub"),
@@ -332,7 +335,7 @@ def test_fleet_reap_sweep_skips_rootless_entry_never_sweeps_cwd(
     ):
         mock_cfg.return_value = OrchestratorConfig()
         mock_paths.side_effect = _per_repo_runtime_paths
-        results = _run_fleet_reap_sweep(fleet_dir_override=str(tmp_path / "fleet"))
+        results = _run_fleet_reap_sweep(fleet_dir_override=str(fleet_dir))
 
     assert set(results) == {"owner/live"}
     assert mock_cfg.call_count == 1

@@ -455,7 +455,6 @@ def _sweep_summary() -> dict[str, Any]:
     }
 
 
-@patch("charlie_work.fleet_lanes._load_registry")
 @patch("charlie_work.fleet_lanes.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
@@ -465,14 +464,14 @@ def test_fleet_reap_sweep_runs_once_per_repo_and_records_events(
     mock_gh_class: MagicMock,
     mock_runtime_paths: MagicMock,
     mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
 ) -> None:
     """The sweep runs ``_run_review_reap_sweeps`` once per selected repo --
     the identical block ``dispatch_reviews`` runs -- and records one
     ``fleet_reap_sweep`` event per repo into the fleet-level events.db."""
     names = ("repo1", "repo2")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry(*names, root=tmp_path)["repos"])
     for name in names:
         (tmp_path / name).mkdir()
     mock_load_layered_config.return_value = OrchestratorConfig()
@@ -486,7 +485,6 @@ def test_fleet_reap_sweep_runs_once_per_repo_and_records_events(
         apps.append(app)
     mock_app_class.side_effect = apps
 
-    fleet_dir = tmp_path / "fleet"
     results = _run_fleet_reap_sweep(fleet_dir_override=str(fleet_dir))
 
     assert set(results) == {"owner/repo1", "owner/repo2"}
@@ -502,7 +500,6 @@ def test_fleet_reap_sweep_runs_once_per_repo_and_records_events(
     assert all(e["level"] == "info" for e in events)
 
 
-@patch("charlie_work.fleet_lanes._load_registry")
 @patch("charlie_work.fleet_lanes.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
@@ -512,13 +509,13 @@ def test_fleet_reap_sweep_repo_failure_isolated(
     mock_gh_class: MagicMock,
     mock_runtime_paths: MagicMock,
     mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
 ) -> None:
     """One repo's sweep raising must not starve the rest of the round; the
     failure is recorded as a warning-level fleet_reap_sweep event."""
     names = ("repo1", "repo2")
-    mock_load_registry.return_value = _registry(*names, root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry(*names, root=tmp_path)["repos"])
     for name in names:
         (tmp_path / name).mkdir()
     mock_load_layered_config.return_value = OrchestratorConfig()
@@ -531,7 +528,6 @@ def test_fleet_reap_sweep_repo_failure_isolated(
     app2._run_review_reap_sweeps.return_value = _sweep_summary()
     mock_app_class.side_effect = [app1, app2]
 
-    fleet_dir = tmp_path / "fleet"
     results = _run_fleet_reap_sweep(fleet_dir_override=str(fleet_dir))
 
     assert "error" in results["owner/repo1"]
@@ -545,7 +541,53 @@ def test_fleet_reap_sweep_repo_failure_isolated(
     assert by_repo["owner/repo2"]["level"] == "info"
 
 
-@patch("charlie_work.fleet_lanes._load_registry")
+@patch("charlie_work.fleet_lanes.load_layered_config")
+@patch("charlie_work.fleet_lanes.runtime_paths")
+@patch("charlie_work.fleet_lanes.GitHub")
+@patch("charlie_work.fleet_lanes.OrchestratorApp")
+def test_fleet_reap_sweep_config_error_preserves_type_and_does_not_starve(
+    mock_app_class: MagicMock,
+    mock_gh_class: MagicMock,
+    mock_runtime_paths: MagicMock,
+    mock_load_layered_config: MagicMock,
+    tmp_path: Path,
+) -> None:
+    """An Unresolved config load keeps its original exception type."""
+    names = ("repo1", "repo2")
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry(*names, root=tmp_path)["repos"])
+    for name in names:
+        (tmp_path / name).mkdir()
+
+    def load_config_or_raise(repo_root: Path, *_args: Any, **_kwargs: Any) -> OrchestratorConfig:
+        if repo_root == tmp_path / "repo1":
+            raise RuntimeError("boom")
+        return OrchestratorConfig()
+
+    mock_load_layered_config.side_effect = load_config_or_raise
+    mock_runtime_paths.side_effect = _per_repo_runtime_paths
+    mock_gh_class.return_value = MagicMock()
+    app = MagicMock()
+    app._run_review_reap_sweeps.return_value = _sweep_summary()
+    mock_app_class.return_value = app
+
+    results = _run_fleet_reap_sweep(
+        fleet_dir_override=str(fleet_dir), repos=("owner/repo1", "owner/repo2")
+    )
+
+    assert results["owner/repo1"]["error"] == "RuntimeError: boom"
+    assert results["owner/repo2"]["stalled_reaped"] == 1
+    app._run_review_reap_sweeps.assert_called_once()
+
+    events = query_events(layout.state_file_path(fleet_dir), kind="fleet_reap_sweep")
+    assert len(events) == 2
+    by_repo = {e["repo"]: e for e in events}
+    assert by_repo["owner/repo1"]["level"] == "warning"
+    assert by_repo["owner/repo1"]["payload"]["error"] == "RuntimeError: boom"
+    assert by_repo["owner/repo2"]["level"] == "info"
+    assert "error" not in by_repo["owner/repo2"]["payload"]
+
+
 @patch("charlie_work.fleet_lanes.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
@@ -555,7 +597,6 @@ def test_fleet_reap_sweep_never_takes_supervisor_lock(
     mock_gh_class: MagicMock,
     mock_runtime_paths: MagicMock,
     mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
 ) -> None:
     """AC: the sweep frees dead claims even while the repo's lane holds its
@@ -567,7 +608,8 @@ def test_fleet_reap_sweep_never_takes_supervisor_lock(
     state_lock-serialized / merge-on-write safe against a concurrent lane
     (issue #1874), so it needs -- and takes -- no supervisor lock.
     """
-    mock_load_registry.return_value = _registry("repo1", root=tmp_path)
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, _registry("repo1", root=tmp_path)["repos"])
     (tmp_path / "repo1").mkdir()
     mock_load_layered_config.return_value = OrchestratorConfig()
     mock_runtime_paths.side_effect = _per_repo_runtime_paths
@@ -586,7 +628,7 @@ def test_fleet_reap_sweep_never_takes_supervisor_lock(
             "charlie_work.fleet_dispatch.try_acquire_supervisor_lock",
             MagicMock(side_effect=AssertionError("sweep must not probe the lock")),
         ):
-            results = _run_fleet_reap_sweep(fleet_dir_override=str(tmp_path / "fleet"))
+            results = _run_fleet_reap_sweep(fleet_dir_override=str(fleet_dir))
     finally:
         held.release()
 
@@ -594,7 +636,6 @@ def test_fleet_reap_sweep_never_takes_supervisor_lock(
     assert results["owner/repo1"]["stalled_reaped"] == 1
 
 
-@patch("charlie_work.fleet_lanes._load_registry")
 @patch("charlie_work.fleet_lanes.load_layered_config")
 @patch("charlie_work.fleet_lanes.runtime_paths")
 @patch("charlie_work.fleet_lanes.GitHub")
@@ -604,17 +645,18 @@ def test_fleet_reap_sweep_skips_stale_registry_entries(
     mock_gh_class: MagicMock,
     mock_runtime_paths: MagicMock,
     mock_load_layered_config: MagicMock,
-    mock_load_registry: MagicMock,
     tmp_path: Path,
 ) -> None:
     """A registry entry whose repo_root no longer exists is skipped without
     failing the round -- same stance as the lane loop's stale handling."""
-    mock_load_registry.return_value = {
-        "repos": {
+    _make_fleet_json(
+        tmp_path,
+        tmp_path / "fleet",
+        {
             "owner/dead": {"repo_root": str(tmp_path / "nonexistent")},
             "owner/repo1": {"repo_root": str(tmp_path / "repo1")},
-        }
-    }
+        },
+    )
     (tmp_path / "repo1").mkdir()
     mock_load_layered_config.return_value = OrchestratorConfig()
     mock_runtime_paths.side_effect = _per_repo_runtime_paths
