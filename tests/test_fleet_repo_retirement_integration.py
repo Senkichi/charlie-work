@@ -11,13 +11,16 @@ anything through ``fleet_loop``.
 from __future__ import annotations
 
 import json
+import subprocess
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
 import pytest
 import yaml
 
+import _git_templates
 from _fleet_dispatch_fixtures import (  # noqa: F401  (autouse hermeticity)
     _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests,
@@ -129,6 +132,71 @@ def _write_dead_session(app: OrchestratorApp, repo: Path, number: int, branch: s
         encoding="utf-8",
     )
     return sidecar
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_plain_git_template(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> _git_templates.EnvKey | None:
+    """Charge the ``plain`` git-template cold build to module setup.
+
+    The first ``plain`` materialization in a pytest process runs the template's
+    multi-spawn git build; later materializations are spawn-free copies. Under
+    file-scoped xdist distribution this module's first row otherwise pays that
+    shared cold-start cost in its own ``call`` phase. Module fixtures run before
+    the function-scoped git isolation fixture, so apply the same ``GIT_CONFIG_*``
+    values here: the registry keys templates by environment fingerprint, and a
+    template built without them is never looked up during a test.
+    """
+    if not _git_templates.reuse_enabled():
+        return None
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in _git_templates.GIT_CONFIG_ENV.items():
+            mp.setenv(key, value)
+        _init_repo(tmp_path_factory.mktemp("plain-template-warmup") / "repo")
+        if _git_templates._REGISTRY.lookup("plain") is None:
+            return None
+        return _git_templates.env_fingerprint()
+
+
+@pytest.mark.skipif(
+    not _git_templates.reuse_enabled(),
+    reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
+)
+def test_plain_git_template_warmed_by_module_setup(
+    _warm_plain_git_template: _git_templates.EnvKey | None,  # noqa: F811 (fixture by name)
+    tmp_path: Path,
+) -> None:
+    """The shared ``plain`` template cold build belongs in module setup.
+
+    Every real repo in this module materializes the ``plain`` template. If the
+    first materialization in an xdist worker happens inside a test row, that
+    row pays the multi-spawn template build in ``call`` even though the cost is
+    shared process state. This pin requires the module warm-up to register the
+    template under the same environment fingerprint the call phase uses, and
+    requires a later materialization to be a spawn-free copy.
+    """
+    warmed_env = _warm_plain_git_template
+    assert warmed_env is not None, (
+        "module setup did not leave a plain template registered "
+        "(warm-up missing or its build fell back to the fresh path)"
+    )
+    assert warmed_env == _git_templates.env_fingerprint(), (
+        "module warm-up ran under a different env fingerprint than the call "
+        "phase; its template can never be looked up"
+    )
+    registry = _git_templates._REGISTRY
+    keys_before = set(registry._templates)
+    copies_before = registry.materialized["plain"]
+
+    with mock.patch.object(subprocess, "Popen", wraps=subprocess.Popen) as popen:
+        _init_repo(tmp_path / "probe")
+
+    assert popen.call_count == 0, "the call phase spawned instead of copying the template"
+    assert registry.materialized["plain"] == copies_before + 1
+    assert set(registry._templates) == keys_before, (
+        "the call phase built a new plain template instead of copying the warmed one"
+    )
 
 
 def test_real_wind_down_reaps_a_dead_worker_and_leaves_no_live_work(
