@@ -28,8 +28,9 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from . import git_probes
 from .prompt_test_command import PYTEST_FLAGS, derive_pytest_runner
-from .subprocess_runner import command_failure_message, run_captured
+from .subprocess_runner import RunResult, command_failure_message, run_captured
 from .worktree import list_worktrees, remove_worktree, worktree_path_for_branch
 
 # Generous bound for a full-suite run inside a branch worktree. The suite
@@ -45,6 +46,13 @@ _MERGE_WORKTREE_PREFIX = "local-merge"
 # These are local and fast; the bound exists so a wedged git process cannot
 # stall the loop pass forever.
 GIT_OP_TIMEOUT_SECONDS = 120
+
+
+def _run_captured_late(command: list[str], **kwargs: Any) -> RunResult:
+    return run_captured(command, **kwargs)  # looked up in this module at call time
+
+
+_GIT = git_probes.GitExec(run=_run_captured_late, local_seconds=GIT_OP_TIMEOUT_SECONDS)
 
 
 # The adopted record's status between creation and its first packet commit
@@ -76,13 +84,8 @@ def local_pr_records(state: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def branch_head_sha(repo_root: Path, branch: str) -> str | None:
     """Resolve ``refs/heads/<branch>`` to a commit SHA, or None when absent."""
-    result = run_captured(
-        ["git", "rev-parse", "--verify", f"refs/heads/{branch}"],
-        cwd=repo_root,
-        timeout_seconds=GIT_OP_TIMEOUT_SECONDS,
-    )
-    sha = result.stdout.strip() if result.ok else ""
-    return sha or None
+    tip = git_probes.ref_tip(repo_root, f"refs/heads/{branch}", via=_GIT)
+    return tip.sha if tip.present else None
 
 
 def probe_branch_ref(repo_root: Path, branch: str) -> tuple[bool | None, str | None]:
@@ -181,11 +184,7 @@ def branch_diff(repo_root: Path, base_ref: str, branch: str) -> str | None:
 
 def is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
     """``git merge-base --is-ancestor`` -- True when ancestor is contained in descendant."""
-    return run_captured(
-        ["git", "merge-base", "--is-ancestor", ancestor, descendant],
-        cwd=repo_root,
-        timeout_seconds=GIT_OP_TIMEOUT_SECONDS,
-    ).ok
+    return git_probes.is_ancestor(repo_root, ancestor, descendant, via=_GIT).yes
 
 
 def is_patch_equivalent(repo_root: Path, tip: str, base: str = "HEAD") -> bool:
