@@ -1,6 +1,6 @@
 """Small-run serial policy for the ``-n auto`` addopts default (HS-CW-1).
 
-``pyproject.toml`` puts ``-n auto --dist=load`` in ``addopts`` so a bare
+``pyproject.toml`` puts ``-n auto --dist=loadfile`` in ``addopts`` so a bare
 ``pytest`` distributes. Booting xdist workers (each re-imports and re-collects)
 costs 2-4 s, more than a run of one to three files saves, so
 ``tests/conftest.py`` answers xdist's ``pytest_xdist_auto_num_workers`` hook

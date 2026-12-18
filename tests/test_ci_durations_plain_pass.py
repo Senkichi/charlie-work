@@ -143,7 +143,7 @@ def test_the_refresh_pass_runs_one_plain_recorded_free_pytest(tmp_path: Path) ->
     code, calls = _run(REFRESH, tmp_path)
     assert code == 0
     assert calls == [
-        "uv run --no-sync pytest --tb=short -n auto --dist=load --splits 3 --group 2 "
+        "uv run --no-sync pytest --tb=short -n auto --dist=loadfile --splits 3 --group 2 "
         "--splitting-algorithm duration_based_chunks --durations-path .test_durations "
         "--store-durations | ledger=off map= core= nodeid= start="
     ]
