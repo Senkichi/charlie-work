@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import subprocess
 import tempfile
+import time
 from pathlib import Path
 
 
@@ -78,11 +79,30 @@ def _commit_file(repo_root: Path, relpath: str, content: str, message: str) -> s
 
 
 def _make_branch(repo_root: Path, branch: str, relpath: str, content: str) -> str:
-    """Branch off main with one committed file; return the new head sha."""
-    _git(repo_root, "checkout", "-b", branch)
-    head = _commit_file(repo_root, relpath, content, f"feat: {relpath}")
-    _git(repo_root, "checkout", "main")
-    return head
+    """Branch off main with one committed file without moving the checkout."""
+    message = f"feat: {relpath}\n".encode()
+    content_bytes = content.encode()
+    quoted_path = '"' + relpath.replace("\\", "\\\\").replace('"', '\\"') + '"'
+    stream = b"".join(
+        [
+            f"commit refs/heads/{branch}\n".encode(),
+            f"committer Test User <test@example.test> {int(time.time())} +0000\n".encode(),
+            f"data {len(message)}\n".encode(),
+            message,
+            f"from refs/heads/main\nM 100644 inline {quoted_path}\n".encode(),
+            f"data {len(content_bytes)}\n".encode(),
+            content_bytes,
+            b"\n",
+        ]
+    )
+    subprocess.run(
+        ["git", "fast-import", "--quiet"],
+        cwd=repo_root,
+        input=stream,
+        check=True,
+        capture_output=True,
+    )
+    return _git(repo_root, "rev-parse", f"refs/heads/{branch}").stdout.strip()
 
 
 def _write_issue(

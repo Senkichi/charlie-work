@@ -49,7 +49,9 @@ LOCAL_SUITE_PASSED_FIELDS = (
 )
 
 
-def _local_gate_passed_pairing_current(self, record: dict[str, Any]) -> bool:
+def _local_gate_passed_pairing_current(
+    self, record: dict[str, Any], *, live_head: str | None = None
+) -> bool:
     """Whether a deferred green pairing (issue #2189) still describes the tree.
 
     True only when the record carries ``LOCAL_SUITE_PASSED_FIELDS`` and both
@@ -63,9 +65,9 @@ def _local_gate_passed_pairing_current(self, record: dict[str, Any]) -> bool:
         return False
     branch = str(record.get("branch") or record.get("headRefName") or "")
     base_ref = str(record.get("baseRefName") or local_base_branch(self.repo_root) or "HEAD")
+    branch_tip = live_head if live_head is not None else branch_head_sha(self.repo_root, branch)
     return bool(branch) and (
-        branch_head_sha(self.repo_root, branch) == passed_head
-        and resolve_ref_sha(self.repo_root, base_ref) == passed_base
+        branch_tip == passed_head and resolve_ref_sha(self.repo_root, base_ref) == passed_base
     )
 
 
