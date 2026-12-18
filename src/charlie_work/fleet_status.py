@@ -46,10 +46,9 @@ from concurrent.futures import Future, wait
 from pathlib import Path
 from typing import Any
 
-from . import layout
 from .fleet_dispatch import compute_api_worker_fleet_report
 from .fleet_pause import fleet_pause_status
-from .fleet_registry import _load_registry, _select_repos
+from .fleet_registry import read_fleet_registry
 from .github import GitHub
 from .global_config import load_layered_config
 from .local_issues import github_client_for
@@ -102,8 +101,7 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
     Note: This command does not include per-worker health fields yet. That will be added
     in a follow-up issue (#167) once the worker health abstraction lands.
     """
-    fleet_json_path = layout.fleet_registry_path(override=args.fleet_dir)
-    registry = _load_registry(fleet_json_path)
+    registry = read_fleet_registry(args.fleet_dir)
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
     # Issue #1372: stale entries (repo_root no longer exists) are reported in a
@@ -115,36 +113,26 @@ def run_fleet_status(args: argparse.Namespace) -> CommandResult:
     # aggregate against the heartbeat's 120s subprocess cap.
     stale: list[dict[str, str]] = []
     # Issue #2754: a retired repo is reported as retired, never as stale or
-    # errored, and its status is not recomputed. ``_select_repos`` derives
-    # the flag from the repo's own config, so a fresh flip shows up without
+    # errored, and its status is not recomputed. ``read_retired`` derives the
+    # flag from the repo's own config, so a fresh flip shows up without
     # waiting for the supervisor.
     retired: list[dict[str, str]] = []
 
     live: dict[str, Path] = {}
-    for repo_key, entry in _select_repos(registry, None):
-        repo_root_str = entry.get("repo_root") or ""
-        repo_root = Path(repo_root_str)
-        if entry.get("retired"):
+    for repo in registry.select():
+        repo_root = repo.repo_root
+        repo_root_text = str(repo_root) if repo_root is not None else ""
+        if repo.read_retired():
             # Issue #3348: an unrecorded root reports "", never the cwd.
-            retired.append(
-                {
-                    "repo_key": repo_key,
-                    "repo_root": str(repo_root) if repo_root_str else "",
-                }
-            )
+            retired.append({"repo_key": repo.key, "repo_root": repo_root_text})
             continue
-        if not repo_root_str or not repo_root.exists():
+        if repo_root is None or not repo_root.exists():
             # Issue #1372: a stale entry is not a live failing lane —
             # report it separately so it does not affect the exit code.
             # Issue #3348: an unrecorded root reports "", never the cwd.
-            stale.append(
-                {
-                    "repo_key": repo_key,
-                    "repo_root": str(repo_root) if repo_root_str else "",
-                }
-            )
+            stale.append({"repo_key": repo.key, "repo_root": repo_root_text})
             continue
-        live[repo_key] = repo_root
+        live[repo.key] = repo_root
 
     # Issue #1941: fan the per-repo status calls out on daemon threads --
     # the work is I/O-bound (gh subprocesses / HTTP), each repo gets its own

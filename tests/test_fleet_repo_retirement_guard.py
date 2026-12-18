@@ -21,7 +21,8 @@ so the checks below accept only:
 
 * a direct call to a retirement helper (``retired_pass_disposition`` etc.),
 * an ``if``/``while``/``if-exp`` that branches on a read of the ``retired``
-  registry field (``entry.get("retired")`` or ``entry["retired"]``).
+  registry field (``entry.get("retired")`` or ``entry["retired"]``) or on
+  the typed registry's ``repo.read_retired()`` reader.
 """
 
 from __future__ import annotations
@@ -32,11 +33,22 @@ from pathlib import Path
 import pytest
 
 import charlie_work
-from charlie_work.fleet_registry import _iter_registered_repo_contexts, _select_repos
+from charlie_work.fleet_registry import (
+    FleetRegistry,
+    RegisteredRepo,
+    _iter_registered_repo_contexts,
+    _select_repos,
+    read_fleet_registry,
+)
 from _src_ast import parsed, source_files, source_text
 
 PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
-SELECTORS = {_select_repos.__name__, _iter_registered_repo_contexts.__name__}
+SELECTORS = {
+    _select_repos.__name__,
+    _iter_registered_repo_contexts.__name__,
+    FleetRegistry.select.__name__,
+}
+REGISTRY_READS = {"_load_registry", read_fleet_registry.__name__}
 
 # Calling one of these *is* a retirement check. ``retired_pass_disposition``
 # is the pass-level wind-down/skip decision; ``run_wind_down`` is the
@@ -111,11 +123,18 @@ def _is_retired_key(node: ast.AST) -> bool:
 
 
 def _reads_retired_field(node: ast.AST) -> bool:
-    """Whether *node* reads the ``retired`` field through get/subscript/getattr."""
+    """Whether *node* reads retirement through a registry field or typed reader."""
+    read_retired = RegisteredRepo.read_retired.__name__
     for current in _same_scope_nodes(node):
+        if isinstance(current, ast.Subscript) and _is_retired_key(current.slice):
+            return True
         if not isinstance(current, ast.Call):
             continue
         func = current.func
+        if (isinstance(func, ast.Attribute) and func.attr == read_retired) or (
+            isinstance(func, ast.Name) and func.id == read_retired
+        ):
+            return True
         if (
             isinstance(func, ast.Attribute)
             and func.attr == "get"
@@ -129,8 +148,6 @@ def _reads_retired_field(node: ast.AST) -> bool:
             and len(current.args) >= 2
             and _is_retired_key(current.args[1])
         ):
-            return True
-        if isinstance(current, ast.Subscript) and _is_retired_key(current.slice):
             return True
     return False
 
@@ -165,7 +182,7 @@ def _app_building_scopes(module: str, tree: ast.AST) -> list[tuple[str, str, ast
             inner: set[str] = set()
             for child in ast.iter_child_nodes(node):
                 visit(child, child_name, inner)
-            if "_load_registry" in inner and "OrchestratorApp" in inner:
+            if inner & REGISTRY_READS and "OrchestratorApp" in inner:
                 found.append((module, child_name, node, node.lineno))
             return
         if isinstance(node, ast.Call):
@@ -239,10 +256,10 @@ def test_app_building_scopes_flags_only_the_innermost_def_and_never_a_class_body
 def _scan_lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
     """``(module, qualname, node, line)`` for every app-building per-repo scope.
 
-    A scope needs ``_load_registry`` *and* ``OrchestratorApp`` as direct
-    call names, and ``_direct_calls`` reads those names only off
+    A scope needs one of ``REGISTRY_READS`` *and* ``OrchestratorApp`` as
+    direct call names, and ``_direct_calls`` reads those names only off
     ``ast.Name`` ids and ``ast.Attribute`` attrs -- every such identifier
-    appears verbatim in the file text. A file missing either token cannot
+    appears verbatim in the file text. A file missing those tokens cannot
     hold a matching scope, so it is skipped before ``parsed()`` (the
     sibling-filter shape of issue #2606's family; the residual -- an
     identifier assembled from adjacent string literals -- is out of scope:
@@ -254,7 +271,7 @@ def _scan_lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
     found: list[tuple[str, str, ast.AST, int]] = []
     for path in source_files(PACKAGE_ROOT):
         text = source_text(path)
-        if "_load_registry" not in text or "OrchestratorApp" not in text:
+        if not any(token in text for token in REGISTRY_READS) or "OrchestratorApp" not in text:
             continue
         tree = parsed(path)
         found.extend(_app_building_scopes(_module_name(path), tree))
@@ -332,6 +349,21 @@ def test_scan_sees_the_known_lane(lane_scopes) -> None:
     """Positive control: the scan must find ``fleet_loop``'s app construction."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
     assert ("charlie_work.fleet_dispatch", "fleet_loop") in scopes
+
+
+def test_scan_sees_the_typed_registry_lanes(lane_scopes) -> None:
+    """The queue commands stay scanned when they read the typed registry."""
+    scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
+    assert ("charlie_work.cli", "run_fleet_review_queue") in scopes
+    assert ("charlie_work.cli", "run_fleet_operator_queue") in scopes
+
+
+def test_retired_field_reader_accepts_read_retired_call() -> None:
+    branching = ast.parse("def lane(repo):\n    if repo.read_retired():\n        return\n").body[0]
+    bare_call = ast.parse("def lane(repo):\n    repo.read_retired()\n").body[0]
+
+    assert _branches_on_retired_field(branching)
+    assert not _branches_on_retired_field(bare_call)
 
 
 def test_every_per_repo_lane_uses_retirement_aware_selection(lane_scopes) -> None:
