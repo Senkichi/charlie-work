@@ -47,6 +47,7 @@ from typing import Any
 
 from charlie_work import rescue as rescue_helpers
 from charlie_work.labels import TransitionOutcome
+from charlie_work.review_claim import VerdictRecorded, step
 from charlie_work.unescalate_reset_fields import UNESCALATE_RELEASED_HEAD_KEY
 
 
@@ -213,26 +214,8 @@ def record_verdict(
         "status": "escalated" if escalated else decision,
         "consecutive_failed_merge_attempts": 0,
         **rescue_fields,
-        # The reviewer agent has recorded its verdict. The hub no longer
-        # needs to treat this PR as having an in-flight reviewer; the next
-        # stale-head review-queue entry will re-dispatch cleanly.
-        "review_dispatch_status": "review_dispatch_completed",
-        "reviewer_pid": None,
-        "reviewer_process_start_time": None,
-        # Reset the dispatch attempt counter: a verdict was produced, so
-        # the PR is not stuck. If the head later advances and triggers a
-        # new review cycle, the counter starts fresh.
-        "review_dispatch_attempt_count": 0,
-        # Reset the unreadable-log streak: a verdict proves the
-        # reviewer pipeline is healthy, so any prior
-        # persistent-unreadable condition is resolved (issue #1069).
-        "review_log_unreadable_streak": 0,
-        "review_api_error_streak": 0,  # issue #1808
-        # Issue #1439: a recorded verdict ends the turn-limit miss
-        # streak -- the reviewer reached a conclusion, so any prior
-        # turn-limit deaths no longer count toward the cap-aware
-        # backstop on a future review cycle.
-        "review_turn_limit_miss_streak": 0,
+        # A recorded verdict completes the Review claim; review_claim owns the exact reset.
+        **step(pr_state, VerdictRecorded()).fields,
         # Reviewer session token/cost telemetry (best-effort): merge-update
         # so a call without metrics (e.g. a manual `charlie verdict`)
         # never clobbers metrics recorded by an earlier automated reap.

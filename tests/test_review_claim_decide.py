@@ -20,14 +20,23 @@ from charlie_work.review_claim import (
     DeathCause,
     DeployInterrupted,
     LaunchAbandoned,
+    PacketBuilt,
     PolicyRequired,
     ReapView,
     ReviewerDied,
+    VerdictMissed,
+    VerdictRecorded,
     WentStale,
     cap_reached,
     claimable,
+    reap_key,
     reap_view,
     step,
+)
+from charlie_work.verdict_parsing import (
+    REVIEW_MISS_DIED_MID_SESSION,
+    REVIEW_MISS_LAUNCH_FAILED,
+    REVIEW_MISS_TURN_LIMIT,
 )
 
 FAILED_AT = datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -372,6 +381,133 @@ def test_reviewer_died_without_policy_raises() -> None:
         step({}, _died(DeathCause.NO_VERDICT))
 
 
+def test_verdict_recorded_writes_exactly_seven_keys() -> None:
+    record = {
+        "review_dispatch_pending_at": "pending-at",
+        "review_dispatched_at": "dispatched-at",
+        "review_dispatch_failed_at": "failed-at",
+    }
+
+    change = step(record, VerdictRecorded())
+
+    assert dict(change.fields) == {
+        "review_dispatch_status": "review_dispatch_completed",
+        "reviewer_pid": None,
+        "reviewer_process_start_time": None,
+        "review_dispatch_attempt_count": 0,
+        "review_log_unreadable_streak": 0,
+        "review_api_error_streak": 0,
+        "review_turn_limit_miss_streak": 0,
+    }
+    assert len(change.fields) == 7
+    assert change.over(record)["review_dispatched_at"] == "dispatched-at"
+
+
+PACKET_BUILT_ROWS = [
+    pytest.param({}, "new-head", 0, 0, id="last_head_missing"),
+    pytest.param(
+        {"review_dispatch_attempt_last_head": "same-head"},
+        "same-head",
+        2,
+        3,
+        id="last_head_equal",
+    ),
+    pytest.param(
+        {"review_dispatch_attempt_last_head": "old-head"},
+        "new-head",
+        0,
+        0,
+        id="last_head_different",
+    ),
+    pytest.param(
+        {"review_dispatch_attempt_last_head": "old-head"},
+        None,
+        0,
+        0,
+        id="packet_head_none",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "last_head_fields, head, expected_attempt_count, expected_miss_streak", PACKET_BUILT_ROWS
+)
+def test_packet_built_resets_only_on_a_new_head(
+    last_head_fields: dict[str, Any],
+    head: str | None,
+    expected_attempt_count: int,
+    expected_miss_streak: int,
+) -> None:
+    record = {
+        "review_dispatch_attempt_count": 2,
+        "review_turn_limit_miss_streak": 3,
+        "review_log_unreadable_streak": 4,
+        "review_api_error_streak": 5,
+        **last_head_fields,
+    }
+
+    change = step(record, PacketBuilt(head))
+
+    assert dict(change.fields) == {
+        "review_dispatch_attempt_count": expected_attempt_count,
+        "review_dispatch_attempt_last_head": head,
+        "review_log_unreadable_streak": 0,
+        "review_api_error_streak": 0,
+        "review_turn_limit_miss_streak": expected_miss_streak,
+    }
+
+
+VERDICT_MISSED_ROWS = [
+    pytest.param(REVIEW_MISS_TURN_LIMIT, 0, 1, True, id="turn_limit_prior_zero"),
+    pytest.param(REVIEW_MISS_TURN_LIMIT, 2, 3, True, id="turn_limit_prior_two"),
+    pytest.param(REVIEW_MISS_LAUNCH_FAILED, 0, 0, False, id="launch_failed_prior_zero"),
+    pytest.param(REVIEW_MISS_LAUNCH_FAILED, 2, 2, False, id="launch_failed_prior_two"),
+    pytest.param(REVIEW_MISS_DIED_MID_SESSION, 0, 0, True, id="died_mid_session_prior_zero"),
+    pytest.param(REVIEW_MISS_DIED_MID_SESSION, 2, 2, True, id="died_mid_session_prior_two"),
+]
+
+
+@pytest.mark.parametrize(
+    "reason, prior_streak, expected_streak, expected_summary_posted", VERDICT_MISSED_ROWS
+)
+def test_verdict_missed_table(
+    reason: str, prior_streak: int, expected_streak: int, expected_summary_posted: bool
+) -> None:
+    change = step(
+        {"review_turn_limit_miss_streak": prior_streak},
+        VerdictMissed(reason),
+    )
+
+    assert dict(change.fields) == {
+        "review_miss_summary_posted": True,
+        "review_turn_limit_summary_posted": expected_summary_posted,
+        "review_turn_limit_miss_streak": expected_streak,
+    }
+    assert change.streak == expected_streak
+
+
+@pytest.mark.parametrize(
+    "record, started_at, expected",
+    [
+        pytest.param(
+            {"review_dispatched_at": "dispatched-at", "review_exec_resume_count": 2},
+            "started-at",
+            "dispatched-at|started-at|2",
+            id="with_resume_count",
+        ),
+        pytest.param(
+            {"review_dispatched_at": "dispatched-at"},
+            "started-at",
+            "dispatched-at|started-at|0",
+            id="without_resume_count",
+        ),
+        pytest.param({}, "started-at", "None|started-at|0", id="dispatched_at_missing"),
+    ],
+)
+def test_reap_key_format(record: dict[str, Any], started_at: str, expected: str) -> None:
+    assert reap_key(record, started_at) == expected
+
+
 @pytest.mark.parametrize(
     "stage, expected_keys",
     [
@@ -600,6 +736,8 @@ def test_cap_reached_reasons_are_visible_to_the_escalation_reason_scan() -> None
 
 
 def test_decide_imports_only_model_and_state() -> None:
+    """Name pinned for the collect-only gate (#1538); asserts decide.py's exact import set."""
+
     decide_path = (
         Path(__file__).resolve().parents[1] / "src" / "charlie_work" / "review_claim" / "decide.py"
     )
@@ -622,6 +760,7 @@ def test_decide_imports_only_model_and_state() -> None:
     assert imports == {
         "charlie_work.review_claim.model",
         "charlie_work.state",
+        "charlie_work.verdict_parsing",
         "collections.abc",
         "datetime",
         "typing",

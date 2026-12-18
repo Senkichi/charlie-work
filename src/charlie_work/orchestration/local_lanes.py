@@ -76,7 +76,7 @@ from charlie_work.local_lane import (
 )
 from charlie_work.local_work_park import publishes_pull_requests
 from charlie_work.prompts import prompt_template_digest
-from charlie_work.review_claim import ClaimPolicy, LaunchAbandoned, cap_reached, step
+from charlie_work.review_claim import ClaimPolicy, LaunchAbandoned, PacketBuilt, cap_reached, step
 from charlie_work.review_decision import record_decision
 from charlie_work.review_series_context import (
     build_series_context,
@@ -641,11 +641,6 @@ def _local_build_packet(
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
         _existing = state["prs"].get(str(pr_number), {})
-        _prior_attempt_last_head = _existing.get("review_dispatch_attempt_last_head")
-        _fresh_dispatch_cycle = (
-            _prior_attempt_last_head is None or _prior_attempt_last_head != head
-        )
-        _preserved_attempt_count = int(_existing.get("review_dispatch_attempt_count", 0))
 
         # Stale-verdict void: identical rule to the remote packet builder --
         # a terminal decision pinned to a superseded head is archived into
@@ -703,17 +698,8 @@ def _local_build_packet(
             "janitor_failures": [],
             "janitor_warnings": list(merged_warnings),
             "consecutive_failed_merge_attempts": 0,
-            "review_dispatch_attempt_count": (
-                0 if _fresh_dispatch_cycle else _preserved_attempt_count
-            ),
-            "review_dispatch_attempt_last_head": head,
-            "review_log_unreadable_streak": 0,
-            "review_api_error_streak": 0,  # issue #1808
-            "review_turn_limit_miss_streak": (
-                0
-                if _fresh_dispatch_cycle
-                else int(_existing.get("review_turn_limit_miss_streak", 0))
-            ),
+            # Issues #1351/#1439: review_claim.step owns the same-head preservation rule.
+            **step(_existing, PacketBuilt(head)).fields,
             "no_op_rework_attempts": 0,
             "no_op_rework_attempts_last_head": None,
             # Issue #2837: round kind + interdiff size stamp (remote mirror).

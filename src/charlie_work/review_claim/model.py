@@ -24,9 +24,12 @@ __all__ = [
     "DeathCause",
     "DeployInterrupted",
     "LaunchAbandoned",
+    "PacketBuilt",
     "PolicyRequired",
     "ReapView",
     "ReviewerDied",
+    "VerdictMissed",
+    "VerdictRecorded",
     "WentStale",
 ]
 
@@ -124,6 +127,25 @@ class DeployInterrupted:
 
 
 @dataclass(frozen=True)
+class VerdictMissed:
+    """A Reviewer session ended without a Verdict; ``reason`` is its miss kind."""
+
+    reason: str
+
+
+@dataclass(frozen=True)
+class VerdictRecorded:
+    """A Verdict was recorded: complete the Review claim and reset its streaks."""
+
+
+@dataclass(frozen=True)
+class PacketBuilt:
+    """A Review packet was built for ``head``."""
+
+    head: str | None
+
+
+@dataclass(frozen=True)
 class WentStale:
     """An open or never-claimed Review claim aged past its stale timeout."""
 
@@ -138,7 +160,16 @@ class CapExhausted:
     at: str
 
 
-ClaimStep = LaunchAbandoned | ReviewerDied | DeployInterrupted | WentStale | CapExhausted
+ClaimStep = (
+    LaunchAbandoned
+    | ReviewerDied
+    | DeployInterrupted
+    | VerdictMissed
+    | VerdictRecorded
+    | PacketBuilt
+    | WentStale
+    | CapExhausted
+)
 
 
 @dataclass(frozen=True)
