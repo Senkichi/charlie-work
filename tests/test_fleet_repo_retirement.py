@@ -7,6 +7,8 @@ contract, and the ``charlie fleet retire`` / ``unretire`` commands.
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 import json
 from datetime import UTC, datetime
 from pathlib import Path
@@ -15,19 +17,19 @@ from unittest.mock import ANY, MagicMock, patch
 import pytest
 
 from _fleet_dispatch_fixtures import (  # noqa: F401  (autouse hermeticity)
+    _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests,
     _patch_self_deploy_for_fleet_tests,
-    _per_repo_runtime_paths,
 )
 from charlie_work import cli
-from charlie_work.config import FleetConfig, LocalIssuesConfig, OrchestratorConfig
+from charlie_work.config import OrchestratorConfig
 from charlie_work.fleet_dispatch import (
     _fleet_has_configured_repos,
     _take_fleet_snapshot,
     _touch_registry_last_seen,
     fleet_loop,
 )
-from charlie_work.fleet_lanes import _run_fleet_reap_sweep
+from charlie_work.fleet_lanes import REAL_LANE_PORTS, _run_fleet_reap_sweep, open_lane
 from charlie_work.fleet_registry import (
     _select_repos,
     count_fleet_live_reviews,
@@ -74,6 +76,18 @@ def _repo_entry(repo: Path, config: Path, *, state_dir: Path | None = None) -> d
         "first_seen": stamp,
         "last_seen": stamp,
     }
+
+
+def _real_lane_opener(fleet_dir: Path, app_class: MagicMock) -> functools.partial:
+    return functools.partial(
+        open_lane,
+        fleet_state_path=fleet_dir / "state.json",
+        ports=dataclasses.replace(
+            REAL_LANE_PORTS,
+            GitHub=MagicMock(),
+            OrchestratorApp=app_class,
+        ),
+    )
 
 
 class _FakeGitHub:
@@ -197,60 +211,44 @@ def test_registry_contract_pins_existing_keys(tmp_path: Path) -> None:
 
 
 @patch("charlie_work.fleet_dispatch.compute_api_worker_fleet_report")
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.load_layered_config")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_retired_quiescent_repo_launches_nothing(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_config: MagicMock,
-    mock_load_registry: MagicMock,
     mock_report: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A quiescent retired repo is skipped entirely: no app, no lane, no event."""
     repo = tmp_path / "repo"
     repo.mkdir()
     config_path = _write_config(repo, retired=True)
     entry = _repo_entry(repo, config_path)
-
-    mock_load_registry.return_value = {"repos": {"local/localrepo": entry}}
-    mock_load_config.return_value = OrchestratorConfig(
-        fleet=FleetConfig(retired=True),
-        local_issues=LocalIssuesConfig(enabled=True),
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, {"local/localrepo": entry})
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
     )
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
     mock_report.return_value = None
+    app_class = MagicMock()
 
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         limit=2,
         dry_run=False,
         work_only=False,
+        lane_opener=_real_lane_opener(fleet_dir, app_class),
     )
 
     assert result.data["retired_quiescent"] == ["local/localrepo"]
     assert "local/localrepo" not in result.data["repos"]
-    mock_app_class.assert_not_called()
+    app_class.assert_not_called()
 
 
 @patch("charlie_work.fleet_dispatch.compute_api_worker_fleet_report")
-@patch("charlie_work.fleet_dispatch._load_registry")
-@patch("charlie_work.fleet_dispatch.runtime_paths")
-@patch("charlie_work.fleet_dispatch.GitHub")
-@patch("charlie_work.fleet_dispatch.OrchestratorApp")
 def test_flipping_the_key_takes_effect_on_the_next_pass(
-    mock_app_class: MagicMock,
-    mock_gh_class: MagicMock,
-    mock_runtime_paths: MagicMock,
-    mock_load_registry: MagicMock,
     mock_report: MagicMock,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """No supervisor restart: the real layered loader sees the flipped key.
 
@@ -262,30 +260,36 @@ def test_flipping_the_key_takes_effect_on_the_next_pass(
     repo.mkdir()
     config_path = _write_config(repo, retired=False)
     entry = _repo_entry(repo, config_path)
-    mock_load_registry.return_value = {"repos": {"local/localrepo": entry}}
-    mock_runtime_paths.side_effect = _per_repo_runtime_paths
-    mock_gh_class.return_value = MagicMock()
+    fleet_dir = tmp_path / "fleet"
+    _make_fleet_json(tmp_path, fleet_dir, {"local/localrepo": entry})
+    monkeypatch.setattr(
+        "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
+        lambda *_args: [],
+    )
     mock_report.return_value = None
     app = MagicMock()
     app.loop.return_value = CommandResult(True, "loop complete", {})
-    mock_app_class.return_value = app
+    app_class = MagicMock(return_value=app)
+    opener = _real_lane_opener(fleet_dir, app_class)
 
     fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         limit=2,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
     app.loop.assert_called_once_with(2, merge=None, deadline_exceeded=ANY)
 
     _write_config(repo, retired=True)
     result = fleet_loop(
-        fleet_dir_override=str(tmp_path / "fleet"),
+        fleet_dir_override=str(fleet_dir),
         global_config=None,
         limit=2,
         dry_run=False,
         work_only=False,
+        lane_opener=opener,
     )
     assert result.data["retired_quiescent"] == ["local/localrepo"]
     assert app.loop.call_count == 1
