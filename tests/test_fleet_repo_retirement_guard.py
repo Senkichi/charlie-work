@@ -347,13 +347,7 @@ def lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
 
 
 def test_scan_sees_the_known_lane(lane_scopes) -> None:
-    """Positive control: the scan must find the Reap sweep's app construction."""
-    scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
-    assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
-
-
-def test_scan_sees_the_reap_sweep(lane_scopes) -> None:
-    """The typed registry read keeps the Reap sweep in the discovered scopes."""
+    """Positive control: the typed registry read keeps the Reap sweep scanned."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
     assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
 
