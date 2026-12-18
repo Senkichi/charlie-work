@@ -16,15 +16,14 @@ from charlie_work.config import (
 )
 from charlie_work.dead_worker_sweep.decide_dead_sessions import (
     REDISPATCH_CAP_REASON,
-    EscalationClass,
     dead_fallback_kind,
-    escalation_class,
     launch_failure_escalates,
     launch_failure_redispatch_at,
     redispatch_verdict,
     stamp,
     wants_unsafe_salvage,
 )
+from charlie_work.restart_intensity import EscalationClass, escalation_class
 from charlie_work.throttle_signatures import PROVIDER_THROTTLE_FAILURE_KINDS
 from charlie_work.worktree import WORKTREE_UNSAFE_KINDS
 

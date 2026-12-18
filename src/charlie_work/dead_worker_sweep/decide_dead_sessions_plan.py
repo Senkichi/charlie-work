@@ -19,10 +19,10 @@ from dataclasses import dataclass
 from datetime import datetime
 from enum import Enum
 
+from ..restart_intensity import escalation_class
 from .decide_dead_sessions import (
     BACKGROUND_EXIT_FAILURE_KIND,
     dead_fallback_kind,
-    escalation_class,
     launch_failure_escalates,
     launch_failure_redispatch_at,
     redispatch_verdict,
