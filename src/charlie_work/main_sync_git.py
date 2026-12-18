@@ -10,7 +10,9 @@ from __future__ import annotations
 import os
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
+from . import git_probes
 from .git_retry import run_git_with_retry
 from .main_sync_classify import CheckoutState, IncomingCommit
 from .subprocess_runner import RunResult, run_captured
@@ -25,6 +27,13 @@ _OPERATIONS = (
     ("CHERRY_PICK_HEAD", "cherry_pick_in_progress"),
     ("REVERT_HEAD", "revert_in_progress"),
 )
+
+
+def _run_captured_late(command: list[str], **kwargs: Any) -> RunResult:
+    return run_captured(command, **kwargs)  # looked up in this module at call time
+
+
+_GIT = git_probes.GitExec(run=_run_captured_late, local_seconds=GIT_TIMEOUT_SECONDS)
 
 
 def _git(repo_root: Path, *args: str, timeout: int = GIT_TIMEOUT_SECONDS) -> RunResult:
@@ -203,7 +212,7 @@ def reset_keep(repo_root: Path, sha: str) -> RunResult:
 
 
 def is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
-    return _git(repo_root, "merge-base", "--is-ancestor", ancestor, descendant).returncode == 0
+    return git_probes.is_ancestor(repo_root, ancestor, descendant, via=_GIT).yes
 
 
 def changed_paths(repo_root: Path, start: str, end: str) -> tuple[str, ...]:
@@ -211,8 +220,10 @@ def changed_paths(repo_root: Path, start: str, end: str) -> tuple[str, ...]:
 
 
 def count_commits(repo_root: Path, start: str, end: str) -> int:
-    out = _line(repo_root, "rev-list", "--count", f"{start}..{end}")
-    return int(out) if out and out.isdigit() else 0
+    result = git_probes.count_commits(repo_root, start, end, via=_GIT)
+    if result.inconclusive:
+        return 0
+    return result.count
 
 
 def run_post_sync(repo_root: Path, command: tuple[str, ...], timeout_seconds: int) -> RunResult:
