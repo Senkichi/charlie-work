@@ -16,7 +16,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
 from .config import ReviewDispatchConfig
-from .no_op_checkpoint import _no_op_window_start, _normalized_timestamps
+from .no_op_checkpoint import _normalized_timestamps
+from .restart_intensity import (  # noqa: F401  (deliberate re-export)
+    _windowed_blocked_environment_at,
+    _windowed_foreign_writer_reaps,
+    _windowed_redispatch_at,
+    _windowed_worker_death_at,
+)
 from . import host as _host
 from .state import (
     _REVIEW_DEAD_CLAIM_BACKSTOP_TIMEOUT_MINUTES,
@@ -320,69 +326,6 @@ def _apply_local_review_cap(
     )
 
 
-def _windowed_redispatch_at(
-    entry: dict[str, Any],
-    *,
-    window_minutes: int,
-) -> list[str]:
-    """Return redispatch timestamps within the configured window, type-safely.
-
-    Normalizes ``entry["redispatch_at"]`` to a list of strings, filtering out
-    non-string entries and timestamps older than ``window_minutes`` from now
-    (or older than a no-op checkpoint on ``entry``, if later -- see
-    ``_no_op_window_start``). This prevents crashes when the persisted value
-    is corrupted (e.g., a string instead of a list — ``list("abc")`` would
-    yield individual characters that crash ``datetime.fromisoformat``).
-    """
-    raw = entry.get("redispatch_at")
-    if not isinstance(raw, list):
-        return []
-    window_start = _no_op_window_start(entry, window_minutes=window_minutes)
-    result: list[str] = []
-    for t in raw:
-        if not isinstance(t, str):
-            continue
-        try:
-            if datetime.fromisoformat(t.replace("Z", "+00:00")) >= window_start:
-                result.append(t)
-        except (ValueError, AttributeError):
-            continue
-    return result
-
-
-def _windowed_worker_death_at(
-    entry: dict[str, Any],
-    *,
-    window_minutes: int,
-) -> list[str]:
-    """Return worker-death timestamps within the configured window, type-safely.
-
-    Parallel to ``_windowed_redispatch_at`` but reads
-    ``entry["worker_death_at"]`` — the list of timestamps recorded by the
-    orphan sweep each time it recovers a dead rework worker whose PR head
-    has not moved (issue #1134).  A death is not a no-op: the worker may
-    have completed its work but died before pushing.  Counting deaths
-    against the no-op rework cap mislabels salvageable stranded work as
-    "worker produced nothing."  This helper lets the no-op cap check
-    separate death redispatches from genuine no-op redispatches. Also
-    respects a no-op checkpoint on ``entry`` (see ``_no_op_window_start``).
-    """
-    raw = entry.get("worker_death_at")
-    if not isinstance(raw, list):
-        return []
-    window_start = _no_op_window_start(entry, window_minutes=window_minutes)
-    result: list[str] = []
-    for t in raw:
-        if not isinstance(t, str):
-            continue
-        try:
-            if datetime.fromisoformat(t.replace("Z", "+00:00")) >= window_start:
-                result.append(t)
-        except (ValueError, AttributeError):
-            continue
-    return result
-
-
 def _credit_worker_death(
     entry: dict[str, Any],
     *,
@@ -459,75 +402,6 @@ def _windowed_orphan_redispatch_at(
     redispatch replaces it.
     """
     raw = entry.get("orphan_redispatch_at")
-    if not isinstance(raw, list):
-        return []
-    now = datetime.now(UTC)
-    window_start = now - timedelta(minutes=window_minutes)
-    result: list[str] = []
-    for t in raw:
-        if not isinstance(t, str):
-            continue
-        try:
-            if datetime.fromisoformat(t.replace("Z", "+00:00")) >= window_start:
-                result.append(t)
-        except (ValueError, AttributeError):
-            continue
-    return result
-
-
-def _windowed_blocked_environment_at(
-    entry: dict[str, Any],
-    *,
-    window_minutes: int,
-) -> list[str]:
-    """Return pre-launch environment-block timestamps within the window.
-
-    Parallel to ``_windowed_redispatch_at`` but reads
-    ``entry["blocked_environment_at"]`` -- the list of timestamps recorded
-    each time a rework/fresh dispatch fails at launch with a
-    ``PRE_LAUNCH_BLOCKED_ENVIRONMENT_FAILURE_KINDS`` failure_kind (issue
-    #1393).  These are pre-launch environment conflicts (e.g. a stale
-    foreign worktree) that never started a worker session, so they must
-    NOT count against the redispatch cap (which measures worker output,
-    not environment hygiene).  A separate counter lets the dispatch layer
-    escalate with the correct reason (``dispatch_blocked_environment``)
-    and the blocking path after the same ``max_auto_redispatch`` budget.
-    """
-    raw = entry.get("blocked_environment_at")
-    if not isinstance(raw, list):
-        return []
-    now = datetime.now(UTC)
-    window_start = now - timedelta(minutes=window_minutes)
-    result: list[str] = []
-    for t in raw:
-        if not isinstance(t, str):
-            continue
-        try:
-            if datetime.fromisoformat(t.replace("Z", "+00:00")) >= window_start:
-                result.append(t)
-        except (ValueError, AttributeError):
-            continue
-    return result
-
-
-def _windowed_foreign_writer_reaps(
-    entry: dict[str, Any],
-    *,
-    window_minutes: int,
-) -> list[str]:
-    """Return foreign-writer reap timestamps within the window.
-
-    Issue #1423: parallel to ``_windowed_blocked_environment_at`` but reads
-    ``entry["foreign_writer_reaps"]`` -- the list of timestamps recorded each
-    time a ``worktree_foreign_writer`` block was auto-reaped at the
-    blocked-environment cap exhaustion point (instead of escalating). Each
-    successful reap resets ``blocked_environment_at`` to ``[]``, so without
-    this separate cross-pass counter a persistently-blocked worktree would
-    loop forever between reap and redispatch. The cap is enforced by the
-    caller against ``watchdog.max_foreign_writer_reaps``; when the windowed
-    count is at/over the cap, the caller escalates instead of reaping.
-    """
-    raw = entry.get("foreign_writer_reaps")
     if not isinstance(raw, list):
         return []
     now = datetime.now(UTC)
