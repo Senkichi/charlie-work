@@ -16,7 +16,7 @@ from _local_lane_fixtures import (
 from _review_fixtures import _fake_claude_worker_record
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.paths import runtime_paths
-from charlie_work.state import load_state, save_state, state_lock
+from charlie_work.state import load_state, save_state, state_lock, utc_now
 from charlie_work.workflow import OrchestratorApp
 
 
@@ -76,6 +76,7 @@ def test_local_cap_counts_claims_already_in_flight(tmp_path: Path, launches: lis
         state["prs"]["7"] = {
             **state["prs"]["7"],
             "review_dispatch_status": "review_dispatch_dispatched",
+            "review_dispatched_at": utc_now(),
         }
         save_state(app.paths.state_file, state)
 
