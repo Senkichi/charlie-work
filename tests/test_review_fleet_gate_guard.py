@@ -75,8 +75,24 @@ def _launch_sites() -> list[tuple[str, str, set[str]]]:
     return sites
 
 
+def _port_call_sites() -> list[tuple[str, str]]:
+    sites: list[tuple[str, str]] = []
+    for path in source_files(PACKAGE_ROOT):
+        if path == PORT_MODULE:
+            continue
+        for node in ast.walk(parsed(path)):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if PORT_CALL in _names_in(node):
+                    sites.append((path.name, node.name))
+    return sites
+
+
 def _ungated(sites: list[tuple[str, str, set[str]]]) -> list[tuple[str, str]]:
     return [(mod, fn) for mod, fn, names in sites if not REQUIRED_GATES <= names]
+
+
+def test_only_the_apply_shell_calls_the_reviewer_launch_port() -> None:
+    assert _port_call_sites() == [("apply.py", SHELL_CALL)]
 
 
 def test_every_reviewer_launch_site_is_fleet_gated() -> None:

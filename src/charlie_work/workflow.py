@@ -14,7 +14,6 @@ from .adapters import (
 )
 from .claude_code import (
     launch_claude_worker,  # noqa: F401  (deliberate re-export; patched on the workflow module, reached via review_launch._wf())
-    resolve_review_effort,
     run_quota_probe,  # noqa: F401  (deliberate re-export; used by moved L01 b3 delegates via _wf.)
 )
 from .api_worker import launch_api_worker  # noqa: F401  (deliberate re-export; see review_launch)
@@ -118,16 +117,18 @@ from .review_decision import (
 from .review_claim import (
     CapExhausted,
     ClaimPolicy,
-    LaunchAbandoned,
     PacketBuilt,
     cap_reached,
     step,
 )
-from .review_interdiff import (
-    base_turn_cap,
-    packet_round_facts,
-    round_info_from_record,
+from .review_claim.apply import (
+    DispatchDifferences,
+    DispatchEventShape,
+    QuotaConsequence,
+    ReviewSubject,
+    run_reviewer_dispatch,
 )
+from .review_interdiff import packet_round_facts
 from .review_series_context import (
     build_series_context,
     issue_may_be_series,
@@ -206,11 +207,6 @@ from .instrumentation import (
 )
 from .preflight import (
     run_preflight,  # noqa: F401  (deliberate re-export; Tier D patch target + used by moved L05 _loop_impl delegate via _wf.)
-)
-from .throttle_signatures import (
-    match_quota_tail,
-    match_throttle_tail,
-    parse_reset_clock_time,
 )
 from . import infra_rerun_refusal as _refusal
 from . import markdown_guard
@@ -4780,402 +4776,42 @@ class OrchestratorApp:
                         }
                     )
 
-        # Claim the selected PRs as pending before launching. This is the only
-        # place that writes review_dispatch_pending; the upgrade happens after
-        # each launch so a crash between claim and upgrade is recoverable via
-        # the stale-claim timeout. Named distinctly from `now`/`resolved_now`
-        # above (issue #828's injectable clock) -- this is a write-time stamp,
-        # not a staleness-comparison read, and utc_now() returns a formatted
-        # string rather than a datetime.
-        claim_stamp = utc_now()
-        with state_lock(self.paths.state_file):
-            state = load_state(self.paths.state_file)
-            review_effort_assignments: list[dict[str, Any]] = []
-            # Single source of truth for the review_effort experiment arm:
-            # resolved ONCE here at claim time and threaded through to the
-            # launch call below via resolved_review_effort, so the launch
-            # uses exactly this value instead of re-deriving it (agreement
-            # by construction, not by convention).
-            resolved_review_efforts: dict[int, str] = {}
-            # Issue #1439: resolve the structure-aware turn cap ONCE here at
-            # claim time (mirroring resolved_review_efforts) and thread it
-            # through to the launch call below, so the cap the reviewer runs
-            # with is the cap recorded on the claim -- not a re-derivation that
-            # could diverge if the miss streak changes between claim and launch.
-            resolved_review_turn_caps: dict[int, int] = {}
-            # Issue #2837: this packet's round kind + measured interdiff
-            # size, resolved once at claim time (mirroring the effort/cap
-            # resolution above) and threaded through the claim event.
-            resolved_round_info: dict[int, dict[str, Any]] = {}
-            for candidate in selected:
-                pr_number = candidate["pr"]
-                pr_state = state["prs"].get(str(pr_number), {})
-                attempt_count = int(pr_state.get("review_dispatch_attempt_count", 0))
-                review_effort_used, review_effort_arm = resolve_review_effort(
-                    pr_number, role_cfg.reviewer, self.config.claude_code
-                )
-                resolved_review_efforts[pr_number] = review_effort_used
-                # Issue #1439: read the structure multiplier stamped into the
-                # packet at build time (review()) and the per-PR turn-limit
-                # miss streak, then resolve the final cap. A missing packet
-                # (e.g. a pre-#1439 packet) yields multiplier 1 -- the base
-                # cap, preserving the pre-fix flat budget.
-                _structure_mult = self._read_packet_turn_cap_multiplier(pr_number)
-                _miss_streak = int(pr_state.get("review_turn_limit_miss_streak", 0))
-                # Issue #2837: an incremental round (the packet rendered the
-                # archive-built PR-relative interdiff and its procedure) runs
-                # the smaller base budget; every other kind keeps the flat
-                # ``review_max_turns``. The #1439 escalation multiplies on top.
-                resolved_round_info[pr_number] = round_info_from_record(pr_state)
-                _resolved_cap = resolve_review_turn_cap(
-                    base_turn_cap(pr_state, self.config.review_dispatch),
-                    _structure_mult,
-                    _miss_streak,
-                    self.config.review_dispatch,
-                )
-                resolved_review_turn_caps[pr_number] = _resolved_cap
-                state["prs"][str(pr_number)] = {
-                    **pr_state,
-                    "number": pr_number,
-                    "issue_number": candidate["issue"],
-                    "review_dispatch_status": "review_dispatch_pending",
-                    "review_dispatch_pending_at": claim_stamp,
-                    "review_dispatched_at": None,
-                    "review_dispatch_failed_at": None,
-                    "reviewer_pid": None,
-                    "reviewer_process_start_time": None,
-                    "review_dispatch_attempt_count": attempt_count + 1,
-                    "review_turn_limit_summary_posted": False,
-                    "review_miss_summary_posted": False,
-                    "review_effort_arm": review_effort_arm,
-                    "review_effort_used": review_effort_used,
-                    # Issue #1439: record the resolved cap on the dispatch
-                    # record so the launch and any post-mortem read the same
-                    # value without re-deriving it.
-                    "review_turn_cap": _resolved_cap,
-                }
-                review_effort_assignments.append(
-                    {
-                        "pr_number": pr_number,
-                        "review_effort_arm": review_effort_arm,
-                        "review_effort_used": review_effort_used,
-                        "review_turn_cap": _resolved_cap,
-                        # Issue #2837: round kind + measured interdiff size,
-                        # so each dispatch is splittable by kind and the
-                        # incremental saving is measurable.
-                        **resolved_round_info[pr_number],
-                    }
-                )
-            if selected:
-                state = self.write_gate.append_event(
-                    state,
-                    "review_dispatch_claim",
-                    {
-                        "pr_numbers": [c["pr"] for c in selected],
-                        "count": len(selected),
-                        "review_effort_assignments": review_effort_assignments,
-                        **selection.fleet_report_fields(),
-                    },
-                )
-            self.write_gate.save_state(state)
+        def _pr_head(pr_number: int) -> tuple[str, str] | str:
+            pr = self.gh.pr_view(pr_number)
+            if not pr:
+                return f"PR #{pr_number} not found"
 
-        # Launch reviewers concurrently: each launch is non-blocking (subprocess.Popen),
-        # so this loop quickly spawns all selected processes. Worktree creation
-        # is synchronous per-PR but independent across PRs.
-        launched: list[dict[str, Any]] = []
-        failed: list[dict[str, Any]] = []
-        quota_hit = False
-        # Captured at the moment a launch-time quota hit is detected so the
-        # provider's named reset time (issue #612) can be parsed from it
-        # after the loop and used for the fleet-wide backoff target.
-        quota_hit_error: str | None = None
-        # Issue #1513: which harness launches reviewers is now a config knob,
-        # not always claude-code. ``_adapter_settings`` is the existing
-        # single point that resolves an adapter-specific worker_env (and, for
-        # "api", the ApiWorkerConfig) -- reused here rather than
-        # re-deriving that resolution for reviewer dispatch. Its
-        # worker_model/venv_source fields are NOT reused: both are tuned for
-        # worker dispatch's routed-fallback case and venv_source is moot for
-        # a review checkout (create_review_checkout never materializes a
-        # venv), so the reviewer's model is resolved from
-        # ``self.config.reviewer.model`` below instead, exactly as before.
-        reviewer_harness = role_cfg.reviewer.harness  # issue #2086: the selected chain entry
-        reviewer_adapter_settings = self._adapter_settings(adapter=reviewer_harness)
-        for candidate in selected:
-            pr_number = candidate["pr"]
-            issue_number = candidate["issue"]
-            pr_dir = self.paths.prs / f"pr-{pr_number}"
-            prompt_path = pr_dir / "review-prompt.md"
-            try:
-                if not prompt_path.exists():
-                    failed.append(
-                        {
-                            "pr": pr_number,
-                            "error": "review-prompt.md not found",
-                        }
-                    )
-                    continue
+            branch = str(pr.get("headRefName", ""))
+            if not branch:
+                return "PR headRefName missing"
 
-                pr = self.gh.pr_view(pr_number)
-                if not pr:
-                    failed.append({"pr": pr_number, "error": f"PR #{pr_number} not found"})
-                    continue
+            head_sha = pr.get("headRefOid")
+            if not head_sha:
+                return "PR headRefOid missing"
 
-                branch = str(pr.get("headRefName", ""))
-                if not branch:
-                    failed.append({"pr": pr_number, "error": "PR headRefName missing"})
-                    continue
+            # Cross-repo PRs are never linked for lifecycle purposes by
+            # linked_issue_number, so the only way we see one here is an
+            # unexpected state; strip an owner prefix defensively.
+            if ":" in branch:
+                branch = branch.split(":", 1)[1]
+            return branch, head_sha
 
-                head_sha = pr.get("headRefOid")
-                if not head_sha:
-                    failed.append({"pr": pr_number, "error": "PR headRefOid missing"})
-                    continue
-
-                # Cross-repo PRs are never linked for lifecycle purposes by
-                # linked_issue_number, so the only way we see one here is an
-                # unexpected state; strip an owner prefix defensively.
-                if ":" in branch:
-                    branch = branch.split(":", 1)[1]
-
-                prompt_text = prompt_path.read_text(encoding="utf-8")
-                # Reviewers never use worktrees_dir/venv_source — those key
-                # the worker's branch-slug worktree, which create_review_checkout
-                # (routed to via review=True + head_sha) never touches. Only
-                # repo_root/sessions_dir/env/materialize_dirs/review/head_sha
-                # are meaningful for a reviewer launch. The harness's own
-                # worker-tuning command-template override (e.g.
-                # ``claude_code.command``/``devin.shell_command``) is
-                # deliberately NOT forwarded here: each launch function
-                # hard-pins its own read-only command template for
-                # ``review=True`` regardless of what is passed for
-                # ``command_template``, so passing one through would be
-                # misleading dead code (PR #397 round-2 review, extended to
-                # devin-shell by issue #1513).
-                #
-                # `config` IS forwarded (unlike the above): launch_claude_worker
-                # falls back to a bare default OrchestratorConfig() whenever
-                # config is omitted, which was silently discarding every
-                # review-only pin (review_effort, review_max_turns, and the
-                # review_effort experiment) at the one real dispatch_reviews()
-                # launch site — the effort/max-turns pins only ever worked in
-                # direct launch_claude_worker(config=...) unit tests, never in
-                # an actual dispatch pass. adapters.py's worker-dispatch path
-                # (_run_claude_code_adapter) already forwards config the same
-                # way.
-                record = self.host.launch.launch(
-                    reviewer_harness,
-                    pr_number=pr_number,
-                    branch=branch,
-                    prompt_path=prompt_path,
-                    prompt_text=prompt_text,
-                    head_sha=head_sha,
-                    repo_root=self.repo_root,
-                    reviews_dir=reviews_dir,
-                    review_checkouts=self._layout.review_checkouts,
-                    legacy_review_checkouts=self._layout.legacy_review_checkouts,
-                    config=role_cfg,
-                    worker_env=reviewer_adapter_settings.worker_env,
-                    materialize_dirs=self.config.dispatch.materialize_dirs,
-                    # The review_effort experiment arm was already resolved
-                    # once, above, at claim time (and persisted to state/
-                    # telemetry) -- pass it through so the launcher uses this
-                    # value directly instead of re-resolving it. Ignored by
-                    # the devin-shell launcher (no such CLI concept there).
-                    resolved_review_effort=resolved_review_efforts.get(pr_number),
-                    # Issue #1439: structure-aware turn cap resolved at claim
-                    # time from the packet's structure multiplier + the per-PR
-                    # miss streak. Overrides the flat ``review_max_turns`` so a
-                    # PR threading a monolith gets a raised budget and a
-                    # turn-limit miss escalates the next dispatch's cap.
-                    # Ignored by the devin-shell launcher (no such CLI concept
-                    # there).
-                    max_turns_override=resolved_review_turn_caps.get(pr_number),
-                    # Issue TBD (role-config Phase 1): without this, every
-                    # claude-code reviewer launch would fall back to
-                    # launch_claude_worker's own default model resolution,
-                    # which is resolved_config.worker.model (see
-                    # _apply_model_pin's caller in claude_code.py) -- so a
-                    # worker/reviewer split configuration (different
-                    # worker.model vs reviewer.model) would resolve correctly
-                    # on the config object but never actually change which
-                    # model the reviewer launches with. Passing
-                    # resolved_config.reviewer.model explicitly here as
-                    # model_override is the single enforcement point (used
-                    # verbatim by the devin-shell launcher too; ignored by
-                    # the api launcher, which always pins the provider's own
-                    # model).
-                    model_override=role_cfg.reviewer.model or None,
-                    api_worker_config=reviewer_adapter_settings.api_worker_config,
-                )
-                if record.error or record.pid is None:
-                    error_text = record.error or "launch returned no pid"
-                    # A quota failure is a global condition, not a per-PR
-                    # failure. Stop the pass immediately so the next probe can
-                    # retry once the usage window resets.
-                    if record.error and (
-                        match_throttle_tail(
-                            record.error,
-                            self.config.runtime.throttle_error_markers,
-                        )[0]
-                        # Issue #1684: quota exhaustion is a throttle
-                        # outcome too — the structured
-                        # "cognition.ai/errorKind": "resource_exhausted"
-                        # trailer wins over provider prose drift.
-                        or match_quota_tail(
-                            record.error,
-                            self.config.runtime.quota_error_markers,
-                        )
-                    ):
-                        quota_hit = True
-                        quota_hit_error = record.error
-                        break
-                    failed.append({"pr": pr_number, "error": error_text})
-                else:
-                    launched.append(
-                        {
-                            "pr": pr_number,
-                            "issue": issue_number,
-                            "pid": record.pid,
-                            "process_start_time": record.process_start_time,
-                        }
-                    )
-            except (OSError, GitHubError, ValueError) as exc:
-                failed.append({"pr": pr_number, "error": f"{type(exc).__name__}: {exc}"})
-        role_selection.after_review_launch(
-            reviews_dir, self.write_gate, role_sel, [x["pr"] for x in launched]
+        report = run_reviewer_dispatch(
+            self,
+            [ReviewSubject(c["pr"], c["issue"]) for c in selected],
+            role_sel=role_sel,
+            role_cfg=role_cfg,
+            differences=DispatchDifferences(
+                resolve_head=_pr_head,
+                stamp_issue_number=True,
+                quota=QuotaConsequence.REPO_BACKOFF,
+                event_shape=DispatchEventShape.PR,
+                event_extras=selection.fleet_report_fields(),
+            ),
         )
-
-        # Upgrade claims outside the launch loop. Successful launches become
-        # review_dispatch_dispatched. A quota failure rolls back the claim so
-        # the PR is not wedged by a global condition; it remains dispatchable
-        # once quota is available. Non-quota failures become
-        # review_dispatch_failed.
-        with state_lock(self.paths.state_file):
-            state = load_state(self.paths.state_file)
-            launched_prs = {x["pr"] for x in launched}
-            failed_prs = {x["pr"] for x in failed}
-            for candidate in selected:
-                pr_number = candidate["pr"]
-                issue_number = candidate["issue"]
-                pr_state = state["prs"].get(str(pr_number), {})
-                if pr_number in launched_prs:
-                    launch_info = next(x for x in launched if x["pr"] == pr_number)
-                    state["prs"][str(pr_number)] = {
-                        **pr_state,
-                        "number": pr_number,
-                        "issue_number": issue_number,
-                        "review_dispatch_status": "review_dispatch_dispatched",
-                        "review_dispatched_at": utc_now(),
-                        "review_dispatch_pending_at": None,
-                        "review_dispatch_failed_at": None,
-                        # A successful launch supersedes any earlier failure:
-                        # without this reset the last error string is carried
-                        # forward verbatim by the **pr_state spread forever.
-                        "review_dispatch_error": None,
-                        "reviewer_pid": launch_info["pid"],
-                        "reviewer_process_start_time": launch_info["process_start_time"],
-                    }
-                elif pr_number in failed_prs:
-                    fail_info = next(x for x in failed if x["pr"] == pr_number)
-                    failed_state = {
-                        **pr_state,
-                        "number": pr_number,
-                        "issue_number": issue_number,
-                        "review_dispatch_status": "review_dispatch_failed",
-                        "review_dispatch_failed_at": utc_now(),
-                        "review_dispatch_pending_at": None,
-                        "review_dispatched_at": None,
-                        "reviewer_pid": None,
-                        "reviewer_process_start_time": None,
-                    }
-                    failed_state["review_dispatch_error"] = fail_info["error"]
-                    state["prs"][str(pr_number)] = failed_state
-                else:
-                    # Quota failure (or not reached due to break) — roll back
-                    # the pending claim so the PR stays dispatchable. Also
-                    # decrement the attempt counter: no reviewer actually ran,
-                    # so this global condition must not consume the per-PR
-                    # dispatch attempt budget (3 quota hits would otherwise
-                    # escalate a PR that was never reviewed).
-                    change = step(pr_state, LaunchAbandoned())
-                    state["prs"][str(pr_number)] = change.over(pr_state)
-
-            if quota_hit:
-                now_dt = self.host.clock.now()
-                # Issue #612: parse the provider's named reset clock time
-                # from the launch error (e.g. "resets 1:20am
-                # (America/Los_Angeles)") so the backoff targets the stated
-                # reset instead of a fixed quota_reset_hours guess.
-                reset_at = (
-                    parse_reset_clock_time(quota_hit_error, now_dt) if quota_hit_error else None
-                )
-                state, quota_record = _set_reviewer_quota_exhausted_with_backoff(
-                    state,
-                    self.config,
-                    now_dt,
-                    reset_at=reset_at,
-                    adapter_kind=role_selection.selection_adapter_kind(role_sel),
-                    # The hit lands on the entry selection launched (#2279):
-                    # stamp it so a fallback's window can never pin the
-                    # recovered primary on the same adapter.
-                    harness=role_sel.entry.harness if role_sel.entry is not None else None,
-                    model=role_sel.entry.model if role_sel.entry is not None else None,
-                )
-                role_selection.record_launch_quota_hit(
-                    role_sel, quota_record.get("throttled_until")
-                )
-                # Distinct, queryable event for a launch-time quota hit
-                # (issue #612): mirrors the stalled-sweep event so a quota
-                # exhaustion is diagnosable from either detection path.
-                #
-                # Routed through self.write_gate (issue #1264, W6 PR2) rather
-                # than a bare append_event: this whole block sits under
-                # ``with state_lock(...)`` with no local dry_run check of its
-                # own -- the only thing keeping it from running under
-                # dry_run=True today is the exhaustive early return several
-                # hundred lines above, in a different branch of this same
-                # method. Gate-internal checking makes that protection
-                # structural instead of relying on the distant guard staying
-                # correct (R7).
-                state = self.write_gate.append_event(
-                    state,
-                    "review_quota_exhausted",
-                    {
-                        "throttled_until": quota_record.get("throttled_until"),
-                        "probe_after": quota_record.get("probe_after"),
-                        "reset_at": quota_record.get("reset_at"),
-                        "consecutive_probe_failures": quota_record.get(
-                            "consecutive_probe_failures"
-                        ),
-                        "source": "launch_quota_hit",
-                    },
-                )
-
-            state = self.write_gate.append_event(
-                state,
-                "review_dispatch",
-                {
-                    "launched": [x["pr"] for x in launched],
-                    "failed": [x["pr"] for x in failed],
-                    "quota_hit": quota_hit,
-                    # Issue #2837: per-selected-PR round kind + measured
-                    # interdiff size, the dispatch-side measurement pair for
-                    # the incremental-review saving.
-                    "review_round_kinds": {
-                        str(pr): info["review_round_kind"]
-                        for pr, info in resolved_round_info.items()
-                    },
-                    "review_interdiff_counts": {
-                        str(pr): {
-                            "files": info["review_interdiff_files"],
-                            "lines": info["review_interdiff_lines"],
-                        }
-                        for pr, info in resolved_round_info.items()
-                    },
-                    **selection.fleet_report_fields(),
-                },
-            )
-            self.write_gate.save_state(state)
+        launched = list(report.launched)
+        failed = list(report.failed)
+        quota_hit = report.quota_hit
 
         ok = not failed and not quota_hit
 
