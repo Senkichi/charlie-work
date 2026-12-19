@@ -136,8 +136,7 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         "stale_pending_claim",
         slots=(("a", _slot(**_pending(INSTANT_STALE))),),
-        expect_remote=(("launched", ("a",)),),
-        expect_local=(("launched", ()),),
+        expect=(("launched", ("a",)),),
     ),
     Scenario(
         "failed_no_failed_at",
@@ -153,12 +152,27 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         "dead_dispatched_backstop",
         slots=(("a", _slot(**_dispatched(INSTANT_BACKSTOP, _DEAD_PID))),),
-        expect_remote=(("launched", ("a",)),),
-        expect_local=(("launched", ()),),
+        expect=(("launched", ("a",)),),
     ),
     Scenario(
         "dispatched_live_in_flight",
         slots=(("a", _slot(**_dispatched(INSTANT_FRESH, _DEAD_PID))),),
+        alive_pids=(_DEAD_PID,),
+        expect=(("launched", ()),),
+    ),
+    Scenario(
+        "stale_pending_claim_is_reclaimed",
+        slots=(("a", _slot(**_pending(INSTANT_STALE))),),
+        expect=(("launched", ("a",)),),
+    ),
+    Scenario(
+        "dead_dispatched_claim_past_backstop_is_reclaimed",
+        slots=(("a", _slot(**_dispatched(INSTANT_BACKSTOP, _DEAD_PID))),),
+        expect=(("launched", ("a",)),),
+    ),
+    Scenario(
+        "live_dispatched_claim_is_held",
+        slots=(("a", _slot(**_dispatched(INSTANT_BACKSTOP, _DEAD_PID))),),
         alive_pids=(_DEAD_PID,),
         expect=(("launched", ()),),
     ),
@@ -256,6 +270,9 @@ MATCHING_SCENARIOS: tuple[str, ...] = (
     "turn_limit_miss_block",
     "failed_stale_redispatched",
     "dispatched_live_in_flight",
+    "stale_pending_claim_is_reclaimed",
+    "dead_dispatched_claim_past_backstop_is_reclaimed",
+    "live_dispatched_claim_is_held",
 )
 
 
@@ -418,35 +435,6 @@ DECLARED_DIFFERENCES: tuple[DeclaredDifference, ...] = (
             "events.order",
         ),
         when=lambda diff: diff.scenario == "in_flight_basis",
-    ),
-    DeclaredDifference(
-        "Stale pending claim",
-        (
-            "a pending claim older than 5 minutes is Claimable on the PR path; the "
-            "Local path counts it in flight and skips it"
-        ),
-        (
-            "launched",
-            "slots.a.claim.",
-            "events.review_dispatch_claim#0.",
-            "events.order",
-        ),
-        when=lambda diff: diff.scenario == "stale_pending_claim",
-    ),
-    DeclaredDifference(
-        "Dead dispatched claim backstop",
-        (
-            "a dispatched claim with a dead Reviewer and review_dispatched_at older "
-            "than 15 minutes, or missing, is Claimable on the PR path; the Local path "
-            "counts it in flight and skips it"
-        ),
-        (
-            "launched",
-            "slots.a.claim.",
-            "events.review_dispatch_claim#0.",
-            "events.order",
-        ),
-        when=lambda diff: diff.scenario == "dead_dispatched_backstop",
     ),
     DeclaredDifference(
         "Failed claim with no failed_at",

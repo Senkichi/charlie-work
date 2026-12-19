@@ -75,7 +75,7 @@ from charlie_work.local_lane import (
 )
 from charlie_work.local_work_park import publishes_pull_requests
 from charlie_work.prompts import prompt_template_digest
-from charlie_work.review_claim import ClaimPolicy, PacketBuilt, cap_reached, step
+from charlie_work.review_claim import ClaimPolicy, PacketBuilt, cap_reached, claimable, step
 from charlie_work.review_claim.apply import (
     DispatchDifferences,
     DispatchEventShape,
@@ -776,12 +776,16 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
             continue
         rd_status = record.get("review_dispatch_status")
         if rd_status in ("review_dispatch_pending", "review_dispatch_dispatched"):
-            # A live claim is owned by the dispatched reviewer; a stale one is
-            # rolled to review_dispatch_failed by the stalled-review sweep
-            # (which runs ahead of this pass inside dispatch_reviews). Either
-            # way it is not dispatchable here.
-            in_flight += 1
-            continue
+            # A claim still owned by its Reviewer counts against capacity; a
+            # reclaimable one falls through as a candidate.
+            if not claimable(
+                record,
+                policy,
+                now=now,
+                is_alive=lambda record=record: _wf._reviewer_pid_alive(record),
+            ):
+                in_flight += 1
+                continue
         if rd_status == "review_dispatch_failed":
             failed_at = record.get("review_dispatch_failed_at")
             if not is_claim_stale(
