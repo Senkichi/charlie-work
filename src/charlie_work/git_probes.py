@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
 
-from . import safe_ref, subprocess_runner
+from . import git_retry, safe_ref, subprocess_runner
 from .subprocess_runner import RunResult
 
 RunCommand = Callable[..., RunResult]
@@ -305,4 +305,50 @@ def count_commits(
         ["git", "rev-list", "--count", f"{start}..{end}"],
         cwd,
         via,
+    )
+
+
+def remote_branch_tip(cwd: Path, branch: str, *, via: GitExec = DEFAULT_EXEC) -> RefTip:
+    """Answer where ``refs/heads/{branch}`` points on the origin remote."""
+    try:
+        safe_ref.require_valid_ref_name(branch, context="remote_branch_tip")
+    except ValueError as exc:
+        return RefTip(Tri.INCONCLUSIVE, failure=_validation_failure(exc))
+
+    argv = ["git", "ls-remote", "origin", f"refs/heads/{branch}"]
+    result = git_retry.run_remote_read(
+        argv,
+        cwd=cwd,
+        timeout_seconds=via.remote_read_seconds,
+        run_command=via.run,
+    )
+    if not result.ok:
+        return RefTip(Tri.INCONCLUSIVE, failure=_run_failure("ls_remote", argv, result))
+    stdout = result.stdout.strip()
+    if stdout:
+        return RefTip(Tri.YES, sha=stdout.split()[0])
+    return RefTip(Tri.NO)
+
+
+def fetch_origin(
+    cwd: Path,
+    *refspecs: str,
+    extra_env: dict[str, str] | None = None,
+    via: GitExec = DEFAULT_EXEC,
+) -> RunResult:
+    """Fetch ``refspecs`` from origin through the retried remote-read runner."""
+    argv = ["git", "fetch", "origin", *refspecs]
+    if extra_env is None:
+        return git_retry.run_remote_read(
+            argv,
+            cwd=cwd,
+            timeout_seconds=via.remote_read_seconds,
+            run_command=via.run,
+        )
+    return git_retry.run_remote_read(
+        argv,
+        cwd=cwd,
+        timeout_seconds=via.remote_read_seconds,
+        run_command=via.run,
+        extra_env=extra_env,
     )
