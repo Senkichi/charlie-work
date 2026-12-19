@@ -9,7 +9,11 @@ from typing import Any, Callable
 
 import pytest
 from _fakes_github import FakeGitHub
-from _review_fixtures import _fake_claude_worker_record
+from _review_fixtures import (
+    _dispatch_reviews_app,
+    _fake_claude_worker_record,
+    _write_review_packet,
+)
 from charlie_work import role_quota_ledger, role_selection
 from charlie_work.atomic_write import write_json_atomic
 from charlie_work.config import OrchestratorConfig
@@ -18,6 +22,7 @@ from charlie_work.paths import runtime_paths
 from charlie_work.review_claim.apply import (
     DispatchDifferences,
     DispatchEventShape,
+    DispatchReport,
     QuotaConsequence,
     ReviewSubject,
     run_reviewer_dispatch,
@@ -284,3 +289,49 @@ def test_issue_number_is_stamped_only_when_asked(
         assert "issue_number" not in record
     else:
         assert record["issue_number"] == expected
+
+
+def test_dispatch_reviews_hands_pr_differences_to_the_shell(monkeypatch, tmp_path: Path) -> None:
+    prs = [
+        {
+            "number": 100,
+            "title": "Fix #10",
+            "url": "https://example.test/pull/100",
+            "headRefName": "agent/issue-10-fix",
+            "baseRefName": "main",
+            "headRefOid": "sha-100",
+            "mergeStateStatus": "CLEAN",
+            "body": "Closes #10",
+            "labels": [],
+            "isCrossRepository": False,
+            "state": "OPEN",
+        }
+    ]
+    app = _dispatch_reviews_app(tmp_path, prs=prs)
+    _write_review_packet(tmp_path, 100, "sha-100")
+    calls: list[tuple[Any, Any]] = []
+
+    def recorder(
+        app_arg: OrchestratorApp,
+        subjects: list[ReviewSubject],
+        *,
+        role_sel: Any,
+        role_cfg: Any,
+        differences: DispatchDifferences,
+    ) -> DispatchReport:
+        calls.append((subjects, differences))
+        return DispatchReport(claimed=(), launched=(), failed=(), quota_hit=False)
+
+    monkeypatch.setattr("charlie_work.workflow.run_reviewer_dispatch", recorder)
+
+    result = app.dispatch_reviews()
+
+    assert result.ok is True
+    assert len(calls) == 1
+    subjects, differences = calls[0]
+    assert len(subjects) == 1
+    assert subjects[0].pr_number == 100
+    assert subjects[0].issue_number == 10
+    assert differences.stamp_issue_number is True
+    assert differences.quota is QuotaConsequence.REPO_BACKOFF
+    assert differences.event_shape is DispatchEventShape.PR

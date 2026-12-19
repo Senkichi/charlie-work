@@ -38,8 +38,8 @@ PINNED: dict[str, int] = {
     "state.py": 6,
     # Completed-verdict claim writes are owned by review_claim.step.
     "verdict_rules.py": 0,
-    # Pending claims, launch settle literals, and telemetry.
-    "workflow.py": 29,
+    # PR-path pending claims and launch settle writes are owned by review_claim.apply.
+    "workflow.py": 0,
 }
 
 
