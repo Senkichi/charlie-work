@@ -4068,39 +4068,27 @@ class OrchestratorApp:
         now: datetime | None = None,
         launch_lock: FleetLaunchLock | None = None,
     ) -> _CommandResult:
-        """Launch reviewer sessions concurrently for queued PRs.
+        """Launch Reviewer sessions concurrently for queued PRs.
 
-        Issue #370: a deterministic loop stage that turns ``review_queue()```
-        into launched, sidecar-tracked reviewer processes. Reviewers are
-        launched through whichever harness ``self.config.reviewer.harness``
-        names (issue #1513: claude-code, devin-shell, or api -- the
-        ``review_launch._REVIEW_LAUNCHERS`` table); there is no provider-rate-limit
-        governor here — only an optional local-only process cap
-        (``max_local_review_processes``) to protect the host from too many
-        concurrent reviewer worktrees.
+        After the Verdict and stale-claim sweeps, escalation-label repair, the
+        enabled/dry-run/quota gates, and the rescue partition, this pass
+        realizes the fleet review lock and selects ordinary candidates through
+        the shared ``_select_review_dispatch_candidates``. PR-path filters and
+        routing then handle empty diffs, already-approved heads, attempt-cap
+        escalations, and merge conflicts. ``launch_lock`` (issue #2084) is held
+        through claim -> launch and released by the decorator on every exit.
 
-        ``launch_lock`` (issue #2084) is supplied by ``@fleet_review_lock``: a
-        pending fleet-launch-lock handle (no-op while
-        ``fleet.global_max_concurrent_reviews`` is 0) realized just before
-        candidate selection, held through claim -> launch, released by the
-        decorator on every exit path (same shape as the worker lanes).
+        Claim, launch, and settle are handed to ``run_reviewer_dispatch`` with
+        the PR ``DispatchDifferences``: ``gh`` PR head resolution, issue-number
+        stamping, ``QuotaConsequence.REPO_BACKOFF``, the PR Event shape, and the
+        selection's fleet report fields. The shell stamps pending Review claims
+        under one lock, launches outside it, and settles each claim as
+        dispatched, failed, or abandoned under a second lock.
 
-        The double-dispatch protection is a two-phase claim on
-        ``state["prs"][pr]``: this method writes ``review_dispatch_pending``,
-        launches outside the lock, then upgrades to ``review_dispatch_dispatched``
-        or ``review_dispatch_failed``. Overlapping passes see the pending claim
-        and skip until it goes stale. A reviewer that dies without a verdict is
-        freed by ``_detect_and_handle_stalled_reviews`` after the stale-claim
-        timeout, making the PR re-dispatchable.
-
-        ``now`` (issue #828) is the injectable clock for this entire pass: it
-        is resolved once below and forwarded to every ``is_claim_stale`` check
-        this method drives, directly (via ``_is_review_dispatchable``) and
-        indirectly (via ``_detect_and_handle_stalled_reviews``), instead of
-        each one independently racing the wall clock. Defaults to
-        ``datetime.now(UTC)`` when omitted, so production behavior is
-        byte-identical; tests can freeze it and assert exact equality instead
-        of a wall-clock-tolerance proximity check.
+        ``now`` (issue #828) is the injectable clock for this pass. It is
+        resolved once and forwarded to the sweep and selection machinery;
+        production defaults to the host clock, while tests can freeze time and
+        assert exact equality instead of using wall-clock tolerances.
         """
         resolved_now = now if now is not None else self.host.clock.now()
         reviews_dir = self._layout.reviews_dir

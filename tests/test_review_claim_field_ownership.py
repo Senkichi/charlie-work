@@ -20,26 +20,19 @@ PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 PINNED: dict[str, int] = {
     # Resume metadata re-stamps the dispatched Reviewer identity.
     "devin_review_resume.py": 3,
-    # Pending claims and launch settle writes are owned by review_claim.step.
-    "orchestration/local_lanes.py": 0,
-    # Review-effort telemetry and reap-claim markers.
+    # The reap compare-and-set writes and clears review_reaped_for; the other
+    # two literals copy review-effort telemetry into session metrics.
     "orchestration/misc_review_verdicts.py": 4,
     # The operator re-dispatch command resets the attempt count.
     "orchestration/state_operator_commands.py": 1,
     # The dry-run claim scan report literal names the Reviewer pid field.
     "orchestration/state_review_reap.py": 1,
-    # Harness-auth deaths reset the three streaks and summary latch.
+    # Issue #3583: measured owner. LaunchAbandoned covers the claim rollback
+    # but not the harness-auth classifier's reset of the three death-streak
+    # counters and turn-limit summary latch, so those four writes remain here.
     "review_harness_auth.py": 4,
-    # Provider-outage claim writes are owned by review_claim.step.
-    "review_provider_outage.py": 0,
-    # Stalled-sweep claim writes are owned by review_claim.step.
-    "stalled_review_reap.py": 0,
     # The release primitive's six literal None writes.
     "state.py": 6,
-    # Completed-verdict claim writes are owned by review_claim.step.
-    "verdict_rules.py": 0,
-    # PR-path pending claims and launch settle writes are owned by review_claim.apply.
-    "workflow.py": 0,
 }
 
 
@@ -92,6 +85,17 @@ def _violations(counts: dict[str, int], pinned: dict[str, int]) -> list[str]:
 def test_claim_field_writes_match_the_pinned_census() -> None:
     problems = _violations(_scan_tree(PACKAGE_ROOT), PINNED)
     assert not problems, "\n".join(problems)
+
+
+def test_final_owner_set_is_pinned() -> None:
+    assert set(PINNED) == {
+        "devin_review_resume.py",
+        "orchestration/misc_review_verdicts.py",
+        "orchestration/state_operator_commands.py",
+        "orchestration/state_review_reap.py",
+        "review_harness_auth.py",
+        "state.py",
+    }
 
 
 def test_scanner_counts_dict_keys_and_subscript_stores(tmp_path: Path) -> None:

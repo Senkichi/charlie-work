@@ -743,21 +743,22 @@ def _local_build_packet(
 
 @fleet_review_lock(lambda data: CommandResult(True, "local review dispatch pass", data))
 def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None) -> dict[str, Any]:
-    """Claim and launch reviewers for lane records whose head is packetized.
+    """Dispatch Reviewers for Local-path records whose packetized head awaits review.
 
-    ``launch_lock`` (issue #2084) is supplied by ``@fleet_review_lock`` and is
-    realized/clamped below exactly as in ``dispatch_reviews``.
+    The pass scans records in ``reviewing`` status, skipping one whose Review
+    claim is live or not yet reclaimable, whose Verdict is already recorded,
+    or whose prompt is missing; a record whose Review claim cap is reached
+    escalates instead. Survivors are selected through the shared
+    ``_select_review_dispatch_candidates``. ``launch_lock`` (issue #2084) is
+    supplied by ``@fleet_review_lock``, realized after that lock-free scan, and
+    the selection is clamped to the fleet budget.
 
-    Claim, launch, and settle run through ``review_claim.apply``'s shared
-    shell: pending claim stamped under one lock, launches outside it, then a
-    second lock upgrades the claim to dispatched/failed. The verdict reap,
-    stale-claim sweep, and checkout reapers are the shared
-    ``stalled_review_reap``/``misc_review_verdicts`` machinery, which treats a
-    local record identically once the claim fields are set.
-
-    In-flight capacity comes from the shared review-dispatch selection's live
-    Reviewer count, exactly as on the PR path; claim fields decide only whether
-    their own record may be reclaimed.
+    Claim, launch, and settle are handed to ``run_reviewer_dispatch`` with the
+    Local ``DispatchDifferences``: resolution of the recorded branch and
+    packet head, no issue-number stamp, ``QuotaConsequence.LEDGER_ONLY``, and
+    the Local Event shape. Once the Review claim fields are set, the shared
+    Verdict reap, stale-claim sweep, and checkout reapers recover the record
+    through the same machinery as a PR record.
     """
     result: dict[str, Any] = {
         "claimed": [],
