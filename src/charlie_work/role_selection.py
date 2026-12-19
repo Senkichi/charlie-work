@@ -570,13 +570,15 @@ def record_launch_quota_hit(
 def record_error_quota_hit(
     selection: RoleSelection, error_text: str | None, config: Any, *, source: str
 ) -> bool:
-    """A launch error matched the quota markers, with no per-repo backoff record.
+    """Record the Local path's ``QuotaConsequence.LEDGER_ONLY`` consequence.
 
-    The local review lane has no ``reviewer_quota`` gate; its launch-time
-    quota hit still teaches the fleet ledger. The window is the provider's
-    stated reset (plus the resume margin) when the error names one, else
-    ``review_dispatch.quota_reset_hours`` -- the same targets the remote
-    lane's backoff uses.
+    The Reviewer dispatch shell calls this when a Local launch error matches
+    the throttle or quota markers. The hit teaches the Quota ledger but arms
+    no per-repo ``reviewer_quota`` backoff; that backoff is armed only on the
+    PR path by ``QuotaConsequence.REPO_BACKOFF`` while issue #2089 is open.
+    The window is the provider's stated reset (plus the resume margin) when the
+    error names one, else ``review_dispatch.quota_reset_hours`` -- the same
+    targets the PR path's backoff uses.
     """
     from datetime import timedelta
 

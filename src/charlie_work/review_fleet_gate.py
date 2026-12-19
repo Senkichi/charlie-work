@@ -30,11 +30,10 @@ fleet count is read.
 The fleet lock is the SAME file the worker lanes use. Each lane opts in only
 when ITS cap is enabled, and the lock is held across count -> claim -> launch
 so two repos cannot both read a stale fleet reviewer count and over-dispatch
-the shared cap. Both reviewer dispatchers go through it. The no-remote
-``_local_dispatch_reviewers`` launches through ``run_reviewer_dispatch``;
-``dispatch_reviews`` still launches inline. Each dispatcher carries the gates
-itself, and the AST guard in ``tests/test_review_fleet_gate_guard.py`` fails
-if a new caller bypasses them.
+the shared cap. Both reviewer dispatchers launch through
+``run_reviewer_dispatch`` and carry the gates themselves. The AST guard in
+``tests/test_review_fleet_gate_guard.py`` treats any caller of that shell as a
+launch site and fails if a new caller bypasses the gates.
 """
 
 from __future__ import annotations
