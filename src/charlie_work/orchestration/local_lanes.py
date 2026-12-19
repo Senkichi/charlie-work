@@ -45,7 +45,6 @@ from charlie_work import review_interdiff as _review_interdiff
 from charlie_work.command_result import CommandResult
 from charlie_work.worker_pid_stamp import stamp_worker_process
 from charlie_work.adapters import SessionRequest
-from charlie_work.claude_code import resolve_review_effort
 import charlie_work.fleet_provider_throttle as fleet_provider_throttle
 from charlie_work import role_selection
 from charlie_work.fleet_registry import try_acquire_fleet_lock
@@ -76,7 +75,14 @@ from charlie_work.local_lane import (
 )
 from charlie_work.local_work_park import publishes_pull_requests
 from charlie_work.prompts import prompt_template_digest
-from charlie_work.review_claim import ClaimPolicy, LaunchAbandoned, PacketBuilt, cap_reached, step
+from charlie_work.review_claim import ClaimPolicy, PacketBuilt, cap_reached, step
+from charlie_work.review_claim.apply import (
+    DispatchDifferences,
+    DispatchEventShape,
+    QuotaConsequence,
+    ReviewSubject,
+    run_reviewer_dispatch,
+)
 from charlie_work.review_decision import record_decision
 from charlie_work.review_series_context import (
     build_series_context,
@@ -745,8 +751,8 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
     ``launch_lock`` (issue #2084) is supplied by ``@fleet_review_lock`` and is
     realized/clamped below exactly as in ``dispatch_reviews``.
 
-    Mirrors ``dispatch_reviews``'s claim/launch/post-claim shape at a smaller
-    scale: pending claim stamped under one lock, launches outside it, then a
+    Claim, launch, and settle run through ``review_claim.apply``'s shared
+    shell: pending claim stamped under one lock, launches outside it, then a
     second lock upgrades the claim to dispatched/failed. The verdict reap,
     stale-claim sweep, and checkout reapers are the shared
     ``stalled_review_reap``/``misc_review_verdicts`` machinery, which treats a
@@ -761,8 +767,6 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
     }
     cfg = self.config.review_dispatch
     policy = ClaimPolicy.from_config(cfg)
-    reviews_dir = self._layout.reviews_dir
-
     state = _wf.load_state_locked(self.paths.state_file)
     selected: list[int] = []
     escalated: list[int] = []
@@ -876,186 +880,40 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         if not selected:
             return result
 
-    claim_stamp = _wf.utc_now()
-    with _wf.state_lock(self.paths.state_file):
-        state = _wf.load_state(self.paths.state_file)
-        resolved_efforts: dict[int, str] = {}
-        resolved_turn_caps: dict[int, int] = {}
-        for pr_number in selected:
-            record = state["prs"].get(str(pr_number), {})
-            attempt_count = int(record.get("review_dispatch_attempt_count", 0))
-            review_effort_used, review_effort_arm = resolve_review_effort(
-                pr_number, role_cfg.reviewer, self.config.claude_code
-            )
-            resolved_efforts[pr_number] = review_effort_used
-            # Issue #2837: smaller base budget for an incremental round.
-            resolved_cap = _wf.resolve_review_turn_cap(
-                _review_interdiff.base_turn_cap(record, cfg),
-                self._read_packet_turn_cap_multiplier(pr_number),
-                int(record.get("review_turn_limit_miss_streak", 0)),
-                cfg,
-            )
-            resolved_turn_caps[pr_number] = resolved_cap
-            state["prs"][str(pr_number)] = {
-                **record,
-                "number": pr_number,
-                "review_dispatch_status": "review_dispatch_pending",
-                "review_dispatch_pending_at": claim_stamp,
-                "review_dispatched_at": None,
-                "review_dispatch_failed_at": None,
-                "reviewer_pid": None,
-                "reviewer_process_start_time": None,
-                "review_dispatch_attempt_count": attempt_count + 1,
-                "review_turn_limit_summary_posted": False,
-                "review_miss_summary_posted": False,
-                "review_effort_arm": review_effort_arm,
-                "review_effort_used": review_effort_used,
-                "review_turn_cap": resolved_cap,
-            }
-        state = self._record_event(
-            state,
-            "review_dispatch_claim",
-            {
-                "pr_numbers": selected,
-                "count": len(selected),
-                "local": True,
-                # Issue #2837: round kinds for the incrementality measurement.
-                "review_round_kinds": _review_interdiff.round_kinds_for(state["prs"], selected),
-            },
+    def _head(pr_number: int) -> tuple[str, str] | str:
+        record = (
+            _wf.load_state_locked(self.paths.state_file).get("prs", {}).get(str(pr_number), {})
         )
-        self.write_gate.save_state(state)
+        branch = str(record.get("branch") or record.get("headRefName") or "")
+        if not branch:
+            return "branch missing on record"
+        head_sha = self._read_packet_head_oid(pr_number)
+        if not head_sha:
+            return "packet head missing"
+        return branch, head_sha
 
-    reviewer_harness = role_cfg.reviewer.harness
-    reviewer_adapter_settings = self._adapter_settings(adapter=reviewer_harness)
-    launched: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
-    quota_hit = False
-    for pr_number in selected:
-        pr_dir = self.paths.prs / f"pr-{pr_number}"
-        prompt_path = pr_dir / "review-prompt.md"
-        try:
-            record = (
-                _wf.load_state_locked(self.paths.state_file).get("prs", {}).get(str(pr_number), {})
-            )
-            branch = str(record.get("branch") or record.get("headRefName") or "")
-            head_sha = self._read_packet_head_oid(pr_number)
-            issue_number = int(record.get("issue_number") or pr_number)
-            if not prompt_path.exists():
-                failed.append({"pr": pr_number, "error": "review-prompt.md not found"})
-                continue
-            if not branch:
-                failed.append({"pr": pr_number, "error": "branch missing on record"})
-                continue
-            if not head_sha:
-                failed.append({"pr": pr_number, "error": "packet head missing"})
-                continue
-            prompt_text = prompt_path.read_text(encoding="utf-8")
-            launch_record = self.host.launch.launch(
-                reviewer_harness,
-                pr_number=pr_number,
-                branch=branch,
-                prompt_path=prompt_path,
-                prompt_text=prompt_text,
-                head_sha=head_sha,
-                repo_root=self.repo_root,
-                reviews_dir=reviews_dir,
-                review_checkouts=self._layout.review_checkouts,
-                legacy_review_checkouts=self._layout.legacy_review_checkouts,
-                config=role_cfg,
-                worker_env=reviewer_adapter_settings.worker_env,
-                materialize_dirs=self.config.dispatch.materialize_dirs,
-                resolved_review_effort=resolved_efforts.get(pr_number),
-                max_turns_override=resolved_turn_caps.get(pr_number),
-                model_override=role_cfg.reviewer.model or None,
-                api_worker_config=reviewer_adapter_settings.api_worker_config,
-            )
-            if launch_record.error or launch_record.pid is None:
-                error_text = launch_record.error or "launch returned no pid"
-                if launch_record.error and (
-                    _wf.match_throttle_tail(
-                        launch_record.error,
-                        self.config.runtime.throttle_error_markers,
-                    )[0]
-                    or _wf.match_quota_tail(
-                        launch_record.error,
-                        self.config.runtime.quota_error_markers,
-                    )
-                ):
-                    quota_hit = True
-                    role_selection.record_error_quota_hit(
-                        role_sel, launch_record.error, self.config, source="local_launch_quota_hit"
-                    )
-                    break
-                failed.append({"pr": pr_number, "error": error_text})
-            else:
-                launched.append(
-                    {
-                        "pr": pr_number,
-                        "issue": issue_number,
-                        "pid": launch_record.pid,
-                        "process_start_time": launch_record.process_start_time,
-                    }
-                )
-        except (OSError, GitHubError, ValueError) as exc:
-            failed.append({"pr": pr_number, "error": f"{type(exc).__name__}: {exc}"})
-    role_selection.after_review_launch(
-        reviews_dir, self.write_gate, role_sel, [x["pr"] for x in launched]
+    subjects = [
+        ReviewSubject(n, int((state["prs"].get(str(n), {}) or {}).get("issue_number") or n))
+        for n in selected
+    ]
+    report = run_reviewer_dispatch(
+        self,
+        subjects,
+        role_sel=role_sel,
+        role_cfg=role_cfg,
+        differences=DispatchDifferences(
+            resolve_head=_head,
+            stamp_issue_number=False,
+            quota=QuotaConsequence.LEDGER_ONLY,
+            event_shape=DispatchEventShape.LOCAL,
+            event_extras={},
+        ),
     )
 
-    with _wf.state_lock(self.paths.state_file):
-        state = _wf.load_state(self.paths.state_file)
-        launched_prs = {x["pr"] for x in launched}
-        failed_prs = {x["pr"] for x in failed}
-        for pr_number in selected:
-            record = state["prs"].get(str(pr_number), {})
-            if pr_number in launched_prs:
-                info = next(x for x in launched if x["pr"] == pr_number)
-                state["prs"][str(pr_number)] = {
-                    **record,
-                    "number": pr_number,
-                    "review_dispatch_status": "review_dispatch_dispatched",
-                    "review_dispatched_at": _wf.utc_now(),
-                    "review_dispatch_pending_at": None,
-                    "review_dispatch_failed_at": None,
-                    "review_dispatch_error": None,
-                    "reviewer_pid": info["pid"],
-                    "reviewer_process_start_time": info["process_start_time"],
-                }
-            elif pr_number in failed_prs:
-                info = next(x for x in failed if x["pr"] == pr_number)
-                state["prs"][str(pr_number)] = {
-                    **record,
-                    "number": pr_number,
-                    "review_dispatch_status": "review_dispatch_failed",
-                    "review_dispatch_failed_at": _wf.utc_now(),
-                    "review_dispatch_pending_at": None,
-                    "review_dispatched_at": None,
-                    "reviewer_pid": None,
-                    "reviewer_process_start_time": None,
-                    "review_dispatch_error": info["error"],
-                }
-            else:
-                # Quota rollback: a global quota condition must not consume the attempt budget.
-                change = step(record, LaunchAbandoned())
-                state["prs"][str(pr_number)] = change.over(record)
-        if launched:
-            state = self._record_event(
-                state,
-                "review_dispatch",
-                {
-                    "pr_numbers": sorted(launched_prs),
-                    "local": True,
-                    "launched": [x["pr"] for x in launched],
-                    "failed": [x["pr"] for x in failed],
-                    "quota_hit": quota_hit,
-                },
-            )
-        self.write_gate.save_state(state)
-
-    result["claimed"] = selected
-    result["launched"] = launched
-    result["failed"] = failed
-    result["quota_hit"] = quota_hit
+    result["claimed"] = list(report.claimed)
+    result["launched"] = list(report.launched)
+    result["failed"] = list(report.failed)
+    result["quota_hit"] = report.quota_hit
     return result
 
 
