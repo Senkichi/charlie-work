@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -33,7 +34,9 @@ def launches(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     return launched
 
 
-def _local_review_app(tmp_path: Path, **review_dispatch: Any) -> OrchestratorApp:
+def _local_review_app(
+    tmp_path: Path, *, numbers: tuple[int, ...] = (7, 8), **review_dispatch: Any
+) -> OrchestratorApp:
     repo = tmp_path / "localrepo"
     repo.mkdir()
     _init_repo(repo)
@@ -42,7 +45,7 @@ def _local_review_app(tmp_path: Path, **review_dispatch: Any) -> OrchestratorApp
     gh = LocalFileGitHub(repo_root=repo, issues_dir=issues_dir)
     paths = runtime_paths(repo, config.runtime.state_dir)
     app = OrchestratorApp(repo, paths, config, gh, fleet_dir_override=str(tmp_path / "fleet"))
-    for number in (7, 8):
+    for number in numbers:
         _make_branch(repo, f"agent/issue-{number}-x", f"f{number}.py", f"x = {number}\n")
         _git(repo, "checkout", "main")
         _parked_issue(app, issues_dir, number, f"agent/issue-{number}-x")
@@ -123,3 +126,30 @@ def test_local_path_backstop_zero_disables(tmp_path: Path, launches: list[int]) 
 
     assert 7 in {x["pr"] for x in result["launched"]}
     assert result["escalated"] == []
+
+
+def test_local_failed_claim_at_cap_still_escalates(tmp_path: Path, launches: list[int]) -> None:
+    app = _local_review_app(
+        tmp_path,
+        numbers=(7,),
+        max_review_dispatch_attempts=3,
+        max_consecutive_turn_limit_misses=0,
+        max_local_review_processes=0,
+    )
+    now = datetime.now(UTC)
+    failed_at = (now - timedelta(minutes=10)).isoformat().replace("+00:00", "Z")
+    with state_lock(app.paths.state_file):
+        state = load_state(app.paths.state_file)
+        state["prs"]["7"] = {
+            **state["prs"]["7"],
+            "review_dispatch_status": "review_dispatch_failed",
+            "review_dispatch_failed_at": failed_at,
+            "review_dispatch_attempt_count": 3,
+        }
+        save_state(app.paths.state_file, state)
+
+    result = app._local_dispatch_reviewers(now=now)
+
+    assert 7 in result["escalated"]
+    assert result["launched"] == []
+    assert launches == []
