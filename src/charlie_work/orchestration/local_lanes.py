@@ -33,7 +33,9 @@ would silently become a public app method).
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -90,7 +92,6 @@ from charlie_work.review_series_context import (
     render_production_caller_rule,
     render_series_units_section,
 )
-from charlie_work.state import is_claim_stale
 from charlie_work.worker import iter_workers
 from charlie_work.worktree import list_worktrees
 
@@ -104,10 +105,6 @@ from charlie_work.worktree import list_worktrees
 # Issue statuses meaning a worker process may still be writing to the branch:
 # never rebuild a review packet (or merge) underneath one.
 _LIVE_DISPATCH_STATUSES = frozenset({"dispatched", "dispatch_pending", "manifest_written"})
-
-# Local records carry no GitHub-side merge check, so the claim/review loop
-# applies the same stale-claim timeout the remote stalled-review sweep uses.
-_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES = 5
 
 # How the Local path differs from the PR path when it records a Verdict (issue #3102).
 _LOCAL_DIFFERENCES = verdict_recording.VerdictDifferences(
@@ -767,6 +764,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
     }
     cfg = self.config.review_dispatch
     policy = ClaimPolicy.from_config(cfg)
+    # Caps are evaluated after the Verdict and prompt checks below; lifting them
+    # here keeps an at-cap failed claim on the path to that Escalation block.
+    stage_policy = dataclasses.replace(policy, max_attempts=sys.maxsize, max_turn_limit_misses=0)
     state = _wf.load_state_locked(self.paths.state_file)
     selected: list[int] = []
     escalated: list[int] = []
@@ -787,12 +787,7 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
                 in_flight += 1
                 continue
         if rd_status == "review_dispatch_failed":
-            failed_at = record.get("review_dispatch_failed_at")
-            if not is_claim_stale(
-                failed_at,
-                timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES,
-                now=now,
-            ):
+            if not claimable(record, stage_policy, now=now, is_alive=lambda: False):
                 continue
         decision = self._review_decision(int(pr_key))
         if decision.get("decision") in ("approved", "request_changes", "blocked"):

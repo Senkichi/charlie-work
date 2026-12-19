@@ -141,8 +141,12 @@ SCENARIOS: tuple[Scenario, ...] = (
     Scenario(
         "failed_no_failed_at",
         slots=(("a", _slot(**_failed(None))),),
-        expect_remote=(("launched", ("a",)),),
-        expect_local=(("launched", ()),),
+        expect=(("launched", ("a",)),),
+    ),
+    Scenario(
+        "failed_claim_without_failed_at_is_claimable",
+        slots=(("a", _slot(**_failed(None))),),
+        expect=(("launched", ("a",)),),
     ),
     Scenario(
         "failed_stale_redispatched",
@@ -269,6 +273,7 @@ MATCHING_SCENARIOS: tuple[str, ...] = (
     "process_cap",
     "turn_limit_miss_block",
     "failed_stale_redispatched",
+    "failed_claim_without_failed_at_is_claimable",
     "dispatched_live_in_flight",
     "stale_pending_claim_is_reclaimed",
     "dead_dispatched_claim_past_backstop_is_reclaimed",
@@ -435,17 +440,6 @@ DECLARED_DIFFERENCES: tuple[DeclaredDifference, ...] = (
             "events.order",
         ),
         when=lambda diff: diff.scenario == "in_flight_basis",
-    ),
-    DeclaredDifference(
-        "Failed claim with no failed_at",
-        ("Claimable on the PR path; held on the Local path"),
-        (
-            "launched",
-            "slots.a.claim.",
-            "events.review_dispatch_claim#0.",
-            "events.order",
-        ),
-        when=lambda diff: diff.scenario == "failed_no_failed_at",
     ),
     DeclaredDifference(
         "Escalated issue skip",
