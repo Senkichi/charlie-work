@@ -169,8 +169,6 @@ def test_declared_rows_match_the_issues_table() -> None:
         "Cap Escalation bookkeeping",
         "Cap Escalation preconditions",
         "In-flight basis",
-        "Stale pending claim",
-        "Dead dispatched claim backstop",
         "Failed claim with no failed_at",
         "Escalated issue skip",
         "Prompt check order",
