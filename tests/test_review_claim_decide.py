@@ -69,18 +69,19 @@ REFUND_STEPS = (
     ),
 )
 
-
 CLAIMED_STEP = Claimed(at="T", issue_number=9, effort_arm="a", effort_used="x", turn_cap=1)
 LAUNCHED_STEP = Launched(at="T", pid=1, process_start_time=None)
 LAUNCH_FAILED_STEP = LaunchFailed(at="T", error="e")
-OWNED_KEY_STEPS = (CLAIMED_STEP, LAUNCHED_STEP, LAUNCH_FAILED_STEP, LaunchAbandoned()) + (
-    ReviewerDied(DeathCause.NO_VERDICT, failed_at=FAILED_AT),
-    DeployInterrupted(),
-    VerdictMissed("reason"),
-    VerdictRecorded(),
-    PacketBuilt(head="h"),
-    WentStale(stage="pending", failed_at=FAILED_AT),
-    CapExhausted(at="T"),
+OWNED_KEY_STEPS = REFUND_STEPS + (
+    (CLAIMED_STEP, None, None),
+    (LAUNCHED_STEP, None, None),
+    (LAUNCH_FAILED_STEP, None, None),
+    (ReviewerDied(DeathCause.NO_VERDICT, failed_at=FAILED_AT), None, None),
+    (VerdictMissed("reason"), None, None),
+    (VerdictRecorded(), None, None),
+    (PacketBuilt(head="h"), None, None),
+    (WentStale(stage="pending", failed_at=FAILED_AT), None, None),
+    (CapExhausted(at="T"), None, None),
 )
 DISPATCH_STEP_ROWS = (
     (CLAIMED_STEP, "review_dispatch_status", "review_dispatch_pending"),
@@ -168,9 +169,9 @@ def test_claimed_with_no_issue_number_writes_no_issue_number_key() -> None:
     assert "issue_number" not in step({}, claimed).fields
 
 
-@pytest.mark.parametrize("step_value", OWNED_KEY_STEPS)
-def test_every_written_key_is_owned(step_value: Any) -> None:
-    change = step({"review_dispatch_attempt_count": 2}, step_value, REFUND_POLICY)
+@pytest.mark.parametrize("claim_step", OWNED_KEY_STEPS)
+def test_every_written_key_is_owned(claim_step: Any) -> None:
+    change = step({"review_dispatch_attempt_count": 2}, claim_step[0], REFUND_POLICY)
 
     assert set(change.fields) <= CLAIM_FIELDS | {"issue_number"}
 
