@@ -754,6 +754,10 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
     stale-claim sweep, and checkout reapers are the shared
     ``stalled_review_reap``/``misc_review_verdicts`` machinery, which treats a
     local record identically once the claim fields are set.
+
+    In-flight capacity comes from the shared review-dispatch selection's live
+    Reviewer count, exactly as on the PR path; claim fields decide only whether
+    their own record may be reclaimed.
     """
     result: dict[str, Any] = {
         "claimed": [],
@@ -768,23 +772,21 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
     # here keeps an at-cap failed claim on the path to that Escalation block.
     stage_policy = dataclasses.replace(policy, max_attempts=sys.maxsize, max_turn_limit_misses=0)
     state = _wf.load_state_locked(self.paths.state_file)
-    selected: list[int] = []
+    candidates: list[dict[str, int]] = []
     escalated: list[int] = []
-    in_flight = 0
+    # Claims are per-record reclaimability gates here; capacity is counted by
+    # the shared selection below from live Reviewers, not from claim fields.
     for pr_key, record in sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0])):
         if record.get("status") != "reviewing":
             continue
         rd_status = record.get("review_dispatch_status")
         if rd_status in ("review_dispatch_pending", "review_dispatch_dispatched"):
-            # A claim still owned by its Reviewer counts against capacity; a
-            # reclaimable one falls through as a candidate.
             if not claimable(
                 record,
                 policy,
                 now=now,
                 is_alive=lambda record=record: _wf._reviewer_pid_alive(record),
             ):
-                in_flight += 1
                 continue
         if rd_status == "review_dispatch_failed":
             if not claimable(record, stage_policy, now=now, is_alive=lambda: False):
@@ -798,13 +800,24 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         if cap_reached(record, policy) is not None:
             escalated.append(int(pr_key))
             continue
-        selected.append(int(pr_key))
+        candidates.append({"pr": int(pr_key), "issue": int(record.get("issue_number") or pr_key)})
 
-    limits = [n for n in (cfg.max_concurrent_reviews, cfg.max_local_review_processes) if n > 0]
-    if limits:
-        capacity = max(0, min(limits) - in_flight)
-        result["skipped"] = selected[capacity:]
-        selected = selected[:capacity]
+    resolved_now = now if now is not None else self.host.clock.now()
+    selection = _wf._select_review_dispatch_candidates(
+        candidates,
+        state,
+        cfg,
+        self._layout.reviews_dir,
+        self.paths.state_file,
+        resolved_now,
+        None,
+        False,
+        fleet_cap=None,
+    )
+    selected = [c["pr"] for c in selection.selected]
+    selected_set = set(selected)
+    result["skipped"] = [c["pr"] for c in selection.dispatchable if c["pr"] not in selected_set]
+    result["escalated_skipped"] = selection.escalated_skipped
 
     for pr_number in escalated:
         record = state["prs"].get(str(pr_number), {})

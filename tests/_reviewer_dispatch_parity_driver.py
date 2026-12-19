@@ -9,7 +9,8 @@ Modelled on ``_verdict_parity_driver.py``; the claim projection reuses the
 
 * a PR path app: ``FakeGitHub`` through ``_dispatch_reviews_app``, packets
   through ``_write_review_packet`` -- a PR numbered apart from its issue
-  (PR 100 for issue 10 in slot ``a``, PR 200 for issue 20 in slot ``b``);
+  (PR 100 for issue 10 in slot ``a``, PR 200 for issue 20 in slot ``b``,
+  PR 300 for issue 30 in slot ``c``);
 * a Local path app: ``LocalFileGitHub`` over a scratch repo, built the way
   ``tests/test_local_review_dispatch_event_counts.py`` builds it, then
   ``app._local_review_packets()`` -- a record sharing its issue's number.
@@ -74,14 +75,14 @@ from charlie_work.workflow import OrchestratorApp
 # Slots and numbering
 # ---------------------------------------------------------------------------
 
-SLOTS = ("a", "b")
+SLOTS = ("a", "b", "c")
 # PR path numbers a PR apart from its issue; a Local record shares its issue's.
-SLOT_PR = {"a": 100, "b": 200}
-SLOT_ISSUE = {"a": 10, "b": 20}
-SLOT_BRANCH = {"a": "agent/issue-10-x", "b": "agent/issue-20-x"}
-SLOT_HEAD = {"a": "sha-100", "b": "sha-200"}
-_NUMBER_TO_SLOT = {100: "a", 200: "b", 10: "a", 20: "b"}
-_STR_NUMBER_TO_SLOT = {"100": "a", "200": "b", "10": "a", "20": "b"}
+SLOT_PR = {"a": 100, "b": 200, "c": 300}
+SLOT_ISSUE = {"a": 10, "b": 20, "c": 30}
+SLOT_BRANCH = {"a": "agent/issue-10-x", "b": "agent/issue-20-x", "c": "agent/issue-30-x"}
+SLOT_HEAD = {"a": "sha-100", "b": "sha-200", "c": "sha-300"}
+_NUMBER_TO_SLOT = {100: "a", 200: "b", 300: "c", 10: "a", 20: "b", 30: "c"}
+_STR_NUMBER_TO_SLOT = {"100": "a", "200": "b", "300": "c", "10": "a", "20": "b", "30": "c"}
 
 FROZEN_NOW = datetime(2026, 2, 3, 12, 0, tzinfo=UTC)
 # Seed instants, derived from FROZEN_NOW: ``fresh`` inside every timeout,
@@ -262,7 +263,7 @@ def _seed_record(
         save_state(app.paths.state_file, state)
 
 
-SLOT_BRANCH_BY_ISSUE = {10: SLOT_BRANCH["a"], 20: SLOT_BRANCH["b"]}
+SLOT_BRANCH_BY_ISSUE = {10: SLOT_BRANCH["a"], 20: SLOT_BRANCH["b"], 30: SLOT_BRANCH["c"]}
 
 
 def _successful_launch(_harness: str, kwargs: dict[str, Any]) -> Any:
@@ -337,6 +338,7 @@ def _run_remote(scenario: Scenario, root: Path) -> dict[str, Any]:
         events_before=events_before,
         result_launched=launched,
         result_failed=[x["pr"] for x in result.data.get("failed", [])],
+        result_escalated_skipped=list(result.data.get("escalated_skipped", [])),
         record_number=SLOT_PR,
     )
 
@@ -350,7 +352,7 @@ _REPO_TEMPLATES: dict[Any, Path] = {}
 
 
 def _repo_template() -> Path:
-    """One scratch repo (both slots' branches committed) per process/environment."""
+    """One scratch repo (every slot's branch committed) per process/environment."""
     if not _git_templates.reuse_enabled():
         return _make_lane_repo()
     key = _git_templates.env_fingerprint()
@@ -408,6 +410,7 @@ def _run_local(scenario: Scenario, fleet_dir: Path) -> dict[str, Any]:
         events_before=events_before,
         result_launched=[x["pr"] for x in result.get("launched", [])],
         result_failed=[x["pr"] for x in result.get("failed", [])],
+        result_escalated_skipped=list(result.get("escalated_skipped", [])),
         record_number=SLOT_ISSUE,
     )
 
@@ -437,6 +440,7 @@ def _collect(
     events_before: int,
     result_launched: list[int],
     result_failed: list[int],
+    result_escalated_skipped: list[int],
     record_number: dict[str, int],
 ) -> dict[str, Any]:
     slots = scenario.slot_map()
@@ -458,6 +462,9 @@ def _collect(
             out[f"slots.{slot}.issue.{key}"] = _normalise(issue.get(key, MISSING), SEED_INSTANTS)
     out["launched"] = tuple(sorted(_NUMBER_TO_SLOT.get(n, n) for n in result_launched))
     out["failed"] = tuple(sorted(_NUMBER_TO_SLOT.get(n, n) for n in result_failed))
+    out["escalated_skipped"] = tuple(
+        sorted(_NUMBER_TO_SLOT.get(n, n) for n in result_escalated_skipped)
+    )
 
     events = query_events(app.paths.state_file)[events_before:]
     seen: dict[str, int] = {}

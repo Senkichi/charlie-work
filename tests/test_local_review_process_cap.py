@@ -14,6 +14,7 @@ from _local_lane_fixtures import (
     _parked_issue,
 )
 from _review_fixtures import _fake_claude_worker_record
+from charlie_work.host.fakes import FakeSessionCounter
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, save_state, state_lock, utc_now
@@ -67,7 +68,10 @@ def test_local_path_honours_max_local_review_processes(
     assert result["skipped"] == [8]
 
 
-def test_local_cap_counts_claims_already_in_flight(tmp_path: Path, launches: list[int]) -> None:
+def test_local_cap_counts_claims_already_in_flight(
+    tmp_path: Path, launches: list[int], fake_host
+) -> None:
+    fake_host(sessions=FakeSessionCounter(reviews=1))
     app = _local_review_app(
         tmp_path, (7, 8, 9), max_local_review_processes=2, max_concurrent_reviews=3
     )
@@ -84,6 +88,16 @@ def test_local_cap_counts_claims_already_in_flight(tmp_path: Path, launches: lis
 
     assert [x["pr"] for x in result["launched"]] == [8]
     assert result["skipped"] == [9]
+
+
+def test_local_cap_counts_live_reviewers(tmp_path: Path, launches: list[int], fake_host) -> None:
+    fake_host(sessions=FakeSessionCounter(reviews=2))
+    app = _local_review_app(tmp_path, (7, 8))
+
+    result = app._local_dispatch_reviewers()
+
+    assert result["launched"] == []
+    assert result["skipped"] == [7, 8]
 
 
 def test_local_path_max_local_review_processes_zero_is_unlimited(
