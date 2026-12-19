@@ -168,8 +168,6 @@ def test_declared_rows_match_the_issues_table() -> None:
         "Event fields",
         "Cap Escalation bookkeeping",
         "Cap Escalation preconditions",
-        "In-flight basis",
-        "Escalated issue skip",
         "Prompt check order",
     ]
     by_name = {row.name: row for row in DECLARED_DIFFERENCES}

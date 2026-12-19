@@ -185,8 +185,24 @@ SCENARIOS: tuple[Scenario, ...] = (
         slots=(("a", SlotSpec()),),
         config=(("max_concurrent_reviews", 1), ("max_local_review_processes", 1)),
         live_reviews=1,
-        expect_remote=(("launched", ()),),
-        expect_local=(("launched", ("a",)),),
+        expect=(("launched", ()),),
+    ),
+    Scenario(
+        "in_flight_counts_live_reviewers",
+        slots=(("a", SlotSpec()), ("b", SlotSpec())),
+        config=(("max_concurrent_reviews", 2), ("max_local_review_processes", 0)),
+        live_reviews=1,
+        expect=(("launched", ("a",)),),
+    ),
+    Scenario(
+        "dead_claim_holds_no_slot",
+        slots=(
+            ("a", _slot(**_dispatched(INSTANT_FRESH, _DEAD_PID))),
+            ("b", SlotSpec()),
+            ("c", SlotSpec()),
+        ),
+        config=(("max_concurrent_reviews", 2), ("max_local_review_processes", 0)),
+        expect=(("launched", ("b", "c")),),
     ),
     Scenario(
         "escalated_issue_skip",
@@ -203,8 +219,30 @@ SCENARIOS: tuple[Scenario, ...] = (
                 ),
             ),
         ),
-        expect_remote=(("launched", ()),),
-        expect_local=(("launched", ("a",)),),
+        expect=(
+            ("launched", ()),
+            ("escalated_skipped", ("a",)),
+        ),
+    ),
+    Scenario(
+        "escalated_issue_is_skipped",
+        slots=(
+            (
+                "a",
+                _slot(
+                    issue_status="escalated",
+                    issue_fields=(
+                        ("escalation_reason", "max_rework_cycles_exceeded"),
+                        ("reason_class", "mechanical"),
+                        ("label_error", None),
+                    ),
+                ),
+            ),
+        ),
+        expect=(
+            ("launched", ()),
+            ("escalated_skipped", ("a",)),
+        ),
     ),
     Scenario(
         "quota_tail",
@@ -278,6 +316,11 @@ MATCHING_SCENARIOS: tuple[str, ...] = (
     "stale_pending_claim_is_reclaimed",
     "dead_dispatched_claim_past_backstop_is_reclaimed",
     "live_dispatched_claim_is_held",
+    "in_flight_basis",
+    "in_flight_counts_live_reviewers",
+    "dead_claim_holds_no_slot",
+    "escalated_issue_skip",
+    "escalated_issue_is_skipped",
 )
 
 
@@ -426,34 +469,6 @@ DECLARED_DIFFERENCES: tuple[DeclaredDifference, ...] = (
         ),
         when=lambda diff: diff.scenario == "cap_preconditions",
         note="permanent: the Operator kept this difference",
-    ),
-    DeclaredDifference(
-        "In-flight basis",
-        (
-            "the PR path counts capacity from live Reviewers (sessions.live_reviews); "
-            "the Local path counts pending and dispatched claim fields"
-        ),
-        (
-            "launched",
-            "slots.a.claim.",
-            "events.review_dispatch_claim#0.",
-            "events.order",
-        ),
-        when=lambda diff: diff.scenario == "in_flight_basis",
-    ),
-    DeclaredDifference(
-        "Escalated issue skip",
-        (
-            "a candidate whose issue status is escalated is skipped on the PR path; "
-            "the Local path does not check and claims the record"
-        ),
-        (
-            "launched",
-            "slots.a.claim.",
-            "events.review_dispatch_claim#0.",
-            "events.order",
-        ),
-        when=lambda diff: diff.scenario == "escalated_issue_skip",
     ),
     DeclaredDifference(
         "Prompt check order",
