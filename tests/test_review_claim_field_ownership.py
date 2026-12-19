@@ -20,8 +20,8 @@ PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 PINNED: dict[str, int] = {
     # Resume metadata re-stamps the dispatched Reviewer identity.
     "devin_review_resume.py": 3,
-    # Local pending claims and launch settle literals.
-    "orchestration/local_lanes.py": 26,
+    # Pending claims and launch settle writes are owned by review_claim.step.
+    "orchestration/local_lanes.py": 0,
     # Review-effort telemetry and reap-claim markers.
     "orchestration/misc_review_verdicts.py": 4,
     # The operator re-dispatch command resets the attempt count.

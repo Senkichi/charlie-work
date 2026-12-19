@@ -21,9 +21,12 @@ __all__ = [
     "ClaimPolicy",
     "ClaimStage",
     "ClaimStep",
+    "Claimed",
     "DeathCause",
     "DeployInterrupted",
     "LaunchAbandoned",
+    "LaunchFailed",
+    "Launched",
     "PacketBuilt",
     "PolicyRequired",
     "ReapView",
@@ -109,6 +112,34 @@ class ClaimPolicy:
 
 
 @dataclass(frozen=True)
+class Claimed:
+    """A new Reviewer claim was taken; its launch facts were resolved once."""
+
+    at: str
+    issue_number: int | None
+    effort_arm: str | None
+    effort_used: str | None
+    turn_cap: int
+
+
+@dataclass(frozen=True)
+class Launched:
+    """A claimed Reviewer launch returned a live process identity."""
+
+    at: str
+    pid: int
+    process_start_time: float | None
+
+
+@dataclass(frozen=True)
+class LaunchFailed:
+    """A claimed Reviewer launch failed as a per-PR failure value."""
+
+    at: str
+    error: str
+
+
+@dataclass(frozen=True)
 class LaunchAbandoned:
     """A claimed launch never ran: release the claim and refund the attempt."""
 
@@ -161,7 +192,10 @@ class CapExhausted:
 
 
 ClaimStep = (
-    LaunchAbandoned
+    Claimed
+    | Launched
+    | LaunchFailed
+    | LaunchAbandoned
     | ReviewerDied
     | DeployInterrupted
     | VerdictMissed

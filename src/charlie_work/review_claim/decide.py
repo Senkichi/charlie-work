@@ -15,7 +15,10 @@ from charlie_work.review_claim.model import (
     ClaimChange,
     ClaimPolicy,
     ClaimStep,
+    Claimed,
     DeathCause,
+    LaunchFailed,
+    Launched,
     PacketBuilt,
     PolicyRequired,
     ReapView,
@@ -262,6 +265,60 @@ def step(
     record: Mapping[str, Any], s: ClaimStep, policy: ClaimPolicy | None = None
 ) -> ClaimChange:
     """Decide the field writes for one Review claim step."""
+    if isinstance(s, Claimed):
+        fields: dict[str, Any] = {
+            "review_dispatch_status": "review_dispatch_pending",
+            "review_dispatch_pending_at": s.at,
+            "review_dispatched_at": None,
+            "review_dispatch_failed_at": None,
+            "reviewer_pid": None,
+            "reviewer_process_start_time": None,
+            "review_dispatch_attempt_count": int(record.get("review_dispatch_attempt_count", 0))
+            + 1,
+            "review_turn_limit_summary_posted": False,
+            "review_miss_summary_posted": False,
+            "review_effort_arm": s.effort_arm,
+            "review_effort_used": s.effort_used,
+            "review_turn_cap": s.turn_cap,
+        }
+        if s.issue_number is not None:
+            fields["issue_number"] = s.issue_number
+        return ClaimChange(fields, counted=False, refunded=False, reason=None, streak=None)
+
+    if isinstance(s, Launched):
+        return ClaimChange(
+            {
+                "review_dispatch_status": "review_dispatch_dispatched",
+                "review_dispatched_at": s.at,
+                "review_dispatch_pending_at": None,
+                "review_dispatch_failed_at": None,
+                "review_dispatch_error": None,
+                "reviewer_pid": s.pid,
+                "reviewer_process_start_time": s.process_start_time,
+            },
+            counted=False,
+            refunded=False,
+            reason=None,
+            streak=None,
+        )
+
+    if isinstance(s, LaunchFailed):
+        return ClaimChange(
+            {
+                "review_dispatch_status": "review_dispatch_failed",
+                "review_dispatch_failed_at": s.at,
+                "review_dispatch_pending_at": None,
+                "review_dispatched_at": None,
+                "reviewer_pid": None,
+                "reviewer_process_start_time": None,
+                "review_dispatch_error": s.error,
+            },
+            counted=True,
+            refunded=False,
+            reason=None,
+            streak=None,
+        )
+
     if isinstance(s, ReviewerDied):
         if policy is None:
             raise PolicyRequired("ReviewerDied requires a ClaimPolicy")

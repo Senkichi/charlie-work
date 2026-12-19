@@ -244,11 +244,13 @@ def test_dispatch_claim_site_has_no_redundant_ci_status_check() -> None:
     dispatch_selection_path = (
         Path(__file__).parents[1] / "src" / "charlie_work" / "dispatch_selection.py"
     )
+    apply_path = Path(__file__).parents[1] / "src" / "charlie_work" / "review_claim" / "apply.py"
 
     targets = {
         "dispatch_reviews",
         "_is_review_dispatchable",
         "_select_review_dispatch_candidates",
+        "run_reviewer_dispatch",
     }
     forbidden = (
         "pr_checks",
@@ -261,7 +263,7 @@ def test_dispatch_claim_site_has_no_redundant_ci_status_check() -> None:
     )
 
     found: dict[str, str] = {}
-    for src_path in (workflow_path, dispatch_selection_path):
+    for src_path in (workflow_path, dispatch_selection_path, apply_path):
         source = source_text(src_path)
         tree = parsed(src_path)
         for node in ast.walk(tree):

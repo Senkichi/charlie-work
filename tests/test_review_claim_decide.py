@@ -17,9 +17,12 @@ from charlie_work.review_claim import (
     CLAIM_FIELDS,
     CapExhausted,
     ClaimPolicy,
+    Claimed,
     DeathCause,
     DeployInterrupted,
     LaunchAbandoned,
+    LaunchFailed,
+    Launched,
     PacketBuilt,
     PolicyRequired,
     ReapView,
@@ -64,6 +67,25 @@ REFUND_STEPS = (
         ),
         id="reviewer_died_provider_api_error",
     ),
+)
+
+
+CLAIMED_STEP = Claimed(at="T", issue_number=9, effort_arm="a", effort_used="x", turn_cap=1)
+LAUNCHED_STEP = Launched(at="T", pid=1, process_start_time=None)
+LAUNCH_FAILED_STEP = LaunchFailed(at="T", error="e")
+OWNED_KEY_STEPS = (CLAIMED_STEP, LAUNCHED_STEP, LAUNCH_FAILED_STEP, LaunchAbandoned()) + (
+    ReviewerDied(DeathCause.NO_VERDICT, failed_at=FAILED_AT),
+    DeployInterrupted(),
+    VerdictMissed("reason"),
+    VerdictRecorded(),
+    PacketBuilt(head="h"),
+    WentStale(stage="pending", failed_at=FAILED_AT),
+    CapExhausted(at="T"),
+)
+DISPATCH_STEP_ROWS = (
+    (CLAIMED_STEP, "review_dispatch_status", "review_dispatch_pending"),
+    (LAUNCHED_STEP, "reviewer_pid", 1),
+    (LAUNCH_FAILED_STEP, "review_dispatch_error", "e"),
 )
 
 
@@ -135,12 +157,22 @@ def test_over_returns_a_new_dict(claim_step: Any) -> None:
     assert merged["unrelated"] == "kept"
 
 
-@pytest.mark.parametrize("claim_step", REFUND_STEPS)
-def test_every_written_key_is_owned(claim_step: Any) -> None:
-    step_value, _, _ = claim_step
+@pytest.mark.parametrize("step_value, key, expected", DISPATCH_STEP_ROWS)
+def test_dispatch_step_rows(step_value, key, expected) -> None:
+    change = step({"review_dispatch_attempt_count": 2}, step_value, REFUND_POLICY)
+    assert change.fields[key] == expected
+
+
+def test_claimed_with_no_issue_number_writes_no_issue_number_key() -> None:
+    claimed = Claimed(at="T", issue_number=None, effort_arm=None, effort_used="x", turn_cap=1)
+    assert "issue_number" not in step({}, claimed).fields
+
+
+@pytest.mark.parametrize("step_value", OWNED_KEY_STEPS)
+def test_every_written_key_is_owned(step_value: Any) -> None:
     change = step({"review_dispatch_attempt_count": 2}, step_value, REFUND_POLICY)
 
-    assert set(change.fields) <= CLAIM_FIELDS
+    assert set(change.fields) <= CLAIM_FIELDS | {"issue_number"}
 
 
 def _release_fields(**overrides: Any) -> dict[str, Any]:

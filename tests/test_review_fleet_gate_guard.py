@@ -24,6 +24,8 @@ LAUNCH_TABLE = "_REVIEW_LAUNCHERS"
 # ``host/launch.py`` (the port's Real), which is not a launch site.
 PORT_CALL = "host.launch.launch"
 PORT_MODULE = PACKAGE_ROOT / "host" / "launch.py"
+SHELL_CALL = "run_reviewer_dispatch"
+SHELL_MODULE = PACKAGE_ROOT / "review_claim" / "apply.py"
 REQUIRED_GATES = {"fleet_review_lock", "fleet_review_lock_deferral", "read_fleet_review_cap"}
 
 
@@ -58,15 +60,23 @@ def _launch_sites() -> list[tuple[str, str, set[str]]]:
         if path == PORT_MODULE:
             continue
         text = source_text(path)
-        if LAUNCH_TABLE not in text and PORT_CALL not in text:
+        if LAUNCH_TABLE not in text and PORT_CALL not in text and SHELL_CALL not in text:
             continue
         tree = parsed(path)
         for node in ast.walk(tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 names = _names_in(node)
-                if LAUNCH_TABLE in names or PORT_CALL in names:
+                if path == SHELL_MODULE and node.name == SHELL_CALL:
+                    # The shell is the launch implementation, not a dispatch caller;
+                    # its callers are the sites that must carry the fleet gates.
+                    continue
+                if LAUNCH_TABLE in names or PORT_CALL in names or SHELL_CALL in names:
                     sites.append((path.name, node.name, names))
     return sites
+
+
+def _ungated(sites: list[tuple[str, str, set[str]]]) -> list[tuple[str, str]]:
+    return [(mod, fn) for mod, fn, names in sites if not REQUIRED_GATES <= names]
 
 
 def test_every_reviewer_launch_site_is_fleet_gated() -> None:
@@ -77,9 +87,15 @@ def test_every_reviewer_launch_site_is_fleet_gated() -> None:
         "dispatch_reviews",
         "_local_dispatch_reviewers",
     }, sites
-    ungated = [(mod, fn) for mod, fn, names in sites if not REQUIRED_GATES <= names]
+    ungated = _ungated(sites)
     assert not ungated, (
         f"reviewer launch site(s) {ungated} look up {LAUNCH_TABLE} without "
         f"{sorted(REQUIRED_GATES)} -- they would launch reviewers uncounted "
         "against fleet.global_max_concurrent_reviews"
     )
+
+
+def test_seeded_ungated_shell_caller_is_reported() -> None:
+    ungated = _ungated([("lane.py", "dispatch_without_gates", {SHELL_CALL})])
+
+    assert ungated == [("lane.py", "dispatch_without_gates")]
