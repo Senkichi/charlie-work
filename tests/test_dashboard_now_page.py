@@ -528,8 +528,28 @@ def test_theme_query_override_is_not_persisted() -> None:
     assert 'get("theme")' in js and "setItem" not in js
 
 
+# Issue #3938 ci-fleet dedupe: the report scored the flagged rows "equal" to
+# [../..] because every row runs the same three href assertions. Coverage-equal
+# is not assertion-equal: the kept row pins rejection when both segments are
+# dot-only after the owner/name shape otherwise matches, and each row below
+# pins a distinct invalid shape that row does not exercise. Keep every leaf id:
+# removing one fails the collect-only gate (#1538) without the operator-applied
+# collect-gate-exempt label.
 @pytest.mark.parametrize(
-    "key", ["..", "../..", "a/..", "../x", "a/b/c", "fleet", "x/y z", 'a/"><b', "", "a//b", "./x"]
+    "key",
+    [
+        "..",  # dot-only input with no owner/repo separator at all
+        "../..",  # kept leaf: both segments are dot-only in a two-segment shape
+        "a/..",  # the repo segment alone is a dot segment
+        "../x",  # the owner segment alone is a dot segment
+        "a/b/c",  # an extra path segment outside the exact owner/name shape
+        "fleet",  # one bare alphanumeric segment with no owner/repo separator
+        "x/y z",  # whitespace inside an otherwise two-segment shape
+        'a/"><b',  # HTML metacharacters outside the slug charset
+        "",  # empty input
+        "a//b",  # an empty interior path segment
+        "./x",  # a single-dot owner segment, not only the double-dot spelling
+    ],
 )
 def test_hrefs_are_built_only_from_valid_slugs(key: str) -> None:
     assert now_fmt.repo_url(key) is None
