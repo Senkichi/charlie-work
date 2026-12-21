@@ -305,3 +305,21 @@ def test_local_gate_async_fixtures_init_repo_goes_through_the_template(
     _local_gate_async_fixtures._init_repo(repo)
     assert _git_templates._REGISTRY.materialized["plain"] == before + 1
     assert wf._git(repo, "rev-parse", "--verify", "main").stdout.strip()
+
+
+def test_main_sync_repos_materialize_from_git_templates(tmp_path: Path) -> None:
+    """Issue #3945: ``make_sync_repos`` must copy the per-process git templates.
+
+    The main-sync family is dominant shard-4/6 content. Materializing its
+    repository triple is dominated by git-process spawns on the Windows CI
+    host, so the counters pin the zero-spawn copy path (same fix class as
+    #3436/#2425/#2387).
+    """
+    import _main_sync_fixtures
+
+    before_pair = _git_templates._REGISTRY.materialized["ebc"]
+    before_clone = _git_templates._REGISTRY.materialized["clone-of-ebc"]
+    repos = _main_sync_fixtures.make_sync_repos(tmp_path)
+    assert _git_templates._REGISTRY.materialized["ebc"] == before_pair + 1
+    assert _git_templates._REGISTRY.materialized["clone-of-ebc"] == before_clone + 1
+    assert wf._git(repos.clone, "rev-parse", "--verify", "main").stdout.strip()

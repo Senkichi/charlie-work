@@ -11,16 +11,12 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from _worktree_fixtures import _clone_repo, _init_bare_remote_and_clone
+
 
 def git(cwd: Path, *args: str) -> str:
     done = subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
     return done.stdout.strip()
-
-
-def _identity(repo: Path) -> None:
-    git(repo, "config", "user.name", "Main Sync Test")
-    git(repo, "config", "user.email", "main-sync@example.invalid")
-    git(repo, "config", "commit.gpgsign", "false")
 
 
 @dataclass(frozen=True)
@@ -56,18 +52,16 @@ class SyncRepos:
 
 
 def make_sync_repos(tmp_path: Path) -> SyncRepos:
-    tmp_path.mkdir(parents=True, exist_ok=True)
-    origin = tmp_path / "origin.git"
-    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
-    upstream = tmp_path / "upstream"
-    git(tmp_path, "init", "-q", "-b", "main", str(upstream))
-    _identity(upstream)
-    git(upstream, "remote", "add", "origin", str(origin))
-    (upstream / "README.md").write_text("seed\n", encoding="utf-8")
-    git(upstream, "add", "README.md")
-    git(upstream, "commit", "-q", "-m", "seed")
-    git(upstream, "push", "-q", "origin", "HEAD:main")
+    """Build the repository triple from the per-process git templates.
+
+    The ``ebc`` template supplies the bare origin plus a pushing upstream, and
+    ``clone-of-ebc`` supplies the checkout under test. The template owns the
+    incidental seed content, identity, and commit message; the contract here
+    is the topology -- one ``main`` commit in origin, an upstream that can
+    push it forward, and a clean clone tracking it.
+    """
+    pair_root = tmp_path / "upstream-pair"
+    origin, upstream = _init_bare_remote_and_clone(pair_root)
     clone = tmp_path / "clone"
-    git(tmp_path, "clone", "-q", str(origin), str(clone))
-    _identity(clone)
+    _clone_repo(origin, clone)
     return SyncRepos(origin=origin, upstream=upstream, clone=clone)
