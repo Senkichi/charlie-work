@@ -88,15 +88,15 @@ def _fake(metric: str = "merged", range_key: str = "7d", delta: float | None = N
 # not assertion-equal: every row asserts the presence and shape of a different
 # (metric, range) entry. The flagged rows stay because each asserts something the
 # kept row does not:
-# - [escalated-7d]: six-hour escalation buckets; this fixture's two escalations
-#   split across two buckets instead of the kept row's one daily bucket, and both
-#   per-repo point indexes are validated.
+# - [escalated-7d]: six-hour escalation buckets; the fixture's two escalations are
+#   16 hours apart, so this width always validates two separate per-repo point
+#   indexes rather than the kept row's daily aggregation.
 # - [escalated-90d]: the escalation payload under the long-window key and its
 #   90-bucket upper bound, over a fixture whose coverage reaches only part of it.
 # - [merged-30d]: the merge metric rather than escalations, with a per-repo split
 #   spanning both repos in the fixture.
-# - [merged-7d]: that two-repo merge series in six-hour buckets, so events the
-#   daily range coalesces are validated at separate indexes.
+# - [merged-7d]: that two-repo merge series at six-hour granularity, validating
+#   per-repo indexes at a bucketing width the daily ranges do not exercise.
 # - [merged-90d]: the merge payload under the long-window key and its 90-bucket
 #   upper bound, including a two-repo split over a partially covered window.
 # The parameter matrices stay derived from METRICS and RANGES so a new metric or
@@ -122,19 +122,20 @@ def test_every_metric_and_range_is_in_the_payload(
 # comparison. Coverage-equal is not assertion-equal: in this fixture the kept row
 # compares a zero-only hourly escalation slice. The flagged rows stay because each
 # compares a series shape or window that row never reaches:
-# - [escalated-Quality-escalations-7d]: six-hour escalation buckets, with the
-#   fixture's two escalations landing in separate nonzero buckets.
+# - [escalated-Quality-escalations-7d]: six-hour escalation buckets. The fixture's
+#   two escalations are 16 hours apart, so the exact comparison always includes
+#   two nonzero buckets.
 # - [escalated-Quality-escalations-30d]: a 30-day daily-bucket escalation window,
-#   where those two escalations aggregate into one nonzero daily point.
+#   comparing the exact daily aggregation of those nonzero escalation events.
 # - [escalated-Quality-escalations-90d]: the escalation comparison under the
 #   long-window 90-day span rather than the kept row's 24-hour span.
-# - [merged-Flow-merges_per_day-24h]: the direct-Series return path for the merge
+# - [merged-Flow-merges_per_day-24h]: the non-tuple Series return path for the merge
 #   metric; the escalated rows take the tuple-returning path instead.
-# - [merged-Flow-merges_per_day-7d]: that direct-Series path over nonzero
+# - [merged-Flow-merges_per_day-7d]: that non-tuple Series path over nonzero
 #   multi-repo merge buckets at six-hour granularity.
-# - [merged-Flow-merges_per_day-30d]: the direct-Series path over nonzero
+# - [merged-Flow-merges_per_day-30d]: the non-tuple Series path over nonzero
 #   multi-repo merge buckets in a 30-day daily-bucket window.
-# - [merged-Flow-merges_per_day-90d]: the direct-Series path over nonzero
+# - [merged-Flow-merges_per_day-90d]: the non-tuple Series path over nonzero
 #   multi-repo merge buckets in the long-window 90-day span.
 # The ranges stay derived from RANGES so a new range joins the enumeration
 # automatically. Removing leaf ids would fail the collect-only gate (#1538)
