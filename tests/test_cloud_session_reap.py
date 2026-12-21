@@ -368,6 +368,20 @@ def test_a_worker_of_another_adapter_never_touches_the_cloud_state(
     assert not sidecar.exists()
 
 
+# Issue #3937 ci-fleet dedupe: the report scored the four flagged rows "equal"
+# to [a-non-string-part] because every rejection funnels into the same
+# `argv is None` warning path in `_stored_release_argv`. The shared assertions
+# are not interchangeable coverage: the kept row presents only a non-empty list
+# with a non-string member, while each flagged row presents a sidecar shape the
+# kept row never does.
+# - absent asserts the no-release reap behavior when no command was recorded.
+# - empty asserts it for an empty command, which must not become the executable
+#   argv prefix.
+# - a-string asserts it for a scalar string container; a string iterates as
+#   strings, so the element check alone cannot reject it.
+# - null asserts it for explicit JSON null rather than a recorded command.
+# Keep every leaf id: removing one fails the collect-only gate (#1538) without
+# the operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize(
     "extra",
     [
