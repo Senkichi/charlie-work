@@ -36,7 +36,9 @@ from __future__ import annotations
 import ast
 from dataclasses import dataclass
 from pathlib import Path
-from _src_ast import parsed_source
+
+import pytest
+from _src_ast import parsed_source, source_text
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 TESTS_DIR = REPO_ROOT / "tests"
@@ -131,17 +133,36 @@ def test_files_scanned_non_empty_and_real() -> None:
     )
 
 
-def test_no_caplog_scope_pins_workflow_logger_anywhere_under_tests() -> None:
+def _all_workflow_logger_scope_violations() -> list[WorkflowLoggerScopeViolation]:
+    all_violations: list[WorkflowLoggerScopeViolation] = []
+    for file_path in _all_test_dir_files():
+        source = source_text(file_path)
+        if FORBIDDEN_LOGGER not in source:
+            continue
+        all_violations.extend(find_workflow_logger_scope_violations(source, file_path))
+    return all_violations
+
+
+def test_no_caplog_scope_pins_workflow_logger_anywhere_under_tests(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Zero ``logger="charlie_work.workflow"`` arguments under tests/.
 
     Scope ``caplog`` to the package logger (``logger="charlie_work"``) or
     drop the ``logger=`` argument entirely; both survive delegate moves.
     """
-    all_violations: list[WorkflowLoggerScopeViolation] = []
-    for file_path in _all_test_dir_files():
-        source = file_path.read_text(encoding="utf-8")
-        all_violations.extend(find_workflow_logger_scope_violations(source, file_path))
+    real_parsed_source = parsed_source
+    parse_calls: list[Path] = []
 
+    def counting_parsed_source(source: str, filename: str = "<unknown>") -> ast.Module:
+        parse_calls.append(Path(filename))
+        return real_parsed_source(source, filename)
+
+    monkeypatch.setattr("test_caplog_workflow_logger_scope.parsed_source", counting_parsed_source)
+    all_violations = _all_workflow_logger_scope_violations()
+
+    assert parse_calls, "the prefilter excluded every file -- the scan is vacuous"
+    assert all(FORBIDDEN_LOGGER in path.read_text(encoding="utf-8") for path in parse_calls)
     if all_violations:
         details = "\n".join(f"  - {v}" for v in all_violations)
         raise AssertionError(
