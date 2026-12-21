@@ -245,6 +245,29 @@ def test_the_first_file_in_scan_order_wins_across_forms_and_roots(tmp_path: Path
     assert found == {"_alpha": "first/m.py", "_beta": "second/a.py"}
 
 
+def test_repeating_an_identical_scan_does_not_rescan_the_tree(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Split-suite modules ask the same full-tree question in several tests."""
+    (tmp_path / "m.py").write_text("workflow._alpha(1)\n", encoding="utf-8")
+    real_source_text = scan.source_text
+    reads = 0
+
+    def counting_source_text(path: Path) -> str:
+        nonlocal reads
+        reads += 1
+        return real_source_text(path)
+
+    monkeypatch.setattr(scan, "source_text", counting_source_text)
+    arguments = ({"_alpha"}, [tmp_path])
+    display = _shown(tmp_path)
+    first = scan.consumer_referenced_names(*arguments, display=display)
+    second = scan.consumer_referenced_names(*arguments, display=display)
+
+    assert first == second == {"_alpha": "m.py"}
+    assert reads == 1
+
+
 def test_a_missing_root_is_skipped(tmp_path: Path) -> None:
     (tmp_path / "m.py").write_text("workflow._alpha(1)\n", encoding="utf-8")
 
