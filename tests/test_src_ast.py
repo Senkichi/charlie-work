@@ -41,6 +41,43 @@ def test_source_text_is_read_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert cache.source_text(path) == "x = 1\n"  # cached: no second read
 
 
+def test_text_roots_cache_text_without_widening_the_tree_cache(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Text-only scans may share repo files that must not pin ASTs in memory."""
+    monkeypatch.delenv(REUSE_ENV, raising=False)
+    path = _module(tmp_path)
+    cache = SourceCache((tmp_path / "ast-roots",), text_roots=(tmp_path,))
+    assert cache.source_text(path) == "x = 1\n"
+    path.write_text("x = 2\n", encoding="utf-8")
+    assert cache.source_text(path) == "x = 1\n"
+    assert cache.parsed(path) is not cache.parsed(path)
+
+
+def test_shared_source_text_reads_a_tests_tree_file_once(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Whole-tree guard scans share the tests/ text read across repeated scans."""
+    monkeypatch.delenv(REUSE_ENV, raising=False)
+    path = Path(__file__).resolve()
+    key = path.resolve()
+    _src_ast._CACHE._texts.pop(key, None)
+    _src_ast._CACHE._text_keys.pop(path, None)
+    _src_ast._CACHE._text_keys.pop(key, None)
+    real_read_text = Path.read_text
+    reads = 0
+
+    def counting_read_text(self: Path, *args: object, **kwargs: object) -> str:
+        nonlocal reads
+        if self == path:
+            reads += 1
+        return real_read_text(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", counting_read_text)
+    assert _src_ast.source_text(path) == _src_ast.source_text(path)
+    assert reads == 1
+
+
 def test_key_resolution_is_memoized_per_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

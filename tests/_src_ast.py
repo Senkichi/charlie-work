@@ -5,9 +5,12 @@ of them the whole package, several times per module. A full-tree parse costs
 ~0.65 s; this module parses each file once per pytest process (each xdist
 worker is one) and hands every caller the same tree.
 
-Only files under ``src/`` and ``scripts/`` are cached (~140 MiB per process
-for all of ``src/``). ``tests/`` is twice that size and few modules walk it,
-so it -- like any ``tmp_path`` file -- is read and parsed fresh on every call.
+Only files under ``src/`` and ``scripts/`` have their ASTs cached (~140 MiB
+per process for all of ``src/``). ``tests/`` is twice that size and few
+modules parse much of it, so test-file trees -- like any ``tmp_path`` tree --
+are parsed fresh on every call. Source text and file listings are cheaper and
+are shared for every file under the repository root: the whole-tree guard
+scans read the same tests/ corpus repeatedly, but never mutate it.
 
 Shared trees must not be mutated. The session fixture
 ``conftest._src_ast_mutation_guard`` re-digests every handed-out tree at
@@ -46,33 +49,46 @@ def parsed_fresh(path: Path) -> ast.Module:
 
 
 class SourceCache:
-    """Path-keyed text/tree cache for files under ``roots``; ``_CACHE`` is the shared one."""
+    """Path-keyed text/tree cache; ``_CACHE`` is the shared one.
 
-    def __init__(self, roots: tuple[Path, ...]) -> None:
+    ``roots`` bound AST caching. ``text_roots`` separately bounds source-text
+    and file-listing caching, so a scan can share text across the repository
+    without pinning every test file's AST in memory.
+    """
+
+    def __init__(
+        self, roots: tuple[Path, ...], *, text_roots: tuple[Path, ...] | None = None
+    ) -> None:
         self._roots = tuple(Path(root).resolve() for root in roots)
+        self._text_roots = tuple(
+            Path(root).resolve() for root in (roots if text_roots is None else text_roots)
+        )
         self._texts: dict[Path, str] = {}
         self._trees: dict[Path, tuple[ast.Module, str]] = {}
         self._files: dict[tuple[str, str], tuple[Path, ...]] = {}
         self._keys: dict[Path, Path | None] = {}
+        self._text_keys: dict[Path, Path | None] = {}
 
-    def _key(self, path: Path) -> Path | None:
+    def _key(
+        self, path: Path, roots: tuple[Path, ...], memo: dict[Path, Path | None]
+    ) -> Path | None:
         if not reuse_enabled():
             return None
         try:
-            return self._keys[path]
+            return memo[path]
         except KeyError:
             pass
         try:
             resolved = Path(path).resolve()
         except OSError:
             resolved = None
-        if resolved is not None and not any(resolved.is_relative_to(root) for root in self._roots):
+        if resolved is not None and not any(resolved.is_relative_to(root) for root in roots):
             resolved = None
-        self._keys[path] = resolved
+        memo[path] = resolved
         return resolved
 
     def source_text(self, path: Path) -> str:
-        key = self._key(path)
+        key = self._key(path, self._text_roots, self._text_keys)
         if key is None:
             return Path(path).read_text(encoding="utf-8")
         if key not in self._texts:
@@ -80,7 +96,7 @@ class SourceCache:
         return self._texts[key]
 
     def parsed(self, path: Path) -> ast.Module:
-        key = self._key(path)
+        key = self._key(path, self._roots, self._keys)
         if key is None:
             return parsed_fresh(path)
         if key not in self._trees:
@@ -90,13 +106,15 @@ class SourceCache:
 
     def parsed_source(self, source: str, filename: str = "<unknown>") -> ast.Module:
         """``ast.parse(source)``, shared when ``filename`` is a cached file with this text."""
-        key = None if filename == "<unknown>" else self._key(Path(filename))
+        key = (
+            None if filename == "<unknown>" else self._key(Path(filename), self._roots, self._keys)
+        )
         if key is not None and key.is_file() and source == self.source_text(key):
             return self.parsed(key)
         return ast.parse(source, filename=filename)
 
     def source_files(self, root: Path, pattern: str = "*.py") -> tuple[Path, ...]:
-        cacheable = self._key(root) is not None
+        cacheable = self._key(root, self._text_roots, self._text_keys) is not None
         key = (str(root), pattern)
         if cacheable and key in self._files:
             return self._files[key]
@@ -109,7 +127,10 @@ class SourceCache:
         return [path for path, (tree, digest) in self._trees.items() if _digest(tree) != digest]
 
 
-_CACHE = SourceCache((REPO_ROOT / "src", REPO_ROOT / "scripts"))
+_CACHE = SourceCache(
+    (REPO_ROOT / "src", REPO_ROOT / "scripts"),
+    text_roots=(REPO_ROOT,),
+)
 
 
 def source_text(path: Path) -> str:

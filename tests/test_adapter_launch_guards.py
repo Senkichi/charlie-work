@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
-from _src_ast import parsed
+from _src_ast import parsed, source_text
 
 from charlie_work import adapter_fate_profile, claude_code, devin_shell
 from charlie_work.adapter_launch import spawn_ops_for
@@ -283,15 +283,41 @@ def _tail_patch_findings(tree: ast.AST) -> list[int]:
     return findings
 
 
-def test_no_test_patches_tail_names_on_adapter_modules() -> None:
+def _can_name_a_tail_module(path: Path) -> bool:
+    """Whether ``path`` can spell a patch target this census resolves."""
+    source = source_text(path)
+    return any(module in source for module in _TAIL_PATCH_MODULES)
+
+
+def _tail_patch_findings_in_tests() -> list[str]:
     tests_dir = REPO_ROOT / "tests"
     findings: list[str] = []
     for path in sorted(tests_dir.glob("*.py")):
-        if path.name == Path(__file__).name:
+        if path.name == Path(__file__).name or not _can_name_a_tail_module(path):
             continue
         findings.extend(f"{path.name}:{line}" for line in _tail_patch_findings(parsed(path)))
+    return findings
+
+
+def test_no_test_patches_tail_names_on_adapter_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_parsed = parsed
+    parse_calls: list[Path] = []
+
+    def counting_parsed(path: Path) -> ast.Module:
+        parse_calls.append(path)
+        return real_parsed(path)
+
+    monkeypatch.setattr("test_adapter_launch_guards.parsed", counting_parsed)
+    findings = _tail_patch_findings_in_tests()
 
     assert findings == []
+    assert parse_calls, "the prefilter excluded every file -- the scan is vacuous"
+    assert all(
+        any(module in path.read_text(encoding="utf-8") for module in _TAIL_PATCH_MODULES)
+        for path in parse_calls
+    )
     positive_control = ast.parse(
         "def check(monkeypatch, patch):\n"
         "    module = claude_code\n"

@@ -29,7 +29,7 @@ import re
 from collections.abc import Callable, Iterable
 from pathlib import Path
 
-from _src_ast import parsed, source_files, source_text
+from _src_ast import parsed, reuse_enabled, source_files, source_text
 
 # The names a consumer binds the facade to: ``import charlie_work.workflow as
 # workflow`` / ``wf`` and the two spellings older tests used.
@@ -72,7 +72,10 @@ def _import_tree(path: Path, source: str) -> ast.Module | None:
         return None
 
 
-def consumer_referenced_names(
+_RESULT_CACHE: dict[tuple[object, ...], dict[str, str]] = {}
+
+
+def _consumer_referenced_names_uncached(
     candidates: set[str],
     search_roots: list[Path],
     *,
@@ -125,3 +128,23 @@ def consumer_referenced_names(
                 if name in candidates:
                     found.setdefault(name, shown)
     return found
+
+
+def consumer_referenced_names(
+    candidates: set[str],
+    search_roots: list[Path],
+    *,
+    display: Callable[[Path], str],
+    receivers: tuple[str, ...] = DEFAULT_RECEIVERS,
+) -> dict[str, str]:
+    """Cached wrapper for repeated identical scans in one pytest process."""
+    if not reuse_enabled():
+        return _consumer_referenced_names_uncached(
+            candidates, search_roots, display=display, receivers=receivers
+        )
+    key = (frozenset(candidates), tuple(search_roots), receivers, display)
+    if key not in _RESULT_CACHE:
+        _RESULT_CACHE[key] = _consumer_referenced_names_uncached(
+            candidates, search_roots, display=display, receivers=receivers
+        )
+    return dict(_RESULT_CACHE[key])
