@@ -591,6 +591,7 @@ def _detect_and_handle_stalled_reviews(
         elif status is None and pr_state.get("status") == "reviewing":
             prompt_path_str = pr_state.get("prompt_path")
             if not prompt_path_str:
+                # write-gate-exempt(issue=1264): R4/#708 skip must stay observable under dry_run
                 log_event(
                     state_file,
                     "review_stale_claim_recovery_skipped",
@@ -603,6 +604,7 @@ def _detect_and_handle_stalled_reviews(
                 continue
             prompt_path = Path(prompt_path_str)
             if not prompt_path.exists():
+                # write-gate-exempt(issue=1264): R4/#708 skip must stay observable under dry_run
                 log_event(
                     state_file,
                     "review_stale_claim_recovery_skipped",
@@ -620,6 +622,7 @@ def _detect_and_handle_stalled_reviews(
                 pr_dir = state_file.parent / layout.PRS_DIRNAME / f"pr-{pr_key}"
                 decision_value = resolve_decision_payload(pr_dir).get("decision")
             if decision_value not in ("pending", "missing", "invalid", None):
+                # write-gate-exempt(issue=1264): R4/#734 skip must stay observable under dry_run
                 log_event(
                     state_file,
                     "review_stale_claim_recovery_skipped",
@@ -642,6 +645,7 @@ def _detect_and_handle_stalled_reviews(
             if not is_claim_stale(
                 packet_age, timeout_minutes=_REVIEW_STALE_CLAIM_TIMEOUT_MINUTES, now=now
             ):
+                # write-gate-exempt(issue=1264): R4/#734 skip must stay observable under dry_run
                 log_event(
                     state_file,
                     "review_stale_claim_recovery_skipped",
@@ -889,7 +893,9 @@ def _append_sweep_events(
 
     for kind, payloads in grouped.items():
         if len(payloads) == 1:
-            state = write_gate.append_event(state, kind, payloads[0], max_size=max_size)
+            state = write_gate.append_event(
+                state, kind, payloads[0], max_size=max_size
+            )  # event-consumer: pointer -- literal chosen at each sweep_events.append(...) site
         else:
             numbers: list[int] = []
             numbers_key = "numbers"
@@ -905,6 +911,7 @@ def _append_sweep_events(
                     numbers.append(payload["number"])
             state = write_gate.append_event(
                 state,
+                # event-consumer: pointer -- same kind loop variable as the single-payload
                 f"{kind}_sweep",
                 {
                     "count": len(payloads),

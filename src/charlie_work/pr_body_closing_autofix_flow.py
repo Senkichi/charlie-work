@@ -118,6 +118,7 @@ def _record_autofix(
         state = _with_attempt(state, pr_number, issue_number, head_sha, attempts_by_head)
         state = app._record_event(
             state,
+            # event-consumer: audit-only -- the repair already happened (body edited,
             "pr_body_closing_keyword_autofixed",
             {
                 "pr_number": pr_number,
@@ -158,6 +159,7 @@ def _escalate_autofix_failure(
         )
         state = app._record_event(
             state,
+            # event-consumer: audit-only -- terminal record of the escalation that
             "pr_body_closing_keyword_autofix_failed",
             {
                 "pr_number": pr_number,

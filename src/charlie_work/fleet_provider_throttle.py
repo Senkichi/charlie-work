@@ -187,6 +187,7 @@ def _write_probe_entry(
         with advisory_file_lock(path):
             data = _read_json(path)
             data[adapter_kind] = entry
+            # write-gate-exempt(issue=1993): module-level helper, no write_gate receiver.
             save_state(path, data)
     except (OSError, RuntimeError) as exc:
         logger.warning("could not record resume probe for %s: %s", adapter_kind, exc)

@@ -266,7 +266,9 @@ def _local_gate_event(
 ) -> None:
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
-        state = self._record_event(state, kind, payload, level=level)
+        state = self._record_event(  # event-consumer: audit-only -- forwarding wrapper; the literal kind is chosen at each self._local_gate_event(...) call site, which is itself scanned (same shape as WriteGate.append_event)
+            state, kind, payload, level=level
+        )
         self.write_gate.save_state(state)
 
 
@@ -283,7 +285,9 @@ def _local_gate_update(
         state["prs"][pr_key] = {**pr_state, **updates}
         if event is not None:
             kind, payload = event
-            state = self._record_event(state, kind, payload)
+            state = self._record_event(  # event-consumer: audit-only -- forwarding wrapper; the literal kind arrives in the (kind, payload) tuple built at each self._local_gate_update(...) call site, which is itself scanned
+                state, kind, payload
+            )
         self.write_gate.save_state(state)
 
 

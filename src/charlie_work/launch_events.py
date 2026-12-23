@@ -80,6 +80,7 @@ def emit_launch_failed(
             payload["failure_kind"] = failure_kind
         from .instrumentation import log_event
 
+        # write-gate-exempt(issue=2246): standalone launch-seam helper; no write_gate receiver in scope, emit is best-effort.
         log_event(state_path, "launch_failed", payload)
     except Exception:  # noqa: BLE001 - instrumentation must never break a launch
         logger.debug("emit_launch_failed swallowed an error", exc_info=True)

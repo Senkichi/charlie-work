@@ -303,6 +303,7 @@ def _emit_background_exit(
         state = state_mod.load_state(ctx.state_file)
         state = ctx.write_gate.append_event(
             state,
+            # event-consumer: audit-only -- operator-visible forensic record of a
             BACKGROUND_EXIT_FAILURE_KIND,
             {
                 "issue_number": w.issue_number,

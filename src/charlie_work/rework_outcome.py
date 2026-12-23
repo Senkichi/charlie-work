@@ -445,6 +445,7 @@ def apply_collected_rework_outcomes(
                 issue_number,
                 pr_number,
             )
+            # write-gate-exempt(issue=1911): deliberate raw breach event; see above
             log_event(
                 state_file,
                 "rework_outcome_apply_failed",

@@ -157,7 +157,8 @@ def _emit(run: _Run, index: int, raw_action: dict[str, Any], verdict: _Verdict) 
         payload["issue_number"] = verdict.issue_number
     if verdict.item_id is not None:
         payload["item_id"] = verdict.item_id
-    log_event(
+    # write-gate-exempt(issue=3119): the foreman Apply engine has no write_gate receiver; _emit only runs on a live pass — apply_turn skips it under dry_run.
+    log_event(  # event-consumer: audit-only — applied.jsonl is the per-action record Apply reads back on resume; the events.db mirror keeps a Turn's verdicts queryable
         state_path(run.foreman_root),
         kind,
         payload,

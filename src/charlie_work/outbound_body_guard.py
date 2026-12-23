@@ -294,6 +294,7 @@ def check_outbound_write(
                 payload["issue_number"] = issue_number
             if pr_number is not None:
                 payload["pr_number"] = pr_number
+            # write-gate-exempt(issue=1505): no WriteGate by design; log_event is documented here
             log_event(state_path, REFUSAL_EVENT_KIND, payload, repo=repo_root.name)
         return tuple(matches)
     except OutboundBodyGuardError:

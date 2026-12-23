@@ -64,7 +64,7 @@ def alarm_if_stalled(app: Any, pr: dict[str, Any], pr_entry: dict[str, Any]) -> 
             return False
         state = app.write_gate.record_event(
             state,
-            "mergequeue_stalled",
+            "mergequeue_stalled",  # event-consumer: scripts/heartbeat_event_alarms.py check_mergequeue_stalled
             {
                 "pr_number": pr_number,
                 "issue_number": entry.get("issue_number"),
@@ -89,6 +89,7 @@ def alarm_best_effort(app: Any, pr: dict[str, Any], pr_entry: dict[str, Any]) ->
     except Exception as exc:  # noqa: BLE001 - advisory path: nothing may escape
         logger.warning("mergequeue stall alarm failed for PR #%s: %s", pr.get("number"), exc)
         app.write_gate.log_event(
+            # event-consumer: audit-only -- advisory alarm failure; the exception is also logged
             kind="mergequeue_stall_alarm_failed",
             payload={"pr_number": pr.get("number"), "error": f"{type(exc).__name__}: {exc}"},
         )

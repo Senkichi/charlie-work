@@ -34,6 +34,7 @@ def _build_prior_review_section(
         with _wf.state_lock(self.paths.state_file):
             state = _wf.load_state(self.paths.state_file)
             state = self._record_event(state, "review_interdiff_fallback", payload)
+            # write-gate-exempt(issue=2837): the same raw state write shape as review()'s packet-block events -- a packet-build-time diagnostic outside any in-flight lane.
             _wf.save_state(self.paths.state_file, state)
 
     rounds_dir = pr_dir / "rounds"

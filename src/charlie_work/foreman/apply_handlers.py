@@ -230,6 +230,7 @@ def _withdraw_issue(run: _Run, action: WithdrawIssueAction, index: int) -> _Verd
     _, refusal = _live_authored(run, action.number)
     if refusal is not None:
         return _refused(refusal)
+    # write-gate-exempt(issue=3119): the foreman Apply engine has no write_gate receiver; apply_issue_labels is itself the issue-#2226 label-write seam.
     label_result = apply_issue_labels(
         run.gh,
         run.labels,
@@ -389,6 +390,7 @@ def _propose_done(run: _Run, action: ProposeDoneAction, index: int) -> _Verdict:
     else:
         report_note = f"final report item {report.value.id}"
     state = read_state_snapshot(run.foreman_root)
+    # write-gate-exempt(issue=3119): name-matched only — foreman.state.save_state is the foreman's own store, not the orchestrator primitive; the engine has no write_gate receiver.
     saved = save_state(run.foreman_root, with_updates(state, state="done"))
     if not saved.ok:
         return _refused(f"done_when.check passed but the done transition failed: {saved.error}")

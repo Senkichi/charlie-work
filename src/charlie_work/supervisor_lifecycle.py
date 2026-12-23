@@ -126,6 +126,7 @@ def record_supervisor_started(
     try:
         log_event(
             path,
+            # event-consumer: audit-only -- companion audit record to the heartbeat file
             SUPERVISOR_STARTED,
             {
                 "pid": pid,
@@ -228,7 +229,9 @@ def record_supervisor_exit(
         "passes": passes,
         "reason": reason,
     }
-    log_event(path, SUPERVISOR_EXITED, payload, repo=_FLEET_REPO)
+    log_event(
+        path, SUPERVISOR_EXITED, payload, repo=_FLEET_REPO
+    )  # event-consumer: audit-only -- companion audit record to the heartbeat's own
     existing = _read_heartbeat_for_merge(path)
     if existing is None:
         logger.warning(
@@ -257,6 +260,7 @@ def record_fleet_pass_completed(
 ) -> None:
     path = supervisor_heartbeat_path(fleet_dir_override)
     try:
+        # write-gate-exempt(issue=1832): standalone bookkeeping predates the WriteGate wave
         log_event(
             path,
             FLEET_PASS_COMPLETED,
@@ -310,6 +314,7 @@ def record_wedge_kill_loop(
     detection: dict[str, Any],
 ) -> dict[str, Any]:
     payload = dict(detection)
+    # write-gate-exempt(issue=1832): standalone bookkeeping predates the WriteGate wave
     log_event(
         supervisor_heartbeat_path(fleet_dir_override),
         SUPERVISOR_WEDGE_LOOP,

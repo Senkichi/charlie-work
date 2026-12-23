@@ -87,7 +87,7 @@ def rearm_no_op_local_rework(
             edge = "rework_requested"
         state = write_gate.append_event(
             state,
-            "local_no_op_rework_rearmed",
+            "local_no_op_rework_rearmed",  # event-consumer: audit-only -- the actionable state (issue status rework_requested, or the escalation label) is written in this same lock; this records which no-commit exit was re-armed, whether it counted toward the cap (a provider-throttle death does not), and whether the cap escalated it
             {
                 "issue_number": issue_number,
                 "branch": branch,

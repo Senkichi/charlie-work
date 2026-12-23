@@ -62,7 +62,8 @@ def _maybe_start_foreman_pass(
     )
     started = _host_current().foreman_pass_launch.launch(argv, cwd=orchestrator_root())
     if started.error is not None or started.child is None:
-        log_event(
+        # write-gate-exempt(issue=3122): fleet-level event, no write_gate receiver — mirrors the spawn failure into the fleet events.db.
+        log_event(  # event-consumer: audit-only — the retry next interval is the recovery path
             layout.state_file_path(fleet_dir(override=fleet_dir_override)),
             "foreman_pass_start_failed",
             {"argv": list(argv), "error": started.error or "no child returned"},

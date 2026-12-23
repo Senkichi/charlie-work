@@ -43,6 +43,7 @@ def critical_fresh_reserve(app: OrchestratorApp, wave_limit: int) -> int:
     reserve = min(len(numbers), wave_limit, max(0, headroom))
     if reserve:
         app.write_gate.log_event(
+            # event-consumer: audit-only -- records slots the rework lane left for ready
             "dispatch_priority_reserve",
             {
                 "issue_numbers": numbers,

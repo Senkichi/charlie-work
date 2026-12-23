@@ -72,7 +72,7 @@ def exempt_provider_throttle_rework_death(
             "last_rework_exemption": PROVIDER_THROTTLE_EXEMPTION,
         }
     state.update(
-        write_gate.append_event(
+        write_gate.append_event(  # event-consumer: audit-only -- observability for the #2282 exemption; the refund and PR flag above are the enforcement, pinned by tests/test_rework_throttle_exemption.py.
             state,
             "rework_attempt_exempted_provider_throttle",
             {

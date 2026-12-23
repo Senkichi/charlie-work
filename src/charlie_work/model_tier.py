@@ -131,7 +131,7 @@ def emit_tier_selected(
     require_write_gate(write_gate)
     try:
         write_gate.log_event(
-            kind="worker_model_tier_selected",
+            kind="worker_model_tier_selected",  # event-consumer: audit-only -- the routing already happened at launch; this is the per-launch record of which tier picked which chain entry, and the rollout step 5 canary's evidence (TIS-CW-6)
             payload={
                 "role": "worker",
                 "tier": tier,
@@ -149,7 +149,7 @@ def emit_tier_fallback(
     require_write_gate(write_gate)
     try:
         write_gate.log_event(
-            kind="worker_model_tier_fallback",
+            kind="worker_model_tier_fallback",  # event-consumer: audit-only -- the issues already launch on the normal chain; this records the tier the chain could not serve and why, at warning level so the heartbeat's warning listing surfaces a chain missing a requested family (TIS-CW-6)
             payload={"role": "worker", "tier": tier, "reason": reason, "numbers": list(numbers)},
         )
     except Exception as exc:  # noqa: BLE001 - instrumentation must never block a launch

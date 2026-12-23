@@ -301,7 +301,7 @@ def _record_blocked_environment(
                 clear_escalation_on_issue_prs(state, issue_number)
             if save_inline:
                 _seat(state, entry, issue_number, restored_status=restored_status)
-            state = write_gate.record_event(
+            state = write_gate.record_event(  # event-consumer: audit-only -- records a foreign-writer reap (issue #1423) already enforced by the blocked_environment_at reset and foreign_writer_reaps counter; consumed by tests/test_charlie_work.py regression tests.
                 state,
                 "rework_dispatch_blocked_environment_reaped"
                 if rework
@@ -341,7 +341,7 @@ def _record_blocked_environment(
         clear_escalation_on_issue_prs(state, issue_number)
     if save_inline:
         _seat(state, entry, issue_number, restored_status=restored_status)
-    state = write_gate.record_event(
+    state = write_gate.record_event(  # event-consumer: audit-only -- records a pre-launch environment block (issue #1393) already enforced by the blocked_environment_at counter and the dispatch_blocked_environment escalation; consumed by tests/test_charlie_work.py regression tests.
         state,
         "rework_dispatch_blocked_environment" if rework else "dispatch_blocked_environment",
         {

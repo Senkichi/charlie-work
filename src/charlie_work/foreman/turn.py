@@ -157,6 +157,7 @@ def _record_failure(
         updates: dict[str, Any] = {"consecutive_failures": failures}
         if faulted:
             updates["state"] = "faulted"
+        # write-gate-exempt(issue=3122): no write_gate receiver on the pass — the failure counter is the foreman's own state.json.
         saved = fstate.save_state(root, fstate.with_updates(state_now, **updates))
         if turn_id is not None:
             fjournal.append_journal(
@@ -176,7 +177,8 @@ def _record_failure(
             detail = f"{error} — foreman faulted after {failures} consecutive failures"
         if not saved.ok:
             detail = f"{detail} (state save failed: {saved.error})"
-    log_event(
+    # write-gate-exempt(issue=3122): same shape as apply._emit — no write_gate receiver on the pass.
+    log_event(  # event-consumer: audit-only — consecutive_failures is the record Apply reads
         fpaths.state_path(root),
         EVENT_TURN_FAILED,
         {
@@ -227,6 +229,7 @@ def _finish_turn(
             if isinstance(entry, dict)
         }
         scheduled = wake == WAKE_REPORT_DUE
+        # write-gate-exempt(issue=3122): no write_gate receiver on the pass — this save IS the Turn's bookkeeping landing.
         saved = fstate.save_state(
             root,
             fstate.with_updates(
@@ -261,7 +264,8 @@ def _finish_turn(
             return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
         _write_complete(root, turn_id, applied.outcomes)
         decide_meta = meta.get("decide") if isinstance(meta.get("decide"), dict) else {}
-        log_event(
+        # write-gate-exempt(issue=3122): no write_gate receiver on the pass — the usage event is §10's ledger record for the Turn.
+        log_event(  # event-consumer: audit-only — turns_total/state.json is the usage record
             fpaths.state_path(root),
             EVENT_TURN_COMPLETED,
             {

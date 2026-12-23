@@ -250,6 +250,7 @@ def guarded_update(ctx: SweepContext, req: GuardedUpdate) -> bool:
             kind, payload = req.event
             state = ctx.write_gate.append_event(
                 state,
+                # event-consumer: audit-only -- pass-through of the kind ``decide*`` chose
                 kind,
                 dict(payload),
                 ctx.config.runtime.event_ring_size,

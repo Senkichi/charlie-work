@@ -1348,6 +1348,7 @@ def fleet_loop(
                 "fleet pass lane overrun: lane=%s elapsed_seconds=%.1f", repo_key, elapsed
             )
             try:
+                # write-gate-exempt(issue=2142): no write_gate param; sibling raw calls remain
                 log_event(
                     fleet_state_path,
                     "fleet_lane_overrun",
@@ -1516,6 +1517,7 @@ def fleet_loop(
 
     if deferred_repo_keys or deferred_autoscale_prologue or deadline_partial_repo_keys:
         try:
+            # write-gate-exempt(issue=1832): no write_gate param; sibling raw calls remain
             log_event(
                 fleet_state_path,
                 "fleet_pass_deadline_deferred",

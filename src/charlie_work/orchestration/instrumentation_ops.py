@@ -420,6 +420,7 @@ def _loop_impl(
         kind = (
             "preflight_config_stale" if check.name == "config_freshness" else "preflight_warning"
         )
+        # write-gate-exempt(issue=1363): pass-level telemetry, must survive dry_run like siblings
         log_event(
             self.paths.state_file,
             kind,
@@ -496,9 +497,10 @@ def _loop_impl(
         try:
             self._maybe_emit_operator_queue_impact()
         except Exception as exc:  # noqa: BLE001 - containment is deliberate; see docstring
+            # write-gate-exempt(issue=1768): sibling raw calls in _loop_impl are unconverted
             log_event(
                 self.paths.state_file,
-                "operator_queue_impact_check_failed",
+                "operator_queue_impact_check_failed",  # event-consumer: audit-only -- ad hoc containment record for issue #1768; the actionable behavior is this except block itself swallowing the exception so the pass survives, not a downstream reader of the event
                 {"error": f"{type(exc).__name__}: {exc}"},
                 repo=self.repo_root.name,
                 correlation_id=cid,
@@ -507,9 +509,10 @@ def _loop_impl(
         try:
             self._maybe_emit_parked_root_stall(result.data)
         except Exception as exc:  # noqa: BLE001 - containment is deliberate; see comment above
+            # write-gate-exempt(issue=3838): sibling raw calls in _loop_impl are unconverted
             log_event(
                 self.paths.state_file,
-                "parked_root_stall_check_failed",
+                "parked_root_stall_check_failed",  # event-consumer: audit-only -- containment record for issue #3838; the actionable behavior is the except block itself keeping the pass alive
                 {"error": f"{type(exc).__name__}: {exc}"},
                 repo=self.repo_root.name,
                 correlation_id=cid,
@@ -518,9 +521,10 @@ def _loop_impl(
         try:
             self._maybe_report_outbound_secret_refusals()
         except Exception as exc:  # noqa: BLE001 - containment is deliberate; see docstring
+            # write-gate-exempt(issue=1505): sibling raw calls in _loop_impl are unconverted
             log_event(
                 self.paths.state_file,
-                "outbound_secret_refusal_report_failed",
+                "outbound_secret_refusal_report_failed",  # event-consumer: audit-only -- containment record for issue #1505; the actionable behavior is the except block itself keeping the pass alive
                 {"error": f"{type(exc).__name__}: {exc}"},
                 repo=self.repo_root.name,
                 correlation_id=cid,

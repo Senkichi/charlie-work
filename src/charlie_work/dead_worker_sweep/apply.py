@@ -57,6 +57,7 @@ class _Run:
 def _abort(ctx: SweepContext, kind: str, phase: str, detail: str) -> SweepAborted:
     logger.error("dead-worker sweep %s in %s phase: %s", kind, phase, detail)
     ctx.write_gate.log_event(
+        # event-consumer: audit-only -- a sweep abort is a decide-module bug; the error-level
         kind=kind,
         payload={"phase": phase, "detail": detail[:500]},
         level="error",

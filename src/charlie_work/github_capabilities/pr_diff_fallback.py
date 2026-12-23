@@ -83,6 +83,7 @@ def emit_unavailable_event(
         state_path = runtime_paths(
             repo_root, state_dir or layout.DEFAULT_STATE_DIR, check_phantom=False
         ).state_file
+        # write-gate-exempt(issue=1807): observability-only event write, mirroring outbound_body_guard.py's own stage-2 raw log_event
         log_event(
             state_path,
             EVENT_KIND,

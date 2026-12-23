@@ -75,6 +75,7 @@ def _emit_local_commits_archived_event(
     try:
         from .instrumentation import log_event
 
+        # write-gate-exempt(issue=1944): no write_gate receiver; best-effort event
         log_event(
             state_file,
             "worktree_local_commits_archived",

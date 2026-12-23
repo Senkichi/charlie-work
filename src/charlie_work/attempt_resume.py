@@ -219,7 +219,8 @@ def _emit_resumed(state_file: Path, issue_number: int, resumed: ResumedAttempt) 
     try:
         from .instrumentation import log_event
 
-        log_event(
+        # write-gate-exempt(issue=2289): no write_gate receiver in create_worktree; best-effort event
+        log_event(  # event-consumer: audit-only -- observability for the #2289 resume; the seeded worktree and the prompt notice are the enforcement, pinned by tests/test_attempt_resume.py.
             state_file,
             "attempt_resumed",
             {
@@ -238,7 +239,8 @@ def _emit_resume_failed(state_file: Path, issue_number: int, ref: str | None, re
     try:
         from .instrumentation import log_event
 
-        log_event(
+        # write-gate-exempt(issue=2289): no write_gate receiver in create_worktree; best-effort event
+        log_event(  # event-consumer: audit-only -- the dispatch already fell back to the clean base; this records why the preserved ref was not carried forward (pinned by tests/test_attempt_resume.py).
             state_file,
             "attempt_resume_failed",
             {"issue_number": issue_number, "ref": ref, "reason": reason},

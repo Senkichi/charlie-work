@@ -1501,6 +1501,7 @@ def apply_fixes(
                         f"remove review checkout for PR #{item.pr_number}: skipped (no repo_root)"
                     )
             if item.issue_number is not None:
+                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when fix and not dry_run — the gh client owns dry-run).
                 label_result = apply_issue_labels(
                     gh,
                     config.labels,
@@ -1562,6 +1563,7 @@ def apply_fixes(
             "escalated_labels_converged",
         ):
             if item.issue_number is not None:
+                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when fix and not dry_run — the gh client owns dry-run).
                 label_result = apply_issue_labels(
                     gh,
                     config.labels,
@@ -1590,6 +1592,7 @@ def apply_fixes(
 
         elif item.kind == "issue_active_label_with_open_pr":
             if item.issue_number is not None:
+                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when fix and not dry_run — the gh client owns dry-run).
                 label_result = apply_issue_labels(
                     gh,
                     config.labels,
@@ -1688,6 +1691,7 @@ def apply_fixes(
                     reason_class="judgment",
                 )
                 edge = _escalation_edge("escalated", "judgment")
+                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when `fix and not dry_run`).
                 label_result = transition(
                     gh,
                     config.labels,
@@ -1757,6 +1761,7 @@ def apply_fixes(
                 issue_key = str(item.issue_number)
                 existing_issue = new_issues.get(issue_key, {})
                 new_issues[issue_key] = {**existing_issue, "status": "closed"}
+                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when fix and not dry_run — the gh client owns dry-run).
                 label_result = apply_issue_labels(
                     gh,
                     config.labels,
@@ -1857,6 +1862,7 @@ def apply_fixes(
 
         elif item.kind == "session_failed_relabeled":
             if item.issue_number is not None:
+                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when `fix and not dry_run`).
                 label_result = apply_issue_labels(
                     gh,
                     config.labels,

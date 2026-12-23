@@ -27,6 +27,7 @@ POST_ILLEGAL_COMMITS = (UpdateIssue, Escalate, RoutePreReviewRework)
 def _emit_under_lock(ctx: SweepContext, commit: Emit) -> None:
     if commit.audit_only:
         ctx.write_gate.log_event(
+            # event-consumer: audit-only -- forwards ``commit.kind`` unchanged; the consumer
             kind=commit.kind,
             payload=dict(commit.payload),
             level=commit.level,
@@ -36,6 +37,7 @@ def _emit_under_lock(ctx: SweepContext, commit: Emit) -> None:
         state = ctx.ports.load_state(ctx.state_file)
         state = ctx.write_gate.append_event(
             state,
+            # event-consumer: audit-only -- forwards ``commit.kind`` unchanged; the consumer
             commit.kind,
             dict(commit.payload),
             ctx.config.runtime.event_ring_size,

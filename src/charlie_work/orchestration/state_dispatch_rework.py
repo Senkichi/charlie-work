@@ -388,7 +388,7 @@ def _dispatch_rework_impl(
                                     blocked_environment_count=len(prior_blocked),
                                 )
                                 state["issues"][str(issue_number)] = issue_entry
-                                state = _wf.append_event(
+                                state = _wf.append_event(  # event-consumer: audit-only -- records a pre-escalation foreign-writer reap (issue #1423) already enforced by the blocked_environment_at reset and foreign_writer_reaps counter; consumed by tests/test_charlie_work.py regression tests.
                                     state,
                                     "dispatch_blocked_environment_reaped",
                                     reap_event,

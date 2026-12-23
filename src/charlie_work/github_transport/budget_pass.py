@@ -51,6 +51,7 @@ def emit_github_budget_pass(
         payload = budget_pass_payload(
             transport.take_spend(), transport.budget.value, pass_kind=pass_kind, repo_key=repo_key
         )
+        # write-gate-exempt(issue=2439): per-pass accounting record; no WriteGate at the client layer
         log_event(state_path, EVENT_KIND, payload, repo=repo_key)
     except Exception:  # noqa: BLE001 - accounting must never break a pass
         logger.debug("Failed to record %s for %s", EVENT_KIND, repo_key, exc_info=True)

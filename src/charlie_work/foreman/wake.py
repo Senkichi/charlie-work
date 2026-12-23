@@ -99,7 +99,8 @@ def _emit_deferred(foreman: Foreman, *, reason: str, wake: str, detail: str | No
     payload: dict[str, Any] = {"foreman": foreman.name, "reason": reason, "wake": wake}
     if detail is not None:
         payload["detail"] = detail
-    log_event(
+    # write-gate-exempt(issue=3122): no write_gate receiver on the pass — the event mirrors the deferral decision into the foreman's events.db.
+    log_event(  # event-consumer: audit-only — the pass outcome carries the same decision
         fpaths.state_path(foreman.root),
         EVENT_WAKE_DEFERRED,
         payload,

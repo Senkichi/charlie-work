@@ -228,7 +228,7 @@ def release_on_reap(
             recorded.session_id,
         )
         return
-    write_gate.log_event(
+    write_gate.log_event(  # event-consumer: audit-only -- the release process records its own outcome in the session record and its log; this marks only that the reap handed the session over.
         "cloud_session_release_started",
         {"issue_number": issue_number, "session_id": recorded.session_id},
     )

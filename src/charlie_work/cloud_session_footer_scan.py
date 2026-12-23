@@ -218,6 +218,7 @@ def scan_cloud_session_footers(app: Any, *, state_file: Path) -> None:
                 payload["comment_id"] = removal.comment_id
             state = app._record_event(
                 state,
+                # event-consumer: audit-only -- the edit is the remedy; this is the audit record
                 EVENT_KIND,
                 payload,
             )

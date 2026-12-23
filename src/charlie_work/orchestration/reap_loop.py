@@ -344,6 +344,7 @@ def _loop_body(
             else:
                 log_event(
                     self.paths.state_file,
+                    # event-consumer: audit-only -- handled inline via _mark_foreign_issue_ref
                     "github_not_found_error",
                     {"pr_number": pr_number, "issue_number": issue_number, "error": str(exc)},
                     repo=self.repo_root.name,
@@ -460,6 +461,7 @@ def _loop_body(
     deferred_payload = deadline.finalize_pass(data)
     if deferred_payload is not None:
         message += " (partial: in-pass deadline reached)"
+        # write-gate-exempt(issue=1948): sibling raw log_event calls in _loop_body
         log_event(
             self.paths.state_file,
             "loop_pass_deadline_deferred",

@@ -104,6 +104,7 @@ def scaffold_foreman(
             write_text_atomic(
                 root / INSTRUCTIONS_FILENAME, _INSTRUCTIONS_TEMPLATE.format(name=name)
             )
+        # write-gate-exempt(issue=3117): name-matched only, no write_gate receiver here.
         saved = save_state(root, ForemanState())
         if not saved.ok:
             return Result(error=saved.error)

@@ -88,6 +88,7 @@ def filter_by_labels(
 
 
 def emit_fallback(collab: Any, error: Exception) -> None:
+    # write-gate-exempt(issue=2443): GitHub client layer has no WriteGate; transport fallback bookkeeping is lock-free
     log_event(
         circuit_breaker_state_path(collab.runtime, collab.repo_root),
         "github_transport_fallback",

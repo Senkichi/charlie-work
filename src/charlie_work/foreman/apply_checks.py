@@ -113,6 +113,7 @@ def _record_authored(run: _Run, number: int, body: str) -> None:
     state = read_state_snapshot(run.foreman_root)
     issues = dict(state.issues)
     issues[number] = AuthoredIssue(number=number, body_hash=_body_hash(body))
+    # write-gate-exempt(issue=3119): name-matched only — foreman.state.save_state is the foreman's own store, not the orchestrator primitive; no write_gate receiver here.
     save_state(run.foreman_root, with_updates(state, issues=issues))
 
 
@@ -134,6 +135,7 @@ def _arm_or_raise(run: _Run, number: int, key: str, title: str) -> str:
     if why_unarmed is None:
         if run.dry_run:
             return "armed"
+        # write-gate-exempt(issue=3119): the foreman Apply engine has no write_gate receiver; apply_issue_labels is itself the issue-#2226 label-write seam, and the emit lands on the foreman's own events.db.
         result = apply_issue_labels(
             run.gh,
             run.labels,

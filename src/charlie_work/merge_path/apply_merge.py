@@ -211,7 +211,7 @@ def _human_merge(
         )
         state = write_gate.record_event(
             state,
-            "human_merge_required",
+            "human_merge_required",  # event-consumer: audit-only -- records the human-merge hand-off (issue #1598); consumed by tests/test_human_merge_labels_1598.py.
             {
                 "pr_number": pr_number,
                 "issue_number": issue_number,

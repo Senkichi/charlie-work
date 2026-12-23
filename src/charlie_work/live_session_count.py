@@ -61,6 +61,7 @@ def read_fleet_census_state(state_file: Path, name_with_owner: str) -> dict[str,
         try:
             from .instrumentation import log_event
 
+            # write-gate-exempt(issue=3141): no write_gate param; sibling raw calls remain
             log_event(
                 state_file,
                 "fleet_census_state_unreadable",

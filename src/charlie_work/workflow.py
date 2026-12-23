@@ -1328,6 +1328,7 @@ class OrchestratorApp:
             if not self.dry_run:
                 log_event(
                     self.paths.state_file,
+                    # event-consumer: audit-only -- operator-visible refusal; the
                     "review_refused_not_fleet_owned",
                     {"pr_number": pr_number, "issue_number": issue_number},
                     repo=self.repo_root.name,
@@ -1805,6 +1806,7 @@ class OrchestratorApp:
                         }
                         state = append_event(
                             state,
+                            # event-consumer: audit-only -- records a successfully-triggered
                             "flake_rerun_triggered",
                             {
                                 "pr_number": pr_number,
@@ -2197,6 +2199,7 @@ class OrchestratorApp:
                     if static_probe_verdict.branch_findings:
                         state = self._record_event(
                             state,
+                            # event-consumer: audit-only -- measurement-window telemetry for the
                             "coverage_probe_flagged",
                             {
                                 "pr_number": pr_number,
@@ -2210,6 +2213,7 @@ class OrchestratorApp:
                     if static_probe_verdict.unwired_findings:
                         state = self._record_event(
                             state,
+                            # event-consumer: audit-only -- measurement-window telemetry for the
                             "unwired_symbol",
                             {
                                 "pr_number": pr_number,

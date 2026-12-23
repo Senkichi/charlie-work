@@ -49,6 +49,7 @@ def emit_deprecated_key_reads(
 
     for entry in deprecated_keys_in(data):
         try:
+            # write-gate-exempt(issue=1976): read-time observability; config load has no write_gate and must fire under dry-run.
             log_event(
                 state_path,
                 "config_key_deprecated_read",

@@ -159,7 +159,8 @@ def run_pass(
         )
         result = PassResult(outcomes=outcomes)
         if not dry_run:
-            log_event(
+            # write-gate-exempt(issue=3123): fleet-level event, no write_gate receiver — mirrors the completed pass into the fleet events.db like foreman_pass_start_failed.
+            log_event(  # event-consumer: audit-only — the alarm recomputes from the event ts
                 layout.state_file_path(fleet_dir),
                 EVENT_PASS_COMPLETED,
                 {

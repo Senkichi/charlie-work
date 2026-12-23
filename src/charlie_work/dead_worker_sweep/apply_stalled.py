@@ -247,6 +247,7 @@ def _state_txn(
         if commit.event_kind is not None:
             state = write_gate.append_event(
                 state,
+                # event-consumer: audit-only -- forwards ``commit.event_kind`` unchanged; the consumer
                 commit.event_kind,
                 dict(commit.event_payload),
             )
@@ -294,6 +295,7 @@ def _apply(
 def _violation(write_gate: WriteGate, w: worker.WorkerView, detail: str) -> None:
     logger.error("stalled sweep plan violation for issue %s: %s", w.issue_number, detail)
     write_gate.log_event(
+        # event-consumer: audit-only -- a plan violation is a bug in ``decide_stalled``; the
         kind=PLAN_VIOLATION_KIND,
         payload={"issue_number": w.issue_number, "detail": detail[:500]},
         level="error",

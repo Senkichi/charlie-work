@@ -257,6 +257,7 @@ def _drain_one(
         )
         state = write_gate.append_event(
             state,
+            # event-consumer: audit-only -- the actionable signal is the agent:human-needed
             "rework_no_op_escalated",
             {
                 "issue_number": issue_number,
@@ -308,6 +309,7 @@ def _rearm_after_throttle_death(
         }
         state = write_gate.append_event(
             state,
+            # event-consumer: audit-only -- the actionable signal is the rework_requested
             "orphaned_worker_recovered",
             {
                 "issue_number": issue_number,
@@ -349,6 +351,7 @@ def _defer_no_op(
         }
         state = write_gate.append_event(
             state,
+            # event-consumer: audit-only -- the actionable signal is the #654
             "rework_no_op_deferred",
             {
                 "issue_number": route.issue_number,
@@ -389,12 +392,14 @@ def _mark_handled(
         if kind == "rework_no_op_ci_rework_requested":
             state = write_gate.append_event(
                 state,
+                # event-consumer: audit-only -- the actionable signal is the rework_requested
                 "rework_no_op_ci_rework_requested",
                 payload,
             )
         else:
             state = write_gate.append_event(
                 state,
+                # event-consumer: audit-only -- the review() outcome (reviewing / escalation)
                 "rework_no_op_rebuttal_review",
                 payload,
             )

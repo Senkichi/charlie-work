@@ -89,7 +89,8 @@ def emit_disagreement(
     try:
         from .instrumentation import log_event
 
-        log_event(
+        # write-gate-exempt(issue=1505): pure-guard observability; log_event is best-effort and never raises, no WriteGate is in scope here.
+        log_event(  # event-consumer: audit-only -- read by the operator's soak query (events.db kind=markdown_guard_disagreement) that decides when the legacy paths are deleted; no in-repo consumer by design
             state_path,
             DISAGREEMENT_KIND,
             {

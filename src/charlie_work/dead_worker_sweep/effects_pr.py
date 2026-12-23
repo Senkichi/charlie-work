@@ -148,6 +148,7 @@ def _open_salvage_pr(
                 },
             )
 
+    # write-gate-exempt(issue=2226): ~15 callers and no write_gate param; dry-run suppression via falsy pr_number sentinel.
     label_result = apply_issue_labels(
         gh,
         config.labels,
@@ -220,7 +221,9 @@ def _attempt_salvage(
             state = load_state(state_file)
             state = write_gate.append_event(
                 state,
-                salvage_skip_event_kind(skip_reason),
+                salvage_skip_event_kind(
+                    skip_reason
+                ),  # event-consumer: audit-only -- kind resolves to one of two registered literals (salvage_skipped_already_landed / salvage_skipped_superseded), both in _LEVEL_BY_KIND; the actionable state mutation (worktree reap) happens in the caller, this event is the observable skip record (issue #1241)
                 {
                     "issue_number": issue_number,
                     "failure_kind": failure_kind,

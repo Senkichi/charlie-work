@@ -213,6 +213,7 @@ def _record_failure(
                 }
         state = write_gate.append_event(
             state,
+            # event-consumer: audit-only -- the ordinary CI failure remains the actionable path;
             COLLECT_GATE_EXEMPTION_RERUN_FAILED,
             {
                 "pr_number": pr_number,
@@ -335,6 +336,7 @@ def _record_unproven_terminal(
         }
         state = write_gate.append_event(
             state,
+            # event-consumer: scripts/heartbeat_event_alarms.py::check_warning_events --
             COLLECT_GATE_EXEMPTION_RERUN_UNPROVEN_TERMINAL,
             {
                 "pr_number": pr_number,

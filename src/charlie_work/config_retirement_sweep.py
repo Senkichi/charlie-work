@@ -253,6 +253,7 @@ def _process_key(
             summary["regressed"] = True
             if not rec.get("regression_reported_at") and not dry_run:
                 _post_comment(gh, entry.removal_issue, _regression_comment(entry, findings))
+                # write-gate-exempt(issue=1976): fleet-level sweep; no write_gate param, same shape as capacity_starvation_escalation.
                 log_event(
                     fleet_state_path,
                     "config_key_retirement_regressed",
@@ -302,6 +303,7 @@ def _process_key(
             summary["armed"] = True
             summary["adopted_existing_label"] = True
             return summary
+        # write-gate-exempt(issue=1976): fleet-level sweep; no write_gate param, same shape as capacity_starvation_escalation.
         result = transition(
             gh,
             labels,
@@ -320,6 +322,7 @@ def _process_key(
         rec["armed_at"] = _iso(now)
         summary["armed"] = True
         summary["armed_now"] = True
+        # write-gate-exempt(issue=1976): same out-of-wave fleet sweep shape as the regression log_event above.
         log_event(
             fleet_state_path,
             "config_key_retirement_armed",
@@ -441,6 +444,7 @@ def run_config_retirement_sweep(
                 )
         summary["checked"] = checked
         if not dry_run:
+            # write-gate-exempt(issue=1976): same out-of-wave fleet sweep shape as the armed/regressed log_event calls above.
             log_event(
                 fleet_state_path,
                 "config_retirement_sweep",

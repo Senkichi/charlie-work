@@ -198,13 +198,13 @@ def _record_attempt(
         if error is None:
             state = app.write_gate.record_event(
                 state,
-                "aggregate_job_rerun_triggered",
+                "aggregate_job_rerun_triggered",  # event-consumer: audit-only -- the rerun IS the remedy; a wedge that repeats stays visible through mergequeue_stalled
                 payload,
             )
         else:
             state = app.write_gate.record_event(
                 state,
-                "aggregate_job_rerun_failed",
+                "aggregate_job_rerun_failed",  # event-consumer: audit-only -- bounded by MAX_RERUN_CALLS; the stuck PR still surfaces through mergequeue_stalled
                 {**payload, "stage": "rerun", "error": error},
             )
         app.write_gate.save_state(state)
@@ -271,7 +271,7 @@ def heal_best_effort(app: Any, *, now: datetime | None = None) -> int:
     except Exception as exc:  # noqa: BLE001 - advisory path: nothing may escape
         logger.warning("aggregate job heal failed: %s", exc)
         app.write_gate.log_event(
-            kind="aggregate_job_rerun_failed",
+            kind="aggregate_job_rerun_failed",  # event-consumer: audit-only -- pass-level failure; the cadence re-arms and the stuck PR surfaces through mergequeue_stalled
             payload={"stage": "pass", "error": f"{type(exc).__name__}: {exc}"},
         )
         return 0

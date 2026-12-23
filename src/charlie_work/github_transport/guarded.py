@@ -456,6 +456,7 @@ class GuardedTransport:
             "detail": redact(failure.detail, self._token)[:_DETAIL_LIMIT],
             "mutation": request.is_mutation,
         }
+        # write-gate-exempt(issue=1834): GitHub client layer has no WriteGate; transport fallback bookkeeping is lock-free
         log_event(self._state_path, "github_transport_fallback", payload)
 
     def _emit_rate_limited(self, request: Request, response: Response, capability: str) -> None:
@@ -479,6 +480,7 @@ class GuardedTransport:
             "remaining": sample.remaining,
             "reset": sample.reset_epoch,
         }
+        # write-gate-exempt(issue=2439): GitHub client layer has no WriteGate; rate-limit bookkeeping is lock-free
         log_event(self._state_path, "github_rate_limited", payload)
 
     def _note_breaker(self, outcome: Outcome) -> None:
@@ -500,8 +502,10 @@ class GuardedTransport:
         if self._state_path is None:
             return
         if transition == "opened":
+            # write-gate-exempt(issue=1833): GitHub client layer has no WriteGate; breaker state is lock-free
             log_event(self._state_path, "github_circuit_opened", payload)
         elif transition == "closed":
+            # write-gate-exempt(issue=1833): GitHub client layer has no WriteGate; breaker state is lock-free
             log_event(
                 self._state_path,
                 "github_circuit_closed",

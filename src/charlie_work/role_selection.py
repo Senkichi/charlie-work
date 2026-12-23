@@ -338,7 +338,7 @@ def emit_fallback_selected(
     require_write_gate(write_gate)
     try:
         write_gate.log_event(
-            kind="role_fallback_selected",
+            kind="role_fallback_selected",  # event-consumer: audit-only -- the actionable state is the fleet quota ledger selection already acted on; this is the per-launch record of which chain entries were skipped and until when (issue #2086)
             payload={"role": role, "numbers": list(numbers), **selection.report_fields()},
         )
     except Exception as exc:  # noqa: BLE001 - instrumentation must never block a launch

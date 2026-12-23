@@ -169,6 +169,7 @@ def nothing_to_dispatch(
         if operator_claimed_ready:
             state = app.write_gate.append_event(
                 state,
+                # event-consumer: audit-only -- records a skip that the
                 "dispatch_skip_operator_claimed",
                 {"issue_numbers": operator_claimed_ready},
             )

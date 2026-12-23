@@ -118,6 +118,7 @@ def _emit_rescue_event(
         from .paths import runtime_paths
 
         state_file = runtime_paths(repo_root, config.runtime.state_dir).state_file
+        # write-gate-exempt(issue=2487): clean_worktrees has no write_gate receiver (state_maintenance calls it with gh/config only); same best-effort event disposition as create_worktree's emitter.
         log_event(
             state_file,
             "worktree_rescue_captured",

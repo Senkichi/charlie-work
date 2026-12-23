@@ -467,6 +467,7 @@ def _route_dead_worker_to_pre_review_rework(
         }
         state = write_gate.append_event(
             state,
+            # event-consumer: audit-only -- records a rework routing decision already
             "pre_review_rework_routed",
             {
                 "issue_number": issue_number,

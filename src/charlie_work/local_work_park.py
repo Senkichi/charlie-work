@@ -80,7 +80,7 @@ def park_unpublishable_work(
                 state["issues"][str(issue_number)] = issue_entry
         state = write_gate.append_event(
             state,
-            "local_work_ready",
+            "local_work_ready",  # event-consumer: audit-only -- the actionable signal is the review_ready label applied inline just above (it holds the issue out of dispatch and is what the operator sees); this event is the audit record of which branch was parked and whether the label write landed
             {
                 "issue_number": issue_number,
                 "branch": branch,

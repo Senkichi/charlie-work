@@ -274,6 +274,7 @@ def run_fleet_resume(args: argparse.Namespace) -> CommandResult:
         try:
             write_gate = _fleet_write_gate(args.fleet_dir)
             write_gate.log_event(
+                # event-consumer: audit-only -- operator resume record; the flag's absence
                 kind=FLEET_RESUMED,
                 payload={"flag": str(flag_path)},
             )

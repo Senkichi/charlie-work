@@ -101,6 +101,7 @@ def record_sync_deferral(
     )
     _write_marker(marker_path, from_sha, to_sha)
     if starved and not (prior_marker or {}).get("starved_notified"):
+        # write-gate-exempt(issue=1855): durable events.db signal, outside state lock
         log_event(
             state_path,
             SELF_DEPLOY_SYNC_STARVED_KIND,
@@ -163,6 +164,7 @@ def heal_pending_sync_at_boot(
     except Exception as exc:  # noqa: BLE001 -- startup backstop; never break boot
         detail = f"{type(exc).__name__}: {exc}"
         try:
+            # write-gate-exempt(issue=2312): durable events.db signal, outside state lock
             log_event(
                 state_path,
                 SELF_DEPLOY_BOOT_SYNC_KIND,
@@ -210,6 +212,7 @@ def _boot_sync_repair(
             detected_via = "probe"
         elif probe.returncode != 0:
             detail = command_failure_message(probe_cmd, probe, "uv sync --check failed")
+            # write-gate-exempt(issue=2312): durable events.db signal, outside state lock
             log_event(
                 state_path,
                 SELF_DEPLOY_BOOT_SYNC_KIND,
@@ -226,6 +229,7 @@ def _boot_sync_repair(
 
     live = live_count()
     if live > 0:
+        # write-gate-exempt(issue=2312): durable events.db signal, outside state lock
         log_event(
             state_path,
             SELF_DEPLOY_BOOT_SYNC_KIND,
@@ -250,6 +254,7 @@ def _boot_sync_repair(
     )
     if not sync_res.ok:
         detail = command_failure_message(sync_cmd, sync_res, "uv sync failed")
+        # write-gate-exempt(issue=2312): durable events.db signal, outside state lock
         log_event(
             state_path,
             SELF_DEPLOY_BOOT_SYNC_KIND,
@@ -287,6 +292,7 @@ def _boot_sync_repair(
             f"{' '.join(_BOOT_SYNC_CHECK_CMD)} still reports drift: the sync did not "
             "converge; not requesting a restart (it would repeat the same sync)"
         )
+        # write-gate-exempt(issue=2312): durable events.db signal, outside state lock
         log_event(
             state_path,
             SELF_DEPLOY_BOOT_SYNC_KIND,
@@ -301,6 +307,7 @@ def _boot_sync_repair(
         )
         return BootSyncRepair(detected_via=detected_via, detail=detail)
 
+    # write-gate-exempt(issue=2312): durable events.db signal, outside state lock
     log_event(
         state_path,
         SELF_DEPLOY_BOOT_SYNC_KIND,

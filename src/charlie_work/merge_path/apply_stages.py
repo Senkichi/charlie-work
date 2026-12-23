@@ -168,7 +168,7 @@ def record_containment(
         state = ports.load_state(state_file)
         state = write_gate.record_event(
             state,
-            "containment_check",
+            "containment_check",  # event-consumer: audit-only -- report-only per issue directive, not a blocking gate
             {"pr_number": pr_number, "warnings": list(warnings)},
         )
         write_gate.save_state(state)
@@ -201,7 +201,7 @@ def deescalate_human_merge(
         _reset_linked_pr_status_to_passive_open(state, pr_number)
         state = write_gate.record_event(
             state,
-            "human_merge_label_removed",
+            "human_merge_label_removed",  # event-consumer: audit-only -- records the policy de-escalation when an operator removes a human-merge label (issue #1598); consumed by tests/test_human_merge_labels_1598.py.
             {"pr_number": pr_number, "issue_number": issue_number},
         )
         write_gate.save_state(state)

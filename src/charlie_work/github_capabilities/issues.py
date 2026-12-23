@@ -292,6 +292,7 @@ class Issues(CapabilityCollaborator):
                         unresolved,
                     )
                     if fresh:
+                        # write-gate-exempt(issue=1933): GitHub client layer has no WriteGate; lock-free telemetry
                         log_event(
                             circuit_breaker_state_path(self.runtime, self.repo_root),
                             "github_issue_state_partial_fallback",

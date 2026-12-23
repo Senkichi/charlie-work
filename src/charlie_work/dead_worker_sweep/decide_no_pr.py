@@ -75,7 +75,7 @@ def triage_no_pr(facts: SweepFacts, no_pr: tuple[int, ...]) -> Flow:
                 )
                 continue
             yield emit(
-                "worker_verified_no_changes_ignored",
+                "worker_verified_no_changes_ignored",  # event-consumer: audit-only -- a refused claim falls through to the normal orphan handling, whose own events (session_failed_relabeled) are the actionable signal
                 {
                     "issue_number": number,
                     "previous_status": "dispatched",
@@ -183,7 +183,7 @@ def lock_no_pr_flow(facts: SweepFacts, pre: PreOutcome, draft: Draft) -> Flow:
         entry["status"] = "closed"
         entry["orphan_flagged_at"] = stamp
         yield emit(
-            "worker_verified_no_changes",
+            "worker_verified_no_changes",  # event-consumer: audit-only -- terminal success record; the closed issue and its resolution comment are the operator-facing surface
             {
                 "issue_number": number,
                 "previous_status": "dispatched",

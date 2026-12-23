@@ -45,7 +45,9 @@ def apply_unpublished_work_salvage(
                 if state_path is not None:
                     log_event(
                         state_path,
-                        salvage_skip_event_kind(skip_reason),
+                        salvage_skip_event_kind(
+                            skip_reason
+                        ),  # event-consumer: audit-only -- kind resolves to one of two registered literals (salvage_skipped_already_landed / salvage_skipped_superseded), both in _LEVEL_BY_KIND; the actionable label convergence happens in the sibling closed-issue / merged-PR drift kinds, this event is the observable skip record (issue #1241)
                         {
                             "issue_number": item.issue_number,
                             "reason": skip_reason,
@@ -141,6 +143,7 @@ def apply_unpublished_work_salvage(
                     salvage_error = push_error or "git push failed"
 
         if salvage_ok:
+            # write-gate-exempt(issue=2226): salvage lane is out-of-wave raw territory (no write_gate param; reachable only when fix and not dry_run — the gh client owns dry-run).
             label_result = apply_issue_labels(
                 gh,
                 config.labels,
@@ -168,6 +171,7 @@ def apply_unpublished_work_salvage(
                 base_branch=item.base_branch,
             )
         else:
+            # write-gate-exempt(issue=2226): salvage lane is out-of-wave raw territory (no write_gate param; reachable only when `fix and not dry_run`).
             label_result = apply_issue_labels(
                 gh,
                 config.labels,

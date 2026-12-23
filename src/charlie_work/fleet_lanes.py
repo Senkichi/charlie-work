@@ -412,6 +412,7 @@ def _run_fleet_reap_sweep(
                 "dry_run": dry_run,
             }
             try:
+                # write-gate-exempt(issue=1934): no write_gate param; sibling raw calls remain
                 log_event(fleet_state_path, "fleet_reap_sweep", payload, repo=repo.key)
             except Exception:
                 logger.debug("Failed to record fleet_reap_sweep for %s", repo.key)
@@ -420,6 +421,7 @@ def _run_fleet_reap_sweep(
             error_message = f"{type(exc).__name__}: {exc}"
             logger.warning("fleet reap sweep failed for %s: %s", repo.key, error_message)
             try:
+                # write-gate-exempt(issue=1934): no write_gate param; sibling raw calls remain
                 log_event(
                     fleet_state_path,
                     "fleet_reap_sweep",

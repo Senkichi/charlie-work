@@ -34,6 +34,7 @@ def _touch_registry_last_seen(
                 changed = True
             if changed:
                 data["repos"] = repos
+                # write-gate-exempt(issue=1832): standalone bookkeeping predates the WriteGate wave
                 save_state(fleet_json_path, data)
     except Exception:
         logger.exception("Failed to bump fleet registry last_seen for touched repos")
@@ -76,6 +77,7 @@ def _prune_stale_registry_entries(
                 pruned.append(key)
             if pruned:
                 data["repos"] = repos
+                # write-gate-exempt(issue=1372): standalone bookkeeping predates the WriteGate wave
                 save_state(fleet_json_path, data)
     except Exception:
         logger.exception("Failed to prune stale fleet registry entries")

@@ -111,7 +111,7 @@ def report_stale_evidence(
     for events in pending.values():
         for kind, payload in events:
             write_gate.log_event(
-                kind,
+                kind,  # event-consumer: audit-only -- always ``worker_evidence_stale`` (the one kind ``stale_evidence_events`` builds); an operator-visibility warning that rule 1 ignored a leftover outcome, with no state mutation keyed off it
                 payload,
                 level="warning",
             )

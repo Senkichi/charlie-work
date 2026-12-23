@@ -110,7 +110,8 @@ def _item_by_id(items: tuple[fitems.Item, ...]) -> dict[str, fitems.Item]:
 
 
 def _emit(foreman: Foreman, kind: str, payload: dict[str, Any]) -> None:
-    log_event(
+    # write-gate-exempt(issue=3123): no write_gate receiver on the pass — the limit events are the §10 audit trail on the foreman's own events.db.
+    log_event(  # event-consumer: audit-only — degraded_reasons in state.json is the record the pass reads
         fpaths.state_path(foreman.root),
         kind,
         {"foreman": foreman.name, **payload},
@@ -446,6 +447,7 @@ def evaluate_limits(
     if reasons_tuple != state.degraded_reasons or any(
         changes.get(key) != getattr(state, key) for key in changes if key != "degraded_reasons"
     ):
+        # write-gate-exempt(issue=3123): no write_gate receiver on the pass — this save IS the limit's bookkeeping landing.
         saved = fstate.save_state(root, fstate.with_updates(state, **changes))
         if saved.ok:
             state = saved.value

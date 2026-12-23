@@ -499,6 +499,7 @@ def _gang_set_state(
     updates: dict[str, Any] = {"state": "active" if resume else "paused"}
     if resume:
         updates["consecutive_failures"] = 0
+    # write-gate-exempt(issue=3121): name-matched only, no write_gate receiver here.
     saved = fstate.save_state(fdir, fstate.with_updates(state, **updates))
     if not saved.ok:
         return _fail(verb, saved.error)

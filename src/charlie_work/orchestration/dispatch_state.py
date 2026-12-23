@@ -448,6 +448,7 @@ def _dispatch_impl(
         if closed_merged_pr_issues:
             state = _wf.append_event(
                 state,
+                # event-consumer: audit-only -- records the issue-status "closed" mutation
                 "dispatch_merged_pr_references_closed",
                 {"issue_numbers": sorted(closed_merged_pr_issues)},
                 state_path=self.paths.state_file,
@@ -539,6 +540,7 @@ def _dispatch_impl(
         if operator_claimed_ready:
             state = _wf.append_event(
                 state,
+                # event-consumer: audit-only -- records a skip already enforced by the
                 "dispatch_skip_operator_claimed",
                 {"issue_numbers": operator_claimed_ready},
                 state_path=self.paths.state_file,
