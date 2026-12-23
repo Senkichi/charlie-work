@@ -1,4 +1,4 @@
-2000
+1600
 # Issue #3123: +~130 lines for `_check_foremen` and its decode-by-shape
 # constants -- the foreman-store doctor check (charter/state/items decode,
 # charter.repos registered). Not extractable into charlie_work.foreman:
