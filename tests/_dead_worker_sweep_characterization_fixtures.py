@@ -1,15 +1,3 @@
-"""Shared builders for the dead-worker sweep characterization tests.
-
-Hoisted out of ``tests/test_dead_worker_sweep_characterization.py`` (the
-``tests/_*.py`` hoisted-fixture convention: test modules never import each
-other). Two beds cover the sweep's two families:
-
-- ``no_pr_bed``: a dead-PID ``dispatched`` issue with NO open PR (the
-  reclaim / escalate / pushed-branch family);
-- ``_orphan_sweep_fixtures._dead_worker_rework_bed``: the same issue with an
-  open PR carrying a verdict (the with-PR family), reused as-is.
-"""
-
 from __future__ import annotations
 
 import json
@@ -34,8 +22,6 @@ from charlie_work.worktree import worktree_path_for_branch
 
 
 class NoPrGitHub(FakeGitHub):
-    """FakeGitHub whose open-PR listing is always empty."""
-
     def pr_list(self):
         return []
 
@@ -60,7 +46,6 @@ def sessions_dir_for(tmp_path: Path) -> Path:
 
 
 def seed_issue(paths: Any, number: int, **fields: Any) -> None:
-    """Merge ``fields`` into a (possibly new) dead-PID ``dispatched`` entry."""
     state = load_state(paths.state_file)
     entry = state["issues"].get(str(number)) or {
         "status": "dispatched",
@@ -82,11 +67,6 @@ def no_pr_bed(
     config: OrchestratorConfig | None = None,
     **entry_fields: Any,
 ) -> tuple[OrchestratorConfig, Any, NoPrGitHub]:
-    """Dead ``dispatched`` issue ``number`` with no open PR.
-
-    ``labels`` defaults to ``(in_progress,)`` (the active label the reclaim
-    strips); the entry is seeded via ``seed_issue`` with ``entry_fields``.
-    """
     config = config or sweep_config()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     seed_issue(paths, number, **entry_fields)
@@ -119,11 +99,6 @@ def run_sweep(
     fleet_dir: Path | None = None,
     patches: tuple[Any, ...] = (),
 ) -> None:
-    """Drive the real ``_detect_and_handle_orphaned_workers`` once.
-
-    ``patches`` are already-built ``patch(...)`` context managers entered for
-    the duration of the call (e.g. the ``rework_outcome`` head probe).
-    """
     from contextlib import ExitStack
 
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -163,11 +138,6 @@ def write_terminal_exit(
     started_at: str = "2024-01-01T00:00:00Z",
     ended_at: str = "2024-01-01T00:05:00Z",
 ) -> None:
-    """Durable terminal-status record a worker's exit watcher would write.
-
-    ``started_at`` must not predate the entry's ``dispatched_at``: a record
-    from an earlier dispatch is ignored as stale.
-    """
     (sessions_dir_for(tmp_path) / f"issue-{number}.claude.terminal.json").write_text(
         json.dumps(
             {
@@ -200,7 +170,6 @@ def _git(args: list[str], cwd: Path) -> None:
 
 
 def make_repo_with_pushed_branch(tmp_path: Path, branch: str) -> Path:
-    """Real repo + bare origin with ``branch`` pushed one commit ahead of main."""
     remote = tmp_path / "remote"
     remote.mkdir(parents=True, exist_ok=True)
     _git(["git", "init", "--bare", str(remote)], cwd=tmp_path)
@@ -231,7 +200,6 @@ def write_aged_outcome(
     *,
     age_seconds: float,
 ) -> None:
-    """Write ``.worker-outcome.json`` into the branch's worktree, backdated."""
     worktree = worktree_path_for_branch(
         repo_root, branch, resolved_layout(config, repo_root).worktrees
     )

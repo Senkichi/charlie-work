@@ -1,10 +1,3 @@
-"""Characterization pins for the GitHub reads still reached through the legacy argv edge.
-
-Every case drives the production caller over a real ``GitHub`` client whose transport is
-scripted, so the wire request and caller-visible outcome survive the named-operation
-migration even when the argv spelling underneath them is gone.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -65,7 +58,6 @@ _EMPTY_CONNECTION = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor"
 
 
 def _scripted_github(tmp_path: Path, handler: Any) -> tuple[Any, FakeAdapter, list[str]]:
-    """A real client over *handler*, with the spend label recorded at send time."""
     labels: list[str] = []
 
     def recording(request: Any) -> Any:
@@ -79,7 +71,6 @@ def _scripted_github(tmp_path: Path, handler: Any) -> tuple[Any, FakeAdapter, li
 
 
 def _rest_wire(adapter: FakeAdapter) -> list[tuple[str, str, dict[str, str]]]:
-    """``(method, route, query)`` for REST requests, with the seeded slug abstracted."""
     wire = []
     for (method, route, _body), request in zip(sent(adapter), adapter.api_requests, strict=True):
         if isinstance(request, RestRequest):

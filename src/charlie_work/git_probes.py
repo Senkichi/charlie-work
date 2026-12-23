@@ -1,15 +1,3 @@
-"""Typed Git probes with yes, no, and inconclusive answers.
-
-A Git probe is a named question about a repository: whether a commit exists,
-where a ref points, whether one revision is another's ancestor, or how many
-commits separate two revisions. A probe answers yes, no, or inconclusive. It
-never decides what inconclusive means; that policy belongs to each caller.
-
-Probe results are not booleans. Using one as a bare condition raises
-``TypeError`` so "git could not tell" cannot collapse into "no" by accident;
-callers must read the named property they mean.
-"""
-
 from __future__ import annotations
 
 import re
@@ -28,8 +16,6 @@ _FULL_LENGTH_OBJECT_NAME_RE = re.compile(r"\A(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})
 
 @dataclass(frozen=True)
 class GitExec:
-    """How a probe executes git: the runner seam and its timeout budget."""
-
     run: RunCommand | None = None
     local_seconds: int = 60
     remote_read_seconds: int = 20
@@ -41,8 +27,6 @@ DEFAULT_EXEC = GitExec()
 
 @dataclass(frozen=True)
 class ProbeFailure:
-    """Why a probe could not answer, at the stage where the answer was lost."""
-
     stage: str
     timed_out: bool
     error_text: str
@@ -58,8 +42,6 @@ class Tri(Enum):
 
 @dataclass(frozen=True)
 class Answer:
-    """A yes/no/inconclusive probe answer."""
-
     state: Tri
     failure: ProbeFailure | None = None
 
@@ -85,8 +67,6 @@ class Answer:
 
 @dataclass(frozen=True)
 class RefTip:
-    """Where a ref points, or why that could not be determined."""
-
     state: Tri
     sha: str | None = None
     failure: ProbeFailure | None = None
@@ -119,8 +99,6 @@ class RefTip:
 
 @dataclass(frozen=True)
 class CommitCount:
-    """A commit count, or why it could not be determined."""
-
     count: int | None
     failure: ProbeFailure | None = None
 
@@ -178,7 +156,6 @@ def _run(argv: list[str], cwd: Path, via: GitExec) -> RunResult:
 
 
 def ref_tip(cwd: Path, ref: str, *, via: GitExec = DEFAULT_EXEC) -> RefTip:
-    """Answer where ``ref`` points, without peeling it to a commit."""
     try:
         if isinstance(ref, str) and _FULL_LENGTH_OBJECT_NAME_RE.match(ref):
             raise ValueError(
@@ -200,7 +177,6 @@ def ref_tip(cwd: Path, ref: str, *, via: GitExec = DEFAULT_EXEC) -> RefTip:
 
 
 def commit_exists(cwd: Path, sha: str, *, via: GitExec = DEFAULT_EXEC) -> Answer:
-    """Answer whether ``sha`` names a commit object present in the local store."""
     try:
         safe_ref.require_valid_sha(sha, context="commit_exists")
     except ValueError as exc:
@@ -222,7 +198,6 @@ def is_ancestor(
     *,
     via: GitExec = DEFAULT_EXEC,
 ) -> Answer:
-    """Answer whether ``ancestor`` is an ancestor of ``descendant``."""
     try:
         safe_ref.require_valid_rev(ancestor, context="is_ancestor")
         safe_ref.require_valid_rev(descendant, context="is_ancestor")
@@ -264,7 +239,6 @@ def commits_ahead(
     *,
     via: GitExec = DEFAULT_EXEC,
 ) -> CommitCount:
-    """Count the commits on ``tip`` that are not reachable from ``base``."""
     try:
         safe_ref.require_valid_rev(base, context="commits_ahead")
         safe_ref.require_valid_rev(tip, context="commits_ahead")
@@ -294,7 +268,6 @@ def count_commits(
     *,
     via: GitExec = DEFAULT_EXEC,
 ) -> CommitCount:
-    """Count the commits in the revision range ``start..end``."""
     try:
         safe_ref.require_valid_rev(start, context="count_commits")
         safe_ref.require_valid_rev(end, context="count_commits")

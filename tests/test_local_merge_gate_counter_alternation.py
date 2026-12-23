@@ -1,18 +1,3 @@
-"""The merge gate's orphan and resync relaunch counters must survive each other.
-
-``LOCAL_SUITE_GATE_MAX_ORPHANS`` and ``LOCAL_SUITE_GATE_MAX_RESYNCS`` bound a
-gate episode, which only a terminal resolution (merge, Rework, Escalation)
-ends. An orphan relaunch must carry the resync count, a resync relaunch must
-carry the orphan count, and a reused passing result must settle against the
-launch's counters, or an alternating episode relaunches the suite without
-bound and never reaches the Operator queue.
-
-``launch_suite_gate`` is replaced by a fake that scrubs the result, pid file
-and runner stderr log exactly as the real launch does and returns a pid no operating system
-can allocate, so no real suite ever runs and every next pass reads the runner
-as dead.
-"""
-
 from __future__ import annotations
 
 import json
@@ -51,8 +36,6 @@ from _local_gate_journal import install_fake_launch
 
 @pytest.fixture
 def lane_repo() -> Path:
-    """Real git repo under the system temp dir (``$GIT_DIR`` path headroom,
-    see ``test_local_issues_merge_gate.lane_repo``)."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-alt-"))
 
 
@@ -80,12 +63,10 @@ def _counts(app: OrchestratorApp) -> tuple[int, int]:
 
 
 def _orphan_pass(app: OrchestratorApp) -> dict[str, Any]:
-    """The claimed runner is dead and wrote no result: an orphan."""
     return app._local_merge_approved()[0]
 
 
 def _resync_pass(app: OrchestratorApp, repo: Path, n: int) -> dict[str, Any]:
-    """A passing result for the claimed pairing lands, then the base moves."""
     record = _record(app)
     _gate_paths(app, 7).result.write_text(
         json.dumps(
@@ -121,7 +102,6 @@ def test_each_relaunch_carries_the_other_kinds_counter(
 def test_alternating_episode_escalates_at_the_orphan_cap(
     gate: OrchestratorApp, lane_repo: Path
 ) -> None:
-    """Orphan, resync, orphan, ... : the fourth orphan passes the cap of 3."""
     assert LOCAL_SUITE_GATE_MAX_ORPHANS == 3
     assert LOCAL_SUITE_GATE_MAX_RESYNCS == 3
     assert gate._local_merge_approved()[0]["outcome"] == "suite_launched"
@@ -142,7 +122,6 @@ def test_alternating_episode_escalates_at_the_orphan_cap(
     assert entry["outcome"] == "error"
     assert record["escalation_reason"] == "local_merge_error"
     assert "died without writing a result 3 times" in entry["detail"]
-    # One first launch plus 3 orphan and 3 resync relaunches, then no more.
     assert launches == 7
     assert len(_events_of_kind(gate, "local_merge_failed")) == 1
 
@@ -150,9 +129,6 @@ def test_alternating_episode_escalates_at_the_orphan_cap(
 def test_reused_result_settles_against_the_launch_counters(
     gate: OrchestratorApp, lane_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An orphan relaunch whose launch reuses a passing result, with the base
-    moving before the settle, relaunches as a resync. That resync must carry
-    the orphan count the orphan relaunch had just bumped."""
     _seed_dead_claim(gate, lane_repo, 7, branch_head_sha(lane_repo, "agent/issue-7-x"))
     hits: list[str] = []
 
@@ -187,6 +163,4 @@ def test_unescalate_resets_every_gate_episode_counter() -> None:
         "local_suite_infra_relaunch_count",
     ):
         assert field in UNESCALATE_PR_RESET_FIELDS, field
-    # local_merge_error also covers a missing test command and spawn failures:
-    # the automatic de-escalation sweep must not get a reset entry for it.
     assert "local_merge_error" not in REWORK_BUDGET_RESET_BY_ESCALATION_REASON

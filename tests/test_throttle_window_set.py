@@ -1,29 +1,3 @@
-"""``throttle_window_set`` audit-event tests (issue #2006).
-
-``state.set_throttled_until`` is the single writer API for the provider
-throttle window, but event emission used to be left to each caller -- a
-moved window was invisible in events.db (the audit gap the issue was filed
-for). ``set_throttled_until`` now appends a ``throttle_window_set`` event
-itself on every value change (extended or shortened), stays silent on a
-no-op, and requires ``source`` -- a string literal naming the caller -- at
-every call site.
-
-Coverage here is layered:
-
-* unit-level: emission shape, both directions, no-op silence, the three
-  write channels (in-memory ring only, ``state_path`` dual-write,
-  ``WriteGate``), and dry-run suppression;
-* call-site level: one test per production call site (six emit-capable
-  lanes: the four ``dead_worker_reap`` sites, ``reconcile.apply_fixes``,
-  and the orphan sweep's ``dead_worker_classification`` classify-at-credit
-  seam) proving a changed window produces exactly one
-  ``throttle_window_set`` carrying the right
-  ``previous``/``throttled_until``/``source``;
-* structural: an AST scan that fails if a new ``set_throttled_until`` call
-  site appears without a ``source=`` literal, and the signature checks that
-  pin ``source`` as a required keyword-only argument with no default.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -53,9 +27,6 @@ from charlie_work.write_gate import WriteGate
 
 @pytest.fixture(autouse=True)
 def _close_db_after_test(tmp_path: Path) -> None:
-    """Close any events.db handles opened during the test (Windows can't
-    delete a file an open SQLite connection still holds, so per-test
-    tmp_path cleanup fails without this)."""
     yield
     close_db(tmp_path / "state.json")
 
@@ -79,16 +50,7 @@ _RATE_LIMIT_LOG = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Unit-level: emission shape and no-op semantics
-# ---------------------------------------------------------------------------
-
-
 def test_set_throttled_until_emits_event_with_full_payload() -> None:
-    """A changed window emits exactly one ``throttle_window_set`` whose
-    payload is the audit record the issue specifies: previous value, new
-    value, reason, adapter_kind, the stamped role ``(harness, model)`` that
-    died (issue #2279), and the caller's ``source``."""
     new_value = _future()
     state = set_throttled_until(
         empty_state(),
@@ -117,9 +79,6 @@ def test_set_throttled_until_emits_event_with_full_payload() -> None:
 
 
 def test_set_throttled_until_emits_on_extension_and_not_on_kept_window() -> None:
-    """The event fires when the window moves. Shortening a still-active
-    window is refused by the #2042 monotonic guard, so the window is kept
-    unchanged and -- nothing having changed -- no event is emitted."""
     earlier = _iso(datetime.now(UTC) + timedelta(minutes=5))
     later = _iso(datetime.now(UTC) + timedelta(minutes=20))
 
@@ -143,8 +102,6 @@ def test_set_throttled_until_emits_on_extension_and_not_on_kept_window() -> None
 
 
 def test_set_throttled_until_noop_emits_nothing() -> None:
-    """A no-op write (same value) emits nothing -- the audit record exists
-    for changes, not for every call."""
     value = _future()
     state = set_throttled_until(
         {**empty_state(), "throttled_until": value},
@@ -158,14 +115,7 @@ def test_set_throttled_until_noop_emits_nothing() -> None:
     assert _throttle_window_events(state) == []
 
 
-# ---------------------------------------------------------------------------
-# Write channels: in-memory ring, state_path dual-write, WriteGate
-# ---------------------------------------------------------------------------
-
-
 def test_set_throttled_until_state_path_dual_writes_to_events_db(tmp_path: Path) -> None:
-    """``state_path`` opt-in dual-writes to events.db -- the store the issue
-    found empty for a moved window."""
     state_path = tmp_path / "state.json"
     state = set_throttled_until(
         empty_state(),
@@ -182,9 +132,6 @@ def test_set_throttled_until_state_path_dual_writes_to_events_db(tmp_path: Path)
 
 
 def test_set_throttled_until_write_gate_dual_writes_to_events_db(tmp_path: Path) -> None:
-    """A non-dry-run ``WriteGate`` is the emission channel for gated lanes:
-    the event lands in both the ring and events.db through the gate's own
-    ``append_event``."""
     state_path = tmp_path / "state.json"
     gate = WriteGate(dry_run=False, state_path=state_path, repo="charlie-work")
     state = set_throttled_until(
@@ -201,10 +148,6 @@ def test_set_throttled_until_write_gate_dual_writes_to_events_db(tmp_path: Path)
 
 
 def test_set_throttled_until_write_gate_dry_run_suppresses_event(tmp_path: Path) -> None:
-    """Under ``dry_run=True`` the event is suppressed entirely -- no ring
-    append, no events.db row -- matching WriteGate's "same footprint as a
-    caller that never ran" invariant. The state transform itself still
-    applies (the caller's gated ``save_state`` decides whether it lands)."""
     state_path = tmp_path / "state.json"
     gate = WriteGate(dry_run=True, state_path=state_path, repo="charlie-work")
     new_value = _future()
@@ -220,15 +163,7 @@ def test_set_throttled_until_write_gate_dry_run_suppresses_event(tmp_path: Path)
     assert not (state_path.parent / "events.db").exists()
 
 
-# ---------------------------------------------------------------------------
-# Structural enforcement: source is required, every src call site names itself
-# ---------------------------------------------------------------------------
-
-
 def test_source_is_a_required_keyword_only_parameter() -> None:
-    """``source`` must be a required keyword-only argument with no default:
-    a call site that forgets it gets a loud TypeError, never a silent
-    untagged write."""
     params = inspect.signature(set_throttled_until).parameters
     assert "source" in params
     source = params["source"]
@@ -240,10 +175,6 @@ def test_source_is_a_required_keyword_only_parameter() -> None:
 
 
 def test_every_src_set_throttled_until_call_site_passes_source_literal() -> None:
-    """Every ``set_throttled_until`` call in src/ must pass ``source=`` as a
-    non-empty string literal. ``**kwargs`` splats, a bare variable, or a
-    missing keyword all fail here -- the audit trail only works if every
-    writer names itself."""
     src_root = Path(__file__).parents[1] / "src" / "charlie_work"
     violations: list[str] = []
     for path in source_files(src_root):
@@ -273,8 +204,6 @@ def test_every_src_set_throttled_until_call_site_passes_source_literal() -> None
                 and isinstance(keyword.value, ast.Name)
                 and keyword.value.id == "source"
             ):
-                # Forwarders of their own required ``source`` parameter; the
-                # outermost callers are checked here as literal sites.
                 continue
             elif not (
                 isinstance(keyword.value, ast.Constant)
@@ -289,14 +218,7 @@ def test_every_src_set_throttled_until_call_site_passes_source_literal() -> None
 
 
 def test_throttle_window_set_kind_is_registered_info() -> None:
-    """The kind is registered in the event-level registry at ``info`` --
-    routine audit bookkeeping, not a condition an operator must act on."""
     assert _LEVEL_BY_KIND["throttle_window_set"] == "info"
-
-
-# ---------------------------------------------------------------------------
-# Call-site coverage: one test per production writer
-# ---------------------------------------------------------------------------
 
 
 def _write_devin_sidecar(
@@ -307,12 +229,6 @@ def _write_devin_sidecar(
     error: str | None,
     pid: int | None = None,
 ) -> Path:
-    """A devin sidecar with ``pid=None`` by default: ``error`` set is a
-    launch failure (issue #266), ``error=None`` is a confirmed-dead session
-    with no process to probe (``is_worker_confirmed_dead`` short-circuits on
-    ``pid=None``). The orphan-sweep lane instead needs the sidecar pid to
-    match the entry's recorded ``worker_pid`` (``_worker_view_for_entry``
-    refuses a mismatched log), so ``pid`` is overridable."""
     from charlie_work import devin_shell
 
     sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -359,8 +275,6 @@ def _seed_state_with_issue(state_file: Path, issue_number: int) -> None:
 def test_stall_lane_rate_limit_defer_emits_throttle_window_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Call site 1: ``_detect_and_handle_stalled_sessions``'s rate-limit
-    defer branch writes the window and emits ``throttle_window_set``."""
     from charlie_work import workflow
     from charlie_work.dead_worker_sweep import effects_sessions
 
@@ -402,8 +316,6 @@ def test_stall_lane_rate_limit_defer_emits_throttle_window_set(
     assert payload["reason"] == "rate_limited"
     assert payload["adapter_kind"] == "devin"
 
-    # The audit row lands in events.db too -- the store whose silence the
-    # issue was filed against.
     db_events = [e for e in read_event_log(state_file) if e["kind"] == "throttle_window_set"]
     assert len(db_events) == 1
     assert db_events[0]["level"] == "info"
@@ -412,9 +324,6 @@ def test_stall_lane_rate_limit_defer_emits_throttle_window_set(
 def test_stall_lane_reap_emits_throttle_window_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Call site 2: a deferred worker still silent past its deadline is
-    killed, classified ``rate_limited`` from the log tail, and the write of
-    the freshly computed window emits ``throttle_window_set``."""
     from charlie_work import workflow
     from charlie_work.dead_worker_sweep import effects_sessions
 
@@ -460,9 +369,6 @@ def test_stall_lane_reap_emits_throttle_window_set(
 
 
 def test_launch_failure_reap_emits_throttle_window_set(tmp_path: Path) -> None:
-    """Call site 3: a launch-failure sidecar whose log tail carries a
-    throttle signature persists the window via the dead-session lane's
-    launch-failure branch, emitting ``throttle_window_set``."""
     from charlie_work.workflow import _classify_dead_sessions_and_update_throttle_state
 
     issue_number = 2008
@@ -488,9 +394,6 @@ def test_launch_failure_reap_emits_throttle_window_set(tmp_path: Path) -> None:
 
 
 def test_dead_session_reap_emits_throttle_window_set(tmp_path: Path) -> None:
-    """Call site 4: a confirmed-dead session (no PID, no launch error)
-    classified ``rate_limited`` from the log tail persists the window and
-    emits ``throttle_window_set``."""
     from charlie_work.workflow import _classify_dead_sessions_and_update_throttle_state
 
     issue_number = 2009
@@ -516,9 +419,6 @@ def test_dead_session_reap_emits_throttle_window_set(tmp_path: Path) -> None:
 
 
 def test_reconcile_apply_fixes_emits_throttle_window_set(tmp_path: Path) -> None:
-    """Call site 5: ``apply_fixes`` handling a ``provider_throttle_detected``
-    drift item writes the window and emits ``throttle_window_set``, threaded
-    through its ``state_path`` so the row lands in events.db."""
     state_path = tmp_path / "state.json"
     config = OrchestratorConfig()
     gh = FakeGitHub()
@@ -556,13 +456,6 @@ def test_reconcile_apply_fixes_emits_throttle_window_set(tmp_path: Path) -> None
 def test_orphan_sweep_classification_emits_throttle_window_set(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Call site 6: the state.json-keyed orphan sweep's classify-at-credit
-    seam (``dead_worker_classification``, reached through
-    ``orphaned_worker_sweep.handle_dead_worker_with_pr``) arms the cooldown
-    for a throttle-classified death inside the sweep's ``state_lock``.
-    Threaded through the sweep's ``WriteGate``, the audit row reaches
-    events.db -- not only the in-memory ring, which is where this lane's
-    event used to stop."""
     config, paths, fake_gh, _ = _dead_worker_rework_bed(tmp_path)
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     _write_devin_sidecar(
@@ -576,8 +469,6 @@ def test_orphan_sweep_classification_emits_throttle_window_set(
     _run_orphan_sweep(tmp_path, paths, config, fake_gh, monkeypatch=monkeypatch)
 
     state = load_state(paths.state_file)
-    # The classification still lands: kind stamped, cooldown armed, the
-    # provider-throttle death never credited.
     entry = state["issues"]["207"]
     assert entry["dead_worker_failure_kind"] == "rate_limited"
     assert state["throttled_until"]
@@ -601,10 +492,6 @@ def test_orphan_sweep_classification_emits_throttle_window_set(
 def test_orphan_sweep_classification_dry_run_suppresses_throttle_window_set(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """The threaded gate's dry-run suppression applies to this lane too:
-    under ``dry_run=True`` no ``throttle_window_set`` is emitted and no
-    events.db exists at all -- the same footprint as a pass that never ran
-    (the WriteGate invariant), with state.json left untouched."""
     config, paths, fake_gh, _ = _dead_worker_rework_bed(tmp_path)
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     _write_devin_sidecar(

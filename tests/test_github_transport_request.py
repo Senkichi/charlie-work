@@ -1,5 +1,3 @@
-"""Request values: mutation-ness is derived, never listed (ADR-0006)."""
-
 from __future__ import annotations
 
 import pytest
@@ -39,7 +37,7 @@ def test_graphql_operation_type_is_lexed_not_substring_matched(
 ) -> None:
     request = GraphQLRequest.of(document)
     assert request.operation == operation
-    assert request.is_mutation is (operation != "query")  # subscription fails closed
+    assert request.is_mutation is (operation != "query")
 
 
 @pytest.mark.parametrize(

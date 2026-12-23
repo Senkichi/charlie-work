@@ -1,5 +1,3 @@
-"""The local_lane and main_sync_git clients bind git probes with their own timeouts."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -115,7 +113,6 @@ def test_main_sync_git_readings_when_git_cannot_answer(
 
     def runner(command: list[str], **kwargs: Any) -> RunResult:
         if fault is NON_INTEGER_OUTPUT:
-            # rc 0 answers yes to merge-base, so this row faults only rev-list.
             if matches("rev_list_count", command):
                 return fault
             return EXIT_128

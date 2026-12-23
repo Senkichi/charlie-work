@@ -1,39 +1,3 @@
-"""Transport capability: shared low-level GitHub CLI/HTTP plumbing (#1585).
-
-Not a ``GitHubLike`` sub-protocol cluster. Transport is the destination for
-the non-protocol internals (design doc Section 3.2: ``_list_json``,
-``_graphql_query``, the retry-knob helpers, etc.) that are
-call targets from every other cluster but are not themselves part of the
-public ``GitHubLike`` surface. ``run`` and ``__post_init__`` stay on the
-owner (``GitHub``) as the interception seam and dataclass hook respectively
--- they never move here.
-
-Track 2, issue #1593; design doc Section 5, L09 (the final leaf): moves the
-members below verbatim -- ``_list_json``, ``_repo_owner_name``,
-``_graphql_query``, ``_graphql_issue_states``,
-``_graphql_issue_dependencies``, ``_normalize_rest_pr``,
-``_max_retries``, ``_retry_base_seconds``,
-``_timeout_seconds``, ``validate_field_lists``. ``_max_retries``/
-``_retry_base_seconds``/``_timeout_seconds`` carry no property or other
-decorator (design doc Section 3.1's decorator invariant) -- confirmed by
-reading their source directly -- so no property-shaped delegate extension to
-``github_delegation.py`` is needed.
-
-``validate_field_lists``'s body contains one necessary, mechanical deviation
-from byte-identical verbatim: its local ``from .config import ConfigError``
-resolves relative to the *containing module's* package. In ``github.py``
-(package ``charlie_work``) that is ``charlie_work.config``; copied unchanged
-into this module (package ``charlie_work.github_capabilities``) the same text
-would resolve to the nonexistent ``charlie_work.github_capabilities.config``.
-Fixed by bumping the import to ``from ..config import ConfigError``, which
-resolves to the identical ``charlie_work.config.ConfigError`` object -- the
-AST differs only in ``ImportFrom.level`` (1 -> 2), never in the runtime
-target. The import stays local/lazy (not hoisted to module level) because the
-existing comment's cycle warning is real: ``config`` -> ``github`` ->
-``github_capabilities`` -> ``transport`` would cycle if this module imported
-``charlie_work.config`` at import time.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -61,53 +25,16 @@ from ..subprocess_runner import no_console_window_kwargs
 
 logger = logging.getLogger(__name__)
 
-# Defaults used when GitHub is constructed without a RuntimeConfig (tests and
-# legacy callers). Production code should pass config.runtime so these are
-# configurable via orchestrator.config.yaml. Moved from ``github.py`` verbatim
-# alongside ``_max_retries``/``_retry_base_seconds``/``_timeout_seconds``
-# (Track 2, issue #1593; design doc Section 5, L09). No other consumer
-# referenced these three, so they are relocated without a re-export.
-#
-# Lowered from 120.0 to 30.0 (issue #1833, follow-up to the #1832 overnight
-# outage): a connect/handshake-class failure or a genuine hang should fail
-# fast, not tie up a serial retry loop for two minutes per attempt. Calls
-# with a legitimately long response body (large paginated lists) opt into
-# ``_DEFAULT_GH_LONG_CALL_TIMEOUT_SECONDS`` via ``run(..., long_call=True)``
-# instead of raising this shared default.
 _DEFAULT_GH_MAX_RETRIES = 3
 _DEFAULT_GH_RETRY_BASE_SECONDS = 1.0
 _DEFAULT_GH_TIMEOUT_SECONDS = 30.0
 
-# Budget for calls that are known to legitimately take longer than the
-# fail-fast default above (issue #1833) -- large paginated list/search
-# responses, not a hang. ``_list_json`` (every ``issue list``/``pr list`` call)
-# and ``merged_pr_list``'s manual REST pagination loop are the only two call
-# shapes that opt in; see their ``long_call=True`` call sites.
 _DEFAULT_GH_LONG_CALL_TIMEOUT_SECONDS = 120.0
 
-# How many issue numbers to pack into one batched `gh api graphql` query.
-# Kept conservative to stay under the ~32KB Windows command-line limit and
-# GitHub's GraphQL node/complexity budgets. See issue #923. Moved from
-# ``github.py`` verbatim alongside ``_graphql_issue_states``/
-# ``_graphql_issue_dependencies`` (Track 2, issue #1593; design doc Section 5,
-# L09). No other consumer referenced it, so it is relocated without a
-# re-export.
 _GRAPHQL_BATCH_SIZE = 50
 
-# GitHub allows up to 50 blocked-by / blocking relationships per issue.
-# `first:` counts nodes toward the query's complexity, so matching the product
-# limit keeps the query cheap and avoids false negatives. Moved from
-# ``github.py`` verbatim alongside ``_graphql_issue_dependencies`` (Track 2,
-# issue #1593; design doc Section 5, L09). No other consumer referenced it, so
-# it is relocated without a re-export.
 _GRAPHQL_BLOCKED_BY_FIRST = 50
 
-# Parse "owner/repo" out of common git remote URL shapes. Intentionally loose:
-# it matches the tail `.../owner/repo(.git)?` of https/ssh/git URLs, including
-# `https://token@host/owner/repo.git` and `git@github.com:owner/repo.git`.
-# Moved from ``github.py`` verbatim alongside ``_parse_git_remote_url``/
-# ``_repo_owner_name`` (Track 2, issue #1593; design doc Section 5, L09). No
-# other consumer referenced it, so it is relocated without a re-export.
 _GIT_REMOTE_URL_RE = re.compile(
     r"[:/](?P<owner>[^/\s]+)/(?P<name>[^/\s]+?)(?:\.git)?$",
     re.IGNORECASE,
@@ -115,7 +42,6 @@ _GIT_REMOTE_URL_RE = re.compile(
 
 
 def _parse_git_remote_url(url: str) -> tuple[str, str] | None:
-    """Return (owner, repo) parsed from a git remote URL, or None if unparseable."""
     url = url.strip()
     match = _GIT_REMOTE_URL_RE.search(url)
     if not match:
@@ -127,76 +53,18 @@ def _parse_git_remote_url(url: str) -> tuple[str, str] | None:
     return owner, name
 
 
-# Minimal field lists for drift detection (reconcile.py). headRefOid is a
-# plain scalar (like state/title) -- NOT a per-item graph walk like
-# statusCheckRollup (see the PR_CHECKS_FIELDS note in checks.py and issue
-# #361); safe to include unconditionally. Needed by
-# detect_aviator_stale_blocked's commit_check_runs(sha) lookup. Moved from
-# ``github.py`` alongside ``validate_field_lists`` (Track 2, issue #1593;
-# design doc Section 5, L09) -- referenced there as a bare global. Re-exported
-# through ``github_capabilities/__init__.py`` and re-imported into
-# ``github.py`` (nothing in ``github.py`` itself uses it directly anymore;
-# kept as a pure re-export because ``doctor.py`` reads it via
-# ``from .github import RECONCILE_PR_FIELDS``).
 RECONCILE_PR_FIELDS = "number,title,url,headRefName,baseRefName,body,state,labels,isCrossRepository,headRefOid,closedAt"
 RECONCILE_ISSUE_FIELDS = "number,title,url,body,labels,state"
 
-# Field list for the ``statusCheckRollup`` probe ``validate_field_lists`` runs
-# (issue #1609). ``_pr_checks_fallback``, its original caller, was deleted
-# with the ``gh pr checks`` dependency (ADR-0006, B7).
 PR_STATUS_CHECK_ROLLUP_FIELDS = "statusCheckRollup"
 
 
 def _scoped_execute(collab: Any, probe: Any, owner: str, name: str) -> Any:
-    """``probe.execute`` with the collaborator's capability named for the spend ledger."""
     with capability_scope(capability_name(collab)):
         return probe.execute(collab._transport_v2, owner, name)
 
 
 class Transport(CapabilityCollaborator):
-    """Shared low-level transport capability collaborator.
-
-    Members moved verbatim from ``GitHub`` (Track 2, issue #1593;
-    design doc Section 5, L09): ``_max_retries``, ``_retry_base_seconds``,
-    ``_timeout_seconds``, ``_normalize_rest_pr``, ``_list_json``,
-    ``validate_field_lists``,
-    ``_repo_owner_name``, ``_graphql_query``, ``_graphql_issue_states``,
-    ``_graphql_issue_dependencies``. ``run`` and ``__post_init__`` stay on the
-    owner permanently (module docstring above).
-
-    Several of these call each other via ``self.<name>`` and, because they
-    moved together in this one leaf, those calls now resolve directly
-    on this class rather than crossing back through
-    ``CapabilityCollaborator.__getattr__``: ``_graphql_query`` calls
-    ``self._repo_owner_name``; ``_graphql_issue_states``/
-    ``_graphql_issue_dependencies`` call both ``self._repo_owner_name`` and
-    ``self._graphql_query``; ``validate_field_lists`` calls
-    ``self._repo_owner_name``. An exhaustive census (every ``GitHub.<name>``
-    attribute access, ``patch``/``monkeypatch.setattr`` at class, instance,
-    and ``patch.object`` granularity, and every ``FakeGitHub``-lineage double)
-    found zero existing tests patch any of these specific internal-call
-    targets in a way this same-collaborator resolution would bypass -- unlike
-    L07's ``are_issues_open``/``issue_view`` pair, there is no positive
-    bypass instance to fix here, only the same hazard *class* to document
-    (disclosed in the L09 PR body with a positive control demonstrating what
-    a bypass would look like).
-
-    Bodies still say ``self.repo_root``/``self.runtime``/``self._list_cache``,
-    which resolve through ``CapabilityCollaborator.__getattr__`` to the owner
-    (design doc Section 3.3). Several also reference module-level bare globals
-    relocated alongside them: ``_max_retries``/``_retry_base_seconds``/
-    ``_timeout_seconds`` use the ``_DEFAULT_GH_*`` constants above;
-    ``_graphql_issue_states``/``_graphql_issue_dependencies`` use
-    ``_GRAPHQL_BATCH_SIZE``/``_GRAPHQL_BLOCKED_BY_FIRST``; ``_repo_owner_name``
-    uses ``_parse_git_remote_url``/``_GIT_REMOTE_URL_RE``;
-    ``validate_field_lists`` uses ten field-list constants (three defined
-    above, seven imported from the other capability modules that already own
-    them) and ``ConfigError`` (see the module docstring's disclosed import-depth
-    fix). Design doc Section 3.3 covers only ``self.<attr>`` forwarding, not
-    bare-global runtime symbols in moved bodies; this is the same disclosed
-    design-gap resolution that recurs identically across every leaf.
-    """
-
     def _max_retries(self) -> int:
         if self.runtime is not None:
             return self.runtime.gh_max_retries
@@ -213,49 +81,19 @@ class Transport(CapabilityCollaborator):
         return _DEFAULT_GH_TIMEOUT_SECONDS
 
     def _long_call_timeout_seconds(self) -> float:
-        """Budget for a call known in advance to be legitimately long-running
-        (large paginated list/search responses -- see ``_list_json`` and
-        ``merged_pr_list``'s ``long_call=True`` call sites), as opposed to
-        ``_timeout_seconds``'s fail-fast default for everything else
-        (issue #1833).
-        """
         if self.runtime is not None:
             return self.runtime.gh_long_call_timeout_seconds
         return _DEFAULT_GH_LONG_CALL_TIMEOUT_SECONDS
 
     def _circuit_breaker_allow_call(self) -> bool:
-        """Whether ``GitHub.run()`` may spawn ``gh`` right now (issue #1833).
-
-        Delegates to the owner's single persistent ``CircuitBreakerState``
-        (constructed once in ``GitHub.__post_init__`` via
-        ``circuit_breaker_transport.build_circuit_breaker_state``, alongside
-        ``_list_cache`` -- both are mutable per-instance runtime state, not
-        config). ``False`` means: the caller must fail this invocation as a
-        value without running a subprocess, matching the errors-as-values
-        invariant.
-        """
         return self._circuit_breaker_state.allow_call()
 
     def _circuit_breaker_open_message(self, command: list[str]) -> str:
-        """Thin wrapper: this is a ``self.<name>()`` delegation target
-        reached from ``GitHub.run()``, so it must stay declared directly on
-        ``Transport``'s own class body (``github_delegation._build_routes()``
-        only routes members from a collaborator class's own ``__dict__``).
-        The message-building logic itself lives in
-        ``circuit_breaker_transport.circuit_breaker_open_message`` (issue
-        #1833 follow-up, file-size ratchet issue #1442).
-        """
         return circuit_breaker_open_message(self._circuit_breaker_state, command)
 
     def _circuit_breaker_note_result(
         self, *, error: str | None = None, timed_out: bool = False
     ) -> None:
-        """Thin wrapper, same reason as ``_circuit_breaker_open_message``
-        above: a ``self.<name>()`` delegation target from ``GitHub.run()``,
-        so it stays on ``Transport``. The classification/recording/event
-        logic lives in
-        ``circuit_breaker_transport.note_circuit_breaker_result``.
-        """
         note_circuit_breaker_result(
             self._circuit_breaker_state,
             circuit_breaker_state_path(self.runtime, self.repo_root),
@@ -264,22 +102,9 @@ class Transport(CapabilityCollaborator):
         )
 
     def reset_circuit_breaker(self) -> None:
-        """Per-pass reset hook (issue #1833).
-
-        Called from ``OrchestratorApp._loop_body`` alongside
-        ``invalidate_list_cache()``, for the same reason: a long-running
-        ``charlie fleet supervise`` process reuses one ``GitHub`` instance
-        across many passes, so per-pass state must be explicitly re-armed at
-        the top of each pass rather than living for the life of the process --
-        otherwise a breaker tripped by one bad pass's network blip would
-        permanently fail-fast every later pass.
-        """
         self._circuit_breaker_state.reset()
 
     def _normalize_rest_pr(self, pr: dict[str, Any]) -> dict[str, Any]:
-        """Map a PR object from the REST pulls endpoint to the shape expected
-        by consumers of merged_pr_list().
-        """
         head = pr.get("head") or {}
         base = pr.get("base") or {}
         head_repo = (head.get("repo") or {}).get("full_name")
@@ -295,31 +120,12 @@ class Transport(CapabilityCollaborator):
             "headRefName": head.get("ref"),
             "isCrossRepository": is_cross_repository,
             "state": "MERGED",
-            # REST spells the head OID `head.sha`; consumers expect gh's
-            # GraphQL name. Without this mapping every consumer reading
-            # headRefOid off a merged PR silently sees None.
             "headRefOid": head.get("sha"),
-            # Issue #1194: the merge commit that landed this PR on the base
-            # branch. Its FIRST parent is the base tip immediately before
-            # this merge -- the only post-merge anchor from which "was this
-            # content already on main?" can still be answered, since after
-            # the merge everything the PR carried is main-reachable through
-            # the merge commit itself.
             "mergeCommitOid": pr.get("merge_commit_sha"),
-            # Issue #1803: the merge timestamp, mapped to gh's GraphQL name.
-            # The mention gate's temporal rule compares this against the
-            # issue's createdAt -- a PR merged before the issue existed
-            # cannot have addressed it. REST spells it `merged_at`; the
-            # normalized shape must carry it forward or every REST-sourced
-            # merged PR reads as timestamp-unknown downstream.
             "mergedAt": pr.get("merged_at"),
         }
 
     def _list_json(self, read: JsonRead, *, kind: str) -> list[dict[str, Any]]:
-        # The guarded transport applies the fleet-wide bounded retry policy,
-        # so no ad-hoc retry loop here. Callers build the read with
-        # long_call=True (issue #1833): a list of hundreds of items
-        # legitimately takes longer than the fail-fast default.
         limit = read.limit
         result = read_json(self, read)
         items = result if isinstance(result, list) else []
@@ -334,20 +140,6 @@ class Transport(CapabilityCollaborator):
         return items
 
     def validate_field_lists(self) -> None:
-        """Validate the compile-time field lists against the live GitHub schema.
-
-        Sends one ``first:1`` / ``number:0`` probe per registered list through
-        the guarded transport (B13: GraphQL schema validation replaces gh's
-        ``Available fields`` stderr). GitHub rejects an unknown field before it
-        executes anything, so a ``undefinedField`` error names exactly the
-        configured field the schema lacks; a NOT_FOUND for ``number:0`` proves
-        the selection was accepted. Raises ``ConfigError`` naming the constant
-        and the offending field(s) ONLY on that positive rejection. Anything
-        else (a transport-class failure, 401/403/404, primary or secondary rate
-        limit, an inconclusive probe) is not a config error: warn and skip, so
-        startup never depends on GitHub availability or quota (issue #1833).
-        """
-        # Import lazily to avoid the config -> github import cycle.
         from ..config import ConfigError
 
         try:
@@ -357,8 +149,6 @@ class Transport(CapabilityCollaborator):
             return
 
         probes = field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS)
-        # Issue #2438: skip the 8-point probe set when this exact field-list
-        # digest already passed for this repo (in-process or a <24h stamp).
         slug = f"{owner}/{name}"
         digest = stamp.digest_of(probes, slug)
         state_dir = circuit_breaker_state_path(self.runtime, self.repo_root).parent
@@ -390,8 +180,6 @@ class Transport(CapabilityCollaborator):
                 )
             if verdict.detail:
                 clean = False
-                # Inconclusive (neither accepted nor rejected): not evidence of a bad
-                # field list, so startup must not depend on it. Warn and move on.
                 logger.warning(
                     "Could not validate field list %s (inconclusive probe); skipping it: %s",
                     constant,
@@ -401,16 +189,6 @@ class Transport(CapabilityCollaborator):
             stamp.record(state_dir, slug, digest)
 
     def _repo_owner_name(self) -> tuple[str, str]:
-        """Resolve the repository owner and name from the local git remote.
-
-        Prefers `git remote get-url origin` over a network round-trip so this
-        can work under `--dry-run` and so fleet status does not pay an extra
-        `gh repo view` process. The result is cached in ``_list_cache`` for the
-        duration of the pass.
-
-        Raises GitHubError when the remote cannot be read or does not point at
-        a parseable GitHub-style URL.
-        """
         cache_key = ("_repo_owner_name",)
         cached = self._list_cache.get(cache_key)
         if isinstance(cached, tuple) and len(cached) == 2:
@@ -446,11 +224,6 @@ class Transport(CapabilityCollaborator):
         return parsed
 
     def _graphql_query(self, query: str) -> dict[str, Any]:
-        """Run a single read-only GraphQL query via ``gh api graphql``.
-
-        A query is a read, so ``--dry-run`` does not suppress it. Raises GitHubError for non-zero exit or a response that
-        contains no usable ``data``.
-        """
         owner, name = self._repo_owner_name()
         value, error = send_graphql(self, GraphQLRequest.of(query, {"owner": owner, "name": name}))
         if error is not None:
@@ -469,31 +242,9 @@ class Transport(CapabilityCollaborator):
         return value
 
     def _graphql_issue_states(self, issue_numbers: list[int]) -> dict[int, bool]:
-        """Fetch open/closed state for many issue numbers in one GraphQL query.
-
-        Returns a mapping ``issue_number -> is_open`` covering the requested
-        numbers that resolved. A number absent from the mapping failed to
-        resolve inside the batch (a per-node ``Could not resolve`` error):
-        ``are_issues_open`` per-issue-fetches exactly those numbers instead
-        of demoting the whole batch (issue #1933). Whole-query failures still
-        raise ``GitHubError``.
-
-        The implementation lives in ``graphql_issue_states.py`` as a free
-        function -- the same split ``circuit_breaker_transport.py`` made for
-        this module's other helpers (file-size ratchet #1442, attachment-point
-        ceiling on ``Transport``).
-        """
         return graphql_issue_states(self, issue_numbers, _GRAPHQL_BATCH_SIZE)
 
     def _graphql_issue_dependencies(self, issue_numbers: list[int]) -> dict[int, list[int]]:
-        """Fetch GitHub-native ``blockedBy`` dependencies for many issues at once.
-
-        Returns a mapping ``issue_number -> [blocker, ...]`` where a blocker is
-        a plain ``int`` (same repo) or a ``CrossRepoBlocker`` (issue #2005).
-        Also warms the ``("issue_open", blocker_number)`` cache -- or
-        ``("issue_open", repo, blocker_number)`` for a cross-repo blocker --
-        so the downstream ``are_issues_open`` call can avoid refetching them.
-        """
         if not issue_numbers:
             return {}
 
@@ -549,9 +300,6 @@ class Transport(CapabilityCollaborator):
                         if isinstance(node, dict):
                             blocker_number = node.get("number")
                             if blocker_number is not None:
-                                # Issue #2005: a blocker in another repo keeps
-                                # its repo identity and is cached under a
-                                # repo-qualified key, never the bare number.
                                 repo_info = node.get("repository")
                                 node_repo = (
                                     repo_info.get("nameWithOwner")
@@ -562,8 +310,6 @@ class Transport(CapabilityCollaborator):
                                     int(blocker_number), node_repo, f"{owner}/{name}"
                                 )
                                 blocked_by.append(blocker)
-                                # Cache the blocker state now so
-                                # are_issues_open does not need to re-derive it.
                                 state = str(node.get("state") or "").upper()
                                 if isinstance(blocker, CrossRepoBlocker):
                                     if state in ("OPEN", "CLOSED"):

@@ -1,11 +1,3 @@
-"""Self-tests for ``tests/_process_guard.py`` (issue #1851).
-
-The conftest guard fails any test that leaves a live descendant of pytest
-behind at teardown; these tests exercise the detection/report/reap machinery
-that guard is built on. Each deliberately leaked sleeper is cleaned up inside
-the test body, so the autouse guard itself observes a clean teardown.
-"""
-
 from __future__ import annotations
 
 import contextlib
@@ -35,10 +27,6 @@ _BASE_EXECUTABLE = getattr(sys, "_base_executable", sys.executable)
 
 
 def _spawn_sleeper(seconds: int = 60, *, direct: bool = False) -> subprocess.Popen:
-    # ``sys.executable`` in a venv is a launcher that spawns the real
-    # interpreter as a *grandchild* a beat later — the exact pair shape the
-    # issue describes. ``direct=True`` uses the base interpreter instead, so
-    # tests asserting on a single, fully-materialized child get one.
     executable = _BASE_EXECUTABLE if direct else sys.executable
     return subprocess.Popen(
         [executable, "-c", f"import time; time.sleep({seconds})"],
@@ -68,22 +56,6 @@ def _wait_dead(pid: int, timeout: float = 10.0) -> bool:
 
 @contextlib.contextmanager
 def _orphan_sleeper(tmp_path: Path, seconds: int = 120) -> Iterator[int]:
-    """Yield the pid of a sleeper whose parent (a helper) has already exited.
-
-    The sleeper ends up parented to a dead pid -- alive and killable, but not
-    a descendant of pytest -- which is exactly the "foreign pid" shape a
-    fabricated launch record could carry.
-
-    The helper's ``Popen`` handle is deliberately kept open for the whole
-    ``with`` body. ``psutil.Process.children(recursive=True)`` links a process
-    to its parent by *pid* (ppid map) and only rejects a reused pid when the
-    new holder is older than pytest. On Windows a pid stays allocated while any
-    handle to the process object is open, so holding the handle guarantees the
-    orphan's recorded ppid can never be recycled into a fresh child of ours and
-    chain the orphan into our descendant set. (An exited process that is merely
-    handle-held does not appear in the process snapshot -- verified -- so
-    holding it cannot itself be the thing that makes the orphan look ours.)
-    """
     script = tmp_path / "orphan_helper.py"
     script.write_text(
         "import subprocess, sys\n"
@@ -94,8 +66,6 @@ def _orphan_sleeper(tmp_path: Path, seconds: int = 120) -> Iterator[int]:
         "print(sleeper.pid, flush=True)\n",
         encoding="utf-8",
     )
-    # Base interpreter for both processes: single-process, fully materialized,
-    # so the orphan has no venv-launcher grandchild to escape cleanup.
     helper = subprocess.Popen(
         [_BASE_EXECUTABLE, str(script), _BASE_EXECUTABLE],
         stdout=subprocess.PIPE,
@@ -119,13 +89,6 @@ def _orphan_sleeper(tmp_path: Path, seconds: int = 120) -> Iterator[int]:
 
 
 def _wait_not_our_descendant(pid: int, timeout: float = 10.0) -> set[int]:
-    """Poll until ``pid`` leaves pytest's descendant set; return the last set.
-
-    The set is a point-in-time process snapshot, and the helper that parented
-    ``pid`` exited a moment ago; a snapshot taken mid-teardown can still list
-    it. Bounded polling turns that transient into a deterministic outcome: a
-    pid that is genuinely ours stays in the set for the whole deadline.
-    """
     deadline = time.monotonic() + timeout
     while True:
         ours = {p.pid for p in psutil.Process().children(recursive=True)}
@@ -135,8 +98,6 @@ def _wait_not_our_descendant(pid: int, timeout: float = 10.0) -> set[int]:
 
 
 def test_leaked_sleeper_is_reported_and_killed() -> None:
-    """The guard's report path: a deliberately leaked sleeper is named by
-    pid and command line, and killed rather than merely flagged."""
     before = descendant_snapshot()
     proc = _spawn_sleeper()
     try:
@@ -164,8 +125,6 @@ def test_leaked_descendants_names_the_new_child() -> None:
 
 
 def test_preexisting_children_are_not_leaks() -> None:
-    """A descendant already alive at snapshot time is not this test's leak."""
-    # direct=True: no venv-launcher grandchild can appear after the snapshot.
     proc = _spawn_sleeper(direct=True)
     try:
         before = descendant_snapshot()
@@ -176,7 +135,6 @@ def test_preexisting_children_are_not_leaks() -> None:
 
 
 def test_child_that_exits_within_grace_is_not_a_leak() -> None:
-    """A fast-exiting child mid-flight at teardown must not fail the test."""
     before = descendant_snapshot()
     proc = subprocess.Popen(
         [sys.executable, "-c", "pass"],
@@ -198,11 +156,6 @@ def test_reap_pid_kills_a_live_child() -> None:
 
 
 def test_reap_pid_never_touches_foreign_or_missing_pids(tmp_path: Path) -> None:
-    """Fabricated record pids (delegation-test stubs) must be safe to offer:
-    the descendant check is the only thing standing between ``reap_pid`` and
-    an unrelated live process, so the assertions — not just the calls — are
-    the test.
-    """
     parent_pid = os.getppid()
     with _orphan_sleeper(tmp_path) as orphan_pid:
         ours = _wait_not_our_descendant(orphan_pid)
@@ -215,11 +168,8 @@ def test_reap_pid_never_touches_foreign_or_missing_pids(tmp_path: Path) -> None:
         reap_pid(None)
         reap_pid(0)
         reap_pid(-1)
-        reap_pid(2**24)  # implausibly large; NoSuchProcess → no-op
+        reap_pid(2**24)
 
-        # A live, killable process that is NOT our descendant must survive.
-        # Checked first: under a deleted descendant-check mutation this fails
-        # here, before the parent's pid is ever offered.
         reap_pid(orphan_pid)
         try:
             orphan_alive = psutil.Process(orphan_pid).is_running()
@@ -233,29 +183,6 @@ def test_reap_pid_never_touches_foreign_or_missing_pids(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(os.name != "nt", reason="Job Objects exist only on Windows")
 def test_kill_on_close_job_kills_descendants_when_handle_closes(tmp_path: Path) -> None:
-    """The structural fix's core promise, observed end to end: closing the
-    last handle to a kill-on-close Job Object terminates every member —
-    including the process that owned the handle — at any depth.
-
-    A helper child enters a fresh kill-on-close job via the production
-    ``enter_kill_on_close_job`` (a nested job, permitted since Windows 8),
-    spawns a sleeper through the venv launcher — so a real interpreter
-    grandchild materializes a beat later, the exact pair shape the issue
-    describes — reports both pids, then closes its job handle. That is the
-    same trigger as the owner process exiting (the kernel closes all handles
-    at exit), chosen deliberately: in this environment an owner process's
-    exit already kills its descendants through an independent outer
-    containment, which would mask a missing flag, while an explicit
-    ``CloseHandle`` isolates ``KILL_ON_JOB_CLOSE`` as the only thing that can
-    have fired. A host that refuses the nested assignment reports
-    JOB_UNAVAILABLE and the test skips, matching the tolerated no-op path in
-    ``enter_kill_on_close_job``.
-    """
-    # The helper prints SLEEPER=/LEAF=, then closes the job handle. If the
-    # flag is set, the close kills the helper itself mid-call — STILL_ALIVE
-    # is never printed and the helper exits abnormally. If the flag were
-    # absent, the close would merely release the members and STILL_ALIVE
-    # would appear.
     script = tmp_path / "job_helper.py"
     script.write_text(
         "import ctypes, subprocess, sys, time\n"
@@ -329,13 +256,11 @@ def test_pid_collecting_wrapper_records_each_returned_pid() -> None:
 def test_wrap_launchers_rebinds_real_launcher_references(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Every sys.modules binding of a real launcher gets the pid collector;
-    bindings of anything else (a test's own fake) are left alone."""
     captured = SimpleNamespace(pid=7777)
     real = lambda *a, **k: captured  # noqa: E731
     fake_module = types.ModuleType("_process_guard_fake_ns")
     fake_module.launch_claude_worker = real
-    fake_module.launch_api_worker = lambda *a, **k: None  # not the real function
+    fake_module.launch_api_worker = lambda *a, **k: None
     monkeypatch.setitem(sys.modules, "_process_guard_fake_ns", fake_module)
 
     pids: list[int] = []
@@ -343,13 +268,12 @@ def test_wrap_launchers_rebinds_real_launcher_references(
     assert wrapped == 1
     assert fake_module.launch_claude_worker("ignored") is captured
     assert pids == [7777]
-    assert fake_module.launch_api_worker() is None  # untouched
+    assert fake_module.launch_api_worker() is None
 
 
 def test_enter_kill_on_close_job_skips_off_windows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Bound to the call, not the test (issue #3010): see tests/_os_name_guard.py.
     with monkeypatch.context() as patched:
         patched.setattr(os, "name", "posix")
         result = enter_kill_on_close_job()
@@ -357,11 +281,4 @@ def test_enter_kill_on_close_job_skips_off_windows(
 
 
 def test_enter_kill_on_close_job_tolerates_reentry() -> None:
-    """A second assignment attempt must be tolerated, never raised.
-
-    On Windows the session fixture has already assigned this process to a
-    job; assigning it to a fresh root job is refused (ERROR_ACCESS_DENIED) —
-    exactly the "already in a job that forbids nesting" path the issue calls
-    out. Off Windows the call is a plain no-op. Either way: bool, no raise.
-    """
     assert isinstance(enter_kill_on_close_job(), bool)

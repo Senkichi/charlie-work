@@ -1,5 +1,3 @@
-"""Field-list validation is cached per process + on disk (issue #2438)."""
-
 from __future__ import annotations
 
 import json
@@ -37,7 +35,6 @@ _REJECT = Response(
 
 
 def _schema_accepting_reply(request):
-    """Every probed selection is valid: empty connection, NOT_FOUND for views, empty REST."""
     if isinstance(request, RestRequest):
         return ok({"workflow_runs": []} if "actions/runs" in request.route else [])
     if "number" in graphql_variables(request):
@@ -55,7 +52,6 @@ def _clean_cache(monkeypatch: pytest.MonkeyPatch):
 
 
 def _construct_and_validate(tmp_path: Path):
-    """What each OrchestratorApp construction does: a fresh GitHub + validate."""
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", handler=_schema_accepting_reply))
     gh.validate_field_lists()
     return gh, http
@@ -69,7 +65,7 @@ def test_probes_sent_once_across_repeated_constructions(tmp_path: Path) -> None:
 
 def test_disk_stamp_survives_a_new_process(tmp_path: Path) -> None:
     _construct_and_validate(tmp_path)
-    stamp._VALIDATED.clear()  # a fresh process has only the disk stamp
+    stamp._VALIDATED.clear()
 
     _gh, http = _construct_and_validate(tmp_path)
 
@@ -118,7 +114,7 @@ def test_stamp_is_per_repo(tmp_path: Path) -> None:
 def test_unclean_validation_is_not_stamped(tmp_path: Path) -> None:
     bad = Response(422, (), '{"message":"Validation Failed"}', "http")
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", handler=lambda _r: bad))
-    gh.validate_field_lists()  # inconclusive, warns
+    gh.validate_field_lists()
 
     assert not stamp._VALIDATED
     assert not (
@@ -145,12 +141,11 @@ def test_real_call_schema_rejection_clears_stamp_and_raises(tmp_path: Path) -> N
 
     assert not stamp_path.exists()
     assert not stamp._VALIDATED
-    # The next construction re-probes.
     assert len(_construct_and_validate(tmp_path)[1].api_requests) == 10
 
 
 def test_real_call_rejection_without_cached_validation_keeps_github_error(tmp_path: Path) -> None:
     gh, _http, _ = make_github(tmp_path, http=FakeAdapter("http", handler=lambda _r: _REJECT))
 
-    with pytest.raises(GitHubError):  # plain read failure, not ConfigError
+    with pytest.raises(GitHubError):
         gh.pr_list()

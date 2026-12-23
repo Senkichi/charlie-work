@@ -1,6 +1,3 @@
-"""Seam tests for ``worker_fate``: liveness, stale evidence, persisted failures,
-and the adapter fate profiles (architecture-deepening candidate 1)."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -37,13 +34,6 @@ from _worker_fate_fixtures import (
 )
 
 
-# --------------------------------------------------------------------------
-# is_alive: process_utils.is_pid_alive stays the primitive; the only
-# additions are the ``pid is None`` and ``pid <= 0`` cases (wf-r2-s2 folded
-# the deleted per-adapter wrappers' ``<= 0`` guard in here).
-# --------------------------------------------------------------------------
-
-
 def test_is_alive_none_pid_is_never_alive() -> None:
     assert is_alive(None, None) is False
 
@@ -74,13 +64,6 @@ def test_is_alive_delegates_to_process_utils(monkeypatch: pytest.MonkeyPatch) ->
 def test_n6_build_profiles_completeness_check_survives_dash_o(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """N6 (wf-review-opus.md): the WORKER_HARNESSES/profile-registry
-    completeness guard must be an explicit ``raise``, not a bare
-    ``assert`` -- ``python -O`` strips ``assert`` statements, which would
-    silently disable this check exactly when a harness/profile drift
-    needs to be caught. Force a mismatch (a bogus extra harness) and
-    confirm ``_build_profiles`` still raises regardless.
-    """
     from charlie_work import adapter_fate_profile
 
     monkeypatch.setattr(adapter_fate_profile, "_PROFILES", None)
@@ -103,12 +86,6 @@ def test_n6_build_profiles_completeness_check_survives_dash_o(
 
 
 def test_n7_outcome_evidence_raw_is_immutable_against_caller_mutation() -> None:
-    """N7 (wf-review-opus.md): `OutcomeEvidence.raw` must not be the
-    caller's own live dict -- freezing the dataclass does not freeze
-    `raw`'s contents, so a caller mutating its own dict after
-    construction would otherwise be visible through the "frozen"
-    evidence. `raw` must also reject direct mutation itself.
-    """
     caller_dict = {"push_succeeded": True, "pr_created": False, "head_sha": "abc123"}
     evidence = OutcomeEvidence(
         source=EvidenceSource.WORKTREE,
@@ -120,18 +97,11 @@ def test_n7_outcome_evidence_raw_is_immutable_against_caller_mutation() -> None:
         raw=caller_dict,
     )
 
-    # Mutating the caller's own dict afterward must not leak through.
     caller_dict["head_sha"] = "mutated"
     assert evidence.raw["head_sha"] == "abc123"
 
-    # `raw` itself must refuse direct mutation.
     with pytest.raises(TypeError):
         evidence.raw["head_sha"] = "mutated"  # type: ignore[index]
-
-
-# --------------------------------------------------------------------------
-# B6 (wf-review-opus.md) / design doc §5: the stale-evidence event.
-# --------------------------------------------------------------------------
 
 
 def test_stale_evidence_events_builds_one_event_per_stale_candidate() -> None:
@@ -186,10 +156,8 @@ def test_stale_evidence_events_dedups_against_already_reported_keys() -> None:
     assert len(fate.basis.stale) == 1
     key = stale_evidence_key(fate.basis.stale[0])
 
-    # Not yet reported: one event.
     assert len(stale_evidence_events({}, fate)) == 1
 
-    # Already reported: deduped to nothing, same fate, same stale evidence.
     entry = {"stale_evidence_reported": [key]}
     assert stale_evidence_events(entry, fate) == []
 
@@ -206,11 +174,6 @@ def test_stale_evidence_key_distinguishes_source_and_written_at() -> None:
     key_b = stale_evidence_key(fate_b.basis.stale[0])
     assert key_a != key_b
 
-
-# --------------------------------------------------------------------------
-# Rule 6, write side: ``persist_failure`` is the single primitive; read side:
-# the persisted stamp is fed back as evidence so ``Throttled`` is reachable.
-# --------------------------------------------------------------------------
 
 _STATE = {
     "throttled_until": None,
@@ -238,7 +201,7 @@ def test_persist_failure_writes_cooldown_and_kind_together_without_mutating() ->
 
     new = persist_failure(before, 7, failure, adapter_kind="devin", now=NOW, source="test")
 
-    assert new["throttled_until"] == "2026-01-01T12:15:00Z"  # round-trips, never recomputed
+    assert new["throttled_until"] == "2026-01-01T12:15:00Z"
     assert new["throttle_reason"] == "rate_limited"
     assert new["throttle_adapter_kind"] == "devin"
     entry = new["issues"]["7"]
@@ -249,9 +212,6 @@ def test_persist_failure_writes_cooldown_and_kind_together_without_mutating() ->
 
 
 def test_persist_failure_stamps_the_window_with_the_role_key_that_died() -> None:
-    """Issue #2279: the per-repo window carries the dead session's stamped
-    ``(harness, model)`` so a fallback's window can be told apart from a
-    recovered primary's on the same adapter."""
     before = {"throttled_until": None, "issues": {"7": {"status": "dispatched"}}}
     failure = FailureEvidence.from_classification(
         "quota_exhausted",
@@ -268,8 +228,6 @@ def test_persist_failure_stamps_the_window_with_the_role_key_that_died() -> None
 
 
 def test_persist_failure_without_a_role_stamp_leaves_the_window_untagged() -> None:
-    """A death whose session predates ``role_entry`` (no stamp) writes the
-    same adapter-wide window shape as before -- it must keep blocking."""
     before = {"throttled_until": None, "issues": {"7": {"status": "dispatched"}}}
     failure = FailureEvidence.from_classification(
         "rate_limited", "2026-01-01T12:15:00Z", fresh=True
@@ -363,8 +321,6 @@ def _gate(state_file, *, dry_run: bool = False):
 def test_report_stale_evidence_without_a_state_entry_emits_and_persists_nothing(
     tmp_path,
 ) -> None:
-    """B6 (wf-r2-s6): an issue with no state entry still emits (nothing to
-    dedup against) and does not invent an entry; an empty mapping is a no-op."""
     import json
 
     from charlie_work.instrumentation import query_events
@@ -388,14 +344,11 @@ def test_report_stale_evidence_without_a_state_entry_emits_and_persists_nothing(
     assert len(events) == 1
     raw = events[0]["payload"]
     payload = json.loads(raw) if isinstance(raw, str) else raw
-    # No entry to read ``dispatched_at`` from: falls back to the fate basis.
     assert payload["dispatched_at"] == DISPATCHED.isoformat()
     assert str(fate.basis.issue_number) not in load_state(state_file)["issues"]
 
 
 def test_report_stale_evidence_dry_run_writes_nothing(tmp_path) -> None:
-    """Review wf-r2-1 #2: ``write_gate`` is a required keyword and, under dry-run, short-circuits
-    every local write (events.db and the dedup marker)."""
     from charlie_work.instrumentation import query_events
     from charlie_work.state import load_state, save_state
     from charlie_work.worker_fate import report_stale_evidence
@@ -418,10 +371,6 @@ def test_report_stale_evidence_dry_run_writes_nothing(tmp_path) -> None:
 
 
 def test_report_stale_evidence_merges_every_fate_for_an_issue(tmp_path) -> None:
-    """Review wf-r2-1 #1: the with-PR sweep resolves the same outcome twice --
-    once against the live head (``HEAD_MISMATCH``), once without it (no
-    stale). Last-write-wins collection dropped the mismatch; collecting every
-    fate reports it exactly once."""
     import json
 
     from charlie_work.instrumentation import query_events
@@ -455,8 +404,6 @@ def test_report_stale_evidence_merges_every_fate_for_an_issue(tmp_path) -> None:
 
 
 def test_stale_evidence_events_emit_a_shared_key_once() -> None:
-    """N-d: a legacy terminal record yields two ``StaleEvidence`` with one
-    key; the events list must not carry the same key twice."""
     from charlie_work.worker_fate import StaleEvidence, stale_evidence_events, stale_evidence_key
 
     base = resolve_fate(_evidence(), now=NOW)
@@ -485,12 +432,6 @@ def test_stale_evidence_events_emit_a_shared_key_once() -> None:
 @pytest.mark.parametrize("view_kind", ["devin", "claude-code", "api", "opencode"])
 @pytest.mark.parametrize("registry_prebuilt", [False, True])
 def test_profile_record_failure_is_late_bound(monkeypatch, view_kind, registry_prebuilt) -> None:
-    """Review wf-r2-1 #3: the profile registry is cached per process, so a
-    ``record_failure`` bound at build time made a test's ``patch`` of the
-    shared writer either vacuous (registry already built) or -- when the patch
-    was live during the first ``profile_for`` -- leaked a Mock into every later
-    test. The writer is resolved at call time: the patch reaches the call in
-    both orders, and nothing outlives it."""
     from unittest.mock import MagicMock, patch
 
     import charlie_work.adapter_fate_profile as worker_fate

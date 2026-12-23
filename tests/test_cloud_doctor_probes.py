@@ -1,11 +1,3 @@
-"""Doctor probes for the claude-cloud harness: CLI, billing posture and cloud task.
-
-These exercise ``doctor_cloud`` through ``run_doctor`` with a fake ``--version``
-run and a fake visibility lookup, so no real ``claude`` or ``gh`` is spawned. The
-token-reach check runs a real interpreter, since what it proves is that a variable
-survives a process boundary.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -53,8 +45,6 @@ def _cloud_config(cloud: CloudConfig | None = None, *, primary: bool = True) -> 
 
 
 class _VersionRuns(list):
-    """The ``--version`` argv tuples the doctor ran; ``envs`` holds each run's base environment."""
-
     def __init__(self) -> None:
         super().__init__()
         self.envs: list[dict[str, str]] = []
@@ -62,7 +52,6 @@ class _VersionRuns(list):
 
 @pytest.fixture(autouse=True)
 def _subscription_login(monkeypatch: pytest.MonkeyPatch) -> _VersionRuns:
-    """A passing ``claude --version`` probe, a private repo, and no billing variable in the env."""
     seen = _VersionRuns()
     real_run = doctor_cloud.run_captured
 
@@ -93,8 +82,6 @@ def test_cloud_checks_run_when_claude_cloud_is_the_primary(
     assert "2.1.337" in by_name["claude cloud CLI probe"].detail
     assert by_name["claude cloud billing"].ok is True
     assert "claude cloud task" in by_name
-    # A cloud primary has its own probe; the "launches nothing itself" row is for
-    # the adapters that have none.
     assert "adapter probe" not in by_name
 
 
@@ -339,9 +326,6 @@ def test_the_cloud_section_reaches_the_doctor_through_layered_config(tmp_path: P
     assert by_name["claude cloud task"].detail == "cloud.fire_token_env is empty"
 
 
-# --- the CLI probe's environment -------------------------------------------------------
-
-
 @pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "Anthropic_Auth_Token"])
 def test_the_cli_probe_runs_in_the_subscription_environment(
     tmp_path: Path,
@@ -357,9 +341,6 @@ def test_the_cli_probe_runs_in_the_subscription_environment(
     assert all(env for env in _subscription_login.envs), "the probe must get a complete env"
     for env in _subscription_login.envs:
         assert not [key for key in env if key.upper().startswith("ANTHROPIC_A")]
-
-
-# --- a public repo ---------------------------------------------------------------------
 
 
 def _visibility(monkeypatch: pytest.MonkeyPatch, value: str | None) -> None:
@@ -430,9 +411,6 @@ def test_a_repo_with_no_cloud_task_is_not_checked_for_visibility(
     _, by_name = _run(tmp_path, _cloud_config(CloudConfig(trigger_id="  ")))
 
     assert "claude cloud repo visibility" not in by_name
-
-
-# --- an empty launch prefix ------------------------------------------------------------
 
 
 def test_a_token_variable_with_no_launch_prefix_is_an_error(

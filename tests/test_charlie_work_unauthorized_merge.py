@@ -1,9 +1,3 @@
-"""Unauthorized-merge tripwire: baseline arming, post-arm detection, dry-run safety, and ack suppression.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1553,
-Track-1 wave 7/8).
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,15 +17,6 @@ from charlie_work.state import load_state
 
 
 def test_unauthorized_merge_tripwire_arms_instead_of_flagging_history(tmp_path: Path) -> None:
-    """The first pass records pre-existing uncovered merges as a baseline and reports nothing.
-
-    Without this bound the tripwire asserts its policy retroactively over the
-    whole 500-PR ``merged_pr_list()`` window. Measured against the live repo
-    before this landed, that was 48 findings appended to ``loop()``'s ``errors``
-    bucket on EVERY pass — there is no dedupe — which pins ok=False forever and
-    buries a real self-merge in constant noise. A control that can never go quiet
-    is not a control.
-    """
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.state import load_state
@@ -46,7 +31,6 @@ def test_unauthorized_merge_tripwire_arms_instead_of_flagging_history(tmp_path: 
         _merged_worker_pr(102, 92, "sha-102"),
     ]
 
-    # No decision files at all: both would be flagged by an unbounded tripwire.
     assert app._detect_unauthorized_merges(history) == [], (
         "the arming pass must report nothing, not the whole backlog"
     )
@@ -57,8 +41,6 @@ def test_unauthorized_merge_tripwire_arms_instead_of_flagging_history(tmp_path: 
     assert baseline["pre_existing_prs"] == [101, 102]
     assert baseline["armed_at"]
 
-    # The backlog must remain auditable rather than being silently dropped: the
-    # event carries the full PR list, not just a count.
     armed = [e for e in state["events"] if e["kind"] == "unauthorized_merge_baseline_armed"]
     assert len(armed) == 1
     assert armed[0]["payload"]["pre_existing_count"] == 2
@@ -66,7 +48,6 @@ def test_unauthorized_merge_tripwire_arms_instead_of_flagging_history(tmp_path: 
 
 
 def test_unauthorized_merge_tripwire_flags_merges_after_arming(tmp_path: Path) -> None:
-    """A merge that lands after arming is still flagged — the baseline suppresses history only."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -77,11 +58,6 @@ def test_unauthorized_merge_tripwire_flags_merges_after_arming(tmp_path: Path) -
     history = [_merged_worker_pr(101, 91, "sha-101")]
     assert app._detect_unauthorized_merges(history) == []
 
-    # A NEW uncovered merge appears. Note its number (99) is BELOW the baselined
-    # PR's (101): a high-water-mark watermark would wrongly exempt it, which is
-    # why the baseline is an explicit set. Three worker PRs were open and
-    # below the highest merged PR when this armed on the live repo, so this is
-    # the real case, not a contrived one.
     later = [*history, _merged_worker_pr(99, 89, "sha-99")]
     detected = app._detect_unauthorized_merges(later)
 
@@ -93,7 +69,6 @@ def test_unauthorized_merge_tripwire_flags_merges_after_arming(tmp_path: Path) -
 
 
 def test_unauthorized_merge_baseline_arms_once_and_does_not_widen(tmp_path: Path) -> None:
-    """Re-running the tripwire must not re-arm and swallow merges that landed after the first pass."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.state import load_state
@@ -115,13 +90,6 @@ def test_unauthorized_merge_baseline_arms_once_and_does_not_widen(tmp_path: Path
 
 
 def test_unauthorized_merge_tripwire_does_not_arm_when_pr_fetch_fails(tmp_path: Path) -> None:
-    """A gh failure must not bake an empty baseline that permanently exempts real history.
-
-    This is the sharpest failure mode of the whole mechanism: if the very first
-    pass after deployment cannot fetch the merged PR list and arms anyway, the
-    baseline records "nothing pre-existed" and the tripwire is then permanently
-    blind to every merge it never saw.
-    """
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.state import load_state
@@ -141,8 +109,6 @@ def test_unauthorized_merge_tripwire_does_not_arm_when_pr_fetch_fails(tmp_path: 
         "a failed fetch must leave the tripwire unarmed so it can arm from real data later"
     )
 
-    # Proof the unarmed state is recoverable: once gh works, arming sees the real
-    # history and the tripwire still reports post-arming merges.
     app.gh = FakeGitHub()  # type: ignore[assignment]
     assert app._detect_unauthorized_merges([_merged_worker_pr(101, 91, "sha-101")]) == []
     assert load_state(paths.state_file)[UNAUTHORIZED_MERGE_BASELINE_KEY]["pre_existing_prs"] == [
@@ -151,12 +117,6 @@ def test_unauthorized_merge_tripwire_does_not_arm_when_pr_fetch_fails(tmp_path: 
 
 
 def test_unauthorized_merge_baseline_arming_writes_nothing_in_dry_run(tmp_path: Path) -> None:
-    """--dry-run must not persist the baseline (issues #609/#613/#621).
-
-    A preview that arms the tripwire would silently consume the one-time arming
-    opportunity, permanently baselining whatever happened to be merged at preview
-    time. The preview still reports nothing, which is what an armed pass reports.
-    """
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.state import load_state
@@ -173,13 +133,6 @@ def test_unauthorized_merge_baseline_arming_writes_nothing_in_dry_run(tmp_path: 
 
 
 def test_unauthorized_merge_ack_suppresses_acknowledged_finding(tmp_path: Path) -> None:
-    """An acknowledged post-arming finding must stop polluting every pass (issue #673).
-
-    The tripwire keeps its bite until a finding is explicitly acknowledged; once
-    acked it is filtered the same way the pre-arming baseline filters history, so
-    ``ok=False`` / ``errors`` go back to meaning "there is something new to look
-    at" instead of "the mechanism cannot ever clear this".
-    """
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -196,28 +149,22 @@ def test_unauthorized_merge_ack_suppresses_acknowledged_finding(tmp_path: Path) 
     ]
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Pre-ack: both post-arming findings are flagged.
     detected = app._detect_unauthorized_merges(fake_gh.prs)
     assert sorted(d["pr"] for d in detected) == [1392, 1408]
 
-    # Acknowledge both (e.g. root cause fixed in #672, confirmed benign per #634).
     _ack_unauthorized_merge(paths, 1408, "root cause fixed in #672")
     _ack_unauthorized_merge(paths, 1392, "root cause fixed in #672")
 
-    # Post-ack: both are suppressed — the tripwire can go quiet.
     assert app._detect_unauthorized_merges(fake_gh.prs) == [], (
         "an acknowledged finding must not be re-reported on every pass"
     )
 
-    # A NEW post-arming finding is still flagged — ack only suppresses what was
-    # explicitly acked, it does not auto-acknowledge anything else.
     new_prs = [*fake_gh.prs, _merged_worker_pr(1500, 1501, "sha-1500")]
     detected_after = app._detect_unauthorized_merges(new_prs)
     assert [d["pr"] for d in detected_after] == [1500]
 
 
 def test_unauthorized_merge_ack_does_not_suppress_unacked(tmp_path: Path) -> None:
-    """The ack set suppresses only the acked PR, never a sibling finding (issue #673)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -240,7 +187,6 @@ def test_unauthorized_merge_ack_does_not_suppress_unacked(tmp_path: Path) -> Non
 
 
 def test_detect_unauthorized_merges_flags_worker_self_merge(tmp_path: Path) -> None:
-    """A merged worker branch without an approved review decision is flagged as a possible self-merge (issue #502)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -282,7 +228,6 @@ def test_detect_unauthorized_merges_flags_worker_self_merge(tmp_path: Path) -> N
     fake_gh = FakeGitHubWithMergedWorkerPR()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # PR 502 has an approved review decision on the merged head
     pr_dir = paths.prs / "pr-502"
     pr_dir.mkdir(parents=True, exist_ok=True)
     (pr_dir / "review-decision.json").write_text(
@@ -304,7 +249,6 @@ def test_detect_unauthorized_merges_flags_worker_self_merge(tmp_path: Path) -> N
 
 
 def test_detect_unauthorized_merges_flags_approved_sha_mismatch(tmp_path: Path) -> None:
-    """A merged worker branch with an approved decision for a different head SHA is flagged (issue #502 / cw #467)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -334,7 +278,6 @@ def test_detect_unauthorized_merges_flags_approved_sha_mismatch(tmp_path: Path) 
     fake_gh = FakeGitHubWithMergedWorkerPR()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # The approval was recorded for an earlier head; the merged head differs.
     pr_dir = paths.prs / "pr-503"
     pr_dir.mkdir(parents=True, exist_ok=True)
     (pr_dir / "review-decision.json").write_text(
@@ -358,7 +301,6 @@ def test_detect_unauthorized_merges_flags_approved_sha_mismatch(tmp_path: Path) 
 
 
 def test_detect_unauthorized_merges_reuses_dispatch_merged_prs(tmp_path: Path) -> None:
-    """loop() should reuse the merged PR list from dispatch() instead of calling merged_pr_list() again (issue #502 Finding 3)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -393,12 +335,10 @@ def test_detect_unauthorized_merges_reuses_dispatch_merged_prs(tmp_path: Path) -
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # dispatch() fetches merged PRs as part of its normal pass.
     result = app.dispatch(limit=1)
     assert result.data.get("merged_prs") == fake_gh.prs
     assert fake_gh.merged_pr_list_calls == 1
 
-    # The tripwire, when handed that list, must not make a second API call.
     detected = app._detect_unauthorized_merges(result.data["merged_prs"])
     assert fake_gh.merged_pr_list_calls == 1
     assert len(detected) == 1
@@ -408,19 +348,6 @@ def test_detect_unauthorized_merges_reuses_dispatch_merged_prs(tmp_path: Path) -
 def test_detect_unauthorized_merges_against_real_rest_merged_pr_list(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """The tripwire must fire against the shape merged_pr_list() ACTUALLY returns.
-
-    Every other tripwire test above builds its merged-PR fixture by hand and
-    spells ``headRefOid`` explicitly. But ``merged_pr_list()`` is REST-only by
-    construction (issue #361) and the REST payload spells that field
-    ``head.sha``, so those fixtures asserted a key the production path did not
-    emit: ``live_head_sha`` was always ``None``, ``head_matches`` was always
-    False, and the SHA half of this control could never distinguish an
-    authorized merge from a bypass. Fixed in #631; this test is the regression
-    guard, and it exercises the real producer so the *contract* between
-    ``merged_pr_list()`` and the tripwire is what is under test rather than a
-    hand-written dict.
-    """
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
 
@@ -439,10 +366,8 @@ def test_detect_unauthorized_merges_against_real_rest_merged_pr_list(
             "base": {"repo": {"full_name": "o/r"}},
         }
     ]
-    # merged_pr_list() paginates until it sees an empty page.
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok(rest_page), ok([])]))
 
-    # The real producer, driven off a real REST payload.
     merged_prs = gh.merged_pr_list()
     assert sent(http)[0] == ("GET", "repos/{owner}/{repo}/pulls", None)
     assert len(merged_prs) == 1
@@ -451,14 +376,9 @@ def test_detect_unauthorized_merges_against_real_rest_merged_pr_list(
         "without it the tripwire below cannot compare SHAs at all"
     )
 
-    # The real consumer. loop() hands the fetched list in as a parameter on the
-    # hot path, so passing it explicitly is the production shape; FakeGitHub is
-    # here only to satisfy the app's constructor, not to supply the fixture.
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.ensure()
-    # Steady state, not the arming pass: this test is about the producer/consumer
-    # SHA contract, so the baseline must not be what silences it.
     _arm_unauthorized_merge_tripwire(paths)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
 
@@ -466,18 +386,12 @@ def test_detect_unauthorized_merges_against_real_rest_merged_pr_list(
     pr_dir.mkdir(parents=True, exist_ok=True)
     decision_path = pr_dir / "review-decision.json"
 
-    # 1. Approved for exactly the merged head -> authorized, tripwire silent.
-    #    This is the assertion that fails when the REST normalizer omits
-    #    headRefOid: head_matches degrades to False and a properly reviewed
-    #    merge gets reported as a bypass.
     decision_path.write_text(
         json.dumps({"decision": "approved", "reviewed_head_sha": merged_head_sha}),
         encoding="utf-8",
     )
     assert app._detect_unauthorized_merges(merged_prs) == []
 
-    # 2. Approved for a DIFFERENT head -> flagged, and live_head_sha must carry
-    #    the real REST head.sha rather than None.
     decision_path.write_text(
         json.dumps({"decision": "approved", "reviewed_head_sha": "stale-review-sha"}),
         encoding="utf-8",
@@ -493,7 +407,6 @@ def test_detect_unauthorized_merges_against_real_rest_merged_pr_list(
 
 
 def test_ack_unauthorized_merge_records_ack_and_event(tmp_path: Path) -> None:
-    """``ack_unauthorized_merge`` persists the ack set and an audit event (issue #673)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.workflow import UNAUTHORIZED_MERGE_ACK_KEY
@@ -514,7 +427,6 @@ def test_ack_unauthorized_merge_records_ack_and_event(tmp_path: Path) -> None:
     assert entry["acknowledged_at"]
     assert entry["by"] == "operator"
 
-    # The ack must be auditable: an event carries who/why/when.
     acked = [e for e in state["events"] if e["kind"] == "unauthorized_merge_acknowledged"]
     assert len(acked) == 1
     assert acked[0]["payload"]["pr"] == 1408
@@ -523,7 +435,6 @@ def test_ack_unauthorized_merge_records_ack_and_event(tmp_path: Path) -> None:
 
 
 def test_ack_unauthorized_merge_requires_reason(tmp_path: Path) -> None:
-    """An ack without a reason is rejected — a tripwire that can be silenced silently is no control (issue #673)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.workflow import UNAUTHORIZED_MERGE_ACK_KEY
@@ -542,7 +453,6 @@ def test_ack_unauthorized_merge_requires_reason(tmp_path: Path) -> None:
 
 
 def test_ack_unauthorized_merge_updates_existing_ack(tmp_path: Path) -> None:
-    """Re-acking a PR updates the record rather than refusing or duplicating (issue #673)."""
     from charlie_work.config import OrchestratorConfig
     from charlie_work.paths import runtime_paths
     from charlie_work.workflow import UNAUTHORIZED_MERGE_ACK_KEY

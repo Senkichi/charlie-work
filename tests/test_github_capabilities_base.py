@@ -1,12 +1,3 @@
-"""Direct unit tests for ``CapabilityCollaborator.__getattr__`` and the
-``github_delegation._build_routes`` collision path (issue #1585, PR #1596
-round-1 review).
-
-Kept in its own module rather than folded into ``test_githublike_protocol.py``
-so that file's ``test_module`` attachment point stays within its baselined
-member-count ceiling (``.attachment-budgets/``).
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -19,12 +10,6 @@ from charlie_work.github_capabilities._base import CapabilityCollaborator
 
 
 class _RecordingOwner:
-    """A plain owner stub whose every attribute access is logged.
-
-    Used to prove a code path never touches the owner at all (rather than
-    merely asserting the outcome), by asserting the log stays empty.
-    """
-
     def __init__(self) -> None:
         object.__setattr__(self, "accessed", [])
 
@@ -35,8 +20,6 @@ class _RecordingOwner:
 
 
 class _StubOwner:
-    """A minimal owner with one method and one plain data attribute."""
-
     def __init__(self) -> None:
         self.some_attr = "owner-value"
 
@@ -45,10 +28,6 @@ class _StubOwner:
 
 
 def test_dunder_lookup_raises_without_forwarding_to_owner() -> None:
-    """A dunder-shaped name must raise AttributeError without ever touching
-    the owner (design doc Section 3.3: dunder probes are guarded before the
-    owner lookup runs at all, not merely before returning something useful).
-    """
     owner = _RecordingOwner()
     collab = CapabilityCollaborator(owner)
 
@@ -61,11 +40,6 @@ def test_dunder_lookup_raises_without_forwarding_to_owner() -> None:
 
 
 def test_missing_owner_raises_clean_attribute_error_for_arbitrary_name() -> None:
-    """An instance constructed without ``__init__`` (no ``_owner`` in
-    ``__dict__``) must raise a clean AttributeError naming the requested
-    attribute -- not RecursionError from re-entering ``__getattr__`` while
-    trying to resolve ``_owner`` itself.
-    """
     collab = object.__new__(Comments)
 
     with pytest.raises(AttributeError) as exc_info:
@@ -75,9 +49,6 @@ def test_missing_owner_raises_clean_attribute_error_for_arbitrary_name() -> None
 
 
 def test_missing_owner_raises_clean_attribute_error_for_owner_itself() -> None:
-    """Accessing ``_owner`` directly on an instance where it was never set
-    must also raise a clean, named AttributeError (not recurse).
-    """
     collab = object.__new__(Comments)
 
     with pytest.raises(AttributeError) as exc_info:
@@ -87,9 +58,6 @@ def test_missing_owner_raises_clean_attribute_error_for_owner_itself() -> None:
 
 
 def test_forwards_method_and_data_attribute_to_owner() -> None:
-    """A name absent on the collaborator resolves through to the owner, for
-    both a callable and a plain data attribute.
-    """
     owner = _StubOwner()
     collab = CapabilityCollaborator(owner)
 
@@ -98,16 +66,6 @@ def test_forwards_method_and_data_attribute_to_owner() -> None:
 
 
 def test_missing_on_both_forwards_and_raises_owners_attribute_error() -> None:
-    """A name absent on both the collaborator and the owner still resolves
-    via a plain ``getattr(owner, name)`` forward, so the AttributeError that
-    surfaces is the owner's own -- unchanged, naming the owner's type.
-
-    (This is a distinct path from the no-owner-at-all case above, where
-    ``CapabilityCollaborator`` raises its own AttributeError naming *its own*
-    type because there is no owner to forward to. Here an owner exists; the
-    forward simply fails on the owner's side, and nothing wraps or rewrites
-    that failure.)
-    """
     owner = _StubOwner()
     collab = CapabilityCollaborator(owner)
 
@@ -122,16 +80,6 @@ def test_missing_on_both_forwards_and_raises_owners_attribute_error() -> None:
 def test_build_routes_raises_valueerror_on_name_collision(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two collaborator classes declaring the same method name must fail
-    ``_build_routes`` with a ``ValueError`` naming the colliding member --
-    a silent last-writer-wins would otherwise drop one route outright.
-
-    Uses throwaway subclasses (not the real ``Comments``/``Labels``/...
-    classes, which are still empty in L01) monkeypatched onto the module's
-    ``_COLLABORATORS`` registry, since ``_build_routes`` takes no parameters
-    of its own.
-    """
-
     class _CollabOne(CapabilityCollaborator):
         def dup(self) -> None: ...
 
@@ -153,11 +101,6 @@ def test_build_routes_raises_valueerror_on_name_collision(
 def test_build_routes_positive_control_disjoint_names(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Two collaborator classes with disjoint method names must produce the
-    expected routing map instead of raising -- the positive control proving
-    the collision test above isn't merely detecting a broken registry.
-    """
-
     class _CollabFoo(CapabilityCollaborator):
         def foo(self) -> None: ...
 

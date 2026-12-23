@@ -1,15 +1,3 @@
-"""Git worktree lifecycle for isolated per-branch worker environments.
-
-Ports the battle-tested shell scripts from a sibling repo (``setup_worker.sh`` /
-``finish_worker.sh``) into library code. The critical invariant this module
-exists to enforce: worktrees may share ONE dev+eval virtualenv via a Windows
-junction (or a symlink elsewhere) at ``<worktree>/.venv``, and naive removal
-(``git worktree remove --force`` / ``rm -rf``) FOLLOWS that reparse point and
-recursively deletes the shared venv's contents — corrupting every other live
-worktree. ``remove_worktree`` orders teardown so the junction itself is
-unlinked (never the target it points at) before the worktree is removed.
-"""
-
 from __future__ import annotations
 
 import fnmatch
@@ -106,20 +94,16 @@ from .review_checkouts import (  # noqa: F401  (deliberate re-export)
 logger = logging.getLogger(__name__)
 
 _DEFAULT_TIMEOUT_SECONDS = 60
-# Shorter timeout for network-touching git commands (ls-remote, fetch) so a
-# stalled remote call cannot consume the entire local dispatch budget.
 _REMOTE_TIMEOUT_SECONDS = 20
 
 
 def _run_captured_late(*args, **kwargs) -> RunResult:
-    """Resolve module-global run_captured per call so monkeypatching it intercepts remote reads."""
     return run_captured(*args, **kwargs)
 
 
 def _run_remote_captured(
     command: list[str], cwd: Path, *, extra_env: dict[str, str] | None = None
 ) -> RunResult:
-    """Run a read-only remote git command through the shared retried reader."""
     return run_remote_read(
         command,
         cwd=cwd,
@@ -137,29 +121,6 @@ _GIT = git_probes.GitExec(
 
 
 class WorktreeUnsafeError(RuntimeError):
-    """Raised when ``create_worktree`` is about to reset a worktree that is
-    CONFIRMED to contain local work (uncommitted modifications, or local
-    commits not on the remote branch). This is a deterministic finding — the
-    launch shim surfaces it as a ``failure_kind`` equal to ``kind``, which
-    sits in ``config.DETERMINISTIC_ESCALATION_FAILURE_KINDS`` (shim dirt) or
-    ``config.DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS`` (local commits)
-    and escalates to a human on first occurrence. Do not raise this for a
-    probe that merely *failed to determine* dirtiness — see
-    ``WorktreeProbeFailedError``.
-
-    ``kind`` carries the discriminator (issue #807) so the launch shim can
-    emit a distinct ``failure_kind`` at detection time rather than
-    classifying after the fact. It is derived from the ``dirty_reason``
-    string by ``_worktree_unsafe_kind_from_reason`` unless the caller
-    supplies it explicitly, in which case it must be one of
-    ``WORKTREE_UNSAFE_KINDS`` — an unrecognized explicit ``kind`` would
-    silently fail to match either
-    ``config.DETERMINISTIC_ESCALATION_FAILURE_KINDS`` or
-    ``config.DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS``, degrading to
-    the ordinary redispatch-cap path instead of escalating, so this fails
-    closed with a ``ValueError`` rather than allowing that silently.
-    """
-
     def __init__(self, reason: str, *, kind: str | None = None) -> None:
         if kind is not None and kind not in WORKTREE_UNSAFE_KINDS:
             raise ValueError(
@@ -171,58 +132,14 @@ class WorktreeUnsafeError(RuntimeError):
         super().__init__(reason)
 
 
-class WorktreeProbeFailedError(RuntimeError):
-    """Raised when the safety probe used to decide whether a worktree/branch
-    reset would destroy local work itself failed (e.g. ``git status
-    --porcelain`` hit an index lock, I/O error, or permissions issue) — NOT
-    when the probe ran and confirmed the worktree is dirty.
-
-    This is transient contention that an ordinary redispatch-cap retry would
-    plausibly heal, unlike a confirmed-dirty worktree. The launch shim
-    surfaces it as ``failure_kind="worktree_probe_failed"``, which must stay
-    OFF ``config.DETERMINISTIC_ESCALATION_FAILURE_KINDS`` so it takes the
-    normal redispatch-cap path instead of escalating on first occurrence
-    (issue #288 follow-up review finding, PR #314).
-
-    The reset is still refused (the caller cannot confirm safety), so this
-    is a sibling of ``WorktreeUnsafeError`` rather than a subclass of it —
-    keeping the two independent avoids an ``isinstance`` check on the more
-    general class silently reclassifying a probe failure as confirmed-dirty.
-    """
+class WorktreeProbeFailedError(RuntimeError): ...
 
 
-# Never pushed; charlie-work owns this namespace exclusively (same convention
-# as attempt_refs.ATTEMPT_REF_PREFIX). A rescue ref preserves worker-authored
-# dirty content immediately before a worktree reset that would destroy it, so
-# a correct ``WorktreeUnsafeError`` refusal becomes recoverable instead of
-# terminal (issue #849).
 RESCUE_REF_PREFIX = "refs/charlie/rescue"
 
 
 @dataclass(frozen=True)
 class RescueCapture:
-    """Result of capturing worktree work to a rescue ref before a reset.
-
-    A rescue ref preserves worker-authored dirty content (tracked modifications
-    + untracked files, excluding orchestrator scaffolding) so that a correct
-    refusal to reset a worktree is recoverable instead of terminal (issue #849).
-
-    ``ref_name``/``commit_sha`` are None when capture failed (``error`` set).
-    Callers must treat capture failure as a hard refusal — the reset must NOT
-    proceed if the work could not be preserved.
-
-    ``excluded_reserved_paths`` names the untracked paths the capture's
-    ``git add`` was told to skip because their final component is a
-    Windows-reserved device name (issue #3226): git can list such a file
-    but can never index it, so it can never be part of the captured tree.
-    Empty off Windows and whenever no strays existed.
-
-    When the worktree directory is gone (issue #2904) there is no tree to
-    capture, so ``ref_name`` instead names the REMOTE ref that holds the branch
-    tip (``refs/heads/salvage/<branch>``, or a branch / PR head that already
-    contained it) rather than a ``RESCUE_REF_PREFIX`` ref.
-    """
-
     ref_name: str | None
     commit_sha: str | None
     error: str | None = None
@@ -230,17 +147,6 @@ class RescueCapture:
 
 
 class LiveWorkerRedispatchError(RuntimeError):
-    """Raised when a recovery/redispatch path is about to destroy a worktree
-    but the recorded worker process is still alive (or sessions.db shows fresh
-    activity). Carries the probe result so the orchestrator can restore labels
-    and emit a diagnostic event.
-
-    ``inconclusive_probe_deferred_count`` mirrors the Signal-1 deferral counter
-    used by the stall/dead lanes (issue #338). It is reset to 0 when a live
-    signal is detected and incremented when the probe is inconclusive, so a
-    structurally permanent no-match does not block recovery forever (issue #426).
-    """
-
     def __init__(
         self,
         *,
@@ -258,15 +164,10 @@ class LiveWorkerRedispatchError(RuntimeError):
         super().__init__(probe_result)
 
 
-# How many lines of git's stderr to carry into a pre-merge failure message.
-# Enough for git's "untracked working tree files would be overwritten" header
-# plus the first few offending paths, without pasting a 200-line list into an
-# event payload.
 _PRE_MERGE_STDERR_LINES = 6
 
 
 def _first_lines(text: str | None, *, limit: int) -> str:
-    """Collapse the first ``limit`` non-blank lines of ``text`` onto one line."""
     if not text:
         return ""
     lines = [line.strip() for line in text.splitlines() if line.strip()]
@@ -280,21 +181,6 @@ def _first_lines(text: str | None, *, limit: int) -> str:
 
 
 class ReworkBranchConflictError(RuntimeError):
-    """Raised when a rework worktree's failed pre-merge cannot even be
-    recovered from — ``git merge --abort`` itself failed, or a ``MERGE_HEAD``
-    is somehow still present afterward, leaving the worktree mid-merge and
-    unusable.
-
-    An ordinary merge conflict (the pre-merge fails, but ``merge --abort``
-    cleanly restores the branch to its pre-merge tip) does NOT raise this —
-    see ``_merge_update_rework_branch``, which returns a ``ReworkMergeConflict``
-    notice instead so the rework worker launches and resolves it. Only the
-    genuinely unrecoverable case reaches here. The launch shim surfaces it as
-    ``failure_kind="rework_branch_conflict"``, which sits in
-    ``config.DETERMINISTIC_ESCALATION_FAILURE_KINDS`` and escalates to a human
-    on first occurrence.
-    """
-
     def __init__(
         self,
         *,
@@ -312,12 +198,6 @@ class ReworkBranchConflictError(RuntimeError):
         self.stderr = stderr
         self.stage = stage
         if stage == "pre_merge":
-            # The merge never began, so there is no conflict to describe and
-            # `conflicted_paths` is empty by construction. Naming the stage and
-            # carrying git's own stderr is the whole diagnostic value here: the
-            # message is what reaches the event payload via `str(exc)`, and a
-            # bare "conflicts with base ...; conflicted paths: (unknown)" sent
-            # a reader looking for a content conflict that does not exist.
             detail = _first_lines(stderr, limit=_PRE_MERGE_STDERR_LINES) or "(no stderr captured)"
             blocked = ", ".join(conflicted_paths) if conflicted_paths else "(none identified)"
             super().__init__(
@@ -334,26 +214,11 @@ class ReworkBranchConflictError(RuntimeError):
         )
 
 
-# Known porcelain flag keys that may appear as space-less lines (value=True)
-# These are the only keys that map to True in git worktree --porcelain output
 KNOWN_FLAG_KEYS = frozenset({"bare", "detached", "locked", "prunable"})
 
 
 @dataclass(frozen=True)
 class ReworkMergeConflict:
-    """Structured notice describing a rework pre-merge that hit real conflicts.
-
-    Populated on ``WorktreeInfo.rework_conflict`` when
-    ``_merge_update_rework_branch`` could not cleanly merge the base ref into
-    the rework branch: the merge was aborted (restoring the branch to its
-    pre-merge tip) and the worktree is otherwise usable, so the launch
-    proceeds and hands this notice to the worker instead of failing closed.
-
-    ``base_branch`` is bare (no ``origin/`` prefix), so callers can render
-    "merge origin/<base_branch>" consistently regardless of whether the
-    conflict was found against a local or remote-tracking base ref.
-    """
-
     base_branch: str
     base_sha: str
     conflicted_files: tuple[str, ...]
@@ -364,47 +229,16 @@ class WorktreeInfo:
     path: Path
     branch: str
     venv_junction: Path | None
-    # One of "fetch-fallback" | "pruned" | "salvaged" | "reset-origin:*"
-    # | "fetch-origin:local-absent" | None
     reclaimed: str | None = None
-    # Set when a redispatch reset a branch tip that had commits worth
-    # preserving (issue #261) — see attempt_refs.snapshot_attempt_ref.
     attempt_snapshot: AttemptSnapshot | None = None
-    # Forward-slash-normalized worktree-relative paths written by the materializer
-    # (issue #469). Derived from what the materializer actually writes, never a
-    # hardcoded list, and used to keep injected orchestrator-owned files from
-    # appearing as dirty in git status / CI-parity clean-tree gates.
     materialized_paths: tuple[str, ...] = ()
-    # Set when the rework pre-merge step (_merge_update_rework_branch) hit a
-    # real, recoverable merge conflict against the base ref. None for every
-    # non-rework worktree and for a clean rework pre-merge.
     rework_conflict: ReworkMergeConflict | None = None
-    # Set when a worktree reset was permitted only after capturing the dirty
-    # working tree to a rescue ref (issue #849). None when no capture was
-    # needed (the worktree was safe to reset) or when capture failed (the
-    # reset was refused and WorktreeUnsafeError was raised instead).
     rescue_capture: RescueCapture | None = None
-    # Issue #1476: True when this worktree is a foreign checkout the
-    # orchestrator adopted for a rework session — it belongs to whoever
-    # created it, so every teardown path (launch-failure cleanup, post-merge
-    # removal, janitor sweeps) must leave it on disk. Writer-marker cleanup
-    # still applies to markers this session wrote.
     foreign_adopted: bool = False
-    # Issue #2289: set when a fresh redispatch was seeded from the work a
-    # provider-throttle death preserved (see attempt_resume). The adapters append
-    # the "continue, do not restart" notice to the worker prompt.
     resumed_attempt: ResumedAttempt | None = None
 
 
 class WorktreeState(str, Enum):
-    """Classification of a worker worktree after the process dies.
-
-    - completed: branch is ahead of the dispatch base and the working tree is clean.
-    - partial: the worktree has uncommitted changes (with or without commits).
-    - no_commits: the working tree is clean and has no commits beyond the base.
-    - unknown: git probing failed; treat as partial and avoid destructive actions.
-    """
-
     COMPLETED = "completed"
     PARTIAL = "partial"
     NO_COMMITS = "no_commits"
@@ -413,8 +247,6 @@ class WorktreeState(str, Enum):
 
 @dataclass(frozen=True)
 class WorktreeInspection:
-    """Result of inspecting a worker worktree after the process dies."""
-
     state: WorktreeState
     ahead_count: int = 0
     dirty: bool = False
@@ -423,33 +255,12 @@ class WorktreeInspection:
 
 
 def _default_worktrees_dir(repo_root: Path) -> Path:
-    """Return the package-default worktrees root, ignoring any config override.
-
-    Equals the historical (pre-layout-module) path only when ``state_dir`` is
-    left at its default AND ``claude_code.worktrees_dir`` is unset. This is
-    the final fallback for direct library callers with no config in hand
-    (e.g. some unit tests); the production paths -- dispatch and ``charlie
-    worktree-clean`` -- always resolve through
-    ``paths.resolved_layout(config, repo_root).worktrees`` instead, which
-    honours both overrides.
-    """
     return layout.worktrees_dir(layout.default_state_root(repo_root))
 
 
 def worktree_path_for_branch(
     repo_root: Path, branch: str, worktrees_dir: Path | None = None
 ) -> Path:
-    """Return the filesystem path for the worktree that serves ``branch``.
-
-    A branch already checked out in a registered worktree wins over the
-    managed-path computation: git allows only one checkout per branch, so
-    every "locate the worktree" caller (stranded-commit salvage, outcome
-    reads, operator-claim markers, de-escalation probes, stalled-death
-    inspection) must see where it actually lives — including a foreign
-    checkout adopted under issue #1476. When nothing is registered the
-    managed destination is returned, unchanged; a git error degrades to the
-    managed path too (``list_worktrees`` fails closed to ``[]``).
-    """
     registered = find_branch_worktree(list_worktrees(repo_root), branch)
     if registered is not None:
         return Path(registered["worktree"])
@@ -458,24 +269,6 @@ def worktree_path_for_branch(
 
 
 def read_worker_outcome(worktree_path: Path) -> dict[str, Any] | None:
-    """Read a worker's structured outcome file if present and well-formed.
-
-    Workers write this file (per ``$section_push_pr_outcome``) once they have
-    pushed a branch and verified the push -- they never attempt ``gh pr
-    create`` themselves (issue #1771: it always fails, workers carry no
-    ``gh`` credential by design). The orchestrator reads it both from the
-    worktree and, when the terminal-status watcher copies it, from durable
-    terminal status.
-
-    In addition to ``push_succeeded``/``pr_created``/``error``, the dict may
-    carry the worker's own drafted ``pr_title``/``pr_body`` (issue #1771,
-    cw#1771's Option C step 1) -- the PR content the worker would have used
-    for ``gh pr create``. Both are optional strings; no parsing here treats
-    them specially, this function returns the whole dict unchanged. Callers
-    that open a PR from this outcome (``dead_worker_reap._open_salvage_pr``)
-    prefer these fields verbatim over their own synthesized title/body when
-    both are present and non-empty.
-    """
     path = worktree_path / WORKER_OUTCOME_FILENAME
     if not path.is_file():
         return None
@@ -489,7 +282,6 @@ def read_worker_outcome(worktree_path: Path) -> dict[str, Any] | None:
 
 
 def _own_live_session_pids(sessions_dir: Path) -> dict[str, int]:
-    """Map live recorded session ids to their pids from sidecar files."""
     live: dict[str, int] = {}
     if not sessions_dir.is_dir():
         return live
@@ -513,25 +305,15 @@ def _own_live_session_pids(sessions_dir: Path) -> dict[str, int]:
 def _operator_marker_is_live(
     marker: dict[str, Any], state_file: Path | None, issue_number: int | None
 ) -> bool:
-    """Return True when an operator marker corresponds to a live operator claim.
-
-    Operator markers intentionally do not encode a real process id (the CLI
-    that wrote them exits immediately). Liveness is derived from
-    ``operator_claimed_at`` in state.json for the matching issue.
-    """
     if state_file is None or issue_number is None:
         return False
     try:
-        # ``read_state_snapshot`` (issue #3141): a lock-free liveness probe
-        # must never quarantine/rename the state file it merely samples.
         data = _state.read_state_snapshot(state_file)
         if data is None:
             return False
         entry = data.get("issues", {}).get(str(issue_number))
         return _state.is_operator_claimed(entry)
     except (OSError, ValueError, TypeError):
-        # Treat unreadable or malformed state as "no live claim" so a stale
-        # marker does not permanently block dispatch.
         return False
 
 
@@ -542,23 +324,6 @@ def _check_worktree_writer_marker(
     state_file: Path | None = None,
     config: OrchestratorConfig | None = None,
 ) -> None:
-    """Refuse to enter a worktree that is currently occupied by a foreign writer.
-
-    A marker with a dead pid is cleaned and the worktree is usable. A marker
-    whose session id matches a live recorded session is considered an owned
-    worker and is ignored here (dispatch/rework state guards prevent double
-    dispatch). Any other live marker is treated as a foreign writer.
-
-    Operator claim markers (``kind == "operator"`` or legacy ``operator-*``
-    session ids) are live while state.json says the issue is operator-claimed,
-    independent of PID.
-
-    Issue #1423: when ``config`` is provided, a foreign writer with a live pid
-    is also evaluated against the same inactivity threshold the stall detector
-    uses before blocking dispatch. A writer that is alive but idle past the
-    threshold is reaped and its marker cleaned, so the dispatch proceeds
-    instead of escalating a zombie the fleet itself launched and forgot.
-    """
     marker = read_worktree_marker(worktree_path)
     if marker is None:
         return
@@ -574,28 +339,17 @@ def _check_worktree_writer_marker(
             raise WorktreeForeignWriterError(
                 worktree_path=worktree_path, pid=pid, session_id=session_id
             )
-        # Claim released or state unavailable: clean the marker and proceed.
         remove_worktree_marker(
             worktree_path, session_id=session_id if isinstance(session_id, str) else None
         )
         return
 
     if not isinstance(pid, int) or pid <= 0 or not _host.current().probe.is_alive(pid, None):
-        # Marker is stale — clean it and proceed.
         remove_worktree_marker(worktree_path)
         return
     own = _host.current().sessions.live_session_pids(sessions_dir)
     if session_id and own.get(session_id) == pid:
-        # Marker belongs to a live session we already know about.
         return
-    # Issue #1423: a foreign writer with a live pid is only ever checked for
-    # "is it alive", never "is it doing anything". A writer the orchestrator
-    # lost the handle to (e.g. via #1398's relabel) is "foreign" in name only
-    # — it is ours, but we forgot. Before blocking dispatch (and eventually
-    # escalating to a human), evaluate it against the same inactivity threshold
-    # the stall detector uses. A foreign writer that is alive but idle past the
-    # threshold is reaped (same kill path as ``session_stalled``) and its marker
-    # cleaned, so the dispatch proceeds instead of escalating a zombie.
     if config is not None and _reap_idle_foreign_writer(
         worktree_path,
         marker,
@@ -618,76 +372,6 @@ def _reap_idle_foreign_writer(
     issue_number: int | None = None,
     now: datetime | None = None,
 ) -> bool:
-    """Reap a foreign writer that is alive but idle past the stall threshold.
-
-    Issue #1423: a writer the orchestrator classifies as *foreign* (live pid,
-    session id not in our sidecars) is exempt from every liveness bound the
-    orchestrator applies to its *own* sessions. Liveness-without-activity is
-    exactly the state the stall detector exists to terminate, and it is
-    reachable from inside the fleet via #1398's relabel, so "foreign" here
-    means "ours, but we lost the handle".
-
-    Issue #1443: this is the single enforcement point for every guard that
-    decides whether a marker is even a reap candidate. Previously the rework
-    pre-filter re-implemented only the stale-PID guard (missing the
-    own-live-session guard, so it could reap one of our own idle workers as
-    ``foreign_writer_reaped`` instead of letting the stall detector reap it as
-    ``session_stalled``), and ``_try_reap_blocked_foreign_writer`` passed
-    ``pid`` from the failed dispatch result but read ``marker`` (and thus
-    ``process_start_time``) fresh from disk with no consistency check — a
-    mismatched pair could make ``kill_process_tree`` a no-op while the marker
-    was still deleted. Callers now pass only the marker (or ``None`` to let
-    this function read it from disk) and ``sessions_dir``; the pid is derived
-    from the marker so it can never disagree with the fingerprint used for the
-    kill.
-
-    Guards (any that short-circuits returns without reaping unless noted):
-      * no marker -> ``False``
-      * operator marker -> ``False`` (operator claims are released via state,
-        not reaped; ``_check_worktree_writer_marker`` handles their live/stale
-        semantics at the dispatch-entry boundary)
-      * pid missing/dead -> the writer is confirmably gone: clean the marker
-        and return ``True`` (the path is clear)
-      * own live session -> ``False`` (the stall detector owns reaping our own
-        workers so worker-death/rework-cap accounting and sidecar/session-state
-        updates run). ``sessions_dir`` is a required parameter (no default) so
-        a call site that drops it raises ``TypeError`` instead of silently
-        disabling this guard.
-      * no ``process_start_time`` fingerprint -> ``False`` (cannot safely reap;
-        see the PID-recycling defense below)
-
-    This helper then evaluates the writer against the same real-activity probe
-    the stall detector uses (``real_activity_for_worker``: sessions.db,
-    per-PID Devin log, worktree file mtimes — whichever apply). When the probe
-    is not fresh (every source is quiet past its threshold), the writer is
-    reaped via the same kill path as ``session_stalled``
-    (``kill_process_tree`` + ``sweep_orphan_processes``), the marker is
-    cleaned, and a ``foreign_writer_reaped`` event is logged. When the probe
-    is fresh, the writer is genuinely active and must remain blocked —
-    escalation is reserved for a writer that is alive *and* active.
-
-    PID-recycling defense (issue #1423 review): the marker's
-    ``process_start_time`` fingerprint is passed to ``kill_process_tree`` so
-    the kill path re-verifies process identity immediately before terminating
-    — the same defense every other ``kill_process_tree`` call site in this
-    codebase uses. A marker without ``process_start_time`` (legacy marker
-    written before the field existed, or an operator sentinel with ``pid 0``)
-    cannot be safely reaped: an idle window can be hours long, and without the
-    fingerprint ``kill_process_tree`` would terminate whatever process now
-    holds the PID, which may be unrelated. Such a marker returns ``False`` so
-    the caller falls back to the block/escalate path instead.
-
-    Marker removal and the ``True`` return are gated on the kill actually
-    having terminated the identified process (or the pid being confirmably
-    gone afterward) — not on merely reaching the end of the function. Deleting
-    the marker while a live writer still holds the worktree would admit a
-    second writer and invert the #400 invariant.
-
-    Returns ``True`` when the writer was reaped or the marker was stale (the
-    path is clear; caller should proceed / reset the blocked-environment
-    counter), ``False`` when the writer is still active, is an own/operator
-    marker, or cannot be safely reaped (caller should block/escalate).
-    """
     if marker is None:
         marker = read_worktree_marker(worktree_path)
     if marker is None:
@@ -699,50 +383,24 @@ def _reap_idle_foreign_writer(
     session_id = marker.get("session_id")
     kind = marker.get("kind")
 
-    # Operator markers are not foreign-writer reap candidates: their liveness
-    # is derived from state.json (operator_claimed_at), not a PID, and their
-    # live/stale handling belongs at the dispatch-entry boundary
-    # (``_check_worktree_writer_marker``). Refuse here so every reap path
-    # (rework pre-filter, blocked-environment cap) honors the same boundary
-    # instead of re-implementing (and dropping) the guard per call site.
     if kind == OPERATOR_MARKER_KIND or (
         isinstance(session_id, str) and session_id.startswith("operator-")
     ):
         return False
 
-    # Single source of truth (issue #1443 finding 2): derive the pid from the
-    # marker so it can never disagree with the ``process_start_time``
-    # fingerprint passed to ``kill_process_tree``. Accepting pid as a separate
-    # parameter let ``_try_reap_blocked_foreign_writer`` pass a mismatched
-    # pair (pid from the failed dispatch, marker read fresh from disk).
     pid = marker.get("pid")
     if not isinstance(pid, int) or pid <= 0:
         return False
 
-    # Stale-pid guard: the writer is confirmably gone. Clean the marker and
-    # report the path clear so the caller proceeds / resets the counter
-    # instead of escalating a writer that is already dead.
     if not _host.current().probe.is_alive(pid, None):
         remove_worktree_marker(worktree_path)
         return True
 
-    # Own-live-session guard (issue #1443 finding 1): the marker belongs to
-    # one of our own live sessions. The stall detector owns reaping those
-    # (with worker-death/rework-cap accounting and sidecar/session-state
-    # updates); reaping one here as ``foreign_writer_reaped`` would bypass
-    # that accounting. The rework pre-filter previously omitted this guard.
-    # ``sessions_dir`` is a required parameter (no default) so a call site
-    # that drops or misorders it raises ``TypeError`` instead of silently
-    # disabling this guard — the exact bug shape #1443 was filed to fix.
     if isinstance(session_id, str) and session_id:
         own = _host.current().sessions.live_session_pids(sessions_dir)
         if own.get(session_id) == pid:
             return False
 
-    # PID-recycling defense: refuse to reap a marker that carries no
-    # process-start-time fingerprint. Without it, ``kill_process_tree`` cannot
-    # re-verify identity, and an hours-long idle window is exactly the window
-    # in which the OS recycles PIDs. Fall back to block/escalate instead.
     process_start_time = marker.get("process_start_time")
     if not isinstance(process_start_time, (int, float)):
         return False
@@ -765,20 +423,7 @@ def _reap_idle_foreign_writer(
     if probe.is_fresh(config.watchdog.stall_minutes):
         return False
 
-    # Writer is alive but idle past the threshold — reap it (same kill path
-    # as ``session_stalled`` in ``_detect_and_handle_stalled_sessions``). The
-    # marker's ``process_start_time`` is passed so ``kill_process_tree``
-    # re-verifies identity immediately before terminating, closing the
-    # PID-recycling gap every other kill call site in this codebase closes.
     killed_pids = kill_process_tree(pid, process_start_time)
-    # Gate marker removal + the reap claim on the kill actually having
-    # terminated the identified process (issue #1443 finding 2).
-    # ``kill_process_tree`` returns [] when identity verification failed OR
-    # the process could not be killed; re-check liveness with the fingerprint
-    # so a recycled PID is not misread as "gone". If the writer is still
-    # alive, do NOT remove the marker and do not claim a reap — removing the
-    # marker would admit a second writer into a worktree that still holds a
-    # live one (the #400 invariant inverted).
     if pid not in killed_pids and _host.current().probe.is_alive(pid, process_start_time):
         return False
 
@@ -819,14 +464,12 @@ def _reap_idle_foreign_writer(
 
 
 def _read_origin_head_symref(repo_root: Path) -> str | None:
-    """Read refs/remotes/origin/HEAD and return "origin/<branch>", or None."""
     result = run_captured(
         ["git", "symbolic-ref", "refs/remotes/origin/HEAD"],
         cwd=repo_root,
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     if result.ok and result.stdout.strip():
-        # Output is "refs/remotes/origin/main" -> extract "origin/main"
         ref = result.stdout.strip()
         if ref.startswith("refs/remotes/"):
             return ref[len("refs/remotes/") :]
@@ -834,31 +477,9 @@ def _read_origin_head_symref(repo_root: Path) -> str | None:
 
 
 def _resolve_default_branch_ref(repo_root: Path) -> str:
-    """Resolve the repository's default branch as a remote-tracking ref.
-
-    Returns a string like "origin/main" or "origin/master". Only when git
-    reports that no remote named origin exists (exit 2) -- pure-local repos,
-    e.g. test fixtures -- does it return "HEAD".
-
-    Uses git symbolic-ref refs/remotes/origin/HEAD, the standard way to read
-    the default branch without the GitHub CLI. That ref is only written at
-    clone time (or by git remote set-head), so when it is missing, heal it
-    with ``git remote set-head origin --auto`` and retry once.
-
-    Raises:
-        RuntimeError: ``git remote get-url origin`` cannot answer, or an origin
-            remote exists but the default branch cannot be determined even after
-            the set-head heal. Falling back to local HEAD here is how a
-            stale/dirty operator checkout leaks into fresh worker branches
-            (issue #239: two agent PRs shipped the operator's unpublished docs
-            commit). The adapter boundary converts this raise into a
-            SessionRecord error value, failing the one dispatch loudly.
-    """
     get_url_argv = ["git", "remote", "get-url", "origin"]
     get_url = run_captured(get_url_argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS)
     if get_url.returncode == 2:
-        # git exits 2 for "No such remote": a pure-local repo, where local HEAD
-        # is the only meaningful base.
         return "HEAD"
     if not get_url.ok:
         raise RuntimeError(
@@ -871,9 +492,6 @@ def _resolve_default_branch_ref(repo_root: Path) -> str:
     if resolved is not None:
         return resolved
 
-    # origin/HEAD is unset on this clone; set-head persists it in-repo so both
-    # future dispatches and operator git usage benefit. Failure surfaces via
-    # the retried symref read below, not an exception (run_captured contract).
     set_head_result = run_captured(
         ["git", "remote", "set-head", "origin", "--auto"],
         cwd=repo_root,
@@ -893,13 +511,6 @@ def _resolve_default_branch_ref(repo_root: Path) -> str:
 
 
 def _main_worktree_head(worktree_path: Path) -> str | None:
-    """Commit the *main* worktree's HEAD points at, asked from any worktree.
-
-    ``git worktree list --porcelain`` always lists the main worktree first,
-    whichever worktree it is run from, as ``worktree <path>`` / ``HEAD <sha>``.
-    Returns ``None`` when git fails or the entry carries no HEAD (a bare or
-    unborn main worktree) -- an error value, per the ``run_captured`` contract.
-    """
     result = run_captured(
         ["git", "worktree", "list", "--porcelain"],
         cwd=worktree_path,
@@ -909,19 +520,13 @@ def _main_worktree_head(worktree_path: Path) -> str | None:
         return None
     for line in result.stdout.splitlines():
         if not line.strip():
-            return None  # end of the first (main) entry without a HEAD line
+            return None
         if line.startswith("HEAD "):
             return line[len("HEAD ") :].strip() or None
     return None
 
 
 def _has_origin_remote(repo_root: Path) -> bool:
-    """Check if the repo has an 'origin' remote configured.
-
-    Returns True if 'git remote get-url origin' succeeds (exit code 0),
-    False otherwise. This is a deterministic check for remote existence
-    before attempting fetch operations.
-    """
     result = run_captured(
         ["git", "remote", "get-url", "origin"],
         cwd=repo_root,
@@ -931,37 +536,18 @@ def _has_origin_remote(repo_root: Path) -> bool:
 
 
 def _remote_branch_exists(repo_root: Path, branch: str) -> bool | None:
-    """Check if a branch exists on the origin remote.
-
-    Returns True if the branch exists, False if it does not exist, or None if the probe
-    failed (network/auth error). This distinguishes 'remote ref missing' from 'broken remote':
-    - exists: exit 0 AND non-empty stdout
-    - missing: exit 0 AND empty stdout
-    - probe-failed: nonzero exit (e.g., network error, auth failure)
-
-    Uses the shorter network timeout so a stalled probe cannot consume the full
-    local dispatch budget.
-    """
     result = _run_remote_captured(
         ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
         cwd=repo_root,
     )
     if not result.ok:
-        # Probe failed (network error, auth failure, etc.)
         return None
     if result.stdout.strip():
-        # Branch exists
         return True
-    # Branch does not exist (exit 0 with empty stdout)
     return False
 
 
 def _remote_branch_head_sha(repo_root: Path, branch: str) -> str | None:
-    """Return the commit SHA for ``origin/{branch}`` if it exists, else None.
-
-    A probe failure is also returned as ``None``; call ``_remote_branch_exists``
-    if you need to distinguish a missing ref from a broken remote.
-    """
     result = _run_remote_captured(
         ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
         cwd=repo_root,
@@ -971,29 +557,14 @@ def _remote_branch_head_sha(repo_root: Path, branch: str) -> str | None:
     stdout = result.stdout.strip()
     if not stdout:
         return None
-    # ls-remote output: "<sha>\trefs/heads/<name>"
     return stdout.split()[0]
 
 
 def remote_branch_head_sha(repo_root: Path, branch: str) -> str | None:
-    """Public wrapper for ``_remote_branch_head_sha``.
-
-    Returns the commit SHA for ``origin/{branch}`` if it exists, else ``None``.
-    Used by the orphan-sweep redispatch cap (issue #1243) to measure branch
-    progress across no-open-PR redispatches: an unchanged remote head SHA across
-    attempts is evidence the worker pushed nothing new.
-    """
     return _remote_branch_head_sha(repo_root, branch)
 
 
 def worktree_head_sha(worktree_path: Path) -> str | None:
-    """Return the HEAD commit SHA of the worktree at ``worktree_path``.
-
-    Returns ``None`` when the worktree does not exist or ``git rev-parse HEAD``
-    fails. Used by the orphan-sweep redispatch cap (issue #1243) to detect
-    stranded commits -- work the worker completed but never pushed. A moving
-    local head with a dead worker is the salvage path's job, not an escalation.
-    """
     if not worktree_path.is_dir():
         return None
     result = run_captured(
@@ -1010,7 +581,7 @@ def _ahead_count_result(ahead: git_probes.CommitCount) -> tuple[int | None, str 
     if not ahead.inconclusive:
         return ahead.count, None
     failure = ahead.failure
-    assert failure is not None  # CommitCount sets failure exactly when inconclusive
+    assert failure is not None
     if failure.stage == "rev_list":
         if failure.unparsed_output is not None:
             return None, f"rev-list returned non-integer: {failure.unparsed_output!r}"
@@ -1021,13 +592,6 @@ def _ahead_count_result(ahead: git_probes.CommitCount) -> tuple[int | None, str 
 def remote_branch_ahead_count(
     repo_root: Path, branch: str, base_ref: str = ""
 ) -> tuple[int | None, str | None]:
-    """Return how many commits ``origin/{branch}`` is ahead of its base branch.
-
-    Returns ``(ahead_count, error)``. ``ahead_count`` is ``None`` when the branch
-    does not exist on origin, the base cannot be resolved, or git fails. A
-    returned count of ``0`` means the branch points at the base or is behind it
-    (no commits unique to the branch).
-    """
     head_sha = _remote_branch_head_sha(repo_root, branch)
     if head_sha is None:
         return None, f"remote branch {branch} does not exist or probe failed"
@@ -1040,7 +604,6 @@ def remote_branch_ahead_count(
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     if not base_result.ok:
-        # Try a fetch to refresh the tracking ref before giving up.
         fetch_result = run_captured(
             ["git", "fetch", "origin", base_branch],
             cwd=repo_root,
@@ -1068,15 +631,6 @@ def remote_branch_ahead_count(
 
 
 def worktree_ahead_of_sha(worktree_path: Path, base_sha: str) -> tuple[int | None, str | None]:
-    """Return how many commits the worktree HEAD is ahead of ``base_sha``.
-
-    Used by the rework death-loop escalation (issue #1134) to detect
-    *stranded* work — commits the worker made but never pushed because it
-    died mid-push.  Returns ``(ahead_count, error)``.  ``ahead_count`` is
-    ``None`` when the worktree does not exist, ``base_sha`` is not a known
-    object, or git fails.  A count of ``0`` means the worktree HEAD is at
-    or behind ``base_sha`` (no stranded commits).
-    """
     if not worktree_path.is_dir():
         return None, f"worktree does not exist: {worktree_path}"
 
@@ -1098,15 +652,6 @@ def worktree_ahead_of_sha(worktree_path: Path, base_sha: str) -> tuple[int | Non
 
 @dataclass(frozen=True)
 class SalvagePushResult:
-    """Outcome of a salvage-push attempt on a dead worker's worktree (#1248).
-
-    Three shapes, discriminated by ``pushed``/``skip_reason``/``error``:
-    ``pushed=True`` (work published), ``skip_reason`` set (preconditions not
-    met -- nothing was attempted, the worktree is untouched), or ``error``
-    set (the push itself was attempted and failed; ``old_remote_sha`` and
-    ``commit_count`` still carry what was known at attempt time).
-    """
-
     pushed: bool
     skip_reason: str | None = None
     error: str | None = None
@@ -1123,36 +668,6 @@ def salvage_push_stranded_commits(
     base_ref: str = "",
     dry_run: bool = False,
 ) -> SalvagePushResult:
-    """Fast-forward-push committed-but-unpushed work from a dead worker's worktree.
-
-    A worker that completed its work locally but died before ``git push``
-    presents to the orphan sweep exactly like a worker that did nothing: zero
-    remote delta. This helper publishes that stranded work so the sweep can
-    classify against the real head instead of redispatching (issue #1248).
-
-    Safety properties, in order of enforcement:
-
-    - The caller must have already established the worker is dead (state PID
-      records); this helper additionally refuses when the worktree carries a
-      live or operator writer marker.
-    - Push happens only when the remote tip is an ancestor of the local branch
-      tip (a pure fast-forward), or when the branch does not exist on origin
-      yet and the worktree has commits beyond the base branch. **Never** a
-      force push -- and ``push_branch`` is a plain push, so even a race with a
-      concurrent remote write fails closed on the server side.
-    - Ancestry is only consulted after ``_object_exists`` confirms the remote
-      SHA is present locally: ``merge-base --is-ancestor`` cannot distinguish
-      "not an ancestor" from "unknown object", and a remote tip this worktree
-      has never seen means someone else pushed -- diverged, skip.
-
-    Never raises; every failure comes back as a value.
-
-    Issue #1326: ``dry_run=True`` threads through to ``push_branch``, which
-    short-circuits before the ``git push`` subprocess call. The read-only
-    probing above (rev-parse, ls-remote, merge-base, rev-list) still runs --
-    those are the same read-only git/network calls the orchestrator makes
-    under dry-run elsewhere -- but no real push reaches ``origin``.
-    """
     try:
         branch = require_valid_ref_name(branch, context="salvage_push branch")
     except ValueError as exc:
@@ -1166,7 +681,7 @@ def salvage_push_stranded_commits(
         if marker.get("kind") == OPERATOR_MARKER_KIND:
             return SalvagePushResult(pushed=False, skip_reason="operator_claimed")
         marker_pid = marker.get("pid")
-        from . import worker_fate  # lazy: worker_fate -> worker -> worktree
+        from . import worker_fate
 
         start = marker.get("process_start_time")
         if isinstance(marker_pid, int) and worker_fate.is_alive(marker_pid, start):
@@ -1201,11 +716,11 @@ def salvage_push_stranded_commits(
                 old_remote_sha=old_remote_sha,
             )
         ancestry = git_probes.is_ancestor(worktree_path, old_remote_sha, local_sha, via=_GIT)
-        if ancestry.no:  # git's "not an ancestor": a real divergence
+        if ancestry.no:
             return SalvagePushResult(
                 pushed=False, skip_reason="diverged", old_remote_sha=old_remote_sha
             )
-        if ancestry.inconclusive:  # timeout, lock, exit 128: the probe could not answer
+        if ancestry.inconclusive:
             return SalvagePushResult(
                 pushed=False, skip_reason="ancestry_failed", old_remote_sha=old_remote_sha
             )
@@ -1222,9 +737,6 @@ def salvage_push_stranded_commits(
             )
         commit_count = count.count
     else:
-        # Branch never made it to origin. Only publish it when the worktree
-        # actually carries commits beyond the base branch -- creating an empty
-        # remote branch would feed the #935 open-PR lane a PR with no diff.
         base_branch = resolve_base_branch_name(repo_root, base_ref)
         base_result = run_captured(
             ["git", "rev-parse", "--verify", f"origin/{base_branch}"],
@@ -1261,23 +773,14 @@ def salvage_push_stranded_commits(
 
 
 def _object_exists(repo_root: Path, sha: str) -> bool:
-    """Return True if ``sha`` names an object present in the local object store.
-
-    Callers that ask ancestry questions must gate on this first: ``git
-    merge-base --is-ancestor`` exits non-zero both for "not an ancestor" and
-    for "I have never heard of that object", and conflating the two produces a
-    correct-by-accident decision attached to a false reason string.
-    """
     return git_probes.commit_exists(repo_root, sha, via=_GIT).yes
 
 
 def _is_ancestor(repo_root: Path, ancestor: str, descendant: str) -> bool:
-    """Return True if ``ancestor`` is an ancestor of ``descendant``."""
     return git_probes.is_ancestor(repo_root, ancestor, descendant, via=_GIT).yes
 
 
 def _ancestry_or_raise(repo_root: Path, ancestor: str, descendant: str) -> bool:
-    """``_is_ancestor`` that raises ``WorktreeProbeFailedError`` unless git answered 0 or 1."""
     answer = git_probes.is_ancestor(repo_root, ancestor, descendant, via=_GIT)
     if answer.inconclusive:
         raise WorktreeProbeFailedError(answer.failure.message)
@@ -1285,14 +788,6 @@ def _ancestry_or_raise(repo_root: Path, ancestor: str, descendant: str) -> bool:
 
 
 def _resolve_merge_base_ref(repo_root: Path, base_ref: str) -> str:
-    """Resolve ``base_ref`` to a concrete ref that can be merged inside a worktree.
-
-    Remote-tracking refs (``origin/main``) are returned as-is so callers can
-    fetch/merge them. The ``HEAD`` sentinel is resolved to the main worktree's
-    current branch name or, when detached, its tip SHA, so ``git merge HEAD``
-    inside a child worktree does not accidentally merge the child branch into
-    itself.
-    """
     if base_ref != "HEAD":
         return base_ref
     sym_result = run_captured(
@@ -1315,13 +810,6 @@ def _resolve_merge_base_ref(repo_root: Path, base_ref: str) -> str:
 
 
 def _merge_head_present(worktree_path: Path) -> bool:
-    """Return True if ``worktree_path`` is still mid-merge (MERGE_HEAD exists).
-
-    Uses ``git rev-parse --verify`` rather than reaching for the ``.git``
-    filesystem entry directly — a linked worktree's ``.git`` is a file
-    pointing at the real gitdir elsewhere, so plumbing is the only
-    worktree-agnostic way to ask this question.
-    """
     result = run_captured(
         ["git", "rev-parse", "--verify", "-q", "MERGE_HEAD"],
         cwd=worktree_path,
@@ -1339,60 +827,6 @@ def _merge_update_rework_branch(
     materialize_dirs: tuple[str, ...] = (),
     allow_scaffolding_repair: bool = True,
 ) -> ReworkMergeConflict | None:
-    """Merge-update a checked-out rework branch onto the current base.
-
-    Before a rework worker starts, merge the resolved base ref into the PR
-    branch. If GitHub later tries to build ``refs/pull/N/merge`` it will see a
-    branch that already contains the latest base changes, which avoids the
-    "DIRTY/no CI" stall for the common case.
-
-    A real conflict does NOT abort worktree creation: launching a worker is
-    the only thing that can ever resolve it (nobody rebases a branch whose
-    worktree was never created — issue investigation "rework-conflict"). The
-    merge is aborted, restoring the branch to its pre-merge tip, and the
-    conflict is handed back as a ``ReworkMergeConflict`` so the caller can
-    brief the worker to merge and resolve it itself.
-
-    Returns:
-        None if the merge completed cleanly (including "already up to date").
-        A ``ReworkMergeConflict`` describing the aborted merge otherwise.
-
-    ``injected_paths`` and ``materialize_dirs`` name the orchestrator's own
-    scaffolding. They are used only to clear a self-inflicted pre-merge
-    collision (see below); nothing outside them — plus the launcher-owned
-    root-level PR-body file family, which is likewise launcher-regenerable
-    residue — is ever removed.
-
-    ``allow_scaffolding_repair=False`` disables that repair entirely: in a
-    borrowed foreign checkout (issue #1476) even a scaffolding-named file is
-    the owner's, so a pre-merge blocker simply escalates as a ``pre_merge``
-    conflict rather than being deleted.
-
-    Raises:
-        ReworkBranchConflictError: in two distinct situations, distinguished by
-            the exception's ``stage``.
-
-            ``stage="conflict"`` — a merge really was in progress and recovery
-            from it failed: ``git merge --abort`` reported an error AND a
-            ``MERGE_HEAD`` is still present. The worktree is mid-merge and
-            unusable, so this escalates instead of handing a worker a broken
-            workspace.
-
-            ``stage="pre_merge"`` — the merge never began (no ``MERGE_HEAD``),
-            and the reason could not be remediated. This is NOT a content
-            conflict; the branch may merge perfectly cleanly. Two causes are
-            remediated, both being self-inflicted residue colliding
-            with the incoming tree in a reused worktree, and both repaired
-            before a single retry: an *untracked* copy of a base-tracked file
-            (removed), and a *locally modified tracked* file the merge would
-            overwrite (restored from ``HEAD``). Anything else — or any blocker
-            outside the repairable residue (declared scaffolding plus the
-            launcher-owned PR-body file family — never launcher-owned
-            directories, which can be reparse points) — is left untouched and
-            escalated.
-        RuntimeError: if the base ref cannot be fetched or the merge command
-            itself cannot be run.
-    """
     merge_base_ref = _resolve_merge_base_ref(repo_root, base_ref)
 
     if merge_base_ref.startswith("origin/") and _has_origin_remote(repo_root):
@@ -1416,57 +850,16 @@ def _merge_update_rework_branch(
     if merge_result.ok:
         return None
 
-    # A failed `git merge` has three outcomes, not two, and only MERGE_HEAD
-    # separates them. Capture it BEFORE aborting, because `merge --abort`
-    # destroys the very state being asked about:
-    #
-    #   (a) merge started, conflicted, aborts cleanly  -> ReworkMergeConflict
-    #   (b) merge started, conflicted, abort fails     -> unrecoverable, raise
-    #   (c) merge never started at all                 -> not a conflict
-    #
-    # Case (c) is what an untracked-file collision produces: the merge is
-    # refused up front, so there is no MERGE_HEAD, `--diff-filter=U` is empty,
-    # and `merge --abort` exits 128 "There is no merge to abort". Keying the
-    # raise off `not abort_result.ok` read that failure as evidence of a broken
-    # mid-merge worktree when it means the exact opposite — the tree is clean
-    # and untouched. That misread laundered a self-inflicted scaffolding
-    # collision into `rework_branch_conflict`, which is a deterministic-
-    # escalation kind, so 17 branches were parked at `agent:human-needed` on
-    # first occurrence with no real conflict between any of them and the base.
     if not _merge_head_present(worktree_path):
-        # Case (c). The common cause is orchestrator scaffolding left behind by
-        # a previous attempt on a reused worktree: materialization runs later in
-        # `create_worktree` than this merge, so on a fresh worktree these files
-        # do not exist yet, and on a reused one they are untracked copies of
-        # paths the base now tracks. Clear only those and retry once.
-        #
-        # Scaffolding blocks a merge in two distinct ways and git reports them
-        # with two different messages, so both sets are collected before
-        # deciding anything. Repairing only the untracked half leaves a worktree
-        # that is *also* holding a modified tracked copy still blocked, and the
-        # retry then fails for a reason the first repair could never have
-        # addressed.
         untracked_blocking = _untracked_paths_shadowing_ref(worktree_path, merge_base_ref)
         modified_blocking = _modified_paths_overwritten_by_ref(worktree_path, merge_base_ref)
         blocking = untracked_blocking + modified_blocking
-        # Repair eligibility is the same "not worker product" definition the
-        # dirty check uses — declared scaffolding plus the launcher-owned
-        # PR-body file family — minus the launcher-owned directories, which
-        # stay ineligible because a directory can be a reparse point a
-        # destructive sweep would follow out of the worktree (issue #1688).
         is_repairable = _non_worker_product_matcher(
             injected_paths, materialize_dirs, include_launcher_dirs=False
         )
         unrepairable = tuple(path for path in blocking if not is_repairable(path))
         if not allow_scaffolding_repair:
-            # Issue #1476: in a borrowed foreign checkout even a
-            # scaffolding-named file belongs to the checkout's owner — the
-            # pre-merge repair never runs there, so every blocker escalates.
             unrepairable = blocking
-        # The repairable/unrepairable verdict is taken over the *union*: a
-        # single unrepairable blocker in either class means nothing is
-        # repaired at all, because a partial repair that still fails the
-        # merge would destroy files for no benefit.
         if (
             blocking
             and not unrepairable
@@ -1478,9 +871,6 @@ def _merge_update_rework_branch(
                 materialize_dirs,
             )
         ):
-            # Name every discarded path: a repair that did not name what it
-            # dropped would make a destroyed local edit invisible after the
-            # fact (issue #1688).
             logger.info(
                 "rework pre-merge repair on %s discarded %d scaffolding/"
                 "launcher-owned collision(s) before retrying merge of %s: %s",
@@ -1497,8 +887,6 @@ def _merge_update_rework_branch(
             if retry_result.ok:
                 return None
             if _merge_head_present(worktree_path):
-                # The retry got far enough to conflict for real. Fall through to
-                # the conflict path below so the worker is briefed to resolve it.
                 merge_result = retry_result
             else:
                 raise ReworkBranchConflictError(
@@ -1510,9 +898,6 @@ def _merge_update_rework_branch(
                     stage="pre_merge",
                 )
         else:
-            # Either nothing identifiable is blocking, or something outside the
-            # repairable residue is. Escalating is correct — but say what it
-            # actually was instead of calling it a content conflict.
             raise ReworkBranchConflictError(
                 worktree_path=worktree_path,
                 branch=branch,
@@ -1522,7 +907,6 @@ def _merge_update_rework_branch(
                 stage="pre_merge",
             )
 
-    # Read the unmerged paths while the merge is still in progress, then abort.
     diff_result = run_captured(
         ["git", "diff", "--name-only", "--diff-filter=U"],
         cwd=worktree_path,
@@ -1538,10 +922,6 @@ def _merge_update_rework_branch(
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     if not abort_result.ok or _merge_head_present(worktree_path):
-        # Case (b): a merge genuinely was in progress and did not come back.
-        # The worktree may still be mid-merge, so escalate rather than handing a
-        # worker a broken workspace. Prefer the merge's own stderr — the abort's
-        # is about the abort, and the merge's is what explains the failure.
         raise ReworkBranchConflictError(
             worktree_path=worktree_path,
             branch=branch,
@@ -1577,16 +957,6 @@ _REWORK_CONFLICT_NOTICE_RE = re.compile(
 
 
 def render_rework_conflict_notice(conflict: ReworkMergeConflict) -> str:
-    """Render the prompt section appended when a rework worktree carries a
-    ``ReworkMergeConflict`` (see ``WorktreeInfo.rework_conflict``).
-
-    Single point of enforcement for this wording: every adapter launch site
-    (claude-code, api, devin-shell) appends this same text to its per-session
-    prompt file rather than composing its own phrasing. The sentinel pair
-    bounding the block exists so ``apply_rework_conflict_notice`` can excise
-    a previous attempt's notice from a prompt file that is mutated in place
-    across redispatches (devin_shell).
-    """
     files = (
         "\n".join(f"- {path}" for path in conflict.conflicted_files)
         if conflict.conflicted_files
@@ -1611,18 +981,7 @@ def render_rework_conflict_notice(conflict: ReworkMergeConflict) -> str:
 
 
 def apply_rework_conflict_notice(prompt_text: str, conflict: ReworkMergeConflict) -> str:
-    """Return ``prompt_text`` carrying exactly one, current conflict notice.
-
-    Idempotent by construction: any notice block from a previous dispatch
-    attempt (bounded by the sentinel pair) is removed before the fresh one is
-    appended. Without this, a redispatch over a caller-supplied prompt file
-    that was mutated in place (devin_shell -- the file is never regenerated
-    per attempt) stacks one notice per attempt, and the base branch can move
-    between attempts, so the stacked notices carry contradictory base SHAs.
-    """
     stripped = _REWORK_CONFLICT_NOTICE_RE.sub("", prompt_text)
-    # A begin marker without its end (torn write from a crashed attempt) would
-    # otherwise survive the regex and leave garbage above the fresh notice.
     dangling = stripped.find(REWORK_CONFLICT_NOTICE_BEGIN)
     if dangling != -1:
         stripped = stripped[:dangling]
@@ -1630,12 +989,6 @@ def apply_rework_conflict_notice(prompt_text: str, conflict: ReworkMergeConflict
 
 
 def _rework_patch_id(repo_root: Path, base_ref: str, head_ref: str) -> str:
-    """Return the patch-id of the changes ``head_ref`` introduces over ``base_ref``.
-
-    Uses the three-dot diff ``git diff base_ref...head_ref`` so only changes
-    unique to ``head_ref`` (relative to the merge-base) are hashed. Empty or
-    failed diffs return an empty string.
-    """
     result = run_captured(
         ["git", "diff", f"{base_ref}...{head_ref}"],
         cwd=repo_root,
@@ -1647,14 +1000,6 @@ def _rework_patch_id(repo_root: Path, base_ref: str, head_ref: str) -> str:
 
 
 def _rework_reset_reason(repo_root: Path, branch: str, base_ref: str) -> str:
-    """Decide why a non-FF rework reset is safe (or loud) before trusting origin.
-
-    Compares the patch-id of local ``branch`` with ``origin/{branch}`` relative
-    to ``base_ref``. Identical patch-ids mean the local-only commits carry the
-    same content as the origin tip (e.g. a rebase-only rewrite), so nothing real
-    is lost on reset. Different patch-ids mean the reset discards genuinely
-    different local work and must be reported loudly.
-    """
     local_patch_id = _rework_patch_id(repo_root, base_ref, branch)
     origin_patch_id = _rework_patch_id(repo_root, base_ref, f"origin/{branch}")
     if local_patch_id and origin_patch_id and local_patch_id == origin_patch_id:
@@ -1665,26 +1010,6 @@ def _rework_reset_reason(repo_root: Path, branch: str, base_ref: str) -> str:
 
 
 def _parse_status_v2_paths(stdout: str) -> list[str]:
-    """Parse ``git status --porcelain=v2 -z`` output into a flat list of
-    worktree-relative paths representing real changes: ordinary tracked
-    changes, renames/copies (current path only), unmerged conflicts, and
-    untracked files. Ignored-file records (``!``, never emitted unless
-    ``--ignored`` is passed) and any unrecognized record type are skipped
-    defensively rather than mis-parsed.
-
-    ``-z`` NUL-terminates every record AND every path field, which is what
-    makes this unambiguous: paths can never contain NUL, so ``-z`` never
-    quotes or escapes them, and there is no line-based whitespace to
-    ``.strip()`` (the v1 fixed-column bug: stripping a leading status-column
-    space before slicing shifted the path left by one character and dropped
-    its first character, e.g. on tracked-but-unstaged-modified files whose
-    path begins with a dot). Each v2 record type has a fixed, documented
-    number of space-separated header fields before the path (see
-    ``git-status(1)`` "Porcelain Format Version 2"); a rename/copy record
-    additionally consumes one extra NUL-delimited field for ``origPath``,
-    which is discarded here since dirty-checking only cares about the
-    current path.
-    """
     paths: list[str] = []
     fields = stdout.split("\0")
     i = 0
@@ -1696,38 +1021,29 @@ def _parse_status_v2_paths(stdout: str) -> list[str]:
             continue
         tag = record[0]
         if tag == "1":
-            # Ordinary changed entry: "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"
             parts = record.split(" ", 8)
             if len(parts) == 9:
                 paths.append(parts[8])
             i += 1
         elif tag == "2":
-            # Renamed/copied entry: "2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>"
-            # followed by a separate NUL-terminated <origPath> field.
             parts = record.split(" ", 9)
             if len(parts) == 10:
                 paths.append(parts[9])
-            i += 2  # this record's path field + the trailing origPath field
+            i += 2
         elif tag == "u":
-            # Unmerged entry: "u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>"
             parts = record.split(" ", 10)
             if len(parts) == 11:
                 paths.append(parts[10])
             i += 1
         elif tag == "?":
-            # Untracked entry: "? <path>"
             paths.append(record[2:])
             i += 1
         else:
-            # "!" ignored entries (not requested here) or any unrecognized
-            # record type: skip rather than guess at a layout we don't know.
             i += 1
     return paths
 
 
 def _worktree_git_runner(worktree_path: Path) -> git_pull_blockers.GitRunner:
-    """Bind :mod:`git_pull_blockers`' runner seam to this worktree."""
-
     def run_git(argv: list[str]) -> RunResult:
         return run_captured(argv, cwd=worktree_path, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS)
 
@@ -1735,32 +1051,12 @@ def _worktree_git_runner(worktree_path: Path) -> git_pull_blockers.GitRunner:
 
 
 def _untracked_paths_shadowing_ref(worktree_path: Path, ref: str) -> tuple[str, ...]:
-    """Worktree-relative untracked paths that ``ref`` also tracks.
-
-    Refusal class (a) — see :mod:`charlie_work.git_pull_blockers`, which owns
-    the implementation so the orchestrator's own self-deploy asks the same
-    question the same way.
-    """
     return git_pull_blockers.untracked_paths_shadowing_ref(
         _worktree_git_runner(worktree_path), ref
     )
 
 
 def _modified_paths_overwritten_by_ref(worktree_path: Path, ref: str) -> tuple[str, ...]:
-    """Worktree-relative tracked paths that are locally modified *and* that
-    merging ``ref`` would change.
-
-    Refusal class (b) — the other half of the same refusal
-    ``_untracked_paths_shadowing_ref`` covers, and the reason handling only the
-    untracked half left the rest escalating. Implementation and the full
-    rationale (merge-base basis, ``--diff-filter=M``) live in
-    :mod:`charlie_work.git_pull_blockers`.
-
-    Live example this exists for: the devin shim rewrites ``.devin/prompts/*``
-    in the worktree, and a sibling repo's commit ``15dacbb6`` *deleted* those paths from
-    the base. Merging then wants to remove a locally modified file, which git
-    refuses. Every branch forked before that commit hits it.
-    """
     return git_pull_blockers.modified_paths_overwritten_by_ref(
         _worktree_git_runner(worktree_path), ref
     )
@@ -1772,31 +1068,6 @@ def _clear_declared_scaffolding_collisions(
     injected_paths: tuple[str, ...],
     materialize_dirs: tuple[str, ...],
 ) -> bool:
-    """Remove orchestrator/launcher residue that is blocking a pre-merge.
-
-    Returns True only if every blocking path was repair-eligible residue —
-    declared scaffolding or a root-level launcher-owned PR-body file — AND
-    the removal succeeded. If anything outside that set is blocking, this
-    refuses outright and removes nothing — a partial cleanup that still fails
-    the merge would destroy files for no benefit.
-
-    Safe by three independent properties:
-
-    1. Only paths matching ``_non_worker_product_matcher`` (with launcher
-       directories excluded) are eligible — the destructive half of the same
-       "not worker product" definition ``_worker_authored_dirty`` uses.
-       Declared scaffolding is re-materialized unconditionally later in
-       ``create_worktree``, and a launcher-owned PR-body file is residue the
-       launcher rewrites on the next dispatch.
-    2. Removal goes through ``git clean``, which structurally cannot remove a
-       tracked file or a modified tracked file. A filesystem ``rmtree`` could.
-    3. Each path is containment-checked against the worktree on its *resolved*
-       form, and anything at or under ``.venv`` is refused regardless — that
-       link is a junction into the SHARED virtualenv on this host, so
-       following it would corrupt every worktree at once. Launcher-owned
-       directories are excluded from eligibility for the same reparse-point
-       reason (issue #1688).
-    """
     if not _eligible_for_scaffolding_repair(
         worktree_path, blocking_paths, injected_paths, materialize_dirs
     ):
@@ -1815,17 +1086,6 @@ def _eligible_for_scaffolding_repair(
     injected_paths: tuple[str, ...],
     materialize_dirs: tuple[str, ...],
 ) -> bool:
-    """The safety gate every scaffolding repair must pass before touching disk.
-
-    Shared by the untracked-removal and modified-restore paths for the same
-    reason ``_non_worker_product_matcher`` is shared with the dirty check: two
-    copies of a rule that decides what may be destroyed are two chances for them
-    to drift into disagreeing, and only one of those outcomes is recoverable.
-
-    The destructive side of that shared predicate deliberately excludes the
-    launcher-owned DIRECTORIES — only declared scaffolding and the root-level
-    PR-body file family are eligible here (issue #1688).
-    """
     if not blocking_paths:
         return False
     is_repairable = _non_worker_product_matcher(
@@ -1847,21 +1107,6 @@ def _restore_declared_scaffolding_modifications(
     injected_paths: tuple[str, ...],
     materialize_dirs: tuple[str, ...],
 ) -> bool:
-    """Discard local modifications to orchestrator/launcher residue blocking a merge.
-
-    The tracked-file counterpart of ``_clear_declared_scaffolding_collisions``,
-    gated by the identical eligibility check. Discarding these edits loses
-    nothing durable: every path here is either declared scaffolding the
-    orchestrator itself re-materializes unconditionally later in
-    ``create_worktree``, or a launcher-owned PR-body scratch file the launcher
-    rewrites on the next dispatch — which is the same premise that lets
-    ``_worker_authored_dirty`` ignore them when deciding
-    whether a worktree holds real work.
-
-    ``git checkout HEAD --`` rather than ``git checkout --``: the latter
-    restores from the index, so a *staged* scaffolding edit would survive and
-    the retried merge would be blocked by the same path a second time.
-    """
     if not _eligible_for_scaffolding_repair(
         worktree_path, blocking_paths, injected_paths, materialize_dirs
     ):
@@ -1881,21 +1126,6 @@ def _repair_declared_scaffolding_blockers(
     injected_paths: tuple[str, ...],
     materialize_dirs: tuple[str, ...],
 ) -> bool:
-    """Repair both classes of scaffolding blocker; True only if all of them were.
-
-    Each class is skipped when empty rather than treated as a failure — a
-    worktree blocked by only one class is the common case, and requiring both to
-    be non-empty would refuse to repair either.
-
-    A False return does not promise nothing was written: if the removal succeeds
-    and the restore then fails, the removed files stay removed. That is
-    deliberate and harmless — every path eligible here is regenerable residue
-    (declared scaffolding re-materializes unconditionally later in
-    ``create_worktree``; a launcher-owned PR-body file is rewritten by the
-    launcher on the next dispatch) — whereas rolling a partial
-    repair back would mean re-creating files from content this function never
-    had.
-    """
     if not untracked_blocking and not modified_blocking:
         return False
     if untracked_blocking and not _clear_declared_scaffolding_collisions(
@@ -1914,8 +1144,6 @@ def _worker_authored_dirty(
     injected_paths: tuple[str, ...] = (),
     materialize_dirs: tuple[str, ...] = (),
 ) -> bool:
-    """Return True if the worktree has uncommitted changes that are NOT
-    orchestrator scaffolding (see ``_worker_authored_dirty_paths``)."""
     return bool(_worker_authored_dirty_paths(worktree_path, injected_paths, materialize_dirs))
 
 
@@ -1924,31 +1152,6 @@ def _worker_authored_dirty_paths(
     injected_paths: tuple[str, ...] = (),
     materialize_dirs: tuple[str, ...] = (),
 ) -> list[str]:
-    """Return the uncommitted paths that are NOT orchestrator scaffolding.
-
-    ``injected_paths`` and ``materialize_dirs`` are worktree-relative paths
-    (files or directories) that the orchestrator writes into the worktree
-    (e.g. the Claude Code prompt file, per-dispatch prompt templates under
-    ``.devin/prompts/...``, or a custom convention the operator has
-    configured). They are excluded from the dirty check so completed worker
-    work is not stranded by scaffolding noise (issue #381, issue #471).
-
-    Uses ``git status --porcelain=v2 -z --untracked-files=all``:
-    ``--untracked-files=all`` disables directory collapsing, so every
-    untracked file gets its own record — there is no "does this line
-    represent one file or a whole directory" ambiguity left to special-case
-    (the v1 rework history: a wholly-untracked directory collapsed to a
-    single ``?? dir/`` line could hide a worker-authored sibling file next to
-    a configured injected path or directory, and a probe re-scoped to that
-    directory was needed to tell the two apart). Every entry — whether it
-    matches an excluded file or a whole excluded directory — is now checked
-    against the same normalized-path predicate below, with no separate
-    collapse-probing code path to keep in sync.
-
-    Raises:
-        WorktreeProbeFailedError: if the ``git status`` probe itself fails
-            (index lock, corruption, permissions).
-    """
     status_result = run_captured(
         [
             "git",
@@ -1985,35 +1188,7 @@ def _capture_worktree_work_to_rescue_ref(
     injected_paths: tuple[str, ...] = (),
     materialize_dirs: tuple[str, ...] = (),
 ) -> RescueCapture:
-    """Capture worker-authored dirty content to a rescue ref (issue #849).
-
-    Stages all worktree changes — tracked modifications, deletions, and
-    untracked files — except orchestrator scaffolding (``injected_paths``,
-    ``materialize_dirs``, and ``.venv``), creates a tree from the resulting
-    index, wraps it in a commit with the worktree's current ``HEAD`` as
-    parent, and saves it to ``refs/charlie/rescue/issue-<n>-<timestamp>``.
-
-    The index is restored to ``HEAD`` after the tree is captured, so the
-    worktree's staging state is unchanged regardless of capture outcome.
-
-    Never raises: every git invocation goes through ``run_captured`` (errors
-    as values). A capture failure returns a ``RescueCapture`` with ``error``
-    set — the caller must refuse the reset in that case, exactly as today.
-    """
-    # Issue #3226: a Windows-reserved device-name stray (``nul`` and
-    # friends, typically an MSYS redirect target) can be listed but never
-    # indexed — one in the tree fails the whole ``git add`` at the
-    # write-tree stage. Enumerate before staging so each gets a literal
-    # exclude pathspec, and record them on the result so the rescue event
-    # can say what it skipped. POSIX skips enumeration: the same name is
-    # an ordinary, indexable file there and must be captured like any
-    # other untracked work.
     reserved_name_paths = untracked_reserved_name_paths(worktree_path) if os.name == "nt" else []
-    # Build exclusion pathspecs (see _build_rescue_capture_exclusions):
-    # ``.venv``, launcher-owned directories, PR-body scratch files, and
-    # declared scaffolding paths — pruned of any literal exclusion that
-    # would trip git's ignored-file advice/error (see
-    # _filter_redundant_add_exclusions).
     exclusions = _build_rescue_capture_exclusions(
         worktree_path,
         injected_paths,
@@ -2037,10 +1212,6 @@ def _capture_worktree_work_to_rescue_ref(
         if tree_result.ok and tree_result.stdout.strip():
             tree_sha = tree_result.stdout.strip()
 
-    # Always restore the index to HEAD so the worktree's staging state is
-    # unchanged.  This runs whether or not the tree was captured: a failed
-    # ``git add`` may have left a partially-staged index, and ``git reset
-    # --mixed HEAD`` unstages everything without touching the working tree.
     run_captured(
         ["git", "reset", "--mixed", "HEAD"],
         cwd=worktree_path,
@@ -2076,10 +1247,6 @@ def _capture_worktree_work_to_rescue_ref(
     commit_result = run_captured(
         [
             "git",
-            # ``commit-tree`` refuses (exit 128) without a committer identity,
-            # and a host with no global ``user.name``/``user.email`` (CI, a
-            # fresh account) has none.  ``-c`` supplies one for this call only
-            # and never writes to any git config.
             "-c",
             "user.name=charlie-work rescue",
             "-c",
@@ -2132,34 +1299,6 @@ def _worktree_refuse_to_reset_reason(
     injected_paths: tuple[str, ...] = (),
     materialize_dirs: tuple[str, ...] = (),
 ) -> str | None:
-    """Return a human-readable reason if resetting the branch/worktree would destroy
-    local work, otherwise ``None``.
-
-    Checks for:
-      - uncommitted modifications in ``worktree_path`` (if it exists)
-      - local commits that are not present on the remote branch
-
-    This is read-only: it never commits, fetches, or resets. It resolves ``base_ref``
-    locally and skips the ``git ls-remote`` probe entirely when the local tip is
-    already at or behind the base. The remote probe is only consulted when the
-    local branch has commits beyond ``base_ref``.
-
-    Raises:
-        WorktreeProbeFailedError: if a probe (``git status --porcelain``,
-            ``git rev-parse --verify`` on the local tip, ``git ls-remote``,
-            ``git rev-list --count`` for a branch not on origin, or
-            ``git merge-base --is-ancestor`` against origin's tip when that
-            tip is in the local object store) itself fails.
-            The reset is still refused (we cannot confirm the
-            worktree is clean), but this is classified distinctly from a
-            confirmed-dirty worktree — see the class docstring for why callers
-            must not conflate the two under the same ``failure_kind``. The
-            local-tip ``rev-parse --verify`` only counts as "nothing to lose"
-            (returns ``None``) when ``ref_tip`` answers absent; any other
-            failure (index lock, AV-held handle, timeout, missing git binary)
-            refuses instead.
-    """
-    # Uncommitted modifications are only meaningful when the worktree directory exists.
     if worktree_path is not None and worktree_path.is_dir():
         dirty_paths = _worker_authored_dirty_paths(worktree_path, injected_paths, materialize_dirs)
         if dirty_paths:
@@ -2169,7 +1308,6 @@ def _worktree_refuse_to_reset_reason(
         tip = git_probes.ref_tip(repo_root, branch, via=_GIT)
 
     if tip.absent:
-        # Confirmed: no branch or no commit exists to lose.
         return None
     if tip.inconclusive:
         raise WorktreeProbeFailedError(
@@ -2179,9 +1317,6 @@ def _worktree_refuse_to_reset_reason(
 
     local_sha = tip.sha
 
-    # Resolve the dispatch base ref locally. If the local tip is the base commit
-    # or an ancestor of it, the worktree has no commits beyond the base and is
-    # safe to reclaim without a network round-trip.
     base = base_ref if base_ref else _resolve_default_branch_ref(repo_root)
     base_sha_result = run_captured(
         ["git", "rev-parse", "--verify", base],
@@ -2195,8 +1330,6 @@ def _worktree_refuse_to_reset_reason(
         if git_probes.is_ancestor(repo_root, local_sha, base_sha, via=_GIT).yes:
             return None
 
-    # The local tip has commits beyond the base (or the base is unresolvable),
-    # so we must ask the remote whether those commits are already pushed.
     remote_sha: str | None = None
     if _has_origin_remote(repo_root):
         ls_remote_result = _run_remote_captured(
@@ -2217,8 +1350,6 @@ def _worktree_refuse_to_reset_reason(
             remote_sha = ls_remote_result.stdout.strip().split()[0]
 
     if remote_sha is None:
-        # Branch does not exist on origin (or the probe failed). Any commits beyond
-        # the base ref are unpushed and must not be discarded.
         ahead = git_probes.commits_ahead(repo_root, base, local_sha, via=_GIT)
         if ahead.inconclusive:
             failure = ahead.failure
@@ -2242,17 +1373,9 @@ def _worktree_refuse_to_reset_reason(
             f"{local_sha}:{salvage_ref_for_branch(branch)}"
         )
 
-    # Remote branch exists. If local tip matches the remote tip, there are no
-    # local-only commits.
     if local_sha == remote_sha:
         return None
 
-    # local_sha != remote_sha. The typed ancestry probe answers yes when local
-    # is an ancestor of remote (behind origin, nothing to lose), no when both
-    # objects are local and local is not an ancestor (a confirmed divergence),
-    # and inconclusive when git could not answer -- a probe failure when
-    # remote_sha is in the local object store, or an unfetched origin tip when
-    # it is not.
     answer = git_probes.is_ancestor(repo_root, local_sha, remote_sha, via=_GIT)
     if answer.yes:
         return None
@@ -2281,21 +1404,6 @@ def _worktree_dirty_reason(
     injected_paths: tuple[str, ...] = (),
     materialize_dirs: tuple[str, ...] = (),
 ) -> str | None:
-    """Return a reason string if ``worktree_path`` has uncommitted modifications.
-
-    Used by the merged-PR cleanup path (``clean_worktrees``), which decides
-    eligibility by comparing the worktree's local HEAD against the merged PR's
-    ``headRefOid`` rather than by comparing against the (possibly already
-    deleted) remote branch — see ``clean_worktrees`` for why
-    ``_worktree_refuse_to_reset_reason``'s remote-branch comparison does not
-    apply once a PR has been squash-merged with its branch deleted.
-
-    Raises:
-        WorktreeProbeFailedError: if the ``git status --porcelain`` probe itself
-            fails (index lock, corruption, permissions) — mirrors
-            ``_worktree_refuse_to_reset_reason``'s handling of the same failure
-            mode.
-    """
     if not worktree_path.is_dir():
         return None
     dirty_paths = _worker_authored_dirty_paths(worktree_path, injected_paths, materialize_dirs)
@@ -2309,26 +1417,8 @@ def _is_pristine_orchestrator_worktree(
     worktree_path: Path,
     base_ref: str,
 ) -> bool:
-    """Return True after bringing an existing worktree to the current dispatch base.
-
-    A worktree created by the orchestrator and never handed to a worker is
-    pristine when it has no worker-authored uncommitted changes and its HEAD
-    is at the dispatch base. Remote-tracking base refs are fetched first so
-    the comparison uses the live origin tip rather than a stale local
-    remote-tracking ref. If the worktree is behind the fetched base it is
-    reset to that tip in-place and still considered reclaimable; if it is
-    ahead or diverged it is not reclaimable without a remote probe.
-
-    Such a worktree can be reclaimed directly without the remote
-    ``git ls-remote`` probe.
-    """
     if not worktree_path.is_dir():
         return False
-    # A truly pristine worktree has no uncommitted changes at all, including
-    # orchestrator-injected prompt files. Injected-only dirty worktrees are
-    # reclaimed by pruning and recreating, not by reuse (issue #381), while
-    # still avoiding the remote git probe because the subsequent reset guard
-    # runs the same local checks.
     status_result = run_captured(
         ["git", "status", "--porcelain"],
         cwd=worktree_path,
@@ -2346,8 +1436,6 @@ def _is_pristine_orchestrator_worktree(
         return False
     head_sha = head_result.stdout.strip()
 
-    # For remote-tracking base refs, fetch first so we compare against the
-    # live origin tip rather than a stale local remote-tracking ref.
     if base_ref.startswith("origin/") and _has_origin_remote(repo_root):
         remote_branch = base_ref[len("origin/") :]
         fetch_result = _run_remote_captured(
@@ -2355,7 +1443,6 @@ def _is_pristine_orchestrator_worktree(
             cwd=repo_root,
         )
         if not fetch_result.ok:
-            # Cannot verify base freshness; refuse to reuse a potentially stale worktree.
             return False
 
     base_sha_result = run_captured(
@@ -2370,7 +1457,6 @@ def _is_pristine_orchestrator_worktree(
     if head_sha == base_sha:
         return True
 
-    # If the worktree is behind the fetched base, reset it in-place.
     if git_probes.is_ancestor(repo_root, head_sha, base_sha, via=_GIT).yes:
         reset_result = run_captured(
             ["git", "reset", "--hard", base_sha],
@@ -2383,24 +1469,15 @@ def _is_pristine_orchestrator_worktree(
 
 
 def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str | None:
-    """Salvage a worktree with uncommitted changes or unpushed commits.
-
-    Commits the current state to a salvage ref, pushes it to origin, and returns
-    the salvage ref name. Returns None if the worktree is clean (nothing to salvage).
-    Raises RuntimeError if the salvage push fails.
-    """
     from .state import utc_now
 
-    # Check if there's anything to salvage
     dirty_result = run_captured(
         ["git", "status", "--porcelain"],
         cwd=worktree_path,
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
-    # If the probe fails (index lock, corruption, permissions), treat as dirty to be safe
     has_dirty = not dirty_result.ok or bool(dirty_result.stdout.strip())
 
-    # Check for unpushed commits (only if branch exists on origin)
     has_unpushed = False
     remote_exists = None
     if _has_origin_remote(repo_root):
@@ -2413,21 +1490,10 @@ def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str 
         )
         has_unpushed = unpushed_result.ok and bool(unpushed_result.stdout.strip())
     else:
-        # Branch doesn't exist on origin: any commits are considered "unpushed"
-        # (killed before first push scenario)
-        # Check if HEAD has any commits beyond the default branch tip
         default_ref = _resolve_default_branch_ref(repo_root)
         if default_ref == "HEAD":
-            # No origin remote: there is no authoritative default-branch tip to compare against.
-            # Conservatively assume there are unpushed commits to preserve work.
-            # This replaces the previous accidental behavior (failed merge-base → same default)
-            # with an intentional, documented trade-off.
             has_unpushed = True
         else:
-            # Origin exists: compare against the remote-tracking tip directly.
-            # Using the remote-tracking ref (e.g., "origin/master") is the correct salvage
-            # semantic — we want to know if there are commits beyond what is actually on
-            # the shared default branch. No local-name conversion is needed.
             ahead = git_probes.commits_ahead(worktree_path, default_ref, "HEAD", via=_GIT)
             if ahead.inconclusive:
                 failure = ahead.failure
@@ -2435,7 +1501,6 @@ def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str 
                 if failure.stage == "rev_list":
                     has_unpushed = False
                 else:
-                    # If the merge base cannot be determined, assume has commits to be safe
                     has_unpushed = True
             else:
                 has_unpushed = ahead.positive
@@ -2443,11 +1508,9 @@ def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str 
     if not has_dirty and not has_unpushed:
         return None
 
-    # Create salvage ref name
     timestamp = utc_now().replace(":", "-").replace("+00:00", "Z")
     salvage_ref = f"salvage/{branch.replace('/', '-')}-{timestamp}"
 
-    # Commit dirty changes if any
     if has_dirty:
         run_captured(
             ["git", "add", "-A"],
@@ -2460,14 +1523,12 @@ def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str 
             timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
         )
 
-    # Create the salvage ref
     run_captured(
         ["git", "update-ref", f"refs/{salvage_ref}", "HEAD"],
         cwd=repo_root,
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
 
-    # Push the salvage ref if origin exists
     if _has_origin_remote(repo_root):
         push_result = run_captured(
             ["git", "push", "origin", f"refs/{salvage_ref}:refs/{salvage_ref}"],
@@ -2484,10 +1545,6 @@ def _salvage_worktree(repo_root: Path, worktree_path: Path, branch: str) -> str 
 
 
 def is_junction(path: Path) -> bool:
-    """Return True if ``path`` is a reparse point (Windows junction/symlink)
-    or, on non-Windows platforms, a symlink. ``os.path.islink()`` alone is
-    unreliable for junctions on some Windows Python builds, so the Windows
-    path checks the reparse-point file attribute directly."""
     if os.name == "nt":
         try:
             result = os.stat(path, follow_symlinks=False)
@@ -2498,23 +1555,6 @@ def is_junction(path: Path) -> bool:
 
 
 def is_live_foreign_worktree(entry: Path, repo_root: Path) -> bool:
-    """Return True if ``entry`` is a live git worktree administered by a
-    repository other than ``repo_root``.
-
-    Worker launch shims provision sibling checkouts of *other* repos inside
-    this repo's worktrees dir (e.g. the ``ci_runners`` worktree the ci-fleet
-    editable resolves against). Such a directory is never in this repo's
-    ``git worktree list``, so the orphan sweep would classify it as residue
-    and delete it out from under running workers (2026-08-09 incident: the
-    08:15:43Z reclaim pass removed the sibling minutes after provisioning).
-
-    A linked worktree's ``.git`` is a *file* containing ``gitdir: <admin>``.
-    The directory is a live foreign worktree when that admin dir exists and
-    is not under this repo's own ``.git``. A dangling gitdir (admin dir gone,
-    e.g. after ``git worktree remove`` failed to delete the tree) is residue
-    and stays sweepable. Unreadable/unresolvable ``.git`` fails closed
-    (treated as foreign): deleting what we cannot classify risks destroying
-    live state, while skipping it merely defers cleanup."""
     gitfile = entry / ".git"
     try:
         if not gitfile.is_file():
@@ -2534,9 +1574,6 @@ def is_live_foreign_worktree(entry: Path, repo_root: Path) -> bool:
         admin = admin.resolve()
         if not admin.is_dir():
             return False
-        # ``repo_root/.git`` is a directory for a main checkout; resolve()
-        # canonicalizes both sides so the containment test defeats junctions
-        # and 8.3 short names, same as the ci_fleet containment checks.
         own_git = (repo_root / ".git").resolve()
     except OSError:
         return True
@@ -2544,36 +1581,16 @@ def is_live_foreign_worktree(entry: Path, repo_root: Path) -> bool:
 
 
 def _unlink_reparse_point(path: Path) -> None:
-    """Remove a reparse point (Windows junction/symlink) or POSIX symlink.
-
-    On Windows, ``os.unlink`` removes a directory symlink (a name-surrogate
-    reparse point) without following into the target.  Some Windows/Python
-    combinations reject ``os.unlink`` on a junction with ``EACCES`` or
-    ``EISDIR``; ``os.rmdir`` is the fallback because it removes the reparse
-    point itself, never the target directory it points at.  On POSIX,
-    ``os.unlink`` removes the symlink.  In all cases the target is left
-    untouched.
-    """
     if os.name == "nt":
         try:
             os.unlink(path)
         except (IsADirectoryError, PermissionError, OSError):
-            # Older Windows builds or junctions may reject unlink; rmdir on a
-            # reparse point removes the link, not the target.
             os.rmdir(path)
     else:
         os.unlink(path)
 
 
 def _unlink_worktree_reparse_points(worktree_path: Path) -> None:
-    """Unlink all reparse points inside ``worktree_path`` without following them.
-
-    ``os.walk`` with ``followlinks=False`` does not descend into symlinks, but
-    it may still list directory-symlink and junction names in ``dirnames``.
-    We prune those entries after unlinking them so the walk never treats a
-    reparse point as a real directory to recurse into.  Regular files and
-    directories are left untouched.
-    """
     if not worktree_path.is_dir():
         return
     for dirpath, dirnames, filenames in os.walk(
@@ -2586,9 +1603,7 @@ def _unlink_worktree_reparse_points(worktree_path: Path) -> None:
                 if child.is_symlink() or is_junction(child):
                     _unlink_reparse_point(child)
             except OSError:
-                # Best-effort: leave the path for the rmtree fallback to report.
                 pass
-        # Do not descend into directories that are actually reparse points.
         remaining: list[str] = []
         for d in dirnames:
             dpath = parent / d
@@ -2602,17 +1617,6 @@ def _unlink_worktree_reparse_points(worktree_path: Path) -> None:
 
 
 def _robust_rmtree(path: Path) -> bool:
-    """Remove a directory tree, never following reparse points into targets.
-
-    Unlinks all junctions/symlinks first, then deletes the remaining files and
-    directories with ``shutil.rmtree``.  Returns True when the path no longer
-    exists.
-
-    Read-only entries (git object files, some wheel contents) make Windows
-    refuse the unlink with ``PermissionError``; :func:`_clear_readonly_and_retry`
-    clears the bit and retries once. Without it every orphan holding a git
-    clone or a copied ``.venv`` failed removal on every reclaim pass.
-    """
     if not path.exists() and not is_junction(path):
         return True
     _unlink_worktree_reparse_points(path)
@@ -2624,12 +1628,6 @@ def _robust_rmtree(path: Path) -> bool:
 
 
 def _clear_readonly_and_retry(func: Callable[[str], Any], path: str, exc: BaseException) -> None:
-    """``shutil.rmtree`` ``onexc`` hook: clear read-only, retry *func* once.
-
-    Re-raises the original error for anything that is not a permission
-    failure, and for reparse points -- ``os.chmod`` would follow one into its
-    target, which is exactly what :func:`_robust_rmtree` must never touch.
-    """
     if not isinstance(exc, PermissionError) or os.path.islink(path) or is_junction(Path(path)):
         raise exc
     try:
@@ -2639,13 +1637,6 @@ def _clear_readonly_and_retry(func: Callable[[str], Any], path: str, exc: BaseEx
     func(path)
 
 
-# Issue #1767 follow-up: relocating worker TMP/TEMP/TMPDIR from the host temp
-# volume to <worktree>/.var/worker-tmp means a just-killed worker's child
-# process (pytest, npm, pip, a spawned build tool) can still hold a Windows
-# file handle open under that one subdirectory for a short window after the
-# parent dies -- long enough to fail the whole-worktree removal below even
-# though nothing else in the tree is locked. The handle-release window is
-# short, so a few short retries recover the common case.
 _WORKER_TMP_RECLAIM_ATTEMPTS = 3
 _WORKER_TMP_RECLAIM_BACKOFF_SECONDS = 0.3
 
@@ -2657,15 +1648,6 @@ def _reclaim_worker_tmp_dir(
     backoff_seconds: float = _WORKER_TMP_RECLAIM_BACKOFF_SECONDS,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
-    """Retry removing ``worktree_path``'s worker-tmp dir with a short backoff.
-
-    Returns True once the directory is gone (including if it never existed).
-    Used by :func:`remove_worktree` to unblock a whole-worktree removal that
-    a lingering handle under worker-tmp alone is holding up -- see the
-    module-level comment above for why this subdirectory specifically is a
-    new failure mode that did not exist before issue #1767 relocated worker
-    temp files inside the worktree.
-    """
     tmp_dir = layout.worker_tmp_dir(worktree_path)
     if not tmp_dir.exists() and not is_junction(tmp_dir):
         return True
@@ -2692,10 +1674,6 @@ def _create_junction_or_symlink(link_path: Path, target_path: Path) -> None:
 
 
 def _is_git_tracked(repo_root: Path, path: Path) -> bool:
-    """Check if a path is tracked by git in the repo.
-
-    Returns True if the path is tracked, False if it's untracked or doesn't exist.
-    """
     result = run_captured(
         ["git", "ls-files", "--error-unmatch", str(path.relative_to(repo_root))],
         cwd=repo_root,
@@ -2704,49 +1682,17 @@ def _is_git_tracked(repo_root: Path, path: Path) -> bool:
     return result.ok
 
 
-# Path components and suffixes that must never be materialized into a worktree.
-# ``.git`` is the repo metadata directory. ``__pycache__`` and ``*.pyc`` are
-# compiled Python bytecode — interpreter-version-specific, regenerable, and a
-# drift signal when stale mixed-version .pyc files propagate across machines
-# or interpreter upgrades (issue #711).
 _MATERIALIZED_EXCLUDED_DIR_PARTS: frozenset[str] = frozenset({".git", "__pycache__"})
 _MATERIALIZED_EXCLUDED_FILE_SUFFIXES: tuple[str, ...] = (".pyc",)
 
 
 def _is_materialize_excluded(path: Path) -> bool:
-    """Return True if *path* should be skipped during directory materialization.
-
-    Excludes ``.git`` / ``__pycache__`` directory components anywhere in the
-    path, and ``*.pyc`` files (compiled bytecode).  This is the single
-    enforcement point for the materialization exclusion set — both the file
-    copy loop and the empty-subdirectory recreation loop in
-    ``_materialize_directory`` route through here.
-    """
     if any(part in _MATERIALIZED_EXCLUDED_DIR_PARTS for part in path.parts):
         return True
     return path.suffix in _MATERIALIZED_EXCLUDED_FILE_SUFFIXES
 
 
 def _materialize_directory(repo_root: Path, worktree_path: Path, dir_path: str) -> tuple[str, ...]:
-    """Copy files from ``repo_root / dir_path`` into the worktree.
-
-    Files are copied file-by-file; existing target files are only overwritten
-    when the source content differs. All tracked paths under the configured
-    materialize surface are marked ``assume-unchanged`` so that orchestrator-
-    injected content (e.g. per-dispatch ``.devin/prompts/worker.md``) written by
-    an external shim or worker after ``create_worktree`` returns does not
-    appear as working-tree dirt in ``git status`` or CI-parity clean-tree
-    gates. Empty source subdirectories are recreated in the target (matching
-    the behaviour of the previous ``shutil.copytree`` implementation).
-
-    Compiled Python bytecode (``__pycache__/`` directories and ``*.pyc`` files)
-    is never materialized — it is interpreter-version-specific, regenerable on
-    first import, and propagating stale mixed-version ``.pyc`` files into
-    worktrees is a drift signal with no upside (issue #711).
-
-    Returns a tuple of worktree-relative paths (forward-slash normalized) that
-    were written, derived from the materializer's own manifest.
-    """
     dir_path_posix = Path(dir_path).as_posix()
     source = repo_root / dir_path_posix
     if not source.exists():
@@ -2786,8 +1732,6 @@ def _materialize_directory(repo_root: Path, worktree_path: Path, dir_path: str) 
         rel_worktree = (Path(dir_path_posix) / rel).as_posix()
         written.append(rel_worktree)
 
-    # Recreate empty source subdirectories that the file copy loop above would
-    # otherwise silently drop.
     if source.is_dir():
         target_root.mkdir(parents=True, exist_ok=True)
         for src_dir in source.rglob("*"):
@@ -2796,11 +1740,6 @@ def _materialize_directory(repo_root: Path, worktree_path: Path, dir_path: str) 
             rel = src_dir.relative_to(source_root)
             (target_root / rel).mkdir(parents=True, exist_ok=True)
 
-    # Mark every tracked path under the configured materialize surface as
-    # assume-unchanged, regardless of whether the materializer's own copy loop
-    # rewrote it. This is what shields injected files from later writes (e.g.
-    # a worker launch shim mutating ``.devin/prompts/*.md`` after
-    # ``create_worktree`` returns) from ``git status`` and clean-tree gates.
     ls_result = run_captured(
         ["git", "ls-files", "--", dir_path_posix],
         cwd=worktree_path,
@@ -2835,29 +1774,12 @@ _PERMANENT_NO_MATCH_ERROR_PREFIXES = (
 
 
 def _is_permanent_no_match_error(error: str | None) -> bool:
-    """Return True when a probe error indicates the source has no record at all.
-
-    A missing sessions.db row, a missing per-PID log, or a missing worktree are
-    structurally permanent for a worker that never registered. Transient errors
-    (locked/corrupt DB, schema drift, I/O failures) are *not* permanent and
-    remain fail-closed: they do not count toward the deferral cap.
-    """
     if not error:
         return False
     return any(error.startswith(prefix) for prefix in _PERMANENT_NO_MATCH_ERROR_PREFIXES)
 
 
 def _worker_kind_from_recovery(recovery: dict[str, Any], config: OrchestratorConfig) -> str | None:
-    """Extract the recorded worker adapter kind from a recovery record.
-
-    Returns the most recent ``adapter_history`` entry's ``kind`` (a legacy
-    field written by the per-issue adapter selector that was deleted in
-    Phase 2 Track B, PR #1517 — existing state entries may still carry
-    it), falling back to ``config.worker.harness`` when no history is
-    recorded. Returns ``None`` only when neither source yields a usable
-    string, which causes
-    ``real_activity_for_worker`` to consult all sources as before (issue #639).
-    """
     history = recovery.get("adapter_history")
     if isinstance(history, list) and history:
         latest = history[-1]
@@ -2865,7 +1787,7 @@ def _worker_kind_from_recovery(recovery: dict[str, Any], config: OrchestratorCon
             kind = latest.get("kind")
             if isinstance(kind, str) and kind:
                 return kind
-    default = config.worker.harness if len(config.worker.chain) == 1 else None  # #2086
+    default = config.worker.harness if len(config.worker.chain) == 1 else None
     if isinstance(default, str) and default:
         return default
     return None
@@ -2877,30 +1799,6 @@ def _probe_recovery_liveness(
     config: OrchestratorConfig | None,
     issue_number: int | None,
 ) -> None:
-    """Abort recovery/redispatch if the recorded worker is still alive.
-
-    Checks the recorded PID with start-time fingerprint matching first. If the
-    PID is dead/wrong, corroborate with the Devin CLI's real-activity probe
-    (``real_activity_for_worker``) for devin-shell sessions — a recent
-    ``sessions.db`` message_nodes row OR a fresh per-PID Devin log for this
-    worktree means the real leaf session is still moving even if the wrapper
-    PID is gone.
-
-    The probe is best-effort and never raises by design: a schema-drifted or
-    locked sessions.db, or an unreadable per-PID log, comes back as an
-    ``ActivitySource`` with ``error`` set rather than a timestamp. That is an
-    INCONCLUSIVE result, not a confirmed-dead one — treating it as "no
-    activity" would fail OPEN into the same destructive reset issue #282 exists
-    to prevent (this reintroduced that exact shape once already; see the
-    review that required this fix). So an errored source aborts recovery unless
-    every errored source is a structurally permanent no-match and the same
-    ``max_inconclusive_probe_deferrals`` cap used by the stall/dead lanes has
-    been reached (issue #426).
-
-    Raises ``LiveWorkerRedispatchError`` when a live signal is detected, or
-    when liveness could not be determined and the deferral cap has not yet
-    been reached.
-    """
     resolved_config = config or OrchestratorConfig()
 
     raw_deferred_count = recovery.get("inconclusive_probe_deferred_count", 0)
@@ -2931,18 +1829,8 @@ def _probe_recovery_liveness(
                 probe_result="pid_alive",
                 inconclusive_probe_deferred_count=0,
             )
-    # A confirmed-dead PID is stronger evidence than an inconclusive activity
-    # probe. Reconcile the two signals at this single point (issue #506).
     confirmed_dead = worker_pid is not None and not pid_alive
 
-    # For devin-shell sessions, the real-activity probe (sessions.db +
-    # per-PID Devin log) is the source of truth even when the wrapper PID is
-    # gone or has been recycled. The probe's Devin sources are skipped for
-    # non-Devin workers (issue #639): a claude-code/api worker has no
-    # sessions.db rows or per-PID Devin logs by construction, so consulting
-    # them would produce permanent "no session found" / "no pid" errors that
-    # block recovery forever — "no Devin subject exists" is not "subject
-    # exists but could not be read".
     if resolved_config.worker.harness == "devin-shell":
         started_at = recovery.get("started_at") or recovery.get("dispatched_at") or ""
         pm_config = resolved_config.post_mortem
@@ -2958,22 +1846,9 @@ def _probe_recovery_liveness(
                 worker_kind=worker_kind,
             )
         except Exception:
-            # The probe is best-effort; never let it crash the recovery path.
             return
 
-        # Any errored source means liveness is UNKNOWN for that signal, not
-        # confirmed dead — never let an inconclusive probe fall through to a
-        # destructive reset (issue #282 rework). However, if every errored
-        # source is a structurally permanent absence-of-record, apply the same
-        # max_inconclusive_probe_deferrals cap used by the stall/dead lanes so
-        # a worker whose probe is permanently broken is not stuck forever
-        # (issue #426).
         errored_sources = [source for source in probe.sources if source.error is not None]
-        # Bind ``all_permanent`` once before the first ``errored_sources`` branch
-        # so the second guarded read below is provably bound to Pyright (issue
-        # #640). The default is never observed in a decision: both reads of
-        # ``all_permanent`` are guarded by ``if errored_sources:``, and a
-        # truthy ``errored_sources`` always rebinds it here first.
         all_permanent = False
         if errored_sources:
             all_permanent = all(
@@ -2981,15 +1856,8 @@ def _probe_recovery_liveness(
             )
             max_deferrals = resolved_config.watchdog.max_inconclusive_probe_deferrals
             if all_permanent and current_deferred_count >= max_deferrals:
-                # Probe has been inconclusive for N consecutive passes and every
-                # failure is a permanent absence-of-record. Allow the destructive
-                # reset rather than leaving the issue stuck indefinitely.
                 return
 
-        # Consult BOTH activity sources via the probe's own freshest-signal
-        # aggregation (the same corroboration classify_worker_health uses for
-        # the stall watchdog, issue #280) instead of a sessions.db-only check
-        # that would ignore fresh devin_per_pid_log activity.
         stall_minutes = resolved_config.watchdog.stall_minutes or 20
         stall_seconds = stall_minutes * 60
         if probe.latest_timestamp is not None:
@@ -3006,10 +1874,6 @@ def _probe_recovery_liveness(
 
         if errored_sources:
             if all_permanent and confirmed_dead:
-                # A confirmed-dead PID overrides an inconclusive probe only
-                # when every errored source is a structurally permanent absence-
-                # of-record. Transient errors (locked/corrupt DB, I/O failures)
-                # remain fail-closed (issue #282/#426).
                 return
 
             new_deferred_count = current_deferred_count + 1
@@ -3036,87 +1900,10 @@ def create_worktree(
     config: OrchestratorConfig | None = None,
     sessions_dir: Path | None = None,
 ) -> WorktreeInfo:
-    """Create a git worktree for ``branch`` (a new branch) off ``base_ref``.
-
-    If ``venv_source`` is given, a Windows junction (symlink elsewhere) is
-    created at ``<worktree>/.venv`` pointing at it, so workers share one
-    dev+eval virtualenv instead of cold-building their own. Raises
-    RuntimeError if that link target already exists in the fresh worktree
-    (programmer error / stale state — fail loudly rather than silently
-    reusing or overwriting it).
-
-    If ``rework`` is True, the branch is assumed to already exist (from a
-    previous PR cycle). In rework mode:
-    - If a worktree for the branch already exists, fetch and fast-forward it
-      to the origin tip. When the local branch has diverged non-FF from
-      origin (e.g. the PR was rebased), hard-reset the worktree and branch
-      to ``origin/{branch}`` instead of failing; the old tip is snapshotted
-      first if ``issue_number`` is provided.
-    - If the worktree for the branch is a FOREIGN checkout — a path the
-      orchestrator did not create — it is adopted only when safe (issue
-      #1476): never the repo's main checkout, directory present, no live
-      foreign writer/operator claim, clean working tree, and no non-FF
-      divergence requiring a reset (a reset is permitted only in recovery
-      mode, where a writer marker must also prove a prior orchestrator
-      session ran there). An adopted worktree is returned with
-      ``foreign_adopted=True`` so every teardown path knows it is borrowed
-      and must never be removed. Anything unsafe still raises
-      ``WorktreeForeignWriterError``.
-    - Otherwise, use ``git worktree add <path> <branch>`` (no ``-b``) to
-      attach to the existing branch at the origin tip. On non-FF divergence
-      the local branch ref is reset to ``origin/{branch}`` before the
-      worktree is added.
-
-    For an OPEN PR's agent branch, origin is authoritative. A non-FF reset is
-    guarded by a patch-id comparison against ``base_ref``; the resulting
-    reason string is surfaced in ``WorktreeInfo.reclaimed``.
-
-    If ``recovery`` is provided (a dict with state file dispatch record),
-    this is a dead-worker recovery re-dispatch. The dict must contain
-    ``branch_name`` matching the requested ``branch``. Recovery mode:
-    - If the leftover worktree/branch has NO commits beyond the merge-base
-      with ``base_ref`` (crashed before committing): remove worktree + branch
-      and create fresh — a clean restart.
-    - If it HAS commits or a dirty tree (crashed mid-work): reuse via the
-      existing rework-style attach (fetch/ff if possible), so the relaunched
-      worker continues from the partial work.
-    - If the branch exists WITHOUT a matching state record (foreign state):
-      fail loudly — that protects against clobbering anything that is not ours.
-
-    The ``base_ref`` parameter controls where the new branch bases off:
-    - Empty string ("") means auto-resolve to the repository's default branch
-      as a remote-tracking ref (e.g., "origin/main"). This is the recommended
-      setting for production to ensure fresh worktrees base off the latest
-      remote tip instead of a potentially stale local HEAD.
-    - A remote-tracking ref like "origin/main" or "origin/master" will trigger
-      a git fetch before worktree creation to ensure the ref is up-to-date.
-    - Any other ref (e.g., "HEAD", a commit SHA, or a local branch name) is
-      used as-is without fetching.
-
-    ``issue_number``, when given, enables attempt-tip preservation (issue
-    #261): immediately before any ``git branch -D`` in this function that
-    could discard commits a dead worker made but never got to push, the old
-    tip is snapshotted to ``refs/charlie/attempts/issue-<n>/attempt-<k>``
-    (see ``attempt_refs.snapshot_attempt_ref``) and surfaced on the returned
-    ``WorktreeInfo.attempt_snapshot``. Best-effort — a snapshot failure never
-    blocks the branch reset. When ``issue_number`` is None, no snapshot is
-    attempted (existing callers/tests are unaffected).
-
-    ``sessions_dir``, when given, enables the foreign-writer marker guard
-    (issue #400): the worktree is checked for a ``.charlie-writer.json``
-    marker. Worker markers with a live pid that does not belong to a recorded
-    session are refused; operator markers are live while state.json reports an
-    active ``operator_claimed_at`` for ``issue_number``. Pass ``None`` to skip
-    the guard (e.g. unit tests that focus on worktree git mechanics).
-    """
-    # Validate branch/base_ref before they reach any git argv (issue #659).
-    # branch originates from GitHub-derived branch names; base_ref may be a
-    # ref name, a SHA, or "" (auto-resolve sentinel).
     branch = require_valid_ref_name(branch, context="create_worktree branch")
     if base_ref != "":
         require_valid_rev(base_ref, context="create_worktree base_ref")
 
-    # Resolve base_ref: empty string means auto-resolve to origin/<default>
     resolved_base_ref = base_ref
     if base_ref == "":
         resolved_base_ref = _resolve_default_branch_ref(repo_root)
@@ -3125,13 +1912,8 @@ def create_worktree(
     target_dir.mkdir(parents=True, exist_ok=True)
     worktree_path = target_dir / _slugify(branch)
 
-    # Worktree-relative paths that the orchestrator injects (e.g. rendered
-    # prompts). These are excluded from "is this worktree dirty?" checks.
     injected_paths = config.dispatch.injected_paths if config is not None else ()
 
-    # Issue #400: refuse to enter a worktree that is currently occupied by a
-    # live foreign writer. The marker check is independent of the recovery
-    # liveness probe so an operator's claim is honored before any git reset.
     state_file: Path | None = None
     if config is not None:
         state_file = runtime_paths(repo_root, config.runtime.state_dir).state_file
@@ -3144,25 +1926,14 @@ def create_worktree(
             config=config,
         )
 
-    # Recovery mode: dead-worker re-dispatch with leftover worktree/branch
     reclaimed: str | None = None
     attempt_snapshot: AttemptSnapshot | None = None
     rework_conflict: ReworkMergeConflict | None = None
     rescue_capture: RescueCapture | None = None
     _archive_events_emitted: set[str] = set()
-    # Recovery's ls-remote probe result (True = exists on origin, False =
-    # provably absent, None = no origin or probe not run). Only ``False``
-    # suppresses the rework fetch below — a killed-before-push branch has
-    # no origin ref to fetch.
     remote_exists: bool | None = None
 
     def _snapshot_before_delete(target_branch: str) -> None:
-        """Best-effort attempt-tip snapshot immediately before a branch reset.
-
-        Updates the enclosing ``attempt_snapshot`` (last snapshot wins — only
-        one branch-delete path fires per call). No-op when ``issue_number``
-        was not provided.
-        """
         nonlocal attempt_snapshot
         if issue_number is None:
             return
@@ -3171,13 +1942,6 @@ def create_worktree(
         )
 
     def _emit_rescue_event(capture: RescueCapture, unsafe_reason: str, wt_path: Path) -> None:
-        """Best-effort: record a ``worktree_rescue_captured`` event (issue #849).
-
-        Deferred import so worktree.py never hard-depends on instrumentation's
-        own import chain (ci_fleet at module bottom). A missing state_file
-        (no config) or an instrumentation I/O error is silently skipped —
-        the rescue ref itself is the durable artifact, not the event.
-        """
         if state_file is None:
             return
         try:
@@ -3201,32 +1965,6 @@ def create_worktree(
     def _capture_or_raise(
         check_path: Path, unsafe_reason: str, capture_injected: tuple[str, ...]
     ) -> None:
-        """Attempt rescue capture before refusing a reset (issue #849).
-
-        If capture succeeds, records it on the enclosing ``rescue_capture``,
-        cleans the working tree so the captured dirty content cannot survive
-        into a new work session, and returns — the reset is permitted because
-        the work is now durable on a ref. If capture fails, raises
-        ``WorktreeUnsafeError`` exactly as today — capture failure must never
-        downgrade the safety property. The capture's own error detail is
-        appended to the raised message so a capture-stage failure (e.g. a
-        ``git add`` or ``write-tree`` error) is distinguishable from a bare
-        dirty-worktree refusal in logs and escalation payloads.
-
-        The working-tree clean is the single enforcement point for the "never
-        commit tracked modifications the shim did not itself produce"
-        invariant on the capture-succeeds path. Without it, a reuse-in-place
-        ``git merge --ff-only`` that doesn't touch the dirty files would leave
-        them in place, silently surviving into the next worker's session
-        (issue #849 rework finding).
-
-        A ``check_path`` that is not a directory has no working tree to stage
-        (issue #2904): ``git add``/``write-tree`` there fail on a bad ``cwd``
-        (``[WinError 267]``) and the refusal would repeat on every requeue.
-        The only work at risk is the committed branch tip, so that is
-        published to the salvage ref instead, and there is no tree to clean.
-        A failed push keeps the refusal, with the push's own error appended.
-        """
         nonlocal rescue_capture
         if not check_path.is_dir():
             tip = preserve_stranded_branch_tip(repo_root, branch, _run_remote_captured)
@@ -3248,12 +1986,6 @@ def create_worktree(
             _clean_captured_worktree(check_path, capture_injected)
             return
         if capture.error:
-            # Issue #3226: a stray created between the dirty check and this
-            # add — or an earlier stray the first sweep could not unlink —
-            # fails ``git add`` on exactly the reserved names. One bounded
-            # retry after another sweep keeps a failure caused only by
-            # unindexable strays from becoming a permanent refusal (and the
-            # escalation it feeds); any other failure still refuses.
             remove_reserved_name_strays(
                 check_path, state_file=state_file, issue_number=issue_number
             )
@@ -3275,25 +2007,6 @@ def create_worktree(
         raise WorktreeUnsafeError(unsafe_reason)
 
     def _clean_captured_worktree(wt_path: Path, clean_injected: tuple[str, ...]) -> None:
-        """Reset and clean the working tree after a successful rescue capture.
-
-        The work is already durable on a rescue ref, so discarding the
-        working-tree copy is safe. Tracked modifications are reset to HEAD;
-        untracked files are removed except orchestrator scaffolding
-        (``.venv``, ``clean_injected``, ``materialize_dirs``) — the same
-        exclusions the capture used, so exactly what was captured is
-        discarded and exactly what was excluded is preserved.
-
-        Raises ``RuntimeError`` on failure: a successful capture with a
-        still-dirty tree is a hazardous state that must surface, not be
-        silently left for the next worker to commit.
-        """
-        # Issue #3226: ``git clean`` cannot unlink a Windows-reserved-name
-        # stray either ("failed to remove nul: Permission denied"), so a
-        # stray surviving the capture fails the clean just as it would have
-        # failed the add. Sweep strays via the extended-length form first,
-        # and exclude whatever the sweep could not delete so one undeletable
-        # file does not abort the clean of everything around it.
         remove_reserved_name_strays(wt_path, state_file=state_file, issue_number=issue_number)
         reset_result = run_captured(
             ["git", "reset", "--hard", "HEAD"],
@@ -3311,8 +2024,6 @@ def create_worktree(
             if normalized:
                 exclusions.append(f":(exclude){normalized}")
         if os.name == "nt":
-            # Re-enumerate after the sweep: only strays that resisted
-            # deletion still need an exclude pathspec here.
             exclusions.extend(f":(exclude){p}" for p in untracked_reserved_name_paths(wt_path))
         clean_result = run_captured(
             ["git", "clean", "-fd", "--", ".", *exclusions],
@@ -3326,13 +2037,7 @@ def create_worktree(
             )
 
     def _raise_if_unsafe_to_reset(target_path: Path | None = None) -> None:
-        """Hard-refuse to reset if the worktree/branch contains local work."""
         check_path = target_path or worktree_path
-        # Issue #3226: a Windows-reserved-name stray both reads as dirt to
-        # the check below and wedges every tree-touching git command the
-        # refusal path runs (``git add`` in capture, ``git clean`` and
-        # ``git worktree remove`` in teardown). Delete it before the
-        # worktree is judged.
         remove_reserved_name_strays(check_path, state_file=state_file, issue_number=issue_number)
         reason = _worktree_refuse_to_reset_reason(
             repo_root,
@@ -3344,22 +2049,12 @@ def create_worktree(
         )
         if not reason:
             return
-        # Issue #1141: dirt in a LIVE writer's tree is normal working state,
-        # not residue — a dirt verdict is only meaningful once death is
-        # established. The recovery liveness probe upstream can miss a live
-        # writer (stale/recycled pid in the recovery record), so re-check the
-        # worktree's own writer marker at the point of judgment, the same
-        # plan-is-a-snapshot discipline park_runner_slot applies before
-        # terminating a listener. A live writer defers the redispatch; it is
-        # never escalated as unsafe.
         marker = read_worktree_marker(check_path)
         if marker is not None and marker.get("kind") != OPERATOR_MARKER_KIND:
             marker_pid = marker.get("pid")
             marker_session_id = marker.get("session_id")
             live_pid: int | None = None
             if sessions_dir is not None and isinstance(marker_session_id, str):
-                # Prefer the recorded session sidecar: it carries the
-                # process-start-time fingerprint, defeating pid recycling.
                 live_pid = (
                     _host.current().sessions.live_session_pids(sessions_dir).get(marker_session_id)
                 )
@@ -3378,11 +2073,6 @@ def create_worktree(
                     probe_result="live_writer_at_unsafe_evaluation",
                     inconclusive_probe_deferred_count=0,
                 )
-        # Issue #1944: on a repo with no origin remote the diverged tip can
-        # never become "pushed" — archive it locally and permit the reset
-        # (see _archive_unreachable_tip_if_applicable). Runs after the
-        # live-writer recheck: a live worker's branch is deferred, never
-        # archived under it.
         if (
             (config is None or config.dispatch.archive_unreachable_local_commits)
             and _worktree_unsafe_kind_from_reason(reason) == WORKTREE_UNSAFE_KIND_LOCAL_COMMITS
@@ -3397,26 +2087,9 @@ def create_worktree(
             )
         ):
             return
-        # Archival declined or failed — fall through to capture-or-refuse so
-        # the reset still refuses loudly rather than discarding the tip.
-        # Issue #849: before refusing, attempt to capture the work durably
-        # onto a rescue ref. If capture succeeds, the reset is permitted
-        # (the work is preserved on a ref, so resetting destroys nothing).
-        # If capture fails, the refusal stands — capture failure must never
-        # downgrade the safety property.
         _capture_or_raise(check_path, reason, injected_paths)
 
     def _adopt_foreign_checkout(foreign_path: Path, registered: list[dict]) -> bool:
-        """Issue #1476 gate — see ``foreign_worktree.check_foreign_adoption``.
-
-        Adapts the module-level gate to this call's context: the managed
-        target path distinguishes "foreign" from "registered via a
-        non-canonical spelling of our own path", and the ordinary
-        writer-marker guard (live foreign writer / operator claim / stale
-        cleanup / idle-fleet reap) is injected so the gate stays
-        import-cycle-free. ``marker_guard`` is ``None`` when ``sessions_dir``
-        is — the managed path skips the same check then.
-        """
         return check_foreign_adoption(
             foreign_path,
             managed_path=worktree_path,
@@ -3443,20 +2116,6 @@ def create_worktree(
             ),
         )
 
-    # Issue #2847: a dead worker's commit stranded by ONE transient failure of
-    # the sweep's salvage push is re-pushed (bounded, see ``salvage_retry``)
-    # before any guard below can read it as divergent local work
-    # (``worktree_unsafe_local_commits``, a judgment escalation). Once it is on
-    # origin, recovery and rework attach to it instead of resetting. A failed
-    # attempt with budget left defers this launch through the ordinary
-    # redispatch path; anything else (budget spent, rejection, a remote that
-    # moved) falls through to the guards unchanged. The push itself refuses a
-    # live or operator writer marker and only ever fast-forwards.
-    #
-    # The result is handled by cause: work on origin (pushed now, or already
-    # there) attaches; a push timeout or an unanswered probe defers while
-    # attempts remain; everything else -- a refusal, a moved remote, a live or
-    # operator writer -- falls through to the guards unchanged.
     if config is not None and state_file is not None and issue_number is not None:
         salvage_retry = retry_failed_salvage_push(
             state_file,
@@ -3468,8 +2127,6 @@ def create_worktree(
             ),
         )
         if salvage_retry.on_origin and recovery is None:
-            # Recovery attaches to a branch with commits on its own; a plain
-            # fresh dispatch would reset to base and fork from the pushed work.
             rework = True
         elif salvage_retry.defer:
             raise WorktreeProbeFailedError(
@@ -3479,7 +2136,6 @@ def create_worktree(
             )
 
     if recovery is not None:
-        # Validate that the recovery record matches the requested branch
         recovery_branch = recovery.get("branch_name")
         if recovery_branch != branch:
             raise RuntimeError(
@@ -3487,39 +2143,22 @@ def create_worktree(
                 f"requested branch {branch!r}"
             )
 
-        # Issue #282: verify the prior worker is actually dead before any
-        # destructive reset. If the recorded PID (or sessions.db real activity)
-        # says the worker is still alive, abort the redispatch and let the
-        # orchestrator restore the in-progress label.
-        # Issue #1476 rework: the probe must run against the checkout the
-        # prior worker actually ran in — for a branch registered in a foreign
-        # worktree, sessions.db rows and file mtimes live under the foreign
-        # path, and a probe pointed at the managed slug path reports a
-        # permanently-absent worker while the real one is still moving.
         probe_path = worktree_path
         registered_wt = find_branch_worktree(list_worktrees(repo_root), branch)
         if registered_wt is not None:
             probe_path = Path(registered_wt["worktree"])
         _probe_recovery_liveness(recovery, probe_path, config, issue_number)
 
-        # Issue #110: Check if the branch exists on origin before attempting fetch
-        # If the branch doesn't exist on origin (killed before first push), fall through
-        # to fresh dispatch instead of failing with fetch error 128
-        # If the probe fails (network/auth error), abort dispatch to avoid data loss
         remote_exists = None
         if _has_origin_remote(repo_root):
             remote_exists = _remote_branch_exists(repo_root, branch)
             if remote_exists is None:
-                # Probe failed: abort dispatch to avoid triggering fallback on transient error
                 raise RuntimeError(
                     f"Failed to probe remote branch {branch!r} for recovery: "
                     f"transient network or auth error. Aborting dispatch to avoid data loss."
                 )
         if remote_exists is False:
-            # Branch doesn't exist on origin - this is a killed-before-push session
-            # Fall through to fresh dispatch (rework=False) after cleaning up local state
             reclaimed = "fetch-fallback"
-            # Clean up any local worktree/branch that might exist
             existing_worktrees = list_worktrees(repo_root)
             existing_wt = next(
                 (wt for wt in existing_worktrees if Path(wt["worktree"]) == worktree_path),
@@ -3527,47 +2166,28 @@ def create_worktree(
             )
             if existing_wt:
                 wt_path = Path(existing_wt["worktree"])
-                # Check if it's on the correct branch (should be, since it's our recovery record)
                 wt_branch = existing_wt.get("branch", "")
                 normalized_wt_branch = wt_branch.replace("refs/heads/", "")
                 if (
                     normalized_wt_branch == branch
                     or normalized_wt_branch == f"refs/heads/{branch}"
                 ):
-                    # It's our worktree - refuse to reset it if it holds local work
                     _raise_if_unsafe_to_reset(wt_path)
-                    # Remove the worktree (junction-safe)
                     if not remove_worktree(repo_root, wt_path, force=True):
                         raise RuntimeError(
                             f"Failed to remove leftover worktree {wt_path} for recovery"
                         )
-                    # Refresh so the branch-checkout lookup below does not see
-                    # the just-removed managed entry.
                     existing_worktrees = list_worktrees(repo_root)
             if find_branch_worktree(existing_worktrees, branch) is not None:
-                # Issue #1476: the branch is checked out in a worktree the
-                # orchestrator did not create — it cannot be deleted, so the
-                # clean-restart path is unreachable (`git branch -D` on a
-                # checked-out branch fails, surfacing a bare RuntimeError).
-                # Route to the rework block, whose adoption gate applies
-                # recovery's ownership rule: a writer marker must prove a
-                # prior orchestrator session ran there.
                 rework = True
             else:
-                # Delete the local branch if it exists
                 branch_result = run_captured(
                     ["git", "branch", "--list", branch],
                     cwd=repo_root,
                     timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
                 )
                 if branch_result.ok and branch_result.stdout.strip():
-                    # fetch-fallback: refuse to reset if the branch holds local work.
                     _raise_if_unsafe_to_reset(worktree_path)
-                    # The branch never made it to origin, so any commits here are
-                    # local-only. If the guard allowed the reset, the worktree is
-                    # clean and the branch has no local commits, so we can safely
-                    # remove the branch. Snapshot the tip before deleting it, best-
-                    # effort, as a defensive artifact for post-mortem.
                     _snapshot_before_delete(branch)
                     branch_delete_result = run_captured(
                         ["git", "branch", "-D", branch],
@@ -3579,10 +2199,7 @@ def create_worktree(
                             f"Failed to delete branch {branch!r} for recovery: "
                             f"{branch_delete_result.error or branch_delete_result.stderr}"
                         )
-            # Fall through to fresh dispatch below (rework=False)
         else:
-            # Branch exists on origin or no origin - proceed with normal recovery logic
-            # Check if a worktree exists at the expected path (by slug)
             existing_worktrees = list_worktrees(repo_root)
             existing_wt = next(
                 (wt for wt in existing_worktrees if Path(wt["worktree"]) == worktree_path),
@@ -3590,11 +2207,7 @@ def create_worktree(
             )
 
             if existing_wt:
-                # AC #3: Fail loudly if the worktree at the expected path is on a FOREIGN branch
-                # (i.e., a worktree whose branch does not match our recovery record).
-                # This protects against clobbering work that is not ours.
                 wt_branch = existing_wt.get("branch", "")
-                # Normalize branch names for comparison (strip refs/heads/ prefix)
                 normalized_wt_branch = wt_branch.replace("refs/heads/", "")
                 if (
                     normalized_wt_branch != branch
@@ -3606,39 +2219,26 @@ def create_worktree(
                         f"This is not our crashed worker — refusing to clobber foreign work."
                     )
 
-                # Worktree exists on the correct branch: check if it has commits beyond the merge-base
                 wt_path = Path(existing_wt["worktree"])
-                # Issue #3226: sweep reserved-name strays before judging
-                # dirt — a stray is never the dead worker's work, and an
-                # unswept one would force this worktree down the rework
-                # path (where its capture then fails) on every requeue.
                 remove_reserved_name_strays(
                     wt_path, state_file=state_file, issue_number=issue_number
                 )
-                # Check for dirty working tree, ignoring orchestrator-injected files.
                 try:
                     has_dirty = _worker_authored_dirty(wt_path, injected_paths, materialize_dirs)
                 except WorktreeProbeFailedError:
-                    # If the probe fails (index lock, corruption, permissions), treat as dirty to be safe
                     has_dirty = True
 
-                # Check for commits beyond merge-base with resolved_base_ref
                 ahead = git_probes.commits_ahead(repo_root, resolved_base_ref, branch, via=_GIT)
-                # An undetermined count reads as "has commits".
                 has_commits = not ahead.zero
 
                 if has_commits or has_dirty:
-                    # Has work: reuse via rework-style attach
-                    # Fall through to rework logic below by setting rework=True
                     rework = True
                 else:
-                    # Clean: remove worktree and branch, then create fresh
                     _raise_if_unsafe_to_reset(wt_path)
                     if not remove_worktree(repo_root, wt_path, force=True):
                         raise RuntimeError(
                             f"Failed to remove leftover worktree {wt_path} for recovery"
                         )
-                    # Delete the branch and check the result
                     _raise_if_unsafe_to_reset(worktree_path)
                     _snapshot_before_delete(branch)
                     branch_delete_result = run_captured(
@@ -3652,38 +2252,24 @@ def create_worktree(
                             f"{branch_delete_result.error or branch_delete_result.stderr}"
                         )
                     reclaimed = "pruned"
-                    # Fall through to fresh dispatch below (rework=False)
             else:
-                # No worktree exists at the managed path — but the branch may
-                # still be checked out in a worktree the orchestrator did not
-                # create (issue #1476). Route to the rework block, whose
-                # adoption gate applies recovery's ownership rule (a writer
-                # marker must prove a prior orchestrator session ran there),
-                # instead of deleting a branch we cannot prove is ours —
-                # `git branch -D` on a checked-out branch fails anyway and
-                # would surface a bare RuntimeError.
                 if find_branch_worktree(existing_worktrees, branch) is not None:
                     rework = True
                 else:
-                    # Check if branch exists
                     branch_result = run_captured(
                         ["git", "branch", "--list", branch],
                         cwd=repo_root,
                         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
                     )
                     if branch_result.ok and branch_result.stdout.strip():
-                        # Branch exists without worktree: check commits and reuse or delete
                         ahead = git_probes.commits_ahead(
                             repo_root, resolved_base_ref, branch, via=_GIT
                         )
-                        # An undetermined count reads as "has commits".
                         has_commits = not ahead.zero
 
                         if has_commits:
-                            # Has commits: reuse via rework-style attach
                             rework = True
                         else:
-                            # Clean: delete branch and create fresh
                             _raise_if_unsafe_to_reset(worktree_path)
                             _snapshot_before_delete(branch)
                             branch_delete_result = run_captured(
@@ -3697,20 +2283,10 @@ def create_worktree(
                                     f"{branch_delete_result.error or branch_delete_result.stderr}"
                                 )
                             reclaimed = "pruned"
-                            # Fall through to fresh dispatch below (rework=False)
 
     if rework:
-        # Rework mode: branch already exists, reuse or attach to it
         existing_worktrees = list_worktrees(repo_root)
 
-        # Issue #461: a leftover worktree can occupy the target path DETACHED
-        # (crashed attempt, reboot mid-rework). `git worktree list --porcelain`
-        # emits no `branch` line for a detached worktree, so the branch-name
-        # match below can never see it — and the attach path's
-        # `git worktree add` against the still-registered directory then fails
-        # with exit 128 on every pass, forever. Reclaim by path first,
-        # mirroring the fresh-dispatch reclaim (issue #110) and the recovery
-        # path, before falling back to the branch-name lookup.
         stale_at_path = next(
             (wt for wt in existing_worktrees if Path(wt["worktree"]) == worktree_path),
             None,
@@ -3719,16 +2295,12 @@ def create_worktree(
             stale_branch = (stale_at_path.get("branch") or "").replace("refs/heads/", "")
             if stale_branch != branch:
                 if not worktree_path.exists():
-                    # Directory missing but still registered: prune the record.
                     run_captured(
                         ["git", "worktree", "prune"],
                         cwd=repo_root,
                         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
                     )
                 else:
-                    # Refuse to clobber uncommitted or unpushed work — a dirty
-                    # leftover needs attention, not silent deletion. The branch
-                    # ref itself is never deleted here, only the checkout.
                     _raise_if_unsafe_to_reset(worktree_path)
                     if not remove_worktree(repo_root, worktree_path, force=True):
                         raise RuntimeError(
@@ -3737,47 +2309,20 @@ def create_worktree(
                         )
                 existing_worktrees = list_worktrees(repo_root)
 
-        # Branch names in git worktree list may have refs/heads/ prefix
         existing_wt = find_branch_worktree(existing_worktrees, branch)
 
         if existing_wt:
-            # Issue #1118 refused every worktree at a foreign path; issue
-            # #1476 reworks that into a checked adoption. The branch-name
-            # lookup above spans ALL registered worktrees, so a branch
-            # checked out by the operator in a different directory (e.g.
-            # .claude/worktrees/<name>) previously produced
-            # worktree_foreign_writer on every dispatch pass — git refuses a
-            # second checkout of the same branch, so nothing could ever clear
-            # the block and the issue escalated dispatch_blocked_environment
-            # on a live checkout holding real PR commits. A safe foreign
-            # checkout is adopted for the rework session; anything unsafe
-            # still raises WorktreeForeignWriterError.
             existing_wt_path = Path(existing_wt["worktree"])
             foreign_adopted = False
             if existing_wt_path != worktree_path:
                 foreign_adopted = _adopt_foreign_checkout(existing_wt_path, existing_worktrees)
-            # Reuse existing worktree: fetch and fast-forward to origin tip
             worktree_path = existing_wt_path
-            # Issue #1118: a dirty worktree at adoption time is an independent
-            # hard stop — never commit tracked modifications the shim did not
-            # itself produce. In recovery mode the dirt is a prior (owned)
-            # worker's partial work, so the check is skipped there.
-            #
-            # The ``.venv`` junction is orchestrator scaffolding (a reparse
-            # point, not worker content), so it is excluded from the dirty
-            # check — a leftover junction from a prior dispatch must not
-            # trigger a false positive here. It is unlinked below when
-            # ``venv_source`` is None.
             if recovery is None:
                 dirty_injected = injected_paths
                 venv_link = worktree_path / ".venv"
                 if is_junction(venv_link):
                     dirty_injected = injected_paths + (".venv",)
                 if not foreign_adopted:
-                    # Issue #3226: sweep reserved-name strays before judging
-                    # dirt. A foreign checkout's files are its owner's — the
-                    # sweep never runs there, the same rule the capture and
-                    # clean below already follow.
                     remove_reserved_name_strays(
                         worktree_path, state_file=state_file, issue_number=issue_number
                     )
@@ -3786,11 +2331,6 @@ def create_worktree(
                 )
                 if dirty_reason:
                     if foreign_adopted:
-                        # Issue #1476: uncommitted work in a foreign checkout
-                        # is never adopted, rescue-captured, or cleaned — it
-                        # belongs to whoever owns the checkout, and rescue
-                        # capture must not write refs for work we refuse to
-                        # touch.
                         raise WorktreeForeignWriterError(
                             worktree_path=worktree_path,
                             pid=None,
@@ -3798,18 +2338,11 @@ def create_worktree(
                             detail=f"uncommitted changes present ({dirty_reason})",
                         )
                     _capture_or_raise(worktree_path, dirty_reason, dirty_injected)
-            # Only fetch if origin remote exists (deterministic check) —
-            # and only when the branch is not provably absent from origin
-            # (recovery's ls-remote probe). A killed-before-push branch has
-            # no ``origin/<branch>`` to fetch; fetching it hard-fails and
-            # would re-create the #1476 retry loop for an adopted checkout.
             if _has_origin_remote(repo_root) and remote_exists is not False:
-                # Fetch the remote-tracking ref only (branch:<branch> fails when branch is checked out)
                 fetch_result = _run_remote_captured(
                     ["git", "fetch", "origin", branch],
                     cwd=repo_root,
                 )
-                # Fast-forward inside the worktree if fetch succeeded
                 if fetch_result.ok:
                     ff_result = run_captured(
                         ["git", "merge", "--ff-only", f"origin/{branch}"],
@@ -3818,11 +2351,6 @@ def create_worktree(
                     )
                     if not ff_result.ok:
                         if foreign_adopted and recovery is None:
-                            # Issue #1476: catching a diverged branch up to
-                            # origin requires ``git reset --hard``, which the
-                            # orchestrator may only run on worktrees it owns.
-                            # Refuse — the foreign checkout and its commits
-                            # stay exactly as found.
                             raise WorktreeForeignWriterError(
                                 worktree_path=worktree_path,
                                 pid=None,
@@ -3832,11 +2360,6 @@ def create_worktree(
                                     "refusing to reset a foreign checkout"
                                 ),
                             )
-                        # Non-fast-forward: the PR branch was rebased or force-pushed
-                        # on origin. For an open PR, origin is authoritative; snapshot
-                        # the old tip (best-effort), compare patch-ids, and reset.
-                        # Uncommitted worker-authored edits must survive, so refuse
-                        # to reset a dirty worktree even when the branch diverged.
                         dirty_reason = _worktree_dirty_reason(
                             worktree_path, injected_paths, materialize_dirs
                         )
@@ -3865,7 +2388,6 @@ def create_worktree(
                                 f"{reset_result.error or reset_result.stderr}"
                             )
                         reclaimed = reset_reason
-                # If fetch failed with origin present, raise (real network/error failure)
                 if not fetch_result.ok:
                     raise RuntimeError(
                         f"[git fetch origin {branch}] Fetch failed for rework branch {branch!r}: "
@@ -3879,19 +2401,11 @@ def create_worktree(
                     resolved_base_ref,
                     injected_paths,
                     materialize_dirs,
-                    # A borrowed checkout's scaffolding-named files are the
-                    # owner's — never repaired (deleted) for them.
                     allow_scaffolding_repair=not foreign_adopted,
                 )
             venv_link = worktree_path / ".venv"
             venv_junction: Path | None = None
             if foreign_adopted:
-                # Issue #1476: never write scaffolding into a borrowed
-                # checkout — no junction creation — and never remove the
-                # owner's junction here. The shared-venv write-through hazard
-                # is enforced at launch instead: ``sanitize_env`` unlinks any
-                # ``.venv`` reparse point inside a git worktree before the
-                # worker's ``uv sync`` can follow it.
                 pass
             elif venv_source is not None:
                 if venv_link.exists() or is_junction(venv_link):
@@ -3901,19 +2415,12 @@ def create_worktree(
                         _create_junction_or_symlink(venv_link, venv_source)
                         venv_junction = venv_link
                     except (OSError, RuntimeError):
-                        # Clean up the orphan worktree (but not the branch, which already exists in rework mode)
                         remove_worktree(repo_root, worktree_path, force=True, branch=None)
                         raise
             else:
-                # If a pre-existing .venv junction from the previous default era
-                # is present, unlink it so the worker's uv sync creates a local
-                # .venv instead of writing through the reparse point.
                 if is_junction(venv_link):
                     _unlink_reparse_point(venv_link)
             if foreign_adopted and state_file is not None:
-                # Issue #1476: adoption is a borrowed-checkout dispatch — the
-                # teardown/ownership semantics differ from a managed worktree,
-                # so make it observable (best-effort inside the helper).
                 log_foreign_adopted(
                     state_file,
                     issue_number=issue_number,
@@ -3932,26 +2439,17 @@ def create_worktree(
                 foreign_adopted=foreign_adopted,
             )
         else:
-            # No existing worktree: attach to existing branch (no -b flag)
-            # Fetch first to ensure we materialize at the origin tip, but only if origin exists
             if _has_origin_remote(repo_root):
                 fetch_result = _run_remote_captured(
                     ["git", "fetch", "origin", branch],
                     cwd=repo_root,
                 )
-                # If fetch failed with origin present, raise (real network/error failure)
                 if not fetch_result.ok:
                     raise RuntimeError(
                         f"[git fetch origin {branch}] Fetch failed for rework branch {branch!r}: "
                         f"{fetch_result.error or fetch_result.stderr}"
                     )
 
-                # Decide whether the local branch can stay at its current tip.
-                # origin/branch is an ancestor of branch -> local is ahead/equal,
-                # so keep the local tip (it contains the origin work). Otherwise
-                # branch is behind or diverged; trust origin and reset the ref.
-                # An absent local branch is created from origin; a probe that
-                # cannot answer between two present tips refuses (no move).
                 local_tip = git_probes.ref_tip(repo_root, f"refs/heads/{branch}", via=_GIT)
                 local_absent = local_tip.absent
                 if local_tip.inconclusive:
@@ -3962,7 +2460,6 @@ def create_worktree(
                 if not local_absent and not origin_is_ancestor:
                     branch_is_ancestor = _ancestry_or_raise(repo_root, branch, f"origin/{branch}")
                 if not origin_is_ancestor and not branch_is_ancestor:
-                    # Diverged: snapshot, guard, and hard-reset the local ref.
                     _snapshot_before_delete(branch)
                     base_branch = (
                         resolved_base_ref[len("origin/") :]
@@ -3980,9 +2477,6 @@ def create_worktree(
                         else _rework_reset_reason(repo_root, branch, resolved_base_ref)
                     )
                 if not origin_is_ancestor:
-                    # Local is behind or diverged: set branch to origin tip.
-                    # When diverged this is a hard reset; when behind it is a
-                    # fast-forward. Either way origin is authoritative for an open PR.
                     update_result = run_captured(
                         ["git", "branch", "-f", branch, f"origin/{branch}"],
                         cwd=repo_root,
@@ -4013,10 +2507,6 @@ def create_worktree(
                     materialize_dirs,
                 )
     else:
-        # Fresh dispatch: create new branch off base_ref
-        # Issue #110: Stale worktree reclamation before git worktree add
-        # Issue #461: a pristine orchestrator-created leftover worktree can be
-        # reclaimed directly without a remote fetch or ls-remote probe.
         existing_worktrees = list_worktrees(repo_root)
         existing_wt = next(
             (wt for wt in existing_worktrees if Path(wt["worktree"]) == worktree_path),
@@ -4026,7 +2516,6 @@ def create_worktree(
         if existing_wt:
             wt_path = Path(existing_wt["worktree"])
             if not wt_path.exists():
-                # Directory missing but worktree still registered: prune it
                 run_captured(
                     ["git", "worktree", "prune"],
                     cwd=repo_root,
@@ -4034,19 +2523,11 @@ def create_worktree(
                 )
                 reclaimed = "pruned"
             elif _is_pristine_orchestrator_worktree(repo_root, wt_path, resolved_base_ref):
-                # Reuse the pristine leftover worktree directly. It is already
-                # at the current dispatch base (remote-tracking bases are
-                # fetched and reset in-place by the pristine check), and it has
-                # no worker-authored changes.
                 worktree_path = wt_path
                 reclaimed = "reused"
                 need_worktree_add = False
             else:
-                # Refuse to reset a worktree that still contains local work.
-                # Partial/dirty worktrees are the redispatch case, not the fresh
-                # dispatch case (issue #257).
                 _raise_if_unsafe_to_reset(wt_path)
-                # Directory is clean and has no local commits: remove and recreate
                 if not remove_worktree(repo_root, wt_path, force=True):
                     raise RuntimeError(
                         f"git worktree remove failed for stale worktree {wt_path} for fresh dispatch"
@@ -4054,18 +2535,13 @@ def create_worktree(
                 reclaimed = "pruned"
 
         if need_worktree_add:
-            # Delete the branch if it exists (it might be leftover from a killed session)
             branch_result = run_captured(
                 ["git", "branch", "--list", branch],
                 cwd=repo_root,
                 timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
             )
             if branch_result.ok and branch_result.stdout.strip():
-                # Refuse to reset a branch that still contains local commits.
                 _raise_if_unsafe_to_reset(worktree_path)
-                # Leftover branch from a killed session may hold real, unpushed
-                # commits (e.g. it died between committing and pushing) — snapshot
-                # before reclaiming it, same as the fetch-fallback recovery path.
                 _snapshot_before_delete(branch)
                 branch_delete_result = run_captured(
                     ["git", "branch", "-D", branch],
@@ -4105,11 +2581,6 @@ def create_worktree(
                     f"git worktree add failed for branch {branch!r}: {result.error or result.stderr}"
                 )
 
-    # Issue #2289: a fresh dispatch (not a rework/recovery attach of existing
-    # work) whose previous attempt died of a provider throttle starts from that
-    # death's preserved work instead of the bare base. Runs before the venv
-    # junction and materialized dirs exist so a failed seed restores a pristine
-    # tree. Best-effort: never raises, never blocks the dispatch.
     resumed_attempt: ResumedAttempt | None = None
     if not rework and (config is None or config.dispatch.resume_throttled_attempts):
         try:
@@ -4121,8 +2592,6 @@ def create_worktree(
                 scaffolding=(*injected_paths, *materialize_dirs),
             )
         except ResumeRestoreError:
-            # The tree is not provably the base (conflict markers / wrong HEAD):
-            # never launch on it. Same teardown as the other post-add failures.
             remove_worktree(repo_root, worktree_path, force=True, branch=branch)
             raise
 
@@ -4133,20 +2602,15 @@ def create_worktree(
             _create_junction_or_symlink(venv_link, venv_source)
             venv_junction = venv_link
         except (OSError, RuntimeError):
-            # Clean up the orphan worktree and branch if junction creation fails
-            # (to prevent leaks on stale .venv or bad venv_source)
-            # In rework mode, the branch already exists, so don't delete it
             delete_branch = None if rework else branch
             remove_worktree(repo_root, worktree_path, force=True, branch=delete_branch)
             raise
 
-    # Materialize git-excluded directories into the worktree
     materialized_paths: list[str] = []
     for dir_path in materialize_dirs:
         try:
             written = _materialize_directory(repo_root, worktree_path, dir_path)
         except (OSError, RuntimeError) as exc:
-            # Clean up the worktree and branch if materialization fails
             delete_branch = None if rework else branch
             remove_worktree(repo_root, worktree_path, force=True, branch=delete_branch)
             raise RuntimeError(
@@ -4176,77 +2640,22 @@ def remove_worktree(
     branch: str | None = None,
     sleep: Callable[[float], None] = time.sleep,
 ) -> bool:
-    """Remove a worktree, taking care never to follow reparse points into a
-    shared virtualenv or other targets.
-
-    Teardown order is mandatory:
-      1. If ``<worktree>/.venv`` exists and is a real directory (not a
-         junction/symlink), ABORT and return False unless ``force=True`` —
-         and even then, the directory is removed as part of the normal tree
-         deletion, never a junction target.
-      2. If ``.venv`` is a junction/symlink, unlink the reparse point itself.
-      3. Unlink any other reparse points found anywhere under the worktree so
-         ``git worktree remove``/``shutil.rmtree`` cannot follow them.
-      4. ``git worktree remove``.
-      5. On failure, ``git worktree prune`` to clear stale metadata, then a
-         reparse-point-safe ``shutil.rmtree`` fallback (only when ``force=True``
-         so we do not destroy uncommitted work the caller asked us to keep).
-         If the worktree survives that, retry reclaiming just the relocated
-         worker-tmp dir (issue #1767 follow-up: a lingering child-process
-         file handle there alone can block the whole-tree rmtree) with a
-         short backoff, then retry the whole-tree rmtree once more.
-      6. Verify the directory is actually gone; if not, report failure and
-         log the worker-tmp dir explicitly when it is still the reason.
-         When the fallback (not ``git worktree remove`` itself) removed the
-         directory, run ``git worktree prune`` again: the pre-fallback prune
-         found nothing prunable while the directory still looked live, and a
-         stale admin entry left behind would block ``git branch -D`` with
-         "cannot delete branch ... used by worktree at ..." (issue #1786).
-      7. If ``branch`` is provided, delete the branch with ``git branch -D``.
-
-    Returns False for expected failures (real .venv dir without force, git
-    command failure, directory survives); never raises for those. Programmer
-    errors surface as False via a failed git command.
-
-    ``sleep`` is exposed purely for deterministic tests of the worker-tmp
-    reclaim backoff (see ``_reclaim_worker_tmp_dir``); production callers
-    never need to pass it.
-    """
     venv_path = worktree_path / ".venv"
     if venv_path.exists() or is_junction(venv_path):
-        # Any OS-level failure removing the reparse point / local venv is an
-        # "expected failure" per this function's contract (a locked/open file
-        # under force=True raises PermissionError/WinError 32) — return False,
-        # never raise, so one worktree's teardown can't crash the whole batch.
         try:
             if is_junction(venv_path):
-                # Unlink the reparse point itself; never follow into the target.
                 _unlink_reparse_point(venv_path)
             elif venv_path.is_dir():
                 if not force:
                     return False
-                # Real .venv directory: let git remove --force / rmtree delete it.
             else:
                 venv_path.unlink()
         except OSError:
             return False
 
-    # Remove any other directory symlinks/junctions in the tree before git or
-    # rmtree touch it.  This is the single point of enforcement for reparse
-    # point safety during worktree teardown (issue #462).
     _unlink_worktree_reparse_points(worktree_path)
 
     if force:
-        # Issue #3226: a Windows-reserved-name stray defeats both
-        # ``git worktree remove`` ("Directory not empty") and the rmtree
-        # fallback below (WinError 5 — an ordinary unlink addresses the
-        # device, not the file), so one leftover makes the worktree
-        # unremovable. Under force the caller already authorized
-        # destruction, so sweep the strays via the extended-length form
-        # first. Without force the sweep is skipped: a stray counting as
-        # "something to keep" is the same refusal git applies to any
-        # untracked file, and deleting it would quietly turn that refusal
-        # into a removal.
         swept = remove_reserved_name_strays(worktree_path)
         if swept.removed or swept.failed:
             logger.warning(
@@ -4266,33 +2675,18 @@ def remove_worktree(
         run_captured(
             ["git", "worktree", "prune"], cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS
         )
-        # When the caller has explicitly forced removal, fall back to a
-        # reparse-point-safe rmtree.  Without force we must not silently
-        # delete a worktree that git refused to remove (e.g. uncommitted work).
         if force:
             _robust_rmtree(worktree_path)
             if worktree_path.exists():
-                # Issue #1767 follow-up: relocating worker TMP/TEMP/TMPDIR
-                # inside the worktree means a lingering handle under that one
-                # subdirectory alone can block the whole-tree rmtree above.
-                # Retry reclaiming just worker-tmp (the Windows handle-
-                # release window is short), then retry the full removal once
-                # more if that unblocked it.
                 if _reclaim_worker_tmp_dir(worktree_path, sleep=sleep):
                     _robust_rmtree(worktree_path)
 
-    # Post-delete verification: report failure if the directory survived.
     if not git_result_ok and not force:
         worktree_removed = False
     else:
         worktree_removed = not worktree_path.exists() and not is_junction(worktree_path)
 
     if not worktree_removed and force:
-        # Diagnostic per issue #1767 follow-up: name the likely cause instead
-        # of surfacing a generic, opaque worktree-removal failure. A worker-
-        # tmp dir that still exists here means the retry above did not
-        # unblock it (most likely a child process that has not yet released
-        # its file handle).
         lingering_tmp_dir = layout.worker_tmp_dir(worktree_path)
         if lingering_tmp_dir.exists():
             logger.warning(
@@ -4304,18 +2698,10 @@ def remove_worktree(
             )
 
     if not git_result_ok and worktree_removed:
-        # Issue #1786: the prune above ran before the rmtree fallback, while
-        # the directory still existed and looked live, so it cleared nothing.
-        # Prune again now that the fallback actually removed the tree -- the
-        # stale "prunable" admin entry would otherwise survive to block
-        # ``git branch -D`` below, leaking the branch behind a false failure.
         run_captured(
             ["git", "worktree", "prune"], cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS
         )
 
-    # Delete the branch if provided (to prevent branch leaks on launch failure)
-    # Attempt branch deletion independently of worktree-removal success to avoid
-    # leaking branches when worktree removal itself fails (e.g., Windows file locks)
     branch_deleted = True
     if branch is not None:
         branch_result = run_captured(
@@ -4329,7 +2715,6 @@ def remove_worktree(
 
 
 def _commit_exists_locally(repo_root: Path, sha: str) -> bool:
-    """True if ``sha`` resolves to a commit object already present locally."""
     return git_probes.commit_exists(repo_root, sha, via=_GIT).yes
 
 
@@ -4339,27 +2724,6 @@ def inspect_worktree_state(
     injected_paths: tuple[str, ...] = (),
     materialize_dirs: tuple[str, ...] = (),
 ) -> WorktreeInspection:
-    """Inspect a worker worktree after the process dies.
-
-    Returns a ``WorktreeInspection`` describing whether the worker has:
-    - completed work (clean working tree and commits ahead of the dispatch base)
-    - partial work (uncommitted changes)
-    - no commits (clean and at the base)
-    - unknown (git probing failed)
-
-    This is the single enforcement point for worktree inspection; it is used by
-    both the workflow dead-session lane and reconcile.py drift detection.
-    """
-    # Issue #660: api workers set worktree_path="" (they do not use dedicated
-    # worktrees). Path("") normalizes to Path("."), which would pass the
-    # is_dir() check below and probe the *caller's* cwd with real git
-    # merge-base/rev-list calls. If that cwd has local commits ahead of its
-    # resolved default branch (a normal state for a live checkout), the
-    # inspection returns COMPLETED, which forces the dead-session
-    # classification lanes (workflow.py / reconcile.py) to "unpublished_work"
-    # and skips the log-tail based provider-auth/quota/crash classification
-    # entirely. Short-circuit an empty/unset path to UNKNOWN so those lanes
-    # fall through to log-tail analysis instead.
     if worktree_path == Path(""):
         return WorktreeInspection(
             WorktreeState.UNKNOWN,
@@ -4393,21 +2757,6 @@ def inspect_worktree_state(
 
     comparison_ref = resolved_base_ref
     if resolved_base_ref == "HEAD":
-        # Pure-local repo (no origin). ``"HEAD"`` is relative to whoever asks:
-        # at worktree *creation* the resolver runs in the main checkout, so it
-        # names the dispatch base; here it runs inside the worker's worktree,
-        # so it names the worker's own tip and ``merge-base HEAD HEAD`` makes
-        # ``ahead_count`` 0 by construction -- every finished local worker
-        # would read as NO_COMMITS. Re-anchor to the main worktree's HEAD, the
-        # commit ``"HEAD"`` meant when this worktree was cut. The main checkout
-        # moving forward since is harmless: merge-base still finds the fork
-        # point. Unresolvable is UNKNOWN, never a confident NO_COMMITS.
-        #
-        # Only the comparison anchor changes. ``resolved_base_ref`` still
-        # reports ``"HEAD"``: consumers hand it to ``resolve_base_branch_name``
-        # with ``cwd=repo_root``, where ``"HEAD"`` correctly means "the main
-        # checkout's current branch" and a bare SHA would fall through to the
-        # hardcoded ``main`` last resort.
         main_head = _main_worktree_head(worktree_path)
         if main_head is None:
             return WorktreeInspection(
@@ -4473,22 +2822,6 @@ def push_branch(
     *,
     dry_run: bool = False,
 ) -> tuple[bool, str | None]:
-    """Push ``branch`` to origin and verify via ``git ls-remote``.
-
-    Returns ``(ok, error)``. Pushes can fail silently on some transports, so the
-    remote branch tip is explicitly checked and compared to the local branch tip.
-
-    Issue #1326: ``dry_run=True`` short-circuits before the ``git push``
-    subprocess call, returning ``(True, None)`` -- the natural "nothing
-    happened" result shape (the push neither failed nor produced a remote tip
-    to verify). This mirrors ``_reconcile_locked``'s explicit-threading
-    convention: the orchestrator's ``dry_run`` flag is threaded directly,
-    rather than going through ``WriteGate`` (which covers state.json /
-    events.db / label-transition / process-kill primitives, not git-level
-    mutations). Downstream callers' own state writes and label transitions
-    remain gated by ``WriteGate``; the ``gh pr create`` that follows in
-    ``_attempt_salvage`` is gated at the ``GitHub`` client sink level.
-    """
     try:
         branch = require_valid_ref_name(branch, context="push_branch branch")
     except ValueError as exc:
@@ -4532,26 +2865,6 @@ def push_branch(
 
 
 def salvage_branch_empty_diff(repo_root: Path, branch: str, base_ref: str) -> bool:
-    """Return True if ``branch``'s tree is identical to current main's tree.
-
-    A salvage PR whose net diff is empty is definitionally vestigial -- there is
-    nothing to preserve that is not already on the default branch. This is the
-    cheap tree-level check (issue #1221, check 3): compare the branch tip's
-    tree SHA against the live default branch's tree SHA.
-
-    ``git fetch origin <base>`` is run first so the comparison sees the *live*
-    remote tip, not a stale tracking ref. The race this exists for is exactly a
-    tracking ref that lags behind a merge that just landed: ``inspect_worktree_state``
-    resolved its base against the same stale ref and saw COMPLETED (ahead of the
-    old tip), so without this fetch the salvage would open a duplicate PR for
-    work that is already on main.
-
-    Fails safe (returns False = "do not skip salvage") on any git error -- a
-    transient fetch/rev-parse failure falls back to opening the PR, which a
-    human reviews anyway. ``git fetch`` does not move HEAD and is safe to run
-    against a checkout a supervisor is actively using (see ``main_ci_reclaim``
-    for the same rationale).
-    """
     base_branch = resolve_base_branch_name(repo_root, base_ref)
     fetch = _run_remote_captured(
         ["git", "fetch", "origin", base_branch],
@@ -4579,34 +2892,6 @@ def salvage_branch_empty_diff(repo_root: Path, branch: str, base_ref: str) -> bo
 
 
 def salvage_branch_reachable_from_main(repo_root: Path, branch: str, base_ref: str) -> bool:
-    """Return True if ``branch``'s tip is an ancestor of the live base branch.
-
-    Issue #1241: ``salvage_branch_empty_diff`` compares tree SHAs and misses the
-    common rework-salvage race that motivated this check. The salvage head was a
-    PARENT of the merge commit that landed minutes earlier, so it IS reachable
-    from origin/main (an ancestor) but its tree differs -- main advanced past it
-    via the merge (and possibly further with unrelated commits). A tree-equality
-    check reads "not empty" and opens a duplicate PR; an ancestry check reads
-    "already on main" and skips it. The motivating incident (jc #1677 vs #1673)
-    was exactly this shape: PR #1673 merged the work to main at 22:22Z, the
-    linked issue closed, and three minutes later salvage opened duplicate PR
-    #1677 from a stale worktree whose head commit was already an ancestor of the
-    merge commit.
-
-    ``git fetch origin <base>`` is run first so the ancestry test sees the
-    *live* remote tip, not a stale tracking ref -- the same race
-    ``salvage_branch_empty_diff`` defends against, applied to the stronger
-    check. ``git merge-base --is-ancestor <branch> origin/<base>`` exits 0 when
-    every commit reachable from ``branch`` is also reachable from
-    ``origin/<base>`` (i.e. the branch carries nothing new).
-
-    Fails open (returns False = "do not skip salvage") on any git error -- a
-    transient fetch / ref-resolution / ancestry-check failure falls back to
-    opening the PR, which a human reviews anyway. Only POSITIVE evidence that
-    the work is already on main causes a skip; uncertain state must never
-    silently discard stranded work. ``git fetch`` does not move HEAD and is safe
-    to run against a checkout a supervisor is actively using.
-    """
     base_branch = resolve_base_branch_name(repo_root, base_ref)
     fetch = _run_remote_captured(
         ["git", "fetch", "origin", base_branch],
@@ -4618,36 +2903,19 @@ def salvage_branch_reachable_from_main(repo_root: Path, branch: str, base_ref: s
     branch_ref = _resolve_salvage_branch_ref(repo_root, branch)
     if branch_ref is None:
         return False
-    # ``--is-ancestor`` exits 0 when branch_ref is an ancestor of base (the
-    # work already landed), 1 when it is not (real unlanded work), and >1 on
-    # git errors (treated as "do not skip" -- fail open).
     result = _run_remote_captured(
         ["git", "merge-base", "--is-ancestor", branch_ref, base_ref_resolved],
         cwd=repo_root,
     )
     if not result.ok:
-        # A non-zero exit here covers both "not an ancestor" (exit 1, the
-        # common case -- salvage should proceed) and a genuine git error
-        # (exit >1 -- fail open, salvage should proceed). Either way, do not
-        # skip.
         return False
     return True
 
 
-# Cap on commit subjects rendered into a salvage body. A runaway branch should
-# not paste hundreds of lines into a PR description; the count is reported so
-# the elision is visible rather than silent.
 _SALVAGE_LOG_LIMIT = 20
 
 
 def _resolve_salvage_branch_ref(repo_root: Path, safe_branch: str) -> str | None:
-    """Return a ref for ``safe_branch`` that actually resolves in ``repo_root``.
-
-    Tries the local branch first, then the ``origin``-tracking ref, and
-    returns ``None`` if neither exists -- there is no evidence to report, and
-    fabricating a range against a name git has never heard of is exactly the
-    failure ``summarize_branch_work`` exists to avoid.
-    """
     local = run_captured(
         ["git", "rev-parse", "--verify", "--quiet", f"{safe_branch}^{{commit}}"],
         cwd=repo_root,
@@ -4675,69 +2943,16 @@ def summarize_branch_work(
     *,
     test_path_globs: Sequence[str] = (),
 ) -> str:
-    """Render the worker's own evidence about ``branch`` for a salvage PR body.
-
-    A salvage PR is opened by the orchestrator, not by the worker that did the
-    work, so there is no author-written body to carry the change's rationale.
-    The janitor's body gate (``review.require_tests_or_rationale``) still
-    applies to it, so a fixed boilerplate body can never pass: every salvage
-    PR would fail a gate on text the orchestrator itself wrote.
-
-    The honest input is the worker's own commit subjects plus the test files
-    the branch touched, and this renders those verbatim rather than injecting
-    the gate's keywords.
-
-    Be precise about how strong that is, because it is easy to overclaim. The
-    only case this still fails is a branch with **no commits** ahead of base:
-    that returns ``""``, leaving boilerplate that cannot match, so the gate
-    keeps a real failure mode. A branch that *does* have commits will pass,
-    including one whose commits are all "wip" and which touched no tests --
-    the ``## Tests`` heading alone satisfies the regex. That is accepted
-    deliberately, not overlooked:
-
-    - The body gate's job is "does this PR carry the author's rationale", and
-      the full commit log is that rationale. For a salvage PR it is the only
-      authored text that exists.
-    - Whether a change carries *enough* tests is ``test_adequacy``'s job, and
-      it already routes product-code-without-tests to rework and has a real
-      exemption mechanism (``Test-exempt:``). Re-litigating that here would
-      enforce one rule in two places and give the second copy no way to be
-      exempted.
-
-    ``test_path_globs`` should come from ``config.test_adequacy.test_path_globs``
-    so test-file classification has one definition repo-wide (janitor reuses
-    the same globs even when ``test_adequacy`` is disabled).
-
-    Returns a markdown block, or ``""`` when the branch history cannot be read.
-    A git failure is reported as *no evidence*, never as fabricated evidence.
-    """
     try:
         safe_branch = require_valid_ref_name(branch, context="summarize_branch_work branch")
         safe_base = require_valid_rev(base_ref, context="summarize_branch_work base_ref")
     except ValueError:
         return ""
 
-    # ``require_valid_ref_name`` checks NAME FORMAT only -- it never asks git
-    # whether ``safe_branch`` actually resolves in ``repo_root``. The
-    # orphaned-branch salvage lane (``_open_pr_for_orphaned_branch``) triggers
-    # on evidence that creates no local ref at all -- a durable
-    # ``reported_push`` record or an ``ahead_count`` from ``git ls-remote`` --
-    # so ``branch`` routinely exists only as ``refs/remotes/origin/<branch>``.
-    # Passing that bare name straight into the ranges below makes ``git log``
-    # exit 128 and the whole summary come back "", falling through to the
-    # boilerplate body this function exists to replace -- the same defect,
-    # reached through the other operand. Resolve to whichever ref actually
-    # exists before building the ranges, so both use the same resolved value.
     resolved_branch = _resolve_salvage_branch_ref(repo_root, safe_branch)
     if resolved_branch is None:
         return ""
 
-    # Two dots for log, three for diff -- deliberately different operators.
-    # ``git log A...B`` is the SYMMETRIC difference and would list commits made
-    # on the base branch since it forked, attributing unrelated work to this
-    # worker. ``A..B`` is "on B, not on A". ``git diff A...B`` conversely means
-    # "changes B introduced since the merge-base", which is the one that
-    # ignores base-branch drift.
     log_range = f"{safe_base}..{resolved_branch}"
     diff_range = f"{safe_base}...{resolved_branch}"
 
@@ -4756,13 +2971,6 @@ def summarize_branch_work(
         cwd=repo_root,
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
-    # ``None`` means "the diff never produced an answer", which is NOT the same
-    # as "the diff produced an empty answer". Collapsing the two lets a failed
-    # ``git diff`` render as "changed no test files (0 file(s) changed in
-    # total)" -- a factual claim manufactured from a command that failed, which
-    # is precisely the fabricated evidence this function's contract forbids.
-    # ``git log`` and ``git diff`` genuinely diverge here: on a branch with no
-    # merge base the log succeeds and the diff exits 128.
     changed: list[str] | None = (
         [line.strip() for line in names.stdout.splitlines() if line.strip()] if names.ok else None
     )
@@ -4773,11 +2981,6 @@ def summarize_branch_work(
     )
 
     if not subjects:
-        # The commit log IS the worker's rationale. With no commits there is
-        # nothing honest to report, and any phrasing of "no tests were changed"
-        # would still contain the gate's keywords -- passing a body that says
-        # nothing. Return nothing instead, so the janitor gate keeps a real
-        # failure mode and routes the PR to rework.
         return ""
 
     shown = subjects[:_SALVAGE_LOG_LIMIT]
@@ -4787,11 +2990,6 @@ def summarize_branch_work(
     sections = [f"## Worker's commit log\n\n{lines}"]
 
     if changed is None:
-        # Report the absence of evidence as an absence, not as a zero. This
-        # deliberately does NOT change whether the gate passes: the ``## Tests``
-        # heading already satisfies the regex on its own, which the contract
-        # above accepts on purpose for any branch that has commits. The defect
-        # being fixed is the false factual claim, not the gate outcome.
         sections.append(
             "## Tests\n\nThe set of changed files could not be determined "
             "(`git diff` failed), so this PR asserts nothing about which files "
@@ -4812,14 +3010,6 @@ def summarize_branch_work(
 
 
 def _list_worktrees_porcelain(repo_root: Path) -> tuple[list[dict], str | None]:
-    """Parse ``git worktree list --porcelain`` into one dict per worktree.
-
-    Returns a tuple of (worktrees, error_message). Invalid entries (missing
-    required 'worktree' key or unknown flag keys) are dropped entirely - every
-    returned dict is guaranteed to have a 'worktree' key with a Path value.
-    Git command failures are returned as an error string instead of an empty
-    list, so callers can distinguish "no worktrees" from "could not determine".
-    """
     result = run_captured(
         ["git", "worktree", "list", "--porcelain"],
         cwd=repo_root,
@@ -4835,7 +3025,6 @@ def _list_worktrees_porcelain(repo_root: Path) -> tuple[list[dict], str | None]:
 
     for line in result.stdout.splitlines():
         if not line.strip():
-            # Entry boundary: flush current entry if valid
             if current and not entry_malformed and "worktree" in current:
                 worktrees.append(current)
             current = {}
@@ -4845,24 +3034,18 @@ def _list_worktrees_porcelain(repo_root: Path) -> tuple[list[dict], str | None]:
         if " " in line:
             key, _, value = line.partition(" ")
         else:
-            # Space-less line: must be a known flag key
             key, value = line, True
             if key not in KNOWN_FLAG_KEYS:
-                # Unknown flag key marks this entry as malformed
                 entry_malformed = True
 
         if key == "worktree":
-            # Worktree lines must have a path (str), not True
             if isinstance(value, str):
                 current[key] = Path(value)
             else:
-                # Malformed worktree line (bare "worktree" with no path)
                 entry_malformed = True
         elif not entry_malformed:
-            # Only add other keys if entry is not already malformed
             current[key] = value
 
-    # Flush final entry if valid
     if current and not entry_malformed and "worktree" in current:
         worktrees.append(current)
 
@@ -4870,24 +3053,11 @@ def _list_worktrees_porcelain(repo_root: Path) -> tuple[list[dict], str | None]:
 
 
 def list_worktrees(repo_root: Path) -> list[dict]:
-    """Parse ``git worktree list --porcelain`` into one dict per worktree.
-
-    Invalid entries (missing required 'worktree' key or unknown flag keys) are
-    dropped entirely - every returned dict is guaranteed to have a 'worktree' key
-    with a Path value. This makes all downstream consumers safe by construction.
-
-    Git command failures return an empty list; callers that need to distinguish
-    "empty" from "unknown" should use ``_list_worktrees_porcelain``.
-    """
     worktrees, _ = _list_worktrees_porcelain(repo_root)
     return worktrees
 
 
 def _site_packages_dir(venv_path: Path) -> Path | None:
-    """Locate the ``site-packages`` directory inside a virtualenv.
-
-    Tries Windows and POSIX layouts, then falls back to a recursive search.
-    """
     candidates = [
         venv_path / "Lib" / "site-packages",
         venv_path / "lib" / "site-packages",
@@ -4905,11 +3075,6 @@ def _site_packages_dir(venv_path: Path) -> Path | None:
 
 
 def _top_level_package_names(repo_root: Path) -> frozenset[str]:
-    """Return the top-level importable package names under ``repo_root/src``.
-
-    Used to identify which ``.pth`` files in the shared venv belong to this
-    project without hardcoding the project name.
-    """
     src = repo_root / "src"
     if not src.is_dir():
         return frozenset()
@@ -4923,17 +3088,6 @@ def _top_level_package_names(repo_root: Path) -> frozenset[str]:
 
 
 def _package_directories(src_root: Path) -> frozenset[str]:
-    """Return names of importable *packages* (dirs with ``__init__.py``) under ``src_root``.
-
-    Unlike :func:`_top_level_package_names` this deliberately excludes loose
-    ``.py`` stems.  A loose stem like ``ci.py`` or ``probe.py`` is a substring
-    of foreign ``.pth`` filenames (``_editable_impl_ci_fleet.pth``,
-    ``ci_fleet_probe.pth``) and caused the self-arming false-match described in
-    issue #969: widening the verification filter to those names would have
-    auto-rewritten a foreign editable to ``repo_root/src``, producing a hard
-    ``ImportError``.  Restricting to real packages removes that coupling
-    without losing any legitimate editable target.
-    """
     if not src_root.is_dir():
         return frozenset()
     return frozenset(
@@ -4946,23 +3100,6 @@ def _package_directories(src_root: Path) -> frozenset[str]:
 def _configured_editable_roots(
     repo_root: Path,
 ) -> list[tuple[Path, frozenset[str]]]:
-    """Return ``(src_root, package_names)`` for every configured editable install.
-
-    Covers this repo's own packages under ``repo_root/src`` plus each relative
-    editable dependency declared in ``[tool.uv.sources]`` of ``pyproject.toml``
-    (e.g. ``ci-fleet = { path = "../ci_runners", editable = true }``).  Only
-    package directories are collected (see :func:`_package_directories`).
-
-    A root that does not exist on disk is omitted: it contributes no valid
-    target for either verification or repair, and a worktree that is not a
-    sibling of the real peer checkout must not be blocked by its absence
-    (mirrors ``ci_fleet_anchor.declared_ci_fleet_root``'s abstention).
-
-    The returned list is the single source of truth for "which trees does this
-    orchestrator own" used by both :func:`verify_shared_venv` (the
-    resolved-target test, issue #969 gap 2) and
-    :func:`supervise._repair_venv_pth` (per-package root targeting, gap 1).
-    """
     roots: list[tuple[Path, frozenset[str]]] = []
     main_src = (repo_root / "src").resolve()
     if main_src.is_dir():
@@ -5004,11 +3141,6 @@ def _venv_python(venv_path: Path) -> Path:
 
 
 def _resolve_pth_line(site_packages: Path, line: str) -> Path:
-    """Resolve a single line from a ``.pth`` file.
-
-    Returns an empty path for executable/comment/empty lines. Relative paths
-    are resolved against the ``site-packages`` directory containing the file.
-    """
     stripped = line.strip()
     if not stripped or stripped.startswith("#") or stripped.startswith("import"):
         return Path()
@@ -5019,27 +3151,6 @@ def _resolve_pth_line(site_packages: Path, line: str) -> Path:
 
 
 def _match_pth_to_root(pth: Path, package_to_root: dict[str, Path]) -> Path | None:
-    """Return the configured ``src`` root a ``.pth`` should point at.
-
-    Matches the package name embedded in the ``.pth`` filename (e.g.
-    ``_editable_impl_charlie_work.pth`` -> ``charlie_work``) against the keys of
-    ``package_to_root`` (built from :func:`_configured_editable_roots`).  Only
-    real package names (from :func:`_package_directories`, which excludes loose
-    ``.py`` stems) are in the map, so the substring hazard from the old
-    :func:`_top_level_package_names` filter does not apply.
-
-    Returns ``None`` when zero or more-than-one package names match after
-    longest-name disambiguation, so the caller can fall back to the "any
-    configured root" check for detection (a line outside *all* roots is still
-    poisoned) rather than guessing a wrong per-package root (issue #969 gap 1,
-    fast-follow #1180).
-
-    This is the single source of truth for per-``.pth`` root inference shared by
-    :func:`verify_shared_venv` (detection) and
-    :func:`supervise._repair_venv_pth` (detection + rewrite).  It lives next to
-    :func:`_configured_editable_roots`, whose output it consumes; ``supervise``
-    imports it through the ``worktree`` module rather than redefining it.
-    """
     matches = sorted(
         ((name, root) for name, root in package_to_root.items() if name in pth.name),
         key=lambda item: len(item[0]),
@@ -5049,16 +3160,12 @@ def _match_pth_to_root(pth: Path, package_to_root: dict[str, Path]) -> Path | No
         return None
     if len(matches) == 1:
         return matches[0][1]
-    # Ambiguous: only accept the longest (most specific) name when it is
-    # strictly longer than the runner-up.  A tie means two packages are
-    # equally plausible and the correct target is genuinely unknown.
     if len(matches[0][0]) > len(matches[1][0]):
         return matches[0][1]
     return None
 
 
 def _verify_shared_venv_by_import(repo_root: Path, venv_path: Path) -> tuple[bool, str]:
-    """Fallback import-based verification of the shared venv."""
     python = _venv_python(venv_path)
     if not python.exists():
         return False, f"venv python not found at {python} (hint: uv sync --all-extras)"
@@ -5086,38 +3193,6 @@ def _verify_shared_venv_by_import(repo_root: Path, venv_path: Path) -> tuple[boo
 
 
 def verify_shared_venv(repo_root: Path, venv_path: Path) -> tuple[bool, str]:
-    """Verify every editable ``.pth`` path line resolves into a configured checkout.
-
-    Replaces the former filename-substring filter (issue #969 gap 2).  The old
-    filter kept only ``.pth`` files whose *filename* contained a top-level
-    package name from this repo's ``src``, which made peer-repo editables like
-    ``_editable_impl_ci_fleet.pth`` structurally invisible -- both editables
-    were repointed in the incident and the filter saw neither.  It was also
-    self-arming: loose ``.py`` stems (``ci``, ``fleet``, ``impl``, ``probe``)
-    substring-matched foreign filenames, so widening it would have auto-written
-    an ``ImportError``.
-
-    The resolved-target test asks the question actually being asked: "does this
-    path line point into *the* tree this package should come from?"  Every
-    ``.pth`` in site-packages is scanned; the expected root for that ``.pth`` is
-    inferred from its filename via :func:`_match_pth_to_root` against the
-    package map built from :func:`_configured_editable_roots` (this repo's
-    ``src`` plus relative editable deps from ``[tool.uv.sources]``).  When a
-    specific root is derivable, each path-bearing line must resolve into THAT
-    root -- a line resolving into a *different* configured root is the
-    cross-root false-green case (fast-follow #1180): a poisoned
-    ``_editable_impl_ci_fleet.pth`` repointed at ``charlie-work/src`` would pass
-    an "any configured root" check because ``charlie-work/src`` IS a configured
-    root, yet import as a silent ``ImportError``.  When no specific root is
-    derivable (``_match_pth_to_root`` returns ``None`` for an unknown package),
-    the "any configured root" check is the correct fallback: a line outside all
-    roots is still poisoned.  Comment/import/empty lines are skipped by
-    :func:`_resolve_pth_line` returning an empty path.
-
-    When no configured roots are derivable (no ``src`` directory and no
-    editable deps), falls back to the import-based check so a cold or
-    misconfigured checkout is not silently green.
-    """
     site_packages = _site_packages_dir(venv_path)
     if not site_packages:
         return False, "could not locate site-packages in shared venv"
@@ -5151,7 +3226,6 @@ def verify_shared_venv(repo_root: Path, venv_path: Path) -> tuple[bool, str]:
 def _find_linked_pr_number(
     issue_number: int, issue_state: dict[str, Any], state_prs: dict[str, Any]
 ) -> int | None:
-    """Resolve the PR number linked to ``issue_number`` from state.json."""
     if issue_state.get("pr_number"):
         return int(issue_state["pr_number"])
     for pr_key, pr_entry in state_prs.items():
@@ -5161,44 +3235,6 @@ def _find_linked_pr_number(
 
 
 def _cleanup_live_writer_reason(issue_state: dict[str, Any], worktree_path: Path) -> str | None:
-    """Return a reason when a merged-PR worktree is demonstrably still in use.
-
-    The merged-PR cleanup lane asks a strictly narrower question than the
-    redispatch lane's ``_probe_recovery_liveness``, and must NOT reuse it.
-
-    By the time this runs, ``clean_worktrees`` has already established three
-    things about the worktree: its PR is confirmed ``MERGED`` by a live
-    ``gh pr view``, its working tree carries no worker-authored changes, and
-    its local HEAD is identical to the merged PR's ``headRefOid``. The tree is
-    therefore byte-identical to what already landed on the base branch — there
-    is no work left to lose. The residual hazard is only ever *deleting a
-    directory out from under a running process*, which is answered by positive
-    evidence of a live process and never by the absence of a record.
-
-    ``_probe_recovery_liveness`` answers a different question (may I reset a
-    branch and relaunch a worker into this workspace?) and is correctly
-    fail-closed on an inconclusive activity probe, because there a reset can
-    destroy uncommitted work (issue #282). Reusing it here produced a
-    permanent skip for every merged worktree:
-
-      * its escape hatch is a deferral counter that only the recovery lane
-        persists to state.json, so ``current_deferred_count`` is always 0 on
-        this path and the ``max_inconclusive_probe_deferrals`` cap is
-        unreachable by construction; and
-      * it probes the Devin CLI's ``sessions.db``, which holds no records at
-        all for claude-code/api workers, so a finished worker with no recorded
-        pid yields ``devin_per_pid_log: no pid`` — the absence of a subject to
-        look up, reported as an errored source and read as "maybe alive".
-
-    Positive liveness signals, in order:
-      1. the recorded worker pid is alive (start-time fingerprint matched);
-      2. a live operator claim marker (liveness comes from
-         ``operator_claimed_at`` in state, not the marker's sentinel pid);
-      3. any writer marker whose pid is alive.
-
-    Read-only by design: unlike ``_check_worktree_writer_marker`` it never
-    deletes a stale marker, so a ``--dry-run`` preview stays write-free.
-    """
     worker_pid = issue_state.get("worker_pid")
     process_start_time = issue_state.get("worker_process_start_time")
     if worker_pid is None:
@@ -5219,7 +3255,6 @@ def _cleanup_live_writer_reason(issue_state: dict[str, Any], worktree_path: Path
     if marker.get("kind") == OPERATOR_MARKER_KIND or (
         isinstance(session_id, str) and session_id.startswith("operator-")
     ):
-        # Operator markers carry a sentinel pid; state.json is the authority.
         if _state.is_operator_claimed(issue_state):
             return "worktree is operator-claimed"
         return None
@@ -5234,23 +3269,6 @@ def _cleanup_live_writer_reason(issue_state: dict[str, Any], worktree_path: Path
 
 @dataclass(frozen=True)
 class WorktreeCleanResult:
-    """Result of a ``clean_worktrees`` run.
-
-    ``data`` carries ``planned``/``removed``/``skipped``/``failed`` (lists of
-    per-worktree dicts, each ``skipped`` entry carrying a distinct ``reason``
-    string), ``orphans`` (planned/removed/failed orphan dirs),
-    ``venv_ok``/``venv_message``, ``attention_events``, and
-    ``worktrees_registered``/``worktrees_out_of_scope`` (total worktrees git
-    reports vs. how many were outside ``worktrees_dir`` or off the dispatch
-    branch prefix and so never became candidates at all -- issue #1012).
-    ``worktrees_out_of_scope`` has a floor of 1 in practice: the repo's own
-    main checkout is itself a ``git worktree list`` entry and is always
-    outside ``worktrees_dir``, so a bare count of 1 does not by itself mean
-    an operator-created worktree was found.
-    Kept as a dict rather than further nested dataclasses since callers
-    (``CommandResult``) consume it as a JSON-able blob for CLI output.
-    """
-
     ok: bool
     message: str
     data: dict[str, Any]
@@ -5265,104 +3283,6 @@ def clean_worktrees(
     *,
     dry_run: bool = False,
 ) -> WorktreeCleanResult:
-    """Junction-safe cleanup of worker worktrees for merged or closed-unmerged PRs and for closed issues.
-
-    Enumerates worktrees under ``worktrees_dir`` and resolves each
-    candidate's linked issue/PR to a PR number in ``state.json`` -- or,
-    when state.json has no link, via a ``gh pr list --head <branch>
-    --state all`` fallback that adopts the PR only when exactly one
-    matches the branch (issue #1713; see ``_pr_number_for_head_branch``).
-
-    The resolved-PR lanes below always evaluate a candidate FIRST; the
-    closed-issue lane (issue #2487) runs only on a worktree they have
-    declined, and only when no PR resolved or the resolved PR was itself
-    confirmed terminal. Lane order is load-bearing: closing keywords
-    auto-close the issue when its PR merges, so issue-CLOSED + merged-PR
-    is the COMMON merged shape -- letting the closed-issue lane run first
-    would steal the merged lane's normal cases and, with them, its branch
-    deletion (the closed-issue lane keeps the branch on purpose). And a
-    resolved PR that is still open keeps the ordinary wait even on a
-    closed issue: an issue can be closed by hand while its PR is still
-    under review, and reclaiming that checkout is exactly the loss the PR
-    gates exist to prevent.
-
-    With a PR resolved, one of two eligibility checks applies per
-    worktree, chosen by the PR's *terminal* state
-    (``pr_lane_verdict``):
-
-    **Merged path** (PR state ``MERGED``):
-
-      1. The PR must be confirmed ``MERGED`` by a *live* ``gh pr view`` call.
-         ``state.json`` claiming "merged" is corroboration only -- it is never
-         sufficient on its own (state.json reliability history: #285/#309/
-         #310), and an unavailable/erroring ``gh`` call fails CLOSED (skip)
-         rather than falling back to trusting state.json.
-      2. The worktree's working tree is clean (no uncommitted modifications).
-      3. The worktree's local HEAD is *contained in* the merged PR's
-         ``headRefOid`` (equal to it, or an ancestor of it).
-      4. No live worker (see ``_cleanup_live_writer_reason``).
-
-    **Closed-unmerged path** (PR state ``CLOSED`` with ``mergedAt`` null, from
-    the same live ``gh pr view`` call -- no extra quota): a closed-and-never-
-    merged PR is a decision, not a pending state, so waiting on it to become
-    ``MERGED`` waits forever (issue #990). This path substitutes an
-    "ordinary" nothing-would-be-lost check for the merged path's containment
-    check (there is no merged head to contain against): the working tree is
-    clean and the branch has no commits absent from its remote copy, both via
-    ``_worktree_refuse_to_reset_reason``. Unlike a merge, closing a PR never
-    deletes the remote branch, so this is not the squash-merge special case
-    described below. Same liveness gate as the merged path.
-
-    A PR that is neither confirmed ``MERGED`` nor confirmed closed-unmerged
-    (open, unknown, or an erroring/ambiguous ``gh`` call) falls through to the
-    fail-closed "PR not merged" skip -- still waiting is the correct default
-    for a PR that might yet merge.
-
-    **Closed-issue path** (issue #2487): when every resolved-PR lane has
-    declined a candidate, a live ``gh issue view`` runs; a confirmed
-    ``CLOSED`` makes that decline permanent -- nothing will ever advance
-    the issue again -- so the worktree is reclaimed by
-    ``reclaim_closed_issue_worktree``: same live-session gate, a
-    ``refs/charlie/rescue/`` capture for any uncommitted work, then
-    ``remove_worktree(force=True)`` with the branch KEPT so unpushed
-    commits survive. The lane only sees a candidate when no PR resolved
-    or the resolved PR was confirmed terminal; a PR that is open -- or
-    whose state could not be confirmed -- keeps the ordinary skip.
-
-    The order matters and is load-bearing. Checks 2 and 3 together prove the
-    tree is byte-identical to what already landed on the base branch, so
-    nothing can be *lost* by removing it; that is what lets check 4 answer the
-    narrow "is a process using this directory right now?" question with a
-    positive-evidence probe instead of the redispatch lane's fail-closed one.
-    Running liveness first (as this did until the reuse of
-    ``_probe_recovery_liveness`` was removed) skipped every merged worktree
-    forever — see ``_cleanup_live_writer_reason`` for the two independent
-    reasons that probe can never clear on this path.
-
-    Check 3 is deliberately a standalone comparison rather than a reuse of
-    ``_worktree_refuse_to_reset_reason``'s remote-branch-ahead check. This
-    repo's production ``AutoMergeConfig`` defaults to ``strategy="squash"``
-    with ``delete_branch=True``, so after a real merge the remote branch is
-    gone and the squash commit landed on the base branch is NOT an ancestor of
-    the worker branch's commits. Reusing the remote-branch-ahead helper here
-    would count every legitimately merged worktree's own work as "local
-    commit(s) not on remote branch" and skip it forever (issue #286 rework,
-    PR #340 review finding 1) -- local-ahead-of-a-deleted-remote-branch is the
-    EXPECTED shape for a squash-merged worktree, not a sign of unpushed work.
-    A worktree whose local HEAD does NOT match the merged PR's head (a stray
-    post-merge commit) is skipped with a distinct reason instead of being
-    silently folded into the same "unsafe" bucket.
-
-    Eligible worktrees are removed with ``remove_worktree`` (junction-safe)
-    and the local branch is deleted. After removals, the shared venv is
-    checked for a poisoned editable ``.pth``.
-
-    A final orphan sweep removes directories under ``worktrees_dir`` whose
-    git admin record is gone but whose tree remains (the residue of
-    ``git worktree remove`` failing on a reparse point).  Such leftovers are
-    removed with the same reparse-point-safe rmtree and reported through
-    ``data["orphans"]`` so they cannot accumulate silently (issue #462).
-    """
     state_issues = state.get("issues", {})
     state_prs = state.get("prs", {})
     planned: list[dict[str, Any]] = []
@@ -5374,11 +3294,6 @@ def clean_worktrees(
 
     registered_worktrees, list_error = _list_worktrees_porcelain(repo_root)
     worktree_list_failed = list_error is not None
-    # Worktrees git knows about that this sweep never even considers: outside
-    # `worktrees_dir`, or on a branch that doesn't carry the dispatch prefix
-    # (e.g. an operator-created worktree). These never reach `skipped` --
-    # counting them separately is what lets a durable payload distinguish
-    # "never a candidate" from "considered and skipped" (issue #1012).
     out_of_scope = 0
     for wt in registered_worktrees:
         wt_path = wt.get("worktree")
@@ -5390,20 +3305,6 @@ def clean_worktrees(
         if not branch.startswith(config.dispatch.branch_prefix):
             out_of_scope += 1
             continue
-        # Issue #1229 scoping decision: this call site is deliberately NOT
-        # threaded through branch_issue_validator. This is a worktree-cleanup
-        # sweep that resolves worktrees whose PR is EXPECTED to be MERGED or
-        # CLOSED-unmerged (the only states that authorize removal), so the
-        # bound issue is EXPECTED to be closed by the merge -- an open-issue
-        # validator would reject every legitimate binding to its now-closed
-        # issue and break worktree cleanup entirely (the same rationale as the
-        # merged-PR sites in workflow.py). The ``issue_number`` is only a
-        # state.json lookup key used to find a candidate PR number via
-        # ``_find_linked_pr_number``; the actual destructive removal is
-        # fail-closed gated on a live ``gh pr view`` MERGED/CLOSED-unmerged
-        # confirmation of that PR number (state.json is corroboration, never
-        # sufficient on its own), so a stale branch-name binding cannot
-        # authorize removal on its own.
         issue_number = linked_issue_number(
             {"headRefName": branch},
             is_cross_repository=False,
@@ -5420,27 +3321,9 @@ def clean_worktrees(
             continue
         issue_state = state_issues.get(str(issue_number), {})
         pr_number = _find_linked_pr_number(issue_number, issue_state, state_prs)
-        # Lane order is load-bearing (issue #2487 rework): the resolved-PR
-        # lanes evaluate every candidate FIRST, and the closed-issue lane
-        # runs only on a worktree they have already declined. Closing
-        # keywords auto-close the issue when its PR merges, so
-        # issue-CLOSED + merged-PR is the COMMON merged shape -- letting
-        # the closed-issue lane run first steals the merged lane's normal
-        # cases and, with them, its branch deletion (the closed-issue
-        # lane keeps the branch on purpose).
         pr_lane_reason: str | None = None
         pr_terminal = False
         if not pr_number:
-            # Issue #1713: a worktree whose state entry was pruned, or that
-            # was created outside the normal dispatch path, has no state.json
-            # link, so the state-only lookup above can never resolve it and
-            # the worktree would sit skipped forever. Widen PR *discovery* to
-            # a live `gh pr list --head <branch> --state all`: exactly one
-            # matching PR is unambiguous and flows into the unchanged
-            # merged/closed-unmerged + containment + dirty-tree gates below
-            # (each still fail-closed on a live `gh pr view`). Zero matches,
-            # multiple matches, or an erroring lookup keep today's skip --
-            # only discovery widens, never eligibility.
             pr_number, lookup_detail = _pr_number_for_head_branch(gh, branch)
             if not pr_number:
                 pr_lane_reason = f"no linked PR in state.json; {lookup_detail}"
@@ -5461,17 +3344,6 @@ def clean_worktrees(
             pr_lane_reason = verdict.decline_reason
             pr_terminal = verdict.terminal
         if pr_lane_reason is not None:
-            # The PR lanes declined. A live ``gh issue view`` confirming
-            # CLOSED makes that decline permanent -- nothing will ever
-            # advance the issue again -- so the closed-issue lane
-            # reclaims: same live-session gate, a rescue capture for any
-            # uncommitted work, forced removal, branch kept. It gets the
-            # candidate only when no PR resolved or the resolved PR was
-            # itself confirmed terminal: a PR that is still open -- or
-            # whose state could not be confirmed -- may yet merge or may
-            # still be under review (an issue can be closed by hand
-            # mid-rework), and reclaiming that checkout is exactly the
-            # loss the PR gates exist to prevent.
             if (pr_number is None or pr_terminal) and issue_confirmed_closed(gh, issue_number):
                 lane = reclaim_closed_issue_worktree(
                     repo_root,
@@ -5502,12 +3374,6 @@ def clean_worktrees(
                 }
             )
             continue
-        # Liveness is checked LAST, and deliberately so: the gates above have
-        # already proven this tree holds nothing that is not already merged
-        # or already pushed, which is what reduces the question to "is a
-        # process using this directory right now?" See
-        # _cleanup_live_writer_reason for why the redispatch lane's
-        # fail-closed probe is the wrong instrument here.
         live_reason = _cleanup_live_writer_reason(issue_state, wt_path)
         if live_reason:
             skipped.append(
@@ -5550,13 +3416,7 @@ def clean_worktrees(
             }
         )
 
-    # Orphan sweep: directories under worktrees_dir with no git admin record.
-    # This is the residue left when ``git worktree remove`` unregisters a
-    # worktree but cannot delete its tree because of a reparse point.
     if worktree_list_failed:
-        # A git worktree list failure must never be read as "zero worktrees".
-        # Skip the sweep and surface the failure so live worker state is not
-        # silently destroyed by a transient git hiccup.
         attention_events.append(
             {
                 "type": "worktree_list_failed",
@@ -5569,9 +3429,6 @@ def clean_worktrees(
             if not child.is_dir() or child in registered_paths or is_junction(child):
                 continue
             if is_live_foreign_worktree(child, repo_root):
-                # e.g. the sibling ci_runners checkout worker shims provision
-                # for the ci-fleet editable — another repo's live worktree,
-                # not this repo's residue. Never sweep it.
                 continue
             if dry_run:
                 orphans["planned"].append({"worktree": str(child)})
@@ -5600,7 +3457,6 @@ def clean_worktrees(
             venv_ok = False
             venv_message = f"shared venv not found: {venv_path}"
 
-    # Surface regular removal failures as attention events too.
     for failure in failed:
         attention_events.append(
             {
@@ -5649,14 +3505,6 @@ _ORPHAN_KEYS = ("planned", "removed", "failed")
 def merge_clean_results(
     swept: Sequence[tuple[Path, WorktreeCleanResult]],
 ) -> WorktreeCleanResult:
-    """Combine one ``clean_worktrees`` result per swept root into one result.
-
-    A single root is returned unchanged. With the host I/O volume active the
-    legacy root is swept too (``ResolvedLayout.sweep_roots``). The roots are
-    disjoint, so ``worktrees_out_of_scope`` is the registered total minus the
-    worktrees in scope under any root; the registered total and the venv check
-    are the same for every root, so the first result's values are kept.
-    """
     if not swept:
         raise ValueError("merge_clean_results needs at least one swept root")
     if len(swept) == 1:

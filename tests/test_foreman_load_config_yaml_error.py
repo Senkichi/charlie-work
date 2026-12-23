@@ -1,11 +1,3 @@
-"""``load_foreman`` returns a failure value when the repo's config is not valid YAML.
-
-The foreman package returns failures as values. ``load_foreman`` caught only
-``ConfigError`` and ``OSError`` around ``load_layered_config``, which lets a
-YAML parse error out unwrapped, so one malformed ``orchestrator.config.yaml``
-raised out of the Collect step instead of coming back as ``Result.error``.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

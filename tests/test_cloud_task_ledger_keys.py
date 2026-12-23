@@ -1,12 +1,3 @@
-"""The quota ledger is fleet-wide, so a remote harness's entry is keyed per cloud task.
-
-Every repo's ``claude-cloud`` entry would otherwise share one ``(harness, model)``
-key, and one repo's revoked token or fire cap would restrict cloud for all of
-them. The model slot of a remote entry's key holds a short hash of the repo's
-task instead; the same key is used when a launch is stamped, when the ledger is
-read for selection, and when a window is attributed.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -47,7 +38,6 @@ def _select(config: OrchestratorConfig, now: datetime = NOW) -> role_selection.R
 
 
 def _launch_and_die(tmp_path: Path, config: OrchestratorConfig, *, until: datetime) -> None:
-    """Launch on the repo's selected entry, then classify the session as cloud_unavailable."""
     sessions = tmp_path / "sessions"
     selection = _select(config)
     sidecar = role_quota_ledger.sidecar_path_for(sessions, selection.entry.harness, 7)
@@ -61,9 +51,6 @@ def _launch_and_die(tmp_path: Path, config: OrchestratorConfig, *, until: dateti
         until.isoformat().replace("+00:00", "Z"),
         source="test",
     )
-
-
-# --- the key function ------------------------------------------------------------------
 
 
 def test_a_remote_entry_is_keyed_by_a_hash_of_its_task() -> None:
@@ -116,9 +103,6 @@ def test_remoteness_is_read_from_the_registry_not_from_a_name(
     assert role_chain.ledger_key(CLOUD, config) == CLOUD.key
 
 
-# --- one repo's cloud death ------------------------------------------------------------
-
-
 def test_a_cloud_death_restricts_that_repos_cloud_entry(tmp_path: Path) -> None:
     config_a = _config(TASK_A)
     _launch_and_die(tmp_path, config_a, until=NOW + timedelta(minutes=30))
@@ -169,9 +153,6 @@ def test_an_expired_cloud_restriction_restricts_nothing(tmp_path: Path) -> None:
     assert _select(_config(TASK_A), NOW + timedelta(minutes=31)).entry == CLOUD
 
 
-# --- every lookup uses the task key ----------------------------------------------------
-
-
 def test_a_tier_selection_skips_only_the_restricted_tasks_cloud_entry(tmp_path: Path) -> None:
     _launch_and_die(tmp_path, _config(TASK_A), until=NOW + timedelta(hours=1))
     config_a, config_b = _config(TASK_A), _config(TASK_B)
@@ -209,7 +190,7 @@ def test_the_own_death_window_of_the_selected_cloud_entry_is_not_covered(tmp_pat
     )
     harness, model = role_chain.ledger_key(CLOUD, config)
 
-    assert selection.entry == CLOUD  # the restriction has expired
+    assert selection.entry == CLOUD
     assert not role_selection.window_covered(
         (NOW + timedelta(minutes=20)).isoformat(),
         selection,

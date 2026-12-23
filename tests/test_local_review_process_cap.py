@@ -1,5 +1,3 @@
-"""The Local path honours review_dispatch.max_local_review_processes."""
-
 from __future__ import annotations
 
 from pathlib import Path

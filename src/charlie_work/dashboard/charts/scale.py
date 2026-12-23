@@ -1,10 +1,3 @@
-"""Axis scale and tick generation: a linear mapping and local-time ticks.
-
-Pure arithmetic, no markup. Times are converted to the display zone (``tz``; the host's
-local zone when ``None``) only for choosing boundaries and labels; positions stay on the
-absolute timeline, so a DST change never bends the x axis.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,8 +6,6 @@ from datetime import datetime, timedelta, tzinfo
 
 @dataclass(frozen=True)
 class Linear:
-    """Maps ``[d0, d1]`` onto ``[r0, r1]`` (r1 < r0 for a y axis that grows upward)."""
-
     d0: float
     d1: float
     r0: float
@@ -45,11 +36,6 @@ def _day_label(moment: datetime) -> str:
 def time_ticks(
     t0: datetime, t1: datetime, tz: tzinfo | None = None, max_ticks: int = 6
 ) -> tuple[TimeTick, ...]:
-    """Ticks on local-time boundaries (hours from midnight, or local midnights).
-
-    Sub-day steps label ``HH:MM`` except at local midnight, which gets the date so the
-    day is never ambiguous; day steps label the date.
-    """
     if t1 <= t0:
         return (TimeTick(t0, _day_label(t0.astimezone(tz))),)
     span = (t1 - t0).total_seconds()

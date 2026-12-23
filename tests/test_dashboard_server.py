@@ -1,5 +1,3 @@
-"""Real-HTTP tests for the dashboard server (ephemeral port, fake collector)."""
-
 from __future__ import annotations
 
 import http.client
@@ -52,7 +50,6 @@ def served(fake: Fake) -> Iterator[Any]:
     assert not isinstance(server, ServerError)
     refresh_model(server.holder, fake.collect, lambda: NOW)
     stop = threading.Event()
-    # Serve only (collector thread is exercised via refresh_model above and run_server below).
     t = threading.Thread(target=server.httpd.serve_forever, kwargs={"poll_interval": 0.05})
     t.daemon = True
     t.start()
@@ -161,7 +158,7 @@ def test_collector_failure_keeps_previous_model_and_surfaces_error(served, fake:
     assert state.model is not None and state.collector_failing_since == NOW
     _, frag = _get(served, "/now/fragment")
     assert b"collector failing since" in frag and b"as of " in frag
-    assert b"<script>" not in frag and b"&lt;script&gt;" in frag  # escaped
+    assert b"<script>" not in frag and b"&lt;script&gt;" in frag
     fake.fail = False
     refresh_model(served.holder, fake.collect, lambda: NOW)
     assert served.holder.get().collector_error is None
@@ -203,7 +200,7 @@ def test_run_server_collects_serves_and_stops(fake: Fake) -> None:
 def test_scripts_served_as_javascript_and_page_references_them(served, name: str) -> None:
     resp, body = _get(served, f"/static/{name}")
     assert resp.status == 200
-    assert resp.getheader("Content-Type", "").startswith("text/javascript")  # RFC 9239
+    assert resp.getheader("Content-Type", "").startswith("text/javascript")
     assert body
     _, page = _get(served, "/")
     assert f'src="/static/{name}"' in page.decode()
@@ -219,13 +216,10 @@ def test_theme_init_is_synchronous_in_head_and_dashboard_js_deferred(served) -> 
 
 
 def test_route_registry_matches_what_the_server_serves(served) -> None:
-    """Registered routes answer; a known view that is not registered really is a 404."""
     from charlie_work.dashboard.pages import routes
 
     for prefix in sorted(routes.ROUTES):
         resp, body = _get(served, prefix)
-        # A view answers 200; a bare drill-down prefix is handled by its page handler
-        # (a house-style 404 naming the expected shape), never the plain-text fallthrough.
         assert resp.getheader("Content-Type", "").startswith("text/html"), prefix
         if prefix in ("/now", "/history"):
             assert resp.status == 200, prefix

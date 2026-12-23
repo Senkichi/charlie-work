@@ -1,9 +1,3 @@
-"""Per-kind coverage, blackout buckets, backfill and category bounds (review-metrics H1/H3/M1/M2).
-
-Every expectation is a hand-written literal worked out from the events each test emits; the
-fleets are built through the real writers (``Fleet.emit`` -> ``log_event``) and rolled up.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -23,14 +17,13 @@ def pts(*pairs: tuple[int, float]) -> tuple[tuple[str, float], ...]:
 
 @pytest.fixture
 def fleet_env(tmp_path, monkeypatch):
-    """``(fleet, open_db)``: emit events through ``fleet``, then ``open_db()`` rolls up + opens."""
     monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp_path / "fleet"))
     f = Fleet(tmp_path, monkeypatch)
     opened = []
 
     def open_db():
         errors = rollup.run_rollup(f.sources(), NOW).errors
-        assert all(": missing: " in e for e in errors), errors  # sources that never wrote
+        assert all(": missing: " in e for e in errors), errors
         conn, err = open_dashboard_ro(f.sources().db_path)
         assert conn is not None, err
         opened.append(conn)
@@ -43,7 +36,7 @@ def fleet_env(tmp_path, monkeypatch):
 
 
 def beat(f: Fleet, state, days) -> None:
-    for d in days:  # a heartbeat per day: the source is alive, so an empty bucket is a real 0
+    for d in days:
         f.emit(state, day(d, 3), "supervisor_started", {})
 
 
@@ -51,7 +44,7 @@ def test_a_repo_that_joined_late_has_no_leading_zeros(fleet_env) -> None:
     f, open_db = fleet_env
     beat(f, f.alpha, range(1, 8))
     merged(f, f.alpha, day(1, 5), 1)
-    beat(f, f.beta, range(4, 8))  # beta joins on 10-04
+    beat(f, f.beta, range(4, 8))
     merged(f, f.beta, day(4, 5), 2)
     s = flow.merges_per_day(open_db(), CURRENT)
     assert s.per_repo[BETA] == pts((4, 1.0), (5, 0.0), (6, 0.0), (7, 0.0))
@@ -63,8 +56,8 @@ def test_a_repo_that_joined_late_has_no_leading_zeros(fleet_env) -> None:
 
 def test_blackout_buckets_are_absent_not_zero(fleet_env) -> None:
     f, open_db = fleet_env
-    merged(f, f.alpha, day(2, 3), 1)  # first evidence
-    beat(f, f.alpha, (4, 6))  # alive on 10-04 and 10-06 only: 10-03/05 are a blackout
+    merged(f, f.alpha, day(2, 3), 1)
+    beat(f, f.alpha, (4, 6))
     s = flow.merges_per_day(open_db(), CURRENT)
     assert s.points == pts((2, 1.0), (4, 0.0), (6, 0.0))
 
@@ -73,18 +66,18 @@ def test_reconcile_backfill_burst_is_not_counted_as_merges(fleet_env) -> None:
     f, open_db = fleet_env
     merged(f, f.alpha, day(2, 1), 1)
     merged(f, f.alpha, day(2, 2), 2)
-    for i in range(20):  # one catch-up pass: 20 reconcile detections in a single hour
+    for i in range(20):
         merged(f, f.alpha, day(3, 5), 100 + i)
-    for i in range(19):  # one fewer than the burst threshold: genuine flow
+    for i in range(19):
         merged(f, f.alpha, day(4, 5), 200 + i)
     s = flow.merges_per_day(open_db(), CURRENT)
     assert s.points == pts((2, 2.0), (3, 0.0), (4, 19.0))
-    assert s.approx is True  # reconcile stamps the detection time, not the merge time
+    assert s.approx is True
 
 
 def test_salvage_share_is_claimed_only_from_when_both_kinds_exist(fleet_env) -> None:
     f, open_db = fleet_env
-    for d in range(-5, 8):  # orphan PRs all along; handoff PRs only appear on 10-02
+    for d in range(-5, 8):
         f.emit(
             f.alpha,
             day(d, 4),
@@ -94,7 +87,7 @@ def test_salvage_share_is_claimed_only_from_when_both_kinds_exist(fleet_env) -> 
     f.emit(f.alpha, day(2, 5), "worker_handoff_pr_opened", {"issue_number": 1, "pr_number": 2})
     db = open_db()
     prior, cur = quality.salvage_share(db, PRIOR), quality.salvage_share(db, CURRENT)
-    assert prior.points == ()  # not the fake 100% an orphan-only history would give
+    assert prior.points == ()
     assert cur.points == pts((2, 0.5), (3, 1.0), (4, 1.0), (5, 1.0), (6, 1.0), (7, 1.0))
     assert cur.coverage_start == day(2, 5)
     assert takeaway(cur, prior) == "not comparable: salvage_share starts 2026-10-02"
@@ -126,7 +119,7 @@ def flow_cap(db, q):
 def test_escalation_categories_are_bounded_to_top_n_plus_other(fleet_env) -> None:
     f, open_db = fleet_env
     n = 0
-    for k in range(1, 11):  # reason r01 x10, r02 x9, ... r10 x1
+    for k in range(1, 11):
         for _ in range(11 - k):
             n += 1
             f.emit(
@@ -140,14 +133,12 @@ def test_escalation_categories_are_bounded_to_top_n_plus_other(fleet_env) -> Non
         ["escalations", "escalations.other"] + [f"escalations.r{k:02d}" for k in range(1, 9)]
     )
     assert series["escalations"] == 55.0
-    assert (
-        series["escalations.r08"] == 3.0 and series["escalations.other"] == 3.0
-    )  # r09 (2) + r10 (1)
+    assert series["escalations.r08"] == 3.0 and series["escalations.other"] == 3.0
 
 
 def test_zero_baseline_headline_states_the_absolute_change(fleet_env) -> None:
     f, open_db = fleet_env
-    merged(f, f.alpha, day(-5, 3), 1)  # evidence before both windows
+    merged(f, f.alpha, day(-5, 3), 1)
     beat(f, f.alpha, range(1, 8))
     for i in range(3):
         merged(f, f.alpha, day(5, 8 + i), 10 + i)

@@ -1,18 +1,3 @@
-"""Issue #2084: fleet-wide reviewer concurrency cap (``fleet.global_max_concurrent_reviews``).
-
-The review lane's twin of the worker cap (``fleet.global_max_concurrent_sessions``,
-``tests/test_charlie_work_fleet_governor.py`` / ``tests/test_fleet_launch_lock_scope.py``).
-Covered: config parse/validation, ``count_fleet_live_reviews``, the cross-repo
-clamp in ``dispatch_reviews`` (live reviewers in repo A limit dispatch in repo
-B), cap ``0`` = unlimited (and never reads the fleet), the fleet lock held ->
-``fleet_lock_held`` deferral + ``dispatch_deferred`` / ``dispatch_starved``
-events, the per-pass knob read, the dry-run preview, and the no-remote local
-review lane.
-
-Fixture helpers are reinlined per file -- the zero cross-test-import guard
-forbids ``from test_* import``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -47,10 +32,6 @@ from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state_locked
 from charlie_work.workflow import OrchestratorApp
 
-# --------------------------------------------------------------------------
-# Config
-# --------------------------------------------------------------------------
-
 
 def test_config_default_is_disabled() -> None:
     assert FleetConfig().global_max_concurrent_reviews == 0
@@ -60,7 +41,6 @@ def test_config_default_is_disabled() -> None:
 def test_config_parses_valid_value() -> None:
     config = build_config_from_data({"fleet": {"global_max_concurrent_reviews": 4}})
     assert config.fleet.global_max_concurrent_reviews == 4
-    # The worker cap is an independent budget.
     assert config.fleet.global_max_concurrent_sessions == 0
 
 
@@ -84,21 +64,10 @@ def test_config_rejects_non_int(bad: Any) -> None:
         build_config_from_data({"fleet": {"global_max_concurrent_reviews": bad}})
 
 
-# --------------------------------------------------------------------------
-# count_fleet_live_reviews
-# --------------------------------------------------------------------------
-
 _OWN_PID = os.getpid()
 
 
 def _register_repo(fleet_dir: Path, tmp_path: Path, name: str, *, live_reviewers: int = 0) -> Path:
-    """Register ``owner/<name>`` in the fleet registry; seed live "ghost" reviewers.
-
-    A ghost is a ``review_dispatch_dispatched`` state record whose
-    ``reviewer_pid`` is alive with no sidecar -- the same state.json
-    corroboration the live-review counter applies, here pointed at this test
-    process's own pid so it is deterministically alive.
-    """
     repo_root = tmp_path / name
     (repo_root / ".git").mkdir(parents=True)
     state_dir = repo_root / ".var" / "charlie-work"
@@ -153,7 +122,6 @@ def test_count_fleet_live_reviews_skips_vanished_repo_and_tolerates_missing_revi
     fleet_dir = tmp_path / "fleet"
     _register_repo(fleet_dir, tmp_path, "a", live_reviewers=1)
     no_reviews = _register_repo(fleet_dir, tmp_path, "b", live_reviewers=3)
-    # A repo that never launched a reviewer has no reviews_dir: zero live, NOT skipped.
     for child in layout.reviews_dir_default(no_reviews / ".var" / "charlie-work").iterdir():
         child.unlink()
     layout.reviews_dir_default(no_reviews / ".var" / "charlie-work").rmdir()
@@ -169,10 +137,6 @@ def test_count_fleet_live_reviews_skips_vanished_repo_and_tolerates_missing_revi
     assert count == 1
     assert skipped == ["owner/vanished"]
 
-
-# --------------------------------------------------------------------------
-# dispatch_reviews: cross-repo clamp, cap 0, lock
-# --------------------------------------------------------------------------
 
 _PRS = [
     {
@@ -201,7 +165,6 @@ def _review_app(
     lock_wait: float = 0.0,
     dry_run: bool = False,
 ) -> OrchestratorApp:
-    """Repo ``b`` with three reviewable PRs, registered in ``fleet_dir``."""
     repo_root = _register_repo(fleet_dir, tmp_path, "b")
     config = OrchestratorConfig(
         review_dispatch=ReviewDispatchConfig(
@@ -252,7 +215,6 @@ def test_live_reviews_in_repo_a_clamp_dispatch_in_repo_b(
     assert result.data["fleet_live_review_count"] == 2
     assert result.data["fleet_available_review_slots"] == 1
     assert result.data["clamped_by"] == "fleet_max"
-    # The governor fields ride the claim and dispatch events too.
     events = query_events(app.paths.state_file, kind="review_dispatch_claim")
     assert events and events[-1]["payload"]["fleet_live_review_count"] == 2
     assert events[-1]["payload"]["clamped_by"] == "fleet_max"
@@ -298,7 +260,6 @@ def test_cap_zero_is_unlimited_and_never_reads_the_fleet(
         raise AssertionError("fleet review count read while the cap is disabled")
 
     monkeypatch.setattr("charlie_work.fleet_registry.count_fleet_live_reviews", _boom)
-    # Hold the fleet lock: a disabled cap must not contend for it either.
     held = try_acquire_fleet_lock(str(fleet_dir))
     assert held is not None
     try:
@@ -312,7 +273,6 @@ def test_cap_zero_is_unlimited_and_never_reads_the_fleet(
 
 
 def test_knob_is_read_per_pass_without_restart(tmp_path: Path, launches: list[int]) -> None:
-    """Each pass reads ``self.config``; a fleet that reloads config per pass sees the flip."""
     fleet_dir = tmp_path / "fleet"
     _register_repo(fleet_dir, tmp_path, "a", live_reviewers=3)
     capped = _review_app(tmp_path, fleet_dir=fleet_dir, fleet_cap=3)
@@ -333,22 +293,10 @@ def test_knob_is_read_per_pass_without_restart(tmp_path: Path, launches: list[in
 
 @pytest.fixture
 def _locked_review_app(tmp_path: Path) -> Iterator[OrchestratorApp]:
-    """Repo-``b`` app dispatching behind an already-held fleet lock.
-
-    Arrange work lives in setup because the ledger samples only the call
-    phase (issue #3213): app construction (``paths.ensure``'s mkdir chain +
-    ``check_prompt_template_drift``), the lock acquisition, and -- the
-    single largest cost -- the cold ``events.db`` open the deferred event's
-    ``log_event`` would otherwise pay inside the call (WAL + schema +
-    migrations per fresh state file; the ``query_events`` below pre-caches
-    the ``_get_db`` connection for this ``state_file``).
-    """
     fleet_dir = tmp_path / "fleet"
     app = _review_app(tmp_path, fleet_dir=fleet_dir, fleet_cap=5)
     held = try_acquire_fleet_lock(str(fleet_dir))
     assert held is not None
-    # Pre-open events.db for this state file; the deferred event's write in
-    # the call phase then hits the cached connection.
     query_events(app.paths.state_file)
     try:
         yield app
@@ -371,7 +319,6 @@ def test_lock_held_defers_with_event_and_launches_nothing(
     assert len(deferred) == 1
     assert deferred[0]["payload"]["lane"] == "dispatch_reviews"
     assert deferred[0]["payload"]["deferred_reason"] == "fleet_lock_held"
-    # Nothing was claimed: the PRs are still dispatchable next pass.
     assert load_state_locked(app.paths.state_file)["prs"] == {}
 
 
@@ -392,10 +339,9 @@ def test_repeated_lock_deferrals_emit_dispatch_starved(
     assert len(starved) == 1
     assert starved[0]["payload"]["lane"] == "dispatch_reviews"
 
-    # A pass that gets the lock resets the streak.
     assert app.dispatch_reviews().data["launched_count"] == 3
     held = try_acquire_fleet_lock(str(fleet_dir))
-    assert held is not None  # the pass released the lock on exit
+    assert held is not None
     held.release()
 
 
@@ -435,11 +381,6 @@ def test_dry_run_previews_the_clamp_without_the_lock(tmp_path: Path, launches: l
     assert result.data["clamped_by"] == "fleet_max"
     assert "deferred_reason" not in result.data
     assert launches == []
-
-
-# --------------------------------------------------------------------------
-# Local (no-remote) review lane
-# --------------------------------------------------------------------------
 
 
 def _local_review_app(tmp_path: Path, *, fleet_cap: int) -> OrchestratorApp:

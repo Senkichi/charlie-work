@@ -1,20 +1,3 @@
-"""Characterisation of the decision rules inside ``record_review`` and
-``record_local_review`` (issue #3103).
-
-Written before the rules moved into ``verdict_rules`` and passing on the unmoved source.
-Every case runs through both public entry points (a seed the Local path cannot take, such
-as a PR with no linked issue, runs on the PR path only). Each outcome is flattened to what
-the decision rules decide: the result, the PR record, the issue entry, every Event (kind,
-level, order, payload, indexed columns), the label edges, the write routes taken
-(``workflow.save_state`` / ``workflow.transition`` versus the ``WriteGate`` methods), and how
-many times ``utc_now`` was read. The outcomes are pinned in
-``fixtures/verdict_rules_golden.json``; a handful of readable assertions below pin the
-rules themselves, so a regenerated golden file cannot hide a change.
-
-Regenerate the golden file only for an intended change:
-``CW_REGEN_VERDICT_RULES_GOLDEN=1 uv run pytest tests/test_verdict_rules_characterisation.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -79,7 +62,7 @@ class Case:
     dry_run: bool = False
     issue_view_raises: bool = False
     fail_labels: bool = False
-    no_linked_issue: bool = False  # the PR path resolves no issue number
+    no_linked_issue: bool = False
     pr_only: bool = False
 
 
@@ -94,19 +77,16 @@ def _build_cases() -> tuple[Case, ...]:
         scenario = scenario or _rc(name)
         cases.append(Case(name, scenario, **kwargs))
 
-    # The rework counter and its head_advanced gate (``max_rework_cycles`` is 2).
     add("counter_first_verdict")
     add("counter_head_advanced", _rc("a", prior_count=1, prior_head="older"))
     add("counter_head_unchanged", _rc("a", prior_count=1, prior_head="same"))
     add("counter_zero_head_unchanged", _rc("a", prior_count=0, prior_head="same"))
-    # The cap at, below and above, with the head advanced and unchanged.
     add("cap_below", _rc("a", prior_count=1, prior_head="older"))
     add("cap_at", _rc("a", prior_count=2, prior_head="older"))
     add("cap_above", _rc("a", prior_count=3, prior_head="older"))
     add("cap_at_head_unchanged", _rc("a", prior_count=2, prior_head="same"))
     add("cap_above_head_unchanged", _rc("a", prior_count=5, prior_head="same"))
     add("cap_at_first_verdict", _rc("a", prior_count=2))
-    # The Rescue tier on, off and already spent.
     add("rescue_on_at_cap", _rc("a", prior_count=2, prior_head="older", rescue_enabled=True))
     add(
         "rescue_on_spent",
@@ -126,7 +106,6 @@ def _build_cases() -> tuple[Case, ...]:
         "rescue_on_at_cap_issue_closed",
         _rc("a", prior_count=2, prior_head="older", rescue_enabled=True, issue_closed=True),
     )
-    # Mechanical versus judgment escalation.
     add("blocked", Scenario("a", "blocked", summary="Needs a security call."))
     add(
         "blocked_stale_escalation",
@@ -143,7 +122,6 @@ def _build_cases() -> tuple[Case, ...]:
         _rc("a", prior_count=2, prior_head="older"),
         issue_seed=_WORKER,
     )
-    # Status transitions and label edges, approve / request changes / blocked.
     add("approve", Scenario("a", "approved"))
     add(
         "approve_clears_escalation_and_worker",
@@ -168,7 +146,6 @@ def _build_cases() -> tuple[Case, ...]:
         Scenario("a", "blocked", issue_status="rework_requested"),
         pr_seed={"escalation_reason": "old_pr_reason"},
     )
-    # content_advanced and the no-op checkpoint.
     add("noop_patch_id_new", _rc("a"), pr_seed={"reviewed_patch_id": "different"})
     add("noop_patch_id_same", _rc("a"), pr_seed={"reviewed_patch_id": "SAME"})
     add("noop_patch_id_first", _rc("a"), pr_seed={})
@@ -192,7 +169,6 @@ def _build_cases() -> tuple[Case, ...]:
         _rc("a", prior_count=2, prior_head="older"),
         pr_seed={"reviewed_patch_id": "different"},
     )
-    # The record carries forward and resets its fields.
     add("streaks_reset_request_changes", _rc("a"), pr_seed=_STREAKS)
     add("streaks_reset_approved", Scenario("a", "approved"), pr_seed=_STREAKS)
     add(
@@ -201,7 +177,6 @@ def _build_cases() -> tuple[Case, ...]:
         pr_seed=_STREAKS,
     )
     add("verdict_source_log", Scenario("a", "blocked", verdict_source="log"))
-    # Events.
     add("vacuous_summary", _rc("a", summary=LEGACY_VACUOUS_SUMMARY))
     add("derived_required_changes", _rc("a", summary="Add the missing test for b."))
     add("itemized_required_changes", _rc("a", required_changes=("one", "two")))
@@ -211,7 +186,6 @@ def _build_cases() -> tuple[Case, ...]:
         _rc("a", summary=LEGACY_VACUOUS_SUMMARY, external_comment=True),
         pr_only=True,
     )
-    # Issue closed, label failures, issue_view failing.
     add("issue_closed_request_changes", _rc("a", issue_closed=True))
     add("issue_closed_at_cap", _rc("a", prior_count=2, prior_head="older", issue_closed=True))
     add("issue_closed_approved", Scenario("a", "approved", issue_closed=True))
@@ -224,7 +198,6 @@ def _build_cases() -> tuple[Case, ...]:
     add(
         "label_error_with_comment_error", Scenario("a", "approved", comment=True), fail_labels=True
     )
-    # No linked issue (PR path only): no issue rules, no label edges.
     add(
         "no_issue_request_changes",
         _rc("a"),
@@ -252,7 +225,6 @@ def _build_cases() -> tuple[Case, ...]:
         no_linked_issue=True,
         pr_only=True,
     )
-    # Dry run: the two paths write differently today.
     add("dry_run_approved", Scenario("a", "approved"), dry_run=True)
     add("dry_run_request_changes", _rc("a"), dry_run=True)
     add("dry_run_blocked", Scenario("a", "blocked"), dry_run=True)
@@ -464,26 +436,8 @@ def _dump(snapshots: dict[str, Any]) -> str:
 @pytest.fixture(scope="module")
 def snapshots() -> dict[str, Any]:
     with pytest.MonkeyPatch.context() as patch:
-        # ``_isolate_git_env``'s GIT_CONFIG_* trio is function-scoped; apply it
-        # here too or ``_repo_template`` builds under a fingerprint the call
-        # phase never looks up (the issue-#2565 rule ``_git_templates``
-        # documents) and the verdict suites keep a second, cold template.
         for key, value in _git_templates.GIT_CONFIG_ENV.items():
             patch.setenv(key, value)
-        # Every ``_snapshot`` builds a fresh ``OrchestratorApp`` and pays two
-        # input-identical scans ~116 times: ``__init__``'s
-        # ``check_prompt_template_drift`` (~150 template/section file opens per
-        # construction, the per-open cost that inflates under runner load --
-        # ledger #3309 flagged the whole shard at ~2x this fixture's previous
-        # median) and ``reviewed_content``'s ``git patch-id`` subprocess (one
-        # spawn per record over the same shared ``repo.diff_text`` /
-        # ``older_diff_text`` the template hands every copy). Neither is the
-        # behaviour under test: the drift guard's own coverage lives in
-        # test_prompt_template_drift_check.py, and ``noop_patch_id_same``
-        # still exercises the equality path because the memo returns the real
-        # value the seeded ``_same_patch_id`` recorded. Charged once here and
-        # replayed -- the same settlement test_fix_event_dedup.py documents
-        # for the drift stub.
         patch.setattr(
             workflow, "check_prompt_template_drift", lambda config, *, search_dirs=(): []
         )
@@ -506,9 +460,6 @@ def test_outcomes_match_the_pinned_golden_file(snapshots: dict[str, Any]) -> Non
     assert sorted(golden) == sorted(snapshots)
     for key in golden:
         assert snapshots[key] == golden[key], key
-
-
-# --- the rules themselves, readable ---------------------------------------------------
 
 
 def _both(snapshots: dict[str, Any], name: str) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -547,7 +498,6 @@ def test_rescue_tier_pr_path_configured_and_local_path_off(snapshots: dict[str, 
     assert pr["result"]["data"]["escalated"] is False
     assert pr["pr_record"]["status"] == "request_changes"
     assert [e["kind"] for e in pr["events"]][-2:] == ["rescue_dispatched", "lifecycle_transition"]
-    # The Local path never consults ``rescue.enabled``: it escalates at the cap.
     assert local["result"]["data"]["escalated"] is True
     assert "rescue_dispatched" not in local["result"]["data"]
     assert "rescue_dispatched" not in [e["kind"] for e in local["events"]]
@@ -617,12 +567,10 @@ def test_pr_without_a_linked_issue_takes_no_issue_rules_and_no_label_edge(
     assert outcome["pr_record"]["issue_number"] is None
     assert outcome["result"]["data"]["label_error"] is None
     assert not [c for c in outcome["calls"] if ".transition" in c]
-    # The seeded issue entry is untouched: no status write, no escalation, no merge_alert.
     assert outcome["issue_entry"]["status"] == "dispatched"
     assert "merge_alert" not in outcome["issue_entry"]
     assert "escalation_reason" not in outcome["issue_entry"]
     assert not [e for e in outcome["events"] if e["kind"] == "lifecycle_transition"]
-    # A stale escalation_reason on the PR record is not cleared without an issue.
     if name != "no_issue_cap":
         assert outcome["pr_record"]["escalation_reason"] in {"keep", "review_blocked"}
 
@@ -674,14 +622,10 @@ def test_write_routes_per_path(snapshots: dict[str, Any]) -> None:
 
 def test_dry_run_today_differs_between_the_paths(snapshots: dict[str, Any]) -> None:
     pr, local = _both(snapshots, "dry_run_approved")
-    # PR path: still saves state and calls the label write, reports no label_error.
     assert pr["issue_entry"]["status"] == "approved"
     assert pr["result"]["data"]["label_error"] is None
-    # Local path: gate suppresses the save and the label write.
     assert local["issue_entry"]["status"] != "approved"
     assert local["result"]["data"]["label_error"]["outcome"] == "nothing_changed"
     assert "(label update failed: nothing_changed)" in local["result"]["message"]
     for outcome in (pr, local):
-        # Neither path emits a Verdict Event (the PR path's raw transition still emits
-        # its lifecycle_transition because the test gh is not a dry-run transport).
         assert "record_review" not in [e["kind"] for e in outcome["events"]]

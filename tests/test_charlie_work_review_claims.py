@@ -1,9 +1,3 @@
-"""Review-claim bookkeeping: stale-claim recovery skips, throttled-review rollback, decision cache.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1554,
-Track-1 wave 8/8).
-"""
-
 from __future__ import annotations
 
 import json
@@ -54,39 +48,6 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 def _warm_plain_git_template(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> _git_templates.EnvKey | None:
-    """HS-CW-4: charge the ``plain`` git-template cold build to module setup.
-
-    ``test_stalled_review_throttled_rolls_back_attempt_count`` and the pin
-    test's probe below are this module's ``_init_git_repo`` consumers (via
-    ``_git_templates.init_repo``), so when the module runs first in a
-    worker process -- as it does in the ledger's selected ``test`` runs --
-    whichever ``call`` phase ran first absorbed the template's
-    once-per-process five-process ``git`` boot (~0.5-1.2 s on this host)
-    instead of the ~40 ms copy; the ledger flagged the stalled-review test
-    at 3.2x baseline (issue #2565). Materializing one scratch plain repo
-    here keeps the
-    same transition in the ``setup`` phase column, where resource
-    acquisition belongs; when the template is already warm the warmup is
-    one additional ~40 ms copy.
-
-    ``TemplateRegistry`` keys templates by ``(shape, env_fingerprint())``,
-    and the fingerprint includes every ``GIT_*`` variable except
-    ``GIT_CEILING_DIRECTORIES``. The function-scoped autouse
-    ``_isolate_git_env`` (tests/conftest.py) sets the
-    ``GIT_CONFIG_COUNT/KEY_0/VALUE_0`` trio *after* this module fixture
-    runs, so a warm-up without the trio would build a template under a
-    fingerprint the call phase never looks up again. This fixture applies
-    ``_git_templates.GIT_CONFIG_ENV`` -- the same mapping conftest reads,
-    so the two cannot drift -- through a ``pytest.MonkeyPatch`` context
-    before building, then returns the fingerprint it warmed under so
-    ``test_plain_git_template_warmed_by_module_setup`` can pin it against
-    the call-phase environment directly. The trio is NOT excluded from
-    ``env_fingerprint()`` instead, because a future test could set a
-    config that changes builder output; the local env match is provably
-    safe. Under ``CI_FLEET_TEST_REUSE=off`` there is no registry to warm
-    and the pin test skips itself, so the fixture returns ``None``
-    without spending the build.
-    """
     if not _git_templates.reuse_enabled():
         return None
     with pytest.MonkeyPatch.context() as mp:
@@ -103,21 +64,6 @@ def _warm_plain_git_template(
 def test_plain_git_template_warmed_by_module_setup(
     _warm_plain_git_template: _git_templates.EnvKey | None, tmp_path: Path
 ) -> None:
-    """Pin the module warm-up to the fingerprint the call phase looks up.
-
-    Regression for the issue #2565 rework: the fixture's first version ran
-    ``_init_git_repo`` at module setup without the ``GIT_CONFIG_*`` trio
-    that ``conftest._isolate_git_env`` injects per test, so the template
-    was keyed under an ``env_fingerprint()`` the call phase never
-    reproduces and the cold ``git`` boot landed in the flagged test's
-    call phase anyway. The fixture returns the fingerprint it warmed
-    under; asserting it equals this test's own call-phase fingerprint
-    fails on any drift between the two environments regardless of what
-    other modules warmed in this worker. The probe below then drives the
-    real consumer path and proves it copied the warmed template:
-    ``materialized["plain"]`` must increment while the registry's key set
-    stays fixed -- a cold build would add a ``("plain", env)`` key.
-    """
     warmed_env = _warm_plain_git_template
     call_env = _git_templates.env_fingerprint()
     assert warmed_env == call_env, (
@@ -140,10 +86,6 @@ def test_plain_git_template_warmed_by_module_setup(
 def test_stale_claim_recovery_skipped_logs_when_prompt_path_missing_from_state(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """Issue #708: a reviewing PR whose prompt_path is missing from state must
-    emit a review_stale_claim_recovery_skipped event instead of silently moving
-    on, so a stuck-PR investigation can distinguish "recovery gave up" from
-    "recovery was not needed"."""
     prs = [
         {
             "number": 100,
@@ -161,8 +103,6 @@ def test_stale_claim_recovery_skipped_logs_when_prompt_path_missing_from_state(
     ]
     app = _dispatch_reviews_app(tmp_path, prs=prs)
 
-    # reviewing PR with NO review_dispatch_status and NO prompt_path -- the
-    # stale-claim recovery path's first skip branch.
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"]["100"] = {
@@ -172,7 +112,6 @@ def test_stale_claim_recovery_skipped_logs_when_prompt_path_missing_from_state(
         }
         save_state(app.paths.state_file, state)
 
-    # No launch should happen: recovery gave up before reaching dispatch.
     launched: list[int] = []
 
     def fake_launch(*args: Any, **kwargs: Any) -> ClaudeWorkerRecord:
@@ -186,9 +125,6 @@ def test_stale_claim_recovery_skipped_logs_when_prompt_path_missing_from_state(
     assert result.ok is True
     assert launched == []
     state = load_state(app.paths.state_file)
-    # The PR was not reaped -- it stays in its stuck reviewing state with no
-    # dispatch claim, exactly as before #708. The fix is observability, not a
-    # behavior change to the recovery decision itself.
     assert state["prs"]["100"].get("review_dispatch_status") is None
 
     skip_events = query_events(app.paths.state_file, kind="review_stale_claim_recovery_skipped")
@@ -202,9 +138,6 @@ def test_stale_claim_recovery_skipped_logs_when_prompt_path_missing_from_state(
 def test_stale_claim_recovery_skipped_logs_when_prompt_path_file_gone(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """Issue #708: a reviewing PR whose prompt_path points at a file that no
-    longer exists on disk must emit a review_stale_claim_recovery_skipped event
-    (with the path) instead of silently moving on."""
     prs = [
         {
             "number": 100,
@@ -263,11 +196,6 @@ def test_stale_claim_recovery_skipped_logs_when_prompt_path_file_gone(
 def test_stale_claim_recovery_skipped_logs_when_decision_already_recorded(
     tmp_path: Path,
 ) -> None:
-    """Issue #734: a reviewing PR whose decision_path already holds a verdict
-    (e.g. ``request_changes``) is silently passed over by stale-claim recovery
-    on every pass -- the verdict was never acted upon, but without an event
-    nobody can tell recovery considered the PR and declined. This is the second
-    of the three silent skip paths identified in #734."""
     from datetime import timedelta
 
     from charlie_work.workflow import _detect_and_handle_stalled_reviews
@@ -278,7 +206,6 @@ def test_stale_claim_recovery_skipped_logs_when_decision_already_recorded(
     repo_root.mkdir(parents=True, exist_ok=True)
     config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
 
-    # Create a valid prompt_path on disk and a decision file with a verdict.
     pr_dir = tmp_path / "prs" / "pr-100"
     pr_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = pr_dir / "review-prompt.md"
@@ -286,8 +213,6 @@ def test_stale_claim_recovery_skipped_logs_when_decision_already_recorded(
     decision_path = pr_dir / "review-decision.json"
     decision_path.write_text(json.dumps({"decision": "request_changes"}), encoding="utf-8")
 
-    # Age the packet so the stale-claim timeout is satisfied -- the skip must
-    # come from the decision gate, not from the packet-age gate.
     old_mtime = (datetime.now(UTC) - timedelta(hours=1)).timestamp()
     os.utime(prompt_path, (old_mtime, old_mtime))
 
@@ -312,7 +237,6 @@ def test_stale_claim_recovery_skipped_logs_when_decision_already_recorded(
     )
 
     state = load_state(state_file)
-    # The PR was not reaped -- recovery declined because a verdict exists.
     assert state["prs"]["100"].get("review_dispatch_status") is None
 
     skip_events = query_events(state_file, kind="review_stale_claim_recovery_skipped")
@@ -327,12 +251,6 @@ def test_stale_claim_recovery_skipped_logs_when_decision_already_recorded(
 def test_stale_claim_recovery_skipped_logs_when_packet_not_stale(
     tmp_path: Path,
 ) -> None:
-    """Issue #734: a reviewing PR whose packet is not yet past the stale-claim
-    timeout is silently skipped on every pass until it becomes stale. This is
-    the third of the three silent skip paths identified in #734. The event is
-    info-level (not warning) because this is expected flow control -- the
-    packet simply is not old enough yet -- unlike the other two skips which
-    indicate a PR recovery cannot help."""
     from charlie_work.workflow import _detect_and_handle_stalled_reviews
 
     reviews_dir = tmp_path / "reviews"
@@ -341,9 +259,6 @@ def test_stale_claim_recovery_skipped_logs_when_packet_not_stale(
     repo_root.mkdir(parents=True, exist_ok=True)
     config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
 
-    # Create a valid prompt_path on disk with NO decision file (decision_value
-    # defaults to "missing", which passes the decision gate). The packet is
-    # fresh -- not aged -- so the stale-claim timeout is not met.
     pr_dir = tmp_path / "prs" / "pr-100"
     pr_dir.mkdir(parents=True, exist_ok=True)
     prompt_path = pr_dir / "review-prompt.md"
@@ -382,8 +297,6 @@ def test_stale_claim_recovery_skipped_logs_when_packet_not_stale(
 
 
 def test_corrupt_review_decision_treated_as_not_approved(tmp_path: Path) -> None:
-    """A corrupt review-decision.json must not crash merge_ready/loop; it must
-    be treated as a non-approval so the PR waits for a real review."""
     config = OrchestratorConfig(auto_merge=_approved_automerge())
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -394,18 +307,12 @@ def test_corrupt_review_decision_treated_as_not_approved(tmp_path: Path) -> None
 
     result = app.merge_ready(456)
 
-    # Issue #1362 Stage 1: a corrupt flat file with no round-archive fallback
-    # now resolves to {"decision": "missing"} rather than the old "invalid"
-    # sentinel (review_decision.resolve_decision_payload) -- both are
-    # equally non-terminal, so the fail-safe outcome below is unchanged.
     assert result.data["review_decision"] == {"decision": "missing"}
     assert result.data["can_merge"] is False
     assert fake_gh.merged == []
 
 
 def test_refresh_pr_decision_cache_updates_disagreeing_tracked_pr(tmp_path: Path) -> None:
-    """Issue #1362 Stage 3: a tracked PR whose cache disagrees with the
-    file-first decision gets its three cache fields overwritten."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
@@ -435,16 +342,11 @@ def test_refresh_pr_decision_cache_updates_disagreeing_tracked_pr(tmp_path: Path
     assert refreshed["decision"] == "approved"
     assert refreshed["reviewed_head_sha"] == "fresh-sha"
     assert refreshed["decision_path"] == str(decision_path)
-    # Non-decision fields (status, issue_number) must survive the mirror
-    # write untouched -- the refresh must never clobber the rest of the entry.
     assert refreshed["status"] == "reviewing"
     assert refreshed["issue_number"] == 123
 
 
 def test_refresh_pr_decision_cache_no_op_when_cache_already_agrees(tmp_path: Path) -> None:
-    """Issue #1362 Stage 3: when the cache already agrees with the file, the
-    refresh must not write state.json at all -- the docstring's promised
-    short-circuit for the common (no verdict activity) case."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
@@ -469,16 +371,6 @@ def test_refresh_pr_decision_cache_no_op_when_cache_already_agrees(tmp_path: Pat
         missing=False,
     )
 
-    # Positive signal, not just an absence: wrap the gated writer so a call
-    # that happens but happens to leave the mtime unchanged (e.g. a
-    # sub-resolution clock or a write of byte-identical content) cannot
-    # read as "no write occurred". An mtime check alone would pass even if
-    # the short-circuit above it were deleted, as long as the resulting
-    # write raced under the OS's mtime granularity.
-    #
-    # ``write_gate`` is a frozen dataclass (its instances reject attribute
-    # assignment), so the wrap patches the *class* method rather than the
-    # instance attribute.
     save_state_calls: list[dict] = []
     write_gate_cls = type(app.write_gate)
     original_save_state = write_gate_cls.save_state
@@ -498,9 +390,6 @@ def test_refresh_pr_decision_cache_no_op_when_cache_already_agrees(tmp_path: Pat
 
 
 def test_refresh_pr_decision_cache_skips_pr_not_yet_in_state(tmp_path: Path) -> None:
-    """Issue #1362 Stage 3 (review finding F3): a PR not yet tracked in
-    state["prs"] must be left untouched by the refresh rather than
-    materializing a decision-only partial entry with no status/counters."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
@@ -521,10 +410,6 @@ def test_refresh_pr_decision_cache_skips_pr_not_yet_in_state(tmp_path: Path) -> 
 
 
 def test_stalled_review_throttled_rolls_back_attempt_count(monkeypatch, tmp_path: Path) -> None:
-    """A throttled reviewer death in _detect_and_handle_stalled_reviews must
-    not consume the per-PR review_dispatch_attempt_count. The reviewer hit a
-    provider limit, not a PR-specific failure.
-    """
     repo_root = tmp_path / "repo"
     _init_git_repo(repo_root)
     prs = [
@@ -552,20 +437,12 @@ def test_stalled_review_throttled_rolls_back_attempt_count(monkeypatch, tmp_path
     )
     _set_review_dispatched_state(app, 100, 10, old_dispatched)
 
-    # Set attempt_count to 1 to simulate a prior dispatch
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"]["100"]["review_dispatch_attempt_count"] = 1
         save_state(app.paths.state_file, state)
 
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
-    # HS-CW-7 (issue #2565): the sweep's checkout teardown runs a real
-    # ``git worktree list`` spawn (and would run ``git worktree remove``
-    # against a registered checkout) per reap. This test has no review
-    # checkout at all, so the teardown is a pure host-bound spawn cost paid
-    # inside the call phase; its behavior is owned by
-    # ``tests/test_review_checkout_reap.py``. Stub it the way #2519 stubbed
-    # the no-op-rework cap test's git probes.
     monkeypatch.setattr(
         "charlie_work.stalled_review_reap.remove_review_checkout",
         lambda *_a, **_k: True,
@@ -581,7 +458,5 @@ def test_stalled_review_throttled_rolls_back_attempt_count(monkeypatch, tmp_path
     assert any(entry.get("pr") == 100 for entry in stalled)
 
     state = load_state(app.paths.state_file)
-    # Attempt count should be 0 (rolled back from 1)
     assert state["prs"]["100"].get("review_dispatch_attempt_count", 0) == 0
-    # Claim should be cleared (rolled back, not failed)
     assert state["prs"]["100"].get("review_dispatch_status") is None

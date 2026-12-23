@@ -1,13 +1,3 @@
-"""Dispatch session launching, stagger timing, and per-pass dispatch events.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1548, Track-1 wave 2/8):
-the session-launch seam of ``dispatch()`` -- launch staggering, worker prompt
-and session-manifest writes, template selection, claim-site checks,
-config-cap validation, and dispatch pass events (stale-backlog, attention
-digest, label-write failure). Shared fakes and helpers in
-``tests/_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -49,10 +39,6 @@ from charlie_work.workflow import OrchestratorApp
 
 
 def test_dispatch_sessions_staggers_between_launches(tmp_path: Path, monkeypatch) -> None:
-    """Issue: burst dispatch trips the Devin provider message rate limit (3
-    sessions launched within 6 seconds all died on "Reached overall message
-    rate limit"). dispatch_sessions must sleep launch_stagger_seconds BETWEEN
-    consecutive launches -- not before the first, not after the last."""
     from charlie_work import adapters
     from charlie_work.adapters import AdapterSettings, dispatch_sessions
     from charlie_work.claude_code import ClaudeWorkerRecord
@@ -92,7 +78,6 @@ def test_dispatch_sessions_staggers_between_launches(tmp_path: Path, monkeypatch
 
 
 def test_dispatch_sessions_single_launch_no_stagger_sleep(tmp_path: Path, monkeypatch) -> None:
-    """A single launch has no "between launches" gap to fill -- no sleep."""
     from charlie_work import adapters
     from charlie_work.adapters import AdapterSettings, dispatch_sessions
     from charlie_work.claude_code import ClaudeWorkerRecord
@@ -131,8 +116,6 @@ def test_dispatch_sessions_single_launch_no_stagger_sleep(tmp_path: Path, monkey
 
 
 def test_dispatch_sessions_zero_stagger_disables_sleep(tmp_path: Path, monkeypatch) -> None:
-    """launch_stagger_seconds=0 disables the stagger entirely, even with
-    multiple launches."""
     from charlie_work import adapters
     from charlie_work.adapters import AdapterSettings, dispatch_sessions
     from charlie_work.claude_code import ClaudeWorkerRecord
@@ -171,7 +154,6 @@ def test_dispatch_sessions_zero_stagger_disables_sleep(tmp_path: Path, monkeypat
 
 
 def test_dispatch_launch_stagger_seconds_default_is_45() -> None:
-    """Default stagger between worker-session launches within a pass."""
     assert DispatchConfig().launch_stagger_seconds == 45
 
 
@@ -193,8 +175,6 @@ def test_dispatch_writes_worker_prompt_and_session_manifest(tmp_path: Path) -> N
     assert "Closes #123" in prompt_path.read_text(encoding="utf-8")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     assert manifest["sessions"][0]["branch_name"] == "agent/issue-123-fix-search"
-    # Manual adapter honesty: a written manifest means QUEUED — no worker has
-    # been independently confirmed, so in-progress must not be applied.
     assert (123, "agent:queued") in fake_gh.labels_added
     assert (123, "agent:in-progress") not in fake_gh.labels_added
 
@@ -209,35 +189,11 @@ def test_dispatch_worker_template_selects_claude_code_variant(tmp_path: Path) ->
 
     prompt_path = tmp_path / ".var" / "charlie-work" / "issues" / "issue-123" / "worker-prompt.md"
     text = prompt_path.read_text(encoding="utf-8")
-    assert "git switch -c agent/issue-123-fix-search" in text  # Claude Code loop
-    assert "/create-branch" not in text  # not the Devin skills loop
+    assert "git switch -c agent/issue-123-fix-search" in text
+    assert "/create-branch" not in text
 
 
 def test_dispatch_claim_site_has_no_redundant_ci_status_check() -> None:
-    """Issue #1258 (AC6): the janitor gate in ``review()`` must stay the SOLE
-    source of truth for "is CI red" -- a second, independent CI-status check
-    anywhere near the dispatch-claim/launch site would be the exact
-    redundant-gate hazard the issue's binding comment warns against (two
-    disagreeing sources of truth for the same question).
-
-    AST-scans the three dispatch-claim-site functions/methods (not a plain
-    text grep over the whole file, which would also match unrelated code
-    elsewhere) for any of the tokens a CI-status read would need to use:
-    ``pr_checks``/``summarize_checks``/``failed_required_checks``/
-    ``required_checks``/``is_check_failure``/``checkSuite``/
-    ``statusCheckRollup``. Zero hits confirmed by recon before this item's
-    branch was added; this pins that finding down so a future PR that adds a
-    second check here fails CI instead of silently duplicating the gate.
-
-    issue #1283 Phase A: ``_is_review_dispatchable`` and
-    ``_select_review_dispatch_candidates`` moved to
-    ``charlie_work/dispatch_selection.py``; only ``dispatch_reviews`` (an
-    ``OrchestratorApp`` method) stays in workflow.py. Both files are
-    AST-parsed and their ``FunctionDef``/``AsyncFunctionDef`` tables unioned
-    before the target check below, so the probe keeps covering the same
-    three call sites across the split instead of silently losing two of
-    them the moment they became import lines in workflow.py.
-    """
     import ast
 
     workflow_path = Path(__file__).parents[1] / "src" / "charlie_work" / "workflow.py"
@@ -289,11 +245,6 @@ def test_dispatch_claim_site_has_no_redundant_ci_status_check() -> None:
 
 
 def test_dispatch_with_recovery_passes_record_to_adapter(tmp_path: Path, monkeypatch) -> None:
-    """Issue #81: verify recovery record is passed through dispatch() to the adapter.
-
-    This test MUST fail if the ordering fix in workflow.py is reverted (i.e., if
-    recovery_record is forced to None by the status overwrite bug).
-    """
     from charlie_work.claude_code import ClaudeWorkerRecord
 
     captured: dict[str, object] = {}
@@ -315,15 +266,13 @@ def test_dispatch_with_recovery_passes_record_to_adapter(tmp_path: Path, monkeyp
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
-    # Override pr_list to return empty list (no open PRs, so recovery is allowed)
     fake_gh.pr_list = lambda: []
 
-    # Simulate a prior dispatch that crashed (status: dispatched, same branch)
     seed = load_state(paths.state_file)
     seed["issues"]["123"] = {
         "number": 123,
         "status": "dispatched",
-        "branch_name": "agent/issue-123-fix-search",  # Same branch as would be generated
+        "branch_name": "agent/issue-123-fix-search",
         "title": "Fix search",
         "url": "https://example.test/issues/123",
     }
@@ -334,7 +283,6 @@ def test_dispatch_with_recovery_passes_record_to_adapter(tmp_path: Path, monkeyp
     result = app.dispatch(limit=1)
 
     assert result.ok is True
-    # The critical assertion: recovery record must be passed to the adapter
     assert captured["recovery"] is not None
     assert captured["recovery"]["status"] == "dispatched"
     assert captured["recovery"]["branch_name"] == "agent/issue-123-fix-search"
@@ -342,8 +290,6 @@ def test_dispatch_with_recovery_passes_record_to_adapter(tmp_path: Path, monkeyp
 
 
 def test_dispatch_config_max_open_agent_prs_validation_int(tmp_path: Path) -> None:
-    """Issue #1129: max_open_agent_prs must be an int."""
-
     config_file = tmp_path / "orchestrator.config.yaml"
     config_file.write_text("dispatch:\n  max_open_agent_prs: true\n")
     with pytest.raises(
@@ -353,8 +299,6 @@ def test_dispatch_config_max_open_agent_prs_validation_int(tmp_path: Path) -> No
 
 
 def test_dispatch_config_max_open_agent_prs_validation_negative(tmp_path: Path) -> None:
-    """Issue #1129: max_open_agent_prs must be >= 0."""
-
     config_file = tmp_path / "orchestrator.config.yaml"
     config_file.write_text("dispatch:\n  max_open_agent_prs: -1\n")
     with pytest.raises(
@@ -368,7 +312,6 @@ def test_dispatch_emits_attention_digest_for_live_worker_redispatch_averted(
     monkeypatch: pytest.MonkeyPatch,
     fake_host,
 ) -> None:
-    """Issue #506: a live-worker redispatch averted outcome surfaces in the digest."""
     from charlie_work.adapters import SessionDispatchResult
     from charlie_work.state import empty_state, load_state, save_state
 
@@ -409,8 +352,6 @@ def test_dispatch_emits_attention_digest_for_live_worker_redispatch_averted(
         ]
 
     fake_host(worker_launch=FakeWorkerLauncher([fake_dispatch_sessions]))
-    # Issue #523: the live-worker slot count now verifies the recorded PID is
-    # actually alive at the OS level. Fake the probe so the result PID counts.
     fake_host(probe=FakeProcessProbe({12345: 1_234_567.0}))
 
     result = app.dispatch(limit=1)
@@ -434,23 +375,11 @@ def test_dispatch_emits_attention_digest_for_live_worker_redispatch_averted(
 def test_dispatch_pass_emits_dispatch_stale_event_when_backlog_is_stuck(
     tmp_path: Path,
 ) -> None:
-    """Issue #946 (L3 wiring gap): ``check_dispatch_staleness`` was only ever
-    unit-tested directly with hand-built dicts -- nothing verified a real
-    ``dispatch()`` pass actually calls it and records the result. Drives a
-    full ``app.dispatch()`` pass against a backlog that never gets dispatched
-    (the default fixture's issue 123 has an open tracked PR, so
-    ``selected_count`` stays 0 every pass) with a stale baseline already in
-    events.db, and asserts the ``dispatch_stale`` warning event actually
-    lands.
-    """
     config = OrchestratorConfig(dispatch=DispatchConfig(dispatch_staleness_minutes=1))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Issue 123 has an open tracked PR (default fixture), so it is never
-    # selected this pass -- the short-circuit in check_dispatch_staleness
-    # (recent_issue_numbers) does not fire, and the real age comparison runs.
     assert app.gh.prs[0]["state"] == "OPEN"
     old_ts = (
         (datetime.now(UTC) - timedelta(minutes=50))
@@ -475,10 +404,6 @@ def test_dispatch_pass_emits_dispatch_stale_event_when_backlog_is_stuck(
 def test_dispatch_pass_does_not_emit_dispatch_stale_when_within_threshold(
     tmp_path: Path,
 ) -> None:
-    """Negative counterpart: a healthy pass (a recent non-empty dispatch
-    already on record, well within the configured threshold) must not emit
-    ``dispatch_stale``, even though nothing is dispatched on this particular
-    pass either."""
     config = OrchestratorConfig(dispatch=DispatchConfig(dispatch_staleness_minutes=240))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -501,33 +426,13 @@ def test_dispatch_pass_does_not_emit_dispatch_stale_when_within_threshold(
     assert stale_events == []
 
 
-# ---------------------------------------------------------------------------
-# Issue #1769 review finding #3 (L3 wiring gap): the tests above exercise
-# check_dispatch_staleness directly against hand-seeded state, and
-# tests/test_dispatch_cadence_state.py exercises the state.py primitives
-# directly -- nothing previously drove a real `app.dispatch()` pass and
-# proved `_dispatch_impl` actually calls `record_non_empty_dispatch` /
-# `clear_dispatch_stale_alert` / `backfill_dispatch_baseline`. Deleting any
-# of those calls from dispatch_state.py left the whole suite green before
-# these tests existed.
-# ---------------------------------------------------------------------------
-
-
 def test_dispatch_pass_persists_baseline_marker_on_successful_dispatch(tmp_path: Path) -> None:
-    """A pass that actually launches an issue must persist the durable
-    baseline marker -- the single write the whole #1769 design depends on.
-    Deleting the ``record_non_empty_dispatch`` call in ``dispatch_state.py``
-    would leave this failing (every other test seeds the marker by hand)."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
-    app.gh.prs[0]["state"] = "CLOSED"  # issue 123 becomes dispatchable
+    app.gh.prs[0]["state"] = "CLOSED"
 
-    # The persisted marker is second-precision (`.replace(microsecond=0)` in
-    # dispatch_state.py), so bracket it with a floor/ceiling a whole second
-    # apart rather than comparing directly against sub-second `datetime.now()`
-    # reads, which could otherwise land on either side of the rounding.
     before = datetime.now(UTC).replace(microsecond=0)
     result = app.dispatch(limit=1)
     after = datetime.now(UTC).replace(microsecond=0) + timedelta(seconds=1)
@@ -545,10 +450,6 @@ def test_dispatch_pass_persists_baseline_marker_on_successful_dispatch(tmp_path:
 def test_dispatch_pass_emits_dispatch_stale_only_once_within_reminder_window(
     tmp_path: Path,
 ) -> None:
-    """Two consecutive real dispatch passes, both stale, inside one reminder
-    window must record exactly one ``dispatch_stale`` event -- not one test
-    calling the pure function twice, but two actual ``app.dispatch()``
-    passes through the real state-lock/save path."""
     config = OrchestratorConfig(dispatch=DispatchConfig(dispatch_staleness_minutes=60))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -575,10 +476,6 @@ def test_dispatch_pass_emits_dispatch_stale_only_once_within_reminder_window(
 
 
 def test_dispatch_stale_alert_clears_once_pass_actually_dispatches(tmp_path: Path) -> None:
-    """After an armed stale alert, a pass that genuinely resolves the stall
-    (this pass itself dispatches -- reason ``current_pass_dispatched``) must
-    reset ``last_stale_alert_at`` so the next, unrelated stall is a fresh
-    edge rather than inheriting this episode's reminder cadence."""
     config = OrchestratorConfig(dispatch=DispatchConfig(dispatch_staleness_minutes=60))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -607,12 +504,6 @@ def test_dispatch_stale_alert_clears_once_pass_actually_dispatches(tmp_path: Pat
 
 
 def test_dispatch_pass_backfills_baseline_from_events_db_history(tmp_path: Path) -> None:
-    """Wiring proof for the review BLOCKER fix: ``state.json`` starts with no
-    ``dispatch_cadence`` key at all (a repo that already existed, or was
-    already mid-stall, before this marker shipped), but ``events.db``
-    already carries an aged non-empty ``dispatch`` row from before the
-    marker existed. A real ``dispatch()`` pass must recover it and report
-    staleness correctly instead of permanently reporting ``no_baseline``."""
     import sqlite3
 
     config = OrchestratorConfig(dispatch=DispatchConfig(dispatch_staleness_minutes=60))
@@ -645,24 +536,11 @@ def test_dispatch_pass_backfills_baseline_from_events_db_history(tmp_path: Path)
 
 
 def test_empty_issue_numbers_dispatch_events_are_ignored(tmp_path: Path) -> None:
-    """A pass that dispatches nothing must never touch the durable baseline.
-
-    Pre-#1769 this was a ``check_dispatch_staleness`` unit test: an
-    empty-payload ``dispatch`` row written to events.db *after* a real one
-    had to be skipped by the scan. The durable-marker design (issue #1769)
-    moves that guarantee to the call site instead -- ``dispatch_state.py``
-    only calls ``record_non_empty_dispatch`` ``if successful_issue_numbers``
-    -- so the honest restatement of this test is a real ``app.dispatch()``
-    pass that selects nothing and must leave an existing baseline marker
-    completely unchanged (same timestamp, same issue numbers), never
-    overwritten with "now" or cleared."""
     config = OrchestratorConfig(dispatch=DispatchConfig(dispatch_staleness_minutes=240))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Issue 123 has an open tracked PR (default fixture) so this pass
-    # dispatches nothing (selected_count == 0) -- the empty-payload case.
     assert app.gh.prs[0]["state"] == "OPEN"
     old_ts = (
         (datetime.now(UTC) - timedelta(minutes=30))
@@ -682,7 +560,6 @@ def test_empty_issue_numbers_dispatch_events_are_ignored(tmp_path: Path) -> None
 
 
 def test_dispatch_isolates_label_write_failure(tmp_path: Path, monkeypatch) -> None:
-    """Issue #135: PARTIAL_FAILURE during dispatch label transition must be recorded."""
     from charlie_work.labels import TransitionOutcome
     from charlie_work.worktree import WorktreeInfo
 
@@ -696,7 +573,6 @@ def test_dispatch_isolates_label_write_failure(tmp_path: Path, monkeypatch) -> N
 
     class LabelFailGitHub(FakeGitHub):
         def add_issue_label(self, number: int, label: str) -> bool:
-            # Return False to simulate add failure (error-as-value)
             return False
 
     config = OrchestratorConfig(
@@ -710,7 +586,6 @@ def test_dispatch_isolates_label_write_failure(tmp_path: Path, monkeypatch) -> N
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(limit=1)
 
-    # Worker launched and recorded even though labeling failed - no crash.
     assert 123 in result.data["label_errors"]
     state = load_state(paths.state_file)
     assert state["issues"]["123"]["status"] == "dispatched"
@@ -721,7 +596,6 @@ def test_dispatch_isolates_label_write_failure(tmp_path: Path, monkeypatch) -> N
 
 
 def test_dispatch_label_error_reason_in_event_payload(tmp_path: Path) -> None:
-    """Issue #453: dispatch label transition failures must carry a reason in the failures map."""
     config = OrchestratorConfig(
         devin=DevinConfig(
             dispatch_command=(

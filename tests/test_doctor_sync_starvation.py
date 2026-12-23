@@ -1,14 +1,3 @@
-"""Doctor ``dependency sync starvation`` check (issue #1855).
-
-Exercises ``doctor_sync_starvation._check_sync_starvation`` directly with a
-collector ``add`` -- the same shape ``run_doctor`` passes -- against a real
-events.db under ``tmp_path``. Direct-call keeps the test hermetic: in
-production the check reads the *orchestrator* checkout's own self-deploy
-state file (``supervise._self_deploy_state_path(orchestrator_root())``), not
-the repo under examination, so a ``run_doctor``-level test would log
-synthetic events into the real checkout's events.db.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -29,9 +18,6 @@ def _collect() -> tuple[list[DoctorCheck], Any]:
 
 
 def test_check_sync_starvation_surfaces_recent_event(tmp_path: Path) -> None:
-    """A recent ``self_deploy_sync_starved`` event surfaces as a warning --
-    not an error: starvation means the drain posture already engaged, so the
-    finding must not by itself flip a doctor run red."""
     state_path = tmp_path / "self-deploy-state.json"
     log_event(
         state_path,
@@ -59,9 +45,6 @@ def test_check_sync_starvation_surfaces_recent_event(tmp_path: Path) -> None:
 
 
 def test_check_sync_starvation_counts_multiple_events(tmp_path: Path) -> None:
-    """Two distinct episodes (marker cleared + re-deferred between them)
-    report a count of two -- the event fires once per episode, so the count
-    is an episode count."""
     state_path = tmp_path / "self-deploy-state.json"
     for pending in (14500, 16000):
         log_event(
@@ -82,8 +65,6 @@ def test_check_sync_starvation_counts_multiple_events(tmp_path: Path) -> None:
 
 
 def test_check_sync_starvation_silent_when_no_events(tmp_path: Path) -> None:
-    """No starvation events -> no finding at all; a healthy fleet's doctor
-    output gains no new noise (mirrors the other events.db lookback checks)."""
     checks, add = _collect()
     _check_sync_starvation(add, tmp_path / "self-deploy-state.json")
 

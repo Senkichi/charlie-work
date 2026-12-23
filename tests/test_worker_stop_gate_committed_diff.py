@@ -1,15 +1,3 @@
-"""Committed-diff-since-base tests for scripts/worker_stop_gate.py.
-
-Split verbatim out of ``tests/test_worker_stop_gate.py`` (issue #1573,
-Track 1 shoulder). Shared helpers and the ``gate``/``repo`` fixtures live
-in ``tests/_worker_stop_gate_fixtures.py`` -- the ``tests/_*.py``
-hoisted-fixture convention is the sanctioned import target for shared
-test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
-
-Covers ``_committed_diff_files`` (the committed-but-unpushed
-surface) and ``_all_changed_files`` (its union with the working tree).
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -21,11 +9,6 @@ from _worker_stop_gate_fixtures import (
     gate as gate,
     repo as repo,
 )
-
-
-# ---------------------------------------------------------------------------
-# Committed-diff-since-base surface (review round, #1259, merge-blocker B).
-# ---------------------------------------------------------------------------
 
 
 def test_committed_diff_files_finds_committed_but_unpushed_change(gate, repo):
@@ -54,8 +37,6 @@ def test_committed_diff_files_reports_non_ascii_filename_unquoted(gate, repo):
 
 
 def test_committed_diff_files_returns_empty_without_origin_main_ref(gate, repo):
-    # The repo fixture has no remote configured at all -- no origin/main to
-    # diverge from.
     (repo / "extra.py").write_text("x = 1\n", encoding="utf-8")
     _run_git(["add", "extra.py"], cwd=repo)
     _run_git(["commit", "-m", "feat: add extra file"], cwd=repo)
@@ -79,9 +60,6 @@ def test_committed_diff_files_returns_empty_on_detached_head(gate, repo):
     head_sha = _git_output(["rev-parse", "HEAD"], repo)
     _run_git(["checkout", "--detach", head_sha], cwd=repo)
 
-    # origin/main != HEAD here (a real diff exists) -- this only comes back
-    # empty if the detached-HEAD short-circuit itself fires, not because
-    # there happened to be nothing to diff.
     assert gate._committed_diff_files(repo) == ()
 
 
@@ -138,9 +116,6 @@ def test_all_changed_files_working_tree_wins_on_path_collision(gate, repo):
     (repo / "flip.py").write_text("a = 1\n", encoding="utf-8")
     _run_git(["add", "flip.py"], cwd=repo)
     _run_git(["commit", "-m", "feat: add flip.py"], cwd=repo)
-    # The committed-diff source alone reports flip.py as added (not
-    # deleted); the working tree then deletes it. The union must reflect
-    # the fresher (working-tree) state, not the committed one.
     (repo / "flip.py").unlink()
 
     result = gate._all_changed_files(repo)

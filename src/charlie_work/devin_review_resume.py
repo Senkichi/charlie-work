@@ -1,28 +1,3 @@
-"""Resume a devin-shell review session that ended on a refused exec (issue #2090).
-
-Headless ``devin --print`` auto-rejects any exec outside the read-only
-allow-list and the rejection ENDS the session with no verdict. Prompt wording
-(#2024, #2032) failed with two model families, so a refusal has to be
-recoverable: the reaper relaunches the SAME Devin session with
-``--resume <id> --print`` and a nudge, at most
-``review_dispatch.review_exec_rejection_max_resumes`` times per dispatch.
-
-Session id source: ``devin list --format json`` run in the review checkout's
-cwd. It is Devin's own public CLI, scoped to the cwd (one per-PR checkout), and
-returns each session's id and ``last_activity_at``. The per-pid logs under
-``%APPDATA%/devin/cli/logs`` are NOT usable: the pid ``Popen`` returns is the
-REPL parent, whose log never names the session (the ACP child's log does, under
-a different pid).
-
-Invariants: the relaunch is a non-blocking ``Popen`` (no wait/communicate);
-every failure comes back as a value (``False`` plus a
-``review_exec_rejection_resume_failed`` event), never a raise; the sidecar is
-rewritten atomically over the SAME ``issue-<pr>.json`` so the resumed process
-occupies the same review slot -- the live-review counter and the fleet reviewer
-cap count sidecars/pids, so a resume replaces the dead session and is never a
-second live reviewer.
-"""
-
 from __future__ import annotations
 
 import json
@@ -58,7 +33,6 @@ _ACTIVITY_SLACK_SECONDS = 2
 
 
 def review_exec_nudge_text() -> str:
-    """The message sent into the resumed session; allow-list rendered from the single source."""
     return (
         "Your last shell command was REFUSED: this session is headless and cannot "
         "approve commands. Do not retry it.\n\n"
@@ -75,13 +49,6 @@ def review_exec_nudge_text() -> str:
 def find_devin_session_id(
     devin_bin: str, checkout: Path, *, started_epoch: float | None
 ) -> str | None:
-    """Id of the newest Devin session in ``checkout`` active since ``started_epoch``.
-
-    ``devin list`` is cwd-scoped and review checkouts are per-PR, but a PR's
-    checkout path is reused across review rounds, so the activity gate keeps an
-    earlier round's session from being picked. Returns ``None`` (never raises)
-    when the CLI fails, prints non-JSON, or no session qualifies.
-    """
     result = run_captured(
         [devin_bin, "list", "--format", "json"],
         cwd=checkout,
@@ -116,11 +83,6 @@ def find_devin_session_id(
 def build_resume_command(
     command: tuple[str, ...], session_id: str, nudge_path: Path
 ) -> tuple[str, ...]:
-    """Recorded launch argv -> ``... --resume <id> --prompt-file <nudge>``.
-
-    Drops the original ``--prompt-file``/``--resume`` and re-sanitizes, so the
-    no-``--permission-mode`` review posture is re-pinned on this path too.
-    """
     kept: list[str] = []
     skip_next = False
     for token in _sanitize_review_command_template(command):
@@ -137,13 +99,6 @@ def build_resume_command(
 
 
 def _model_from_command(command: tuple[str, ...] | list[str]) -> str:
-    """The ``--model <x>`` / ``--model=<x>`` a recorded launch argv pinned.
-
-    The resumed session must run the same model the original dispatch rendered
-    (for a reviewer, the role-chain's reviewer entry) -- read it back from the
-    sidecar rather than re-deriving it from the live config, which may have
-    changed since dispatch.
-    """
     for index, token in enumerate(command):
         if token == "--model" and index + 1 < len(command):
             return str(command[index + 1])
@@ -153,8 +108,7 @@ def _model_from_command(command: tuple[str, ...] | list[str]) -> str:
 
 
 def _commit(app: Any, apply: Callable[[dict[str, Any]], dict[str, Any]]) -> None:
-    """Load state under the lock, apply ``apply`` (which appends the event), and save."""
-    from . import workflow as _wf  # state_lock is patched on the workflow namespace
+    from . import workflow as _wf
 
     with _wf.state_lock(app.paths.state_file):
         state = _wf.load_state(app.paths.state_file)
@@ -162,12 +116,6 @@ def _commit(app: Any, apply: Callable[[dict[str, Any]], dict[str, Any]]) -> None
 
 
 def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_dir: Path) -> bool:
-    """Try to resume a dead, verdict-less devin review that ended on an exec rejection.
-
-    Returns True when the same session was relaunched (the caller must skip the
-    miss path for this PR this pass); False for every other outcome, in which
-    case the caller proceeds exactly as before (``review_verdict_missed``).
-    """
     max_resumes = app.config.review_dispatch.review_exec_rejection_max_resumes
     if max_resumes <= 0 or worker.adapter_kind != "devin":
         return False
@@ -180,9 +128,6 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
 
     with _wf.state_lock(app.paths.state_file):
         pr_state = _wf.load_state(app.paths.state_file).get("prs", {}).get(str(pr_number), {})
-    # The resume budget is per dispatch: keyed to ``review_dispatched_at``, which
-    # every fresh launch re-stamps, so a new dispatch starts at zero with no
-    # reset hook to forget.
     dispatched_at = pr_state.get("review_dispatched_at")
     same_dispatch = pr_state.get("review_exec_resume_dispatched_at") == dispatched_at
     prior = int(pr_state.get("review_exec_resume_count") or 0) if same_dispatch else 0
@@ -200,13 +145,6 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
                 {"pr_number": pr_number, "attempt": attempt, "reason": reason},
             ),
         )
-        # Issue #2246: an error_class marks a resume path that reached the
-        # launch attempt (env prep or Popen) and came back errored -- emit one
-        # launch_failed at this seam. The precondition declines above
-        # (sidecar_unreadable / review_checkout_missing / session_id_unavailable)
-        # never attempted a launch and stay off this event. The model is read
-        # back out of the sidecar's recorded argv -- the role-chain entry the
-        # original dispatch actually rendered (reviewer.model, not worker.model).
         if error_class is not None:
             launch_events.emit_launch_failed(
                 app.paths.state_file,
@@ -227,10 +165,6 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
     from . import worker_fate
 
     if worker_fate.is_alive(record.pid, record.process_start_time):
-        # The caller's ``worker`` is a snapshot; the freshly-read sidecar names a
-        # live process, i.e. a concurrent reaper already resumed this session
-        # (issue #2110). Never relaunch over it, and tell the caller to skip the
-        # miss path (which would tear down the live session's checkout).
         return True
     checkout = Path(record.worktree_path)
     if not checkout.is_dir():
@@ -259,8 +193,6 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
     worker_terminal_status_path(reviews_dir, pr_number, "devin").unlink(missing_ok=True)
 
     def _restore_original_log() -> None:
-        # The miss path classifies the cause from this log, so put the original
-        # session's log back rather than leave the empty one we just opened.
         rotated = log_path.with_suffix(log_path.suffix + ".1")
         try:
             if rotated.exists():
@@ -314,9 +246,6 @@ def resume_exec_rejected_review(app: Any, worker: Any, pr_number: int, reviews_d
     def _bump(entry: dict[str, Any]) -> dict[str, Any]:
         return {
             **entry,
-            # Re-stamp the claim age to the relaunch (issue #2162) so the stall
-            # sweep does not judge the resumed session by the original dispatch
-            # time. The resume-budget key moves with it, keeping the count.
             "review_dispatched_at": relaunched_at,
             "reviewer_pid": pid,
             "reviewer_process_start_time": start_time,

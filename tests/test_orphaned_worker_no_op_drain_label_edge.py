@@ -1,12 +1,3 @@
-"""Issue #2783: the label edge of the no-op drain's provider-throttle re-arm.
-
-``test_orphaned_worker_no_op_drain.py`` drives the whole sweep and pins the state,
-refund and event outcomes of the re-arm. What it cannot reach cheaply is the
-``rework_requested`` edge failing: the state write has already landed by then, so a
-non-applied edge must be recorded as ``label_error`` instead of vanishing. These tests
-call the drain's public entry point with a collected route.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -30,7 +21,6 @@ def _iso(delta: timedelta) -> str:
 
 
 def _drain_throttle_death(tmp_path: Path) -> tuple[dict[str, Any], FakeGitHub, OrchestratorConfig]:
-    """Drain one no-op route for a dispatched issue whose dead epoch was a quota throttle."""
     state_file = tmp_path / "state.json"
     state = load_state(state_file)
     state["issues"]["207"] = {
@@ -58,11 +48,10 @@ def _drain_throttle_death(tmp_path: Path) -> tuple[dict[str, Any], FakeGitHub, O
 
 
 def test_applied_edge_leaves_no_label_error(tmp_path: Path) -> None:
-    """Positive control: the identical drain with the real edge applies it cleanly."""
     entry, gh, config = _drain_throttle_death(tmp_path)
 
     assert entry["status"] == "rework_requested"
-    assert entry["redispatch_at"] == []  # the dead session's own stamp was refunded
+    assert entry["redispatch_at"] == []
     assert (207, config.labels.needs_rework) in gh.labels_added
     assert "label_error" not in entry
 
@@ -73,14 +62,13 @@ def test_applied_edge_leaves_no_label_error(tmp_path: Path) -> None:
 def test_non_applied_edge_is_recorded_as_label_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, outcome: TransitionOutcome
 ) -> None:
-    """The edge returning a non-applied result must leave a ``label_error`` behind."""
     failed = [(207, "agent:needs-rework")]
     monkeypatch.setattr(
         WriteGate, "transition", lambda self, *a, **k: TransitionResult(outcome, failed, [])
     )
     entry, _gh, _config = _drain_throttle_death(tmp_path)
 
-    assert entry["status"] == "rework_requested"  # the state write precedes the edge
+    assert entry["status"] == "rework_requested"
     assert entry["label_error"]["edge"] == "rework_requested"
     assert entry["label_error"]["outcome"] == outcome.value
     assert entry["label_error"]["add_failures"] == [[207, "agent:needs-rework"]]
@@ -89,12 +77,6 @@ def test_non_applied_edge_is_recorded_as_label_error(
 def test_non_applied_edge_goes_through_the_shared_label_error_helper(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The ``label_error`` write is ``escalation._record_issue_label_error``, not a local copy.
-
-    The helper is the single point of enforcement for persisting a failed edge. The spy
-    replaces it, so ``label_error`` is absent from the entry unless some *other* code
-    path (a re-introduced inline block) wrote it -- which is what this asserts against.
-    """
     failed = TransitionResult(TransitionOutcome.PARTIAL_FAILURE, [(207, "agent:needs-rework")], [])
     monkeypatch.setattr(WriteGate, "transition", lambda self, *a, **k: failed)
     calls: list[tuple[Any, ...]] = []
@@ -108,4 +90,4 @@ def test_non_applied_edge_goes_through_the_shared_label_error_helper(
     assert isinstance(write_gate, WriteGate)
     assert (issue_number, edge, result) == (207, "rework_requested", failed)
     assert entry["status"] == "rework_requested"
-    assert "label_error" not in entry  # only the (stubbed) helper may write it
+    assert "label_error" not in entry

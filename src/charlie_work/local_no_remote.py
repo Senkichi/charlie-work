@@ -1,11 +1,3 @@
-"""LocalFileGitHub's answers for operations that need a GitHub remote.
-
-Later units add one null mixin per new sub-protocol here, each mirroring
-exactly one sub-protocol and holding only null answers, never logic. The
-sanctioned pattern is the "compose into the class (delegation or mixin)"
-redirect in ``src/charlie_work/attachment_contracts/redirect.py``.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass

@@ -9,10 +9,6 @@ from . import atomic_write, launch_events, layout
 from .config import ApiWorkerConfig, OrchestratorConfig
 from .dead_sidecar_guard import classify_dead_sidecars
 
-# Issue #2229 rework: the result value object and the launch-failure seam
-# (result constructor, record/exception mapping, ``launch_failed`` emit) live
-# in the ``dispatch_results`` leaf; re-exported here so every
-# ``charlie_work.adapters.<name>`` import path and patch target is unchanged.
 from .dispatch_results import (
     SessionDispatchResult,
     _emit_launch_failed,
@@ -33,82 +29,34 @@ class SessionRequest:
     branch_name: str
     rework: bool = False
     recovery: dict[str, Any] | None = None
-    labels: tuple[str, ...] = ()  # TIS-CW-6: for ``model:<tier>``; not in the manifest
+    labels: tuple[str, ...] = ()
 
     @classmethod
     def for_issue(cls, issue: dict[str, Any], number: int, prompt: Path, branch: str, **kw: Any):
-        """The one issue -> request mapping: title and labels come from the issue (TIS-CW-6)."""
         title, labels = str(issue.get("title") or ""), tuple(sorted(label_names(issue)))
         return cls(number, title, prompt, branch, labels=labels, **kw)
 
 
 @dataclass(frozen=True)
 class AdapterSettings:
-    """Everything an adapter needs, resolved by the caller (paths absolute).
-
-    ``adapter`` values: "manual" (manifest for the operator), "command"
-    (blocking per-issue dispatch_command), "devin-shell" (non-blocking headless
-    devin CLI with sidecar tracking), "claude-code" (worktree-isolated Claude
-    Code workers), "api" (Claude Code CLI against a provider endpoint),
-    "opencode" (worktree-isolated ``opencode run`` workers), "claude-cloud"
-    (a local watcher standing in for a Claude cloud session).
-    """
-
     adapter: str = "manual"
     dispatch_command: str | tuple[str, ...] = ""
     command_timeout_seconds: int = 300
     sessions_dir: Path | None = None
     shell_command: tuple[str, ...] = ()
     claude_command: tuple[str, ...] = ()
-    # opencode worker command template (``OpenCodeConfig.command``); empty means
-    # ``opencode_worker.DEFAULT_COMMAND_TEMPLATE``.
     opencode_command: tuple[str, ...] = ()
     worktrees_dir: Path | None = None
     venv_source: Path | None = None
-    # Extra env merged over the orchestrator's env in each worker process
-    # (claude-code and devin-shell). Primary use: PYTEST_XDIST_AUTO_NUM_WORKERS
-    # to bound local test parallelism. Empty means no overrides.
     worker_env: dict[str, str] = field(default_factory=dict)
-    # devin-shell worker model; empty string means CLI default.
     worker_model: str = ""
-    # Repo-root-relative paths copied into each worktree after creation
-    # (e.g. [".devin"]). Copy-not-link (workers may write marker files);
-    # skip-if-tracked (tracked paths are already present).
     materialize_dirs: tuple[str, ...] = ()
-    # dry_run: if True, adapters return synthetic results without launching
-    # real worker processes or mutating worktrees.
     dry_run: bool = False
-    # Base ref for fresh worktree creation. Empty string means auto-resolve to
-    # origin/<default-branch>. Passed to create_worktree for both devin-shell
-    # and claude-code adapters.
     base_ref: str = ""
-    # Seconds to sleep between consecutive worker-session launches within a
-    # single dispatch pass (devin-shell and claude-code only; those two spawn
-    # real out-of-process worker sessions that can trip a provider's message
-    # rate limit when launched back-to-back). 0 disables the stagger. Mirrors
-    # config.DispatchConfig.launch_stagger_seconds.
     launch_stagger_seconds: int = 0
-    # Ship ON (issue #2814): tee Claude Code's --output-format stream-json to a
-    # separate events.jsonl file. When enabled, the worker launch command is
-    # extended with --output-format stream-json --verbose and the structured
-    # JSONL output is written to issue-<n>.events.jsonl (and into the log)
-    # stream-side, so the watchdog sees live activity while the session reads
-    # and plans (signals 3/5, the real-activity probe, cost/token tripwires).
-    # ``tee_stream_json: false`` in config is the kill switch and keeps the
-    # pre-#2814 behaviour (plain-text log, no events.jsonl).
     tee_stream_json: bool = True
-    # api-worker adapter: the resolved ApiWorkerConfig registry section. Carried
-    # through AdapterSettings the same way claude_command/worker_env carry the
-    # claude-code settings. None for non-api adapters; required for the "api"
-    # adapter branch. The provider registry, budget caps, and active provider
-    # name all live on this frozen value object (added in #475).
     api_worker_config: ApiWorkerConfig | None = None
-    # Full orchestrator config passed to worktree creation/recovery for liveness probes.
     config: OrchestratorConfig | None = None
-    # Issue #2086: "worker" marks the default worker-role settings (built by
-    # ``_adapter_settings()`` with no adapter override). Only those follow a
-    # role-chain fallback in ``_launch_workers``; rescue-tier and reviewer
-    # settings leave it empty and launch exactly as configured.
     role: str = ""
 
 
@@ -197,12 +145,6 @@ def _dispatch_claude_cloud(
     )
 
 
-# Single dispatch table keyed by ``worker.harness`` name. This -- not a
-# separate if/elif chain -- is what ``dispatch_sessions`` consumes, and the
-# assertion below fails import if it ever drifts from ``harnesses.py``'s
-# registry (issue #1513: the previous if/elif chain and config.py's
-# hand-maintained allowlist could silently diverge; a harness "valid" per
-# config could be unreachable here, or vice versa).
 _ADAPTER_DISPATCHERS: dict[
     str, Callable[[Path, list[SessionRequest], Path, AdapterSettings], list[SessionDispatchResult]]
 ] = {
@@ -230,19 +172,12 @@ def dispatch_sessions(
 ) -> list[SessionDispatchResult]:
     adapter = settings.adapter
     write_session_manifest(manifest_path, requests, adapter=adapter)
-    # NOTE: constant-only substitution, not layout.sessions_dir_default(). That
-    # helper requires a genuine state_root; manifest_path.parent only equals
-    # the default dispatches dir when devin.session_manifest is at its default
-    # value -- under an operator override it can point anywhere, so composing
-    # through the helper here could change the resolved path.
     sessions_dir = settings.sessions_dir or manifest_path.parent / layout.SESSIONS_DIRNAME
     if settings.dry_run:
         results = [_dry_run_result(request, adapter) for request in requests]
     else:
         dispatcher = _ADAPTER_DISPATCHERS.get(adapter)
         if dispatcher is None:
-            # Issue #2246: a request that never reaches a dispatcher is still a
-            # failed launch -- emit one event per request, at this seam.
             for request in requests:
                 _emit_launch_failed(
                     repo_root,
@@ -262,7 +197,7 @@ def dispatch_sessions(
                 for request in requests
             ]
         else:
-            for request in requests:  # #2274: before any launch can overwrite the sidecar
+            for request in requests:
                 classify_dead_sidecars(sessions_dir, request.issue_number, settings.config)
             results = dispatcher(repo_root, requests, sessions_dir, settings)
     write_session_results(results_path, results)
@@ -274,17 +209,6 @@ def _launch_staggered(
     launch: Callable[[SessionRequest], SessionDispatchResult],
     stagger_seconds: int,
 ) -> list[SessionDispatchResult]:
-    """Launch each request in order, sleeping between consecutive launches.
-
-    The sleep sits BETWEEN launches only -- never before the first, never
-    after the last, and skipped entirely for a single request or when
-    ``stagger_seconds`` is 0. This is orchestration-lane pacing, not adapter
-    blocking: each individual ``launch`` call is still a non-blocking Popen
-    (CLAUDE.md invariant), this just paces the loop that calls it so a burst
-    of launches doesn't trip a provider's message rate limit (observed:
-    Devin's "overall message rate limit" firing when 3 sessions launched
-    within 6 seconds).
-    """
     results: list[SessionDispatchResult] = []
     for index, request in enumerate(requests):
         if index > 0 and stagger_seconds > 0:
@@ -294,15 +218,6 @@ def _launch_staggered(
 
 
 def manifest_adapter_label(kinds: set[str]) -> str:
-    """Derive the manifest ``adapter`` label from the set of adapter kinds in a pass.
-
-    One kind → that kind (a homogeneous batch is labeled honestly, not as
-    ``"mixed"``). More than one kind → ``"mixed"``. This is the single point
-    of label derivation for session manifests (issue #626): the rescue tier's
-    combined-manifest write (normal-tier worker harness + rescue's
-    claude-code) goes through this helper so the label always reflects the
-    actual partition.
-    """
     if len(kinds) == 1:
         return next(iter(kinds))
     return "mixed"
@@ -441,8 +356,6 @@ def _run_devin_shell_adapter(
             model=settings.worker_model,
             exc=exc,
         )
-    # Non-blocking launch: there is no returncode/stdout to report — liveness
-    # and output live in the sidecar JSON and per-session log.
     return _record_result(request, "devin-shell", record)
 
 
@@ -457,9 +370,6 @@ def _run_claude_code_adapter(
     try:
         prompt_text = request.prompt_path.read_text(encoding="utf-8")
     except OSError as exc:
-        # Issue #2246: the prompt read fails before launch_claude_worker is
-        # reached, so the error record seam below cannot observe it -- the
-        # launch_failed event is emitted here instead (exactly once).
         _emit_launch_failed(
             repo_root,
             settings,
@@ -510,14 +420,12 @@ def _run_opencode_adapter(
     sessions_dir: Path,
     settings: AdapterSettings,
 ) -> SessionDispatchResult:
-    """Launch an opencode worker. Mirrors ``_run_claude_code_adapter``."""
     from .opencode_worker import launch_opencode_worker
 
     model = settings.config.worker.model if settings.config else ""
     try:
         prompt_text = request.prompt_path.read_text(encoding="utf-8")
     except OSError as exc:
-        # Issue #2246: fails before the launcher -- emit here (exactly once).
         _emit_launch_failed(
             repo_root,
             settings,
@@ -558,15 +466,6 @@ def _run_api_adapter(
     sessions_dir: Path,
     settings: AdapterSettings,
 ) -> SessionDispatchResult:
-    """Launch an api worker (Claude Code CLI + provider env).
-
-    Mirrors ``_run_claude_code_adapter``: reads the prompt, delegates to
-    ``api_worker.launch_api_worker`` (which resolves the active provider, builds
-    the provider env, and calls ``claude_code.launch_claude_worker`` with
-    ``adapter_kind="api"``), and maps the record into a SessionDispatchResult.
-    ``tee_stream_json`` is force-enabled inside ``launch_api_worker`` regardless
-    of ``settings.tee_stream_json`` (the budget ledger depends on events.jsonl).
-    """
     from .api_worker import launch_api_worker
 
     api_worker_config = settings.api_worker_config
@@ -587,7 +486,6 @@ def _run_api_adapter(
     try:
         prompt_text = request.prompt_path.read_text(encoding="utf-8")
     except OSError as exc:
-        # Issue #2246: fails before launch_api_worker -- emit here (exactly once).
         provider = api_worker_config.providers.get(api_worker_config.provider)
         _emit_launch_failed(
             repo_root,
@@ -668,9 +566,6 @@ def _run_command_adapter(
         shell=isinstance(command, str),
     )
     if not run.ok:
-        # Issue #2246: run.error marks a spawn/timeout failure (the command
-        # never ran to completion); a non-zero returncode means the blocking
-        # adapter ran and exited nonzero.
         _emit_launch_failed(
             repo_root,
             settings,
@@ -708,10 +603,6 @@ def _render_command(
     text = str(dispatch_command or "").strip()
     if not text:
         return None
-    # String-form commands run through a shell. issue_title is attacker
-    # controlled (anyone can title a GitHub issue), so interpolating it into
-    # a shell string is command injection — refuse it. List-form commands
-    # execute without a shell and may use every placeholder.
     if "{issue_title}" in text:
         raise ValueError(
             "devin.dispatch_command: {issue_title} is not allowed in string-form "
@@ -725,24 +616,6 @@ def _write_json(path: Path, value: Any) -> None:
 
 
 def cleanup_stale_session_tmp_files(sessions_dir: Path, min_age_seconds: float = 60.0) -> int:
-    """Remove stranded ``.json.tmp`` files from the sessions directory.
-
-    Issue #1393: the atomic session-record write (``_write_json`` /
-    ``_write_json_atomic``) uses a tmp-file + ``replace()`` pattern.  If the
-    process is interrupted between ``json.dump`` and ``tmp_path.replace()``
-    (e.g. a watchdog kill during a launch-refusal write), the ``.json.tmp``
-    file is left stranded — a torn record that defeats the atomic-write
-    convention.  This sweep removes those stale tmp files at the start of
-    each dispatch pass so they don't accumulate.
-
-    Files younger than ``min_age_seconds`` (default 60s) are skipped so the
-    sweep cannot race a legitimate in-flight atomic write — a writer that has
-    closed its tmp file but not yet called ``tmp_path.replace()``.  The
-    close→replace window is sub-second in practice; 60s is a generous margin
-    that still reaps anything genuinely stranded from a prior pass.
-
-    Returns the number of files removed.
-    """
     if not sessions_dir.is_dir():
         return 0
     now = time.time()
@@ -751,19 +624,13 @@ def cleanup_stale_session_tmp_files(sessions_dir: Path, min_age_seconds: float =
         try:
             stat = tmp_path.stat()
         except OSError:
-            # File vanished between glob and stat — a concurrent writer
-            # completed its replace(), or another sweeper removed it.
             continue
         age = now - stat.st_mtime
         if age < min_age_seconds:
-            # Too young to safely call stranded — a legitimate writer may
-            # be between close() and replace().  Leave it for a later pass.
             continue
         try:
             tmp_path.unlink()
             removed += 1
         except OSError:
-            # Best-effort: a concurrent writer may hold the file, or the
-            # file may have already been renamed.  Either way, skip it.
             continue
     return removed

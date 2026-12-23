@@ -1,7 +1,3 @@
-"""Read-only and dry-run Reconcile must not signal any Worker process and
-must not write, stamp or unlink any Worker Sidecar. ``charlie mop-up --fix``
-on a live (non-dry-run) app keeps today's launch-stall kill."""
-
 from __future__ import annotations
 
 import json
@@ -26,8 +22,6 @@ from charlie_work.workflow import OrchestratorApp
 def _launch_stalled_app(
     tmp_path: Path, *, dry_run: bool
 ) -> tuple[OrchestratorApp, FakeGitHub, Path]:
-    """An app whose sessions directory holds one live Devin Worker frozen at
-    the shim marker for 20 minutes (past the launch-stall grace)."""
     worktree_path = "/tmp/worktree-55"
     now = datetime.now(UTC)
     db_path = tmp_path / "sessions.db"
@@ -103,8 +97,6 @@ def test_read_only_reconcile_never_kills_or_reaps_launch_stalled_worker(
 
     kill_calls = _run_with_fake_kill(lambda: app.reconcile(fix=fix))
 
-    # cli.py --fix help: without the flag Reconcile repairs nothing; a
-    # dry-run app must not touch the host either.
     assert kill_calls == [], "read-only Reconcile killed a Worker process tree"
     assert sidecar_path.exists(), "read-only Reconcile reaped the Sidecar"
     assert sidecar_path.read_text(encoding="utf-8") == sidecar_before
@@ -114,8 +106,6 @@ def test_read_only_reconcile_never_kills_or_reaps_launch_stalled_worker(
 def test_dry_run_periodic_reconcile_never_kills_launch_stalled_worker(
     tmp_path: Path,
 ) -> None:
-    """The periodic caller in a dry-run Repo pass passes fix=True,
-    skip_dead_session_sweep=True and dry_run=True to ``_reconcile_locked``."""
     app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=True)
 
     kill_calls = _run_with_fake_kill(
@@ -127,8 +117,6 @@ def test_dry_run_periodic_reconcile_never_kills_launch_stalled_worker(
 
 
 def test_mop_up_fix_still_kills_launch_stalled_worker(tmp_path: Path) -> None:
-    """Control: ``charlie mop-up --fix`` without dry run keeps today's
-    launch-stall kill and Sidecar reap."""
     app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=False)
 
     kill_calls = _run_with_fake_kill(lambda: app.reconcile(fix=True))

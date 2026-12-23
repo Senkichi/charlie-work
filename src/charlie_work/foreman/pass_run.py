@@ -1,41 +1,3 @@
-"""The foreman pass — one deterministic iteration over every foreman (#3122).
-
-``charlie scheme`` drives this module. A pass is design §7: for each foreman
-in ``active`` or ``degraded`` state, evaluate the wake predicate, apply the
-deferral bounds, and run a Turn (Collect → Decide → Apply → bookkeeping)
-where the predicate holds. The fleet's supervise loop spawns ``charlie
-scheme`` as a child process every ``foreman.pass_interval_minutes`` and never
-waits on it — the pass exits after one iteration.
-
-Locking is two byte-range file locks (``file_lock.py``, non-blocking,
-released on process death): ``foremen/pass.lock`` makes at most one pass —
-and so at most one Decide — run at a time, and ``foremen/<name>/turn.lock``
-is held for a foreman's whole Turn so its Turns never overlap. A pass that
-cannot take a foreman's lock moves on to the next foreman.
-
-A Turn's disk record under ``turns/<turn_id>/`` is the resume journal:
-``briefing.md`` and ``turn.json`` (cursors, fingerprint, signal flag, decide
-usage) land at Collect, ``actions.json`` before Apply, and ``complete.json``
-only after the journal/state bookkeeping lands. A ``turn-*`` directory with
-``actions.json`` but no ``complete.json`` is a crash survivor — the next pass
-resumes it at Apply and never asks the model again. ``dry-*`` directories are
-``--dry-run`` artifacts and never resume.
-
-Failure accounting (design §10): a failed Collect/Decide/Apply increments
-``consecutive_failures`` and writes ``foreman_turn_failed``; three in a row
-move the foreman to ``faulted`` and raise a report item. A failed
-``--dry-run`` Turn still writes ``foreman_turn_failed`` but counts nothing —
-no counter, no state change, no item, no notify (issue #3234). A deferred
-Decide (provider throttle/quota, chain exhausted) is a
-``foreman_wake_deferred`` instead — nothing increments. A successful Turn
-resets the counter.
-
-The Turn machinery itself lives in ``turn.py`` and the wake predicate in
-``wake.py`` — both were split out under the file-size ratchet (#3123, #3124
-rework); this module re-exports the public surface so ``pass_run.X``
-spellings keep working.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -82,23 +44,14 @@ from .wake import (  # noqa: F401 -- deliberate re-export (moved under the file-
     wake_reason,
 )
 
-#: The fleet-level "a foreman pass ran" heartbeat signal (design §10's
-#: "foreman pass not seen for twice its interval" alarm); written to the
-#: fleet events.db by ``run_pass`` — a literal, not an alias, so the
-#: event-kind scanner resolves the emit site.
 EVENT_PASS_COMPLETED = "foreman_pass_completed"
 
 
 @dataclass(frozen=True)
 class PassResult:
-    """The whole pass: per-foreman outcomes plus pass-level short-circuits."""
-
     outcomes: tuple[ForemanPassOutcome, ...] = ()
-    locked: bool = False  # another pass holds foremen/pass.lock
-    disabled: bool = False  # foreman.enabled is false — the pass is a no-op
-
-
-# --- the pass -----------------------------------------------------------------
+    locked: bool = False
+    disabled: bool = False
 
 
 def _pass_one(
@@ -112,35 +65,20 @@ def _pass_one(
     now: datetime,
     foreman_config: ForemanConfig,
 ) -> ForemanPassOutcome:
-    """Wake-evaluate and (maybe) run one foreman's Turn this pass."""
     loaded = load_foreman(fleet_dir, name)
     if not loaded.ok:
         return ForemanPassOutcome(name, "failed", detail=loaded.error)
     foreman = loaded.value
-    # ``--dry-run --only <name>`` is the probation preview (design §16): a
-    # paused foreman may dry-run a Turn (nothing applies) while live Turns
-    # stay stopped. ``done``/``faulted`` still skip, and a fleet-wide dry
-    # run skips paused foremen exactly the way the live pass does.
     if foreman.state.state not in ("active", "degraded") and not (
         probe_paused and foreman.state.state == "paused"
     ):
         return ForemanPassOutcome(name, "skipped", reason=f"state:{foreman.state.state}")
 
-    # Structural limits first (design §10, issue #3123): breaker, unattended
-    # limit, and the once-per-foreman verdict are evaluated at the start of
-    # each pass so a transition applies to the Turn about to run. A
-    # just-degraded foreman still runs Turns — degraded gates arming, not
-    # planning — so the rest of the pass continues with the updated state.
-    # --dry-run skips the evaluation entirely: like the pass-completed event
-    # and Apply itself, a dry pass must not persist degraded state, raise
-    # items, or set forced_arming on a live foreman.
     if not dry_run:
         flimits.evaluate_limits(
             foreman, fleet_dir=fleet_dir, breaker=foreman_config.breaker, now=now
         )
 
-    # A crash survivor is outstanding work the pass owes the foreman — it
-    # wakes the foreman even when no predicate fires (design §8.3).
     resume_id = None if dry_run else _resumable_turn(foreman.root)
     reason = wake_reason(foreman, now=now)
     if resume_id is None and reason is None:
@@ -176,20 +114,11 @@ def run_pass(
     no_decide: bool = False,
     now: datetime | None = None,
 ) -> Result[PassResult]:
-    """Run one foreman pass over ``fleet_dir``; every failure is a value.
-
-    ``only`` restricts the pass to one named foreman. ``dry_run`` runs
-    Collect + Decide and reports what Apply would do with no effect;
-    ``no_decide`` (``--dry-run`` only) stops after writing ``briefing.md``.
-    """
     if no_decide and not dry_run:
         return Result(error="--no-decide requires --dry-run")
     fleet_dir = Path(fleet_dir)
     now = now or datetime.now(UTC)
 
-    # The repo slot resolves to ``<fleet_dir>/orchestrator.config.yaml``, which
-    # never exists — the pass reads only the global layer, which is also the
-    # only layer allowed to hold the host-wide ``foreman:`` section.
     try:
         config = load_layered_config(fleet_dir, None, fleet_dir_override=str(fleet_dir))
     except (ConfigError, OSError) as exc:
@@ -230,11 +159,7 @@ def run_pass(
         )
         result = PassResult(outcomes=outcomes)
         if not dry_run:
-            # The fleet-level "a pass ran" signal the heartbeat's
-            # pass-freshness alarm reads (design §10, issue #3123); siblings
-            # of supervisor-heartbeat.json land in the fleet events.db.
-            # write-gate-exempt(issue=3123): fleet-level event, no write_gate receiver — mirrors the completed pass into the fleet events.db like foreman_pass_start_failed.
-            log_event(  # event-consumer: audit-only — the alarm recomputes from the event ts
+            log_event(
                 layout.state_file_path(fleet_dir),
                 EVENT_PASS_COMPLETED,
                 {

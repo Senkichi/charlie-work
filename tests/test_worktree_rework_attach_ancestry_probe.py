@@ -1,5 +1,3 @@
-"""Rework attach: a failed ancestry probe refuses; an absent local branch is reported truthfully."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -35,11 +33,10 @@ def test_rework_attach_refuses_and_keeps_local_tip_on_ancestry_probe_failure(
 ) -> None:
     branch = "agent/issue-4-rework-ancestry"
     _remote, repo = _clone_with_pushed_branch(tmp_path, branch)
-    # Local branch one commit ahead of origin/<branch>, no worktree: a fast-forward state.
     _git(repo, "branch", "-D", branch)
     local_tip = _seed_diverged_branch(repo, branch)
     origin_tip = _git(repo, "rev-parse", f"origin/{branch}").stdout.strip()
-    _git(repo, "merge-base", "--is-ancestor", origin_tip, local_tip)  # control: local is ahead
+    _git(repo, "merge-base", "--is-ancestor", origin_tip, local_tip)
 
     hits = _fault(
         monkeypatch,

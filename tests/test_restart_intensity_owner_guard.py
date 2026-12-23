@@ -1,5 +1,3 @@
-"""Guard ``restart_intensity``'s ownership of Restart-intensity cap comparisons."""
-
 from __future__ import annotations
 
 import ast

@@ -1,16 +1,3 @@
-"""``run_captured``'s timeout bounds the whole process tree (issue #2139).
-
-``subprocess.run(timeout=...)`` kills only the direct child on timeout and then
-calls ``communicate()`` with no timeout; on Windows that blocks for as long as
-any surviving grandchild holds the inherited stdout/stderr handles. These are
-real-subprocess tests of that exact shape: a grandchild that inherits the pipes
-and sleeps far longer than the timeout.
-
-Each call runs in a daemon thread joined with a hard bound, so a regression
-fails the test instead of hanging the suite; every spawned sleeper is killed in
-``finally`` so a failing test never leaves a 120s process behind.
-"""
-
 from __future__ import annotations
 
 import os
@@ -26,15 +13,11 @@ import pytest
 from charlie_work.process_utils import is_pid_alive
 from charlie_work.subprocess_runner import RunResult, run_captured
 
-# Hard bound on one ``run_captured`` call: the 2s timeout, the tree kill
-# (Windows enumerates children from the bulk ppid table, issue #3291), and
-# the 5s bounded drain.
 _CALL_BOUND_SECONDS = 15.0
 _SLEEPER_SECONDS = 120
 
 
 def _grandchild_script(*, then_exit: bool) -> str:
-    """Spawn a sleeper grandchild that inherits stdout/stderr, record pids."""
     tail = "sys.exit(0)" if then_exit else f"time.sleep({_SLEEPER_SECONDS})"
     return (
         "import subprocess, sys, time\n"
@@ -117,7 +100,6 @@ def test_timeout_kills_grandchild_holding_pipes(tmp_path: Path) -> None:
 
 @pytest.mark.timeout(90)
 def test_child_exits_but_grandchild_holds_pipes_returns_bounded(tmp_path: Path) -> None:
-    """The production shape: the launcher is gone, a descendant keeps the pipes."""
     pid_file = tmp_path / "pids.txt"
     command = [sys.executable, "-c", _grandchild_script(then_exit=True), str(pid_file)]
     pids: list[int] = []
@@ -154,13 +136,6 @@ _STDIN_HARNESS = (
 
 @pytest.mark.timeout(90)
 def test_stdin_none_does_not_inherit_open_parent_stdin(tmp_path: Path) -> None:
-    """Discriminating form: the *caller's* stdin is an open, never-written pipe.
-
-    Under pytest the in-process test above passes either way (pytest's own
-    stdin is not an open interactive handle), so this runs ``run_captured`` in
-    a harness process whose stdin is held open -- the supervisor shape, where
-    an inherited stdin let git's y/n prompt wait.
-    """
     src_root = Path(run_captured.__code__.co_filename).resolve().parents[1]
     env = {**os.environ, "PYTHONPATH": str(src_root)}
     out_file = tmp_path / "harness.out"
@@ -233,8 +208,6 @@ def test_missing_binary_comes_back_as_value(tmp_path: Path) -> None:
 
 
 def test_cwd_none_inherits_current_directory() -> None:
-    """``cwd=None`` means inherit -- ``str(None)`` ("None") must never reach
-    ``Popen`` as a directory name (issue #2450)."""
     result = run_captured(
         [sys.executable, "-c", "import os; print(os.getcwd())"],
         cwd=None,

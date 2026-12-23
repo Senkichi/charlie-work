@@ -1,15 +1,3 @@
-"""Shared machinery for the dashboard History metrics (spec section 4 / 6).
-
-Every metric is a pure query over ``dashboard.db`` returning a frozen ``Series``. A series
-is bucketed over ``MetricQuery`` (``[start, end)`` cut into fixed ``bucket`` slices aligned
-to ``start``) and only carries points for buckets that overlap the window its sources
-cover: outside that coverage nothing is claimed, inside it a count with no events is a real
-zero while a gauge/duration with no samples is simply absent.
-
-Repo attribution is the ``source`` column (the events DB a row came from), never an event
-payload; the per-repo breakdown is ``Series.per_repo``.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -22,16 +10,14 @@ from pathlib import Path
 from .metrics_coverage import _SCOPE_SQL, Coverage, Scope, build_scope
 from .timeutil import iso, parse_ts
 
-__all__ = ["iso", "parse_ts"]  # re-exported: metric modules and tests import them from here
+__all__ = ["iso", "parse_ts"]
 
-Point = tuple[str, float]  # (bucket start, ISO UTC "...Z"; value)
-Sample = tuple[str, str, float]  # (event ts, repo, value)
+Point = tuple[str, float]
+Sample = tuple[str, str, float]
 
 
 @dataclass(frozen=True)
 class MetricQuery:
-    """Time range plus bucket size. ``prior()`` is the equal window just before it."""
-
     start: datetime
     end: datetime
     bucket: timedelta
@@ -70,8 +56,6 @@ class MetricQuery:
 
 @dataclass(frozen=True)
 class Series:
-    """One chart series. ``per_repo`` maps repo key -> that repo's points."""
-
     name: str
     unit: str
     points: tuple[Point, ...]
@@ -81,23 +65,17 @@ class Series:
     approx: bool
     not_instrumented: bool
     label: str = ""
-    kind: str = "count"  # count (summed, zero-filled) | gauge | duration | ratio
-    partial: bool = False  # sources cover only part of what the metric means
-    exact_from: str | None = None  # ts the exact (lifecycle_transition) path takes over
+    kind: str = "count"
+    partial: bool = False
+    exact_from: str | None = None
     window_start: str = ""
     window_end: str = ""
     bucket_seconds: int = 0
-    n: int = 0  # underlying observations inside the window
-    # source -> (first, last) ts of that source's own coverage for this series' kinds
+    n: int = 0
     repo_coverage: dict[str, tuple[str, str]] = field(default_factory=dict)
-    stat: str = ""  # per-bucket statistic a chart must name ("median"), "" when obvious
-    # repo -> the raw values behind the buckets (duration kinds only), for the
-    # distribution strip and its p90 reference.
+    stat: str = ""
     samples: dict[str, tuple[float, ...]] = field(default_factory=dict)
-    # bucket-start ISO ts -> observations the combined line's point rests on (a
-    # ratio's denominator mass); lets takeaways keep thin buckets out of a mean.
     bucket_n: dict[str, float] = field(default_factory=dict)
-    # repo -> the same counts for that repo's points (per_repo in count form).
     repo_bucket_n: dict[str, dict[str, float]] = field(default_factory=dict)
 
 
@@ -107,26 +85,15 @@ class SeriesSpec:
     label: str
     unit: str
     kind: str
-    kinds: tuple[str, ...] = ()  # kinds whose absence everywhere means "not instrumented"
-    sources: str = "repos"  # repos | fleet | all
-    check_instrumented: bool = False  # continuously-emitted kinds only: none seen => not yet
-    combine: str = "samples"  # samples | repo_sum (sum of per-repo bucket means)
-    any_kind: bool = False  # kinds are alternative evidence: coverage starts at the first one
-    pulse: str = "events"  # liveness stream: a quiet bucket is a zero only if this was written
+    kinds: tuple[str, ...] = ()
+    sources: str = "repos"
+    check_instrumented: bool = False
+    combine: str = "samples"
+    any_kind: bool = False
+    pulse: str = "events"
 
 
 def open_dashboard_ro(path: Path) -> tuple[sqlite3.Connection | None, str | None]:
-    """Open ``dashboard.db`` read-only; ``(conn, error)`` with exactly one None.
-
-    ``mode=ro`` and deliberately no ``immutable=1``: the rollup writes this database
-    from the same process the readers live in (``server.py`` runs ``run_rollup``
-    alongside the page handlers), and WAL auto-checkpoint plus the writer's
-    close-checkpoint mutate the main file — an immutable reader takes no locks and
-    can observe a checkpoint mid-write as torn pages. Reading through the WAL
-    protocol may create ``-shm``/``-wal`` sidecars next to the database; that is the
-    accepted price, the same tradeoff ``sources.open_events_ro`` makes for
-    ``events.db``.
-    """
     if not path.is_file():
         return None, f"missing: {path}"
     try:
@@ -138,7 +105,6 @@ def open_dashboard_ro(path: Path) -> tuple[sqlite3.Connection | None, str | None
 
 
 def coverage(db: sqlite3.Connection, kinds: Sequence[str], sources: str) -> tuple[str, str] | None:
-    """Earliest/latest event ts the matching sources hold for ``kinds`` (None: no data)."""
     if not kinds:
         return None
     marks = ", ".join("?" for _ in kinds)
@@ -153,7 +119,7 @@ def coverage(db: sqlite3.Connection, kinds: Sequence[str], sources: str) -> tupl
 def _reduce(values: list[float], how: str) -> float:
     if how == "sum":
         return float(sum(values))
-    if how == "nunique":  # distinct values in the cell (e.g. PRs behind miss attempts)
+    if how == "nunique":
         return float(len(set(values)))
     if how == "median":
         return float(statistics.median(values))
@@ -163,7 +129,6 @@ def _reduce(values: list[float], how: str) -> float:
 def _bucketed(
     q: MetricQuery, samples: Iterable[Sample], scope: Scope
 ) -> dict[str, dict[int, list[float]]]:
-    """Samples by repo and bucket, dropping any outside their repo's own coverage."""
     out: dict[str, dict[int, list[float]]] = {}
     for ts, repo, value in samples:
         i = q.bucket_index(ts)
@@ -187,7 +152,6 @@ def _count(by_bucket: dict[int, list[float]]) -> int:
 def _bucket_counts(
     q: MetricQuery, by_bucket: dict[int, list[float]], weight: Callable = len
 ) -> dict[str, float]:
-    """Bucket-start ts -> observations the bucket's point rests on (``weight`` over its values)."""
     return {iso(q.bucket_start(i)): weight(vals) for i, vals in sorted(by_bucket.items())}
 
 
@@ -198,7 +162,6 @@ def _points(
     by_bucket: dict[int, list[float]],
     how: str,
 ) -> tuple[Point, ...]:
-    """Observed buckets, plus (counts only) real zeros where the source was alive."""
     out = []
     for i in sorted(active):
         vals = by_bucket.get(i)
@@ -268,11 +231,6 @@ def make_series(
     partial: bool = False,
     exact_from: str | None = None,
 ) -> Series:
-    """Bucket ``combined`` (the all-repos line) and ``per_repo`` samples into a Series.
-
-    ``how`` is sum (zero-filled), mean or median. With ``spec.combine == "repo_sum"`` the
-    all-repos line is instead the sum of each repo's bucket value (``combined`` unused).
-    """
     scope = _scope(db, q, spec)
     by_repo = _bucketed(q, per_repo, scope)
     if spec.combine == "repo_sum":
@@ -299,14 +257,11 @@ def make_series(
         bucket_n = _bucket_counts(q, _merge_repos(by_repo))
     else:
         bucket_n = _bucket_counts(q, merged)
-    # duration series keep the per-repo raw values (scope-filtered like the buckets) so a
-    # card can draw the distribution behind the per-bucket median.
     samples = (
         {r: tuple(v for i in sorted(b) for v in b[i]) for r, b in sorted(by_repo.items())}
         if spec.kind == "duration"
         else None
     )
-    # a median line must say so; a repo_sum line is a sum of repo values, not one statistic
     stat = how if how == "median" and spec.combine != "repo_sum" else ""
     flags = {"approx": approx, "partial": partial, "exact_from": exact_from, "stat": stat}
     return _finish(
@@ -322,7 +277,6 @@ def make_ratio_series(
     num: Sequence[Sample],
     den: Sequence[Sample],
 ) -> Series:
-    """num/den per bucket (buckets with no denominator are absent); ``n`` counts den."""
     scope = _scope(db, q, spec)
 
     def pts(
@@ -339,8 +293,6 @@ def make_ratio_series(
     repo_points = {r: pts(scope.active_for(r), n_all.get(r, {}), d_all[r]) for r in sorted(d_all)}
     d_merged = _merge_repos(d_all)
     points = pts(scope.all_active, _merge_repos(n_all), d_merged)
-    # a bucket's weight is its denominator mass (sum, not the count of den samples),
-    # the same denominator ``pts`` divides by — unit denominators make the two equal
     repo_bucket_n = {r: _bucket_counts(q, d_all[r], sum) for r in sorted(d_all)}
     return _finish(
         db, q, spec, scope.cov, points, repo_points, _count(d_merged), {},
@@ -352,7 +304,6 @@ OTHER = "other"
 
 
 def top_categories(rows: Sequence[tuple[str, str, str]], top: int) -> list[tuple[str, str, str]]:
-    """Keep the ``top`` most frequent categories (ties by name); fold the rest into ``other``."""
     counts: dict[str, int] = {}
     for _, _, cat in rows:
         counts[str(cat)] = counts.get(str(cat), 0) + 1
@@ -370,11 +321,6 @@ def category_series(
     partial: bool = False,
     top: int | None = None,
 ) -> tuple[Series, ...]:
-    """Counts split by category: the total (``spec.name``) then ``name.<category>`` each.
-
-    ``rows`` are ``(ts, repo, category)``; ``fixed`` categories always get a series. With
-    ``top`` the categories are bounded to the ``top`` most frequent plus ``other``.
-    """
     if top is not None:
         rows = top_categories(rows, top)
     cats = sorted({str(r[2]) for r in rows} | set(fixed))
@@ -388,10 +334,8 @@ def category_series(
 
 
 def gauge_samples(rows: Iterable[tuple]) -> list[Sample]:
-    """``(ts, repo, value)`` rows with a non-null value, as floats."""
     return [(ts, repo, float(v)) for ts, repo, v in rows if v is not None]
 
 
 def pooled(series: Series) -> tuple[float, ...]:
-    """Every raw sample the window holds, all repos pooled (empty without samples)."""
     return tuple(v for vs in series.samples.values() for v in vs)

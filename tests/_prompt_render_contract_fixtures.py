@@ -1,5 +1,3 @@
-"""Pinned prompt-render key sets shared by the prompt-template contract tests."""
-
 from __future__ import annotations
 
 REVIEW_MD_SUPPLIED_KEYS = {

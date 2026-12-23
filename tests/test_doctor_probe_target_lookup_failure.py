@@ -1,10 +1,3 @@
-"""doctor must not read a failed probe-target lookup as "no PR/issue exists".
-
-``_validate_gh_field_lists`` lists one PR and one issue to probe the view and
-checks field lists against. A failed lookup is a failing probe row; only a
-successful, empty list is "no PR/issue available to probe".
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

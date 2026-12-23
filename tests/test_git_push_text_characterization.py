@@ -1,5 +1,3 @@
-"""Characterize today's ``push_branch`` result text for push and read-back failures."""
-
 from __future__ import annotations
 
 from pathlib import Path

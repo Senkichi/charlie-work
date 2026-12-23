@@ -1,14 +1,3 @@
-"""Characterisation of what ``record_review`` and ``record_local_review`` do today that
-neither ``test_verdict_parity.py`` nor the per-path suites pin (issue #3102).
-
-Written before the shared recording mechanics were extracted, and passing on the
-unextracted source: refusal wording verbatim, the Local-only decision fields, comment
-post failures, non-string ``required_changes``, ``pr_dir`` after each refusal class,
-the PR terminal refusal taking no state lock, a failed ``pr_view`` with a packet, a
-corrupt prior decision file, and the ``authorized_override`` carry-forward. The scenario
-table and its declared differences are untouched; this file only adds observations.
-"""
-
 from __future__ import annotations
 
 import json
@@ -43,12 +32,6 @@ from charlie_work.workflow import OrchestratorApp
 
 @pytest.fixture(scope="module", autouse=True)
 def _warm_repo_template() -> None:
-    """Charge the per-process repo template build to setup, not a test's call.
-
-    ``sides`` takes ~0.5 s when it is a worker's first ``_fresh_repo`` caller;
-    xdist scheduling and shard splits decide which worker pays that per-process
-    cost, and the test ledger samples call time only (issue #3188).
-    """
     warm_repo_template()
 
 
@@ -189,7 +172,7 @@ def test_refusal_wording_is_verbatim_on_both_entry_points(
 def test_no_head_available_wording() -> None:
     scenario = Scenario("no_head", "approved", packet="none")
     remote, local = sides(scenario)
-    remote.gh.pr_view = lambda *args, **kwargs: {}  # a failed fetch: no live head
+    remote.gh.pr_view = lambda *args, **kwargs: {}
     with state_lock(local.app.paths.state_file):
         state = load_state(local.app.paths.state_file)
         state["prs"][str(ISSUE)].pop("branch")
@@ -214,7 +197,7 @@ def test_not_local_record_refusal_on_the_local_entry_point() -> None:
         "prs[7] is not a local-lane record",
         {"pr": 7, "reason": "not_local_record"},
     )
-    assert local.pr_dir.is_dir()  # created before the guard
+    assert local.pr_dir.is_dir()
 
 
 @pytest.mark.parametrize(
@@ -261,7 +244,7 @@ def test_pr_terminal_refusal_takes_no_state_lock(monkeypatch: pytest.MonkeyPatch
     live = Scenario("live", "approved")
     remote, _ = sides(live)
     assert remote.call(live).ok is True
-    assert calls  # the control: a recorded verdict does take the lock
+    assert calls
 
 
 def test_failed_pr_view_with_a_packet_records_an_empty_patch_id() -> None:
@@ -361,14 +344,10 @@ def test_local_comment_is_written_to_verdict_comment_md_and_catches_oserror(
         raise OSError("disk full")
 
     monkeypatch.setattr(type(local.gh), "issue_comment", disk_full)
-    # The exact leaf values matter here only as consistent identifiers; pinning them
-    # keeps two unrelated git process spawns out of a comment-file/error-path test.
     monkeypatch.setattr(local_lanes, "branch_head_sha", lambda _root, _branch: repo.head)
     monkeypatch.setattr(workflow, "_calculate_patch_id", lambda _diff: "0" * 40)
     result = local.call(scenario)
     assert result.ok is True
-    # The file write precedes the post, so this one recording covers both the exact
-    # body and the OSError path.
     body = (local.pr_dir / "verdict-comment.md").read_text("utf-8")
     assert body == (
         "## Fleet review - round 1 - request_changes\n\nNeeds work.\n\n"
@@ -380,8 +359,6 @@ def test_local_comment_is_written_to_verdict_comment_md_and_catches_oserror(
 def test_derived_findings_comment_shows_the_summary_once_on_the_local_path(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # No explicit required changes: the findings are derived from the summary, so a
-    # "Required changes" section would repeat it (issue #3104).
     scenario = Scenario("derived", "request_changes", summary="Fix the null check.")
     _, local = sides(scenario)
     posted: list[str] = []

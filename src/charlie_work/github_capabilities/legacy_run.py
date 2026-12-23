@@ -1,20 +1,3 @@
-"""``GitHub.run(argv)`` as a shim over the transport (ADR-0006, design 3.3).
-
-``run`` keeps its gh-argv signature because ``FakeGitHub`` and a few callers
-outside the capability layer pin it. Internally it is now three steps:
-``legacy_argv.request_for_argv`` maps the argv to a request, the guarded
-transport sends it, and ``_outcome`` renders the outcome into today's
-contract (raw value / ``str`` / ``GitHubRunResult`` / raised
-``GitHubError``). Retry, breaker, deadline, dry-run and fallback all live in
-``GuardedTransport``; nothing here loops.
-
-Under dry-run a *mutating request* still returns ``[]`` / ``"DRY-RUN: gh ..."``,
-because callers outside the package branch on ``isinstance(str)``.
-Mutation-ness comes from the translated request (B1), not an argv allowlist,
-so ``--json`` reads, ``repo view`` and ``auth token`` are no longer
-suppressed.
-"""
-
 from __future__ import annotations
 
 from contextlib import nullcontext
@@ -51,8 +34,6 @@ def run_legacy(
     if gh.dry_run and request.is_mutation:
         return [] if json_output else "DRY-RUN: " + command
     outcome: Outcome
-    # ``gh <noun> <verb>`` names the capability; ``gh api`` and the like fall
-    # back to the route family derived from the request itself.
     scope = (
         capability_scope("gh." + "_".join(args[:2]))
         if len(args) >= 2 and args[0] != "api"

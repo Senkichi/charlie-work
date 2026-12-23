@@ -1,21 +1,3 @@
-"""Issue #3098: what both dispatch lanes record once a launch has returned.
-
-Characterisation suite for the launch-outcome bookkeeping shared by fresh
-``dispatch`` and remote ``dispatch_rework``: the ``label_error`` record left
-behind when a label transition is not applied (every site in both lanes), and
-the blocked-environment foreign-writer reap (fresh failure, rework failure,
-and rework's pre-claim safety net). Every test drives the public entry points
-(``app.dispatch()`` / ``app.dispatch_rework()``) with a scripted
-``FakeWorkerLauncher`` and asserts the persisted record, the result data and the
-exact Event kinds and payloads, so the suite pins the behaviour across the move
-into :mod:`charlie_work.worker_launch_outcome`.
-
-The rework pre-claim safety net writes its reap Event raw, with no ``repo``
-(events.db column NULL). Since issue #3099 every Event of the failure branches,
-rework's included, goes through the write gate and carries the repo name; the
-failure branches themselves are pinned in ``tests/test_worker_launch_failures.py``.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -50,12 +32,9 @@ from _launch_outcome_fixtures import (
     _run,
 )
 
-# --- label_error: every site in both lanes -------------------------------------
-
 
 @LANES
 def test_label_error_on_the_launched_edge(tmp_path: Path, fake_host, lane: str) -> None:
-    """Fresh ``dispatched`` / rework ``rework_dispatched``: launch ok, label add fails."""
     app = _app(lane, tmp_path, config=_config(max_auto_redispatch=5), label_fail=True)
     _launch(fake_host, ok=True, pid=4242)
 
@@ -68,7 +47,6 @@ def test_label_error_on_the_launched_edge(tmp_path: Path, fake_host, lane: str) 
 
 
 def test_label_error_on_rework_redispatch_cap_escalation(tmp_path: Path, fake_host) -> None:
-    """Rework success past ``max_auto_redispatch`` escalates; its label write fails."""
     now_iso = datetime.now(UTC).isoformat().replace("+00:00", "Z")
     app = _rework_app(
         tmp_path,
@@ -90,7 +68,6 @@ def test_label_error_on_rework_redispatch_cap_escalation(tmp_path: Path, fake_ho
 def test_label_error_on_deterministic_failure_escalation(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """A deterministic launch failure escalates at once; its label write fails."""
     app = _app(lane, tmp_path, config=_config(max_auto_redispatch=5), label_fail=True)
     _launch(fake_host, ok=False, failure_kind="worker_blocked")
 
@@ -103,7 +80,6 @@ def test_label_error_on_deterministic_failure_escalation(
 
 
 def test_label_error_on_fresh_cross_repo_escalation(tmp_path: Path) -> None:
-    """The cross-repo gate escalates the issue; its label write fails."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = _LabelFailGitHub()
@@ -132,7 +108,6 @@ def test_label_error_on_fresh_cross_repo_escalation(tmp_path: Path) -> None:
 def test_label_error_on_fresh_blocked_environment_escalation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """Fresh blocked-environment cap with the reap cap reached: escalate, label fails."""
     reap_ts = _blocked_env_timestamps(2)
     app = _fresh_app(
         tmp_path,
@@ -153,9 +128,6 @@ def test_label_error_on_fresh_blocked_environment_escalation(
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "dispatch_blocked_environment"
     assert entry["foreign_writer_reaps"] == reap_ts
-
-
-# --- foreign-writer reap: the three copies -------------------------------------
 
 
 def test_fresh_failure_reaps_blocked_foreign_writer_at_cap(
@@ -254,8 +226,6 @@ def test_fresh_failure_when_reap_declines_escalates(
 def _rework_reap_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host, *, label_fail: bool = False
 ) -> tuple[OrchestratorApp, list[tuple[Any, ...]]]:
-    """Rework at ``max_auto_redispatch=0`` with a marker: the pre-claim safety net
-    and the failure-path reap are both reachable in one pass."""
     app = _rework_app(
         tmp_path,
         config=_config(max_auto_redispatch=0, max_foreign_writer_reaps=2),
@@ -281,8 +251,6 @@ def _rework_reap_app(
 def test_rework_safety_net_and_failure_reap_events(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """Both rework reaps in one pass. The pre-claim safety net emits the FRESH-lane
-    kind (no ``failure_kind``); the failure-path reap emits the rework kind."""
     app, reap_calls = _rework_reap_app(tmp_path, monkeypatch, fake_host)
 
     def _fake_reap(failed_result, config, state_file, issue_number, sessions_dir=None):
@@ -315,8 +283,6 @@ def test_rework_safety_net_and_failure_reap_events(
         "blocked_environment_count": 1,
         "foreign_writer_reap_count": 2,
     }
-    # The pre-claim safety net still writes its Event raw (no repo); the failure
-    # path's reap Event goes through the write gate (issue #3099), which binds repo.
     assert safety_net["repo"] is None
     assert failure["repo"] == tmp_path.name
     assert _events(app, "session_failed_escalated") == []
@@ -336,7 +302,7 @@ def test_rework_failure_when_reap_declines_escalates_with_label_error(
     entry = load_state(app.paths.state_file)["issues"]["123"]
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "dispatch_blocked_environment"
-    assert len(entry["foreign_writer_reaps"]) == 1  # the safety net's, not the failure path's
+    assert len(entry["foreign_writer_reaps"]) == 1
     assert _events(app, "rework_dispatch_blocked_environment_reaped") == []
     (escalated,) = _events(app, "session_failed_escalated")
     assert escalated["payload"]["previous_status"] == "rework_requested"
@@ -368,7 +334,6 @@ def test_rework_failure_with_reap_cap_reached_does_not_reap(
 def test_rework_safety_net_reap_alone_lets_the_issue_launch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """Pre-claim safety net with a successful launch afterwards: one reap, one Event."""
     app = _rework_app(
         tmp_path,
         config=_config(max_auto_redispatch=2, max_foreign_writer_reaps=2),

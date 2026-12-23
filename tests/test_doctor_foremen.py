@@ -1,13 +1,3 @@
-"""Foreman-store checks for ``run_doctor`` (issue #3123).
-
-``_check_foremen`` decodes ``<fleet_dir>/foremen/<name>/`` by file shape —
-ADR-0010 forbids importing ``charlie_work.foreman`` from ``doctor.py`` — and
-reports one ``foreman <name>`` check per foreman: charter parses, names its
-directory, and points its single ``repos`` entry at a fleet-registry key;
-state.json parses with a known ``state``; items.json parses with decodable
-records.
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,7 +12,6 @@ from _doctor_fixtures import FakeDoctorGitHub, _config, _make_fleet_json
 
 
 def _run(tmp_path: Path, make_foremen: Any = None) -> tuple[bool, dict[str, Any]]:
-    """Build the doctor fixture fleet, optionally seed foremen, run, return checks by name."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeDoctorGitHub(labels=config.labels.all)
@@ -48,7 +37,6 @@ def _foreman(
     state: dict | str | None = None,
     items: Any = "absent",
 ) -> Path:
-    """Create ``foremen/<name>/``; ``items`` controls items.json ("absent" skips it)."""
     fdir = fleet_dir / "foremen" / name
     fdir.mkdir(parents=True, exist_ok=True)
     if charter is not None:

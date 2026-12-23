@@ -1,49 +1,3 @@
-"""Dispatch loop moved out of ``OrchestratorApp`` (Track 2 Phase B, L08, #1639).
-
-``_dispatch_impl`` was relocated verbatim from ``charlie_work.workflow`` (design
-doc ``docs/design/2026-09-04-orchestratorapp-mikado-graph-and-delegation-plan.md``,
-Sections 3.1/3.2); ``workflow_delegation._install_delegates`` re-attaches it
-unwrapped onto ``OrchestratorApp`` so ``app._dispatch_impl(...)`` binds ``self``
-through the descriptor protocol and every existing patch/monkeypatch site keeps
-intercepting.
-
-Namespace rule (#1627). Two kinds of name are reached through the
-``import charlie_work.workflow as _wf`` seam rather than imported directly:
-
-- **Patched-on-workflow (Tier D).** Names some test patches on the
-  ``charlie_work.workflow`` module object -- ``state_lock``, ``load_state_locked``,
-  ``utc_now``, ``transition``, ``is_claim_stale``,
-  ``linked_issue_number``,
-  ``_detect_and_handle_stalled_sessions``,
-  ``_try_reap_blocked_foreign_writer`` -- must resolve
-  through ``_wf.`` so ``patch("charlie_work.workflow.<name>")`` still bites.
-- **Reached through workflow.py.** ``_build_failure_map`` and
-  ``_recent_dispatch_failed_attempts`` are defined
-  in ``workflow`` itself; ``_MergedPRListOutcome`` is a re-export
-  (``backlog_reachability.py`` owns the definition), and so are the
-  attention-digest emit tails ``_emit_stalled_session_digest`` /
-  ``_emit_attention_digest`` (``attention_digest.py`` owns those, issue #2600).
-  Reaching all of them via ``_wf.`` avoids an import cycle and keeps a single
-  name site.
-
-The three state primitives ``load_state`` / ``save_state`` / ``append_event`` are
-also routed via ``_wf.`` (matching ``state_maintenance.py``). ``load_state`` in
-particular MUST be ``_wf.load_state``: all seven of its calls sit inside
-``with _wf.state_lock():`` blocks, and ``state_lock`` is forced to ``_wf.`` by
-Tier D. ``tests/test_load_state_locked.py`` recognises a lock context only when
-the ``with`` item is a bare ``ast.Name`` ``state_lock`` and flags a ``load_state``
-call only when it is a bare ``ast.Name``; routing ``state_lock`` through the
-``_wf.`` attribute makes the visitor stop seeing the lock, so ``load_state`` must
-likewise become an attribute (``_wf.``) to stay invisible to that lint and
-preserve behaviour.
-
-Everything else the body needs -- including the deterministic-escalation config
-constants and the escalation helper ``_escalate_issue`` (patched by no test; a
-census hit is only a ``pytest.param`` string literal in
-``tests/test_escalation_split.py``) -- is imported directly from its source
-module below.
-"""
-
 from __future__ import annotations
 
 from dataclasses import asdict
@@ -110,8 +64,6 @@ def _dispatch_impl(
     merged_prs: _wf._MergedPRListOutcome | None = None,
     launch_lock: FleetLaunchLock,
 ) -> CommandResult:
-    # Issue #427: include closed ready-labeled issues so externally-merged PRs
-    # (e.g. Aviator MergeQueue) can be finalized even after GitHub closes the issue.
     if ready_issues is None:
         issues = self.gh.issue_list(
             labels=[self.config.labels.ready],
@@ -128,51 +80,14 @@ def _dispatch_impl(
     def _resolve_merged_prs(
         outcome: _wf._MergedPRListOutcome | None,
     ) -> list[dict[str, Any]]:
-        # Both raising branches (the direct fallback below and the
-        # outcome.error re-raise) propagate GitHubError to dispatch()'s
-        # ``except GitHubError`` handler, which defers the pass. This is
-        # deliberate: proceeding with [] would re-dispatch issues a merged
-        # PR already covered (the silent-empty path #633 closed). The
-        # direct fallback is the COMMON case — it runs whenever there are
-        # open ready issues but no closed-ready issues this pass, because
-        # _finalize_externally_merged_issues skips the merged_pr_list()
-        # fetch entirely when closed_ready is empty (returning an outcome
-        # with called=False).
         if outcome is None or not outcome.called:
             return self.gh.merged_pr_list() if issues else []
         if outcome.error is not None and issues:
             raise outcome.error
         return outcome.items if issues else []
 
-    # Issue #1110 rework: classify_backlog_reachability now runs the same
-    # per-issue blocker check the dispatch candidate filter runs (issue
-    # #1110 wired _get_open_blockers_for_issue into its else-branch). That
-    # check calls get_github_issue_dependencies + are_issues_open per issue
-    # -- exactly the N+1 serial `gh` pattern issue #870 built
-    # _prefetch_blocker_data to eliminate. Warm the pass-scoped cache for
-    # every ready issue once, *before* reachability's serial per-issue
-    # lookups run, mirroring how status() warms the cache before its own
-    # classify_backlog_reachability call. ``issues`` here is the
-    # ready-labelled state="all" set; reachability fetches its own open
-    # list, but its blocker check only runs on ready-labelled OPEN issues,
-    # which are a subset of this set, so this warm-up covers every
-    # dependency lookup reachability will make. The later
-    # _filter_blocked_issues(candidates) call below benefits too:
-    # candidates are a further subset, so the cache is already warm for
-    # them as well. Harmless to call twice (second call is a cache hit).
     self._prefetch_blocker_data(issues)
 
-    # Issue #944: observe the UNFILTERED backlog alongside the filtered
-    # candidate query above. This does not participate in selection and
-    # must not change dispatch behaviour -- it exists so that a zero
-    # dispatch count carries a reason. Done here, outside the state lock,
-    # because it is network I/O.
-    # Issue #1337: resolve the mention-coverage map, reusing an
-    # already-fetched merged-PR outcome when available and fetching
-    # (fail-open) otherwise. See resolve_dispatch_mention_coverage's
-    # docstring for the three-branch logic. A fresh fetch rebinds
-    # ``merged_prs`` so the later _resolve_merged_prs calls and the
-    # tripwire reuse the same list -- no second API call.
     mention_covered, _fetched_merged_prs = resolve_dispatch_mention_coverage(
         issues, merged_prs, self.gh, self
     )
@@ -186,19 +101,9 @@ def _dispatch_impl(
         mention_covered=mention_covered,
     )
 
-    # Gather sessions_dir for stall detection and live worker counting
     sessions_dir = self._layout.sessions_dir
-    # Issue #1393: clean up stranded .json.tmp session sidecar files from
-    # interrupted atomic writes before this pass writes new ones.
     cleanup_stale_session_tmp_files(sessions_dir)
 
-    # Detect and handle stalled sessions before applying concurrency governor.
-    # This must run exactly once per pass, not twice (was duplicated in the
-    # governor). When the caller already ran the sweep this pass (loop()'s
-    # unconditional reaper at the top of its pass), it hands the result down
-    # via ``stalled_entries`` and the sweep is NOT re-run here — see
-    # dispatch()'s docstring for why re-running it corrupts the Signal-1
-    # deferral counter.
     if stalled_entries is None:
         stalled_entries = _wf._detect_and_handle_stalled_sessions(
             sessions_dir,
@@ -207,16 +112,6 @@ def _dispatch_impl(
             write_gate=self.write_gate,
         )
 
-    # Issue #3139: when the lock-free scan leaves no open ready issue to
-    # consider, nothing this pass can launch -- return the lane's normal
-    # "nothing to dispatch" result without requesting the launch permit, so
-    # the pending lock handle is never realized and the event records
-    # ``launch_lock_held_seconds: 0``. A pass holding only CLOSED ready
-    # issues is not automatically empty: the merged-PR bookkeeping below
-    # (issue #427's externally-merged finalization, the #203 mention flag)
-    # is real under-the-lock work, so a closed issue bound to or mentioned
-    # by a merged PR still takes the permit. The dry-run path is
-    # unchanged -- it still realizes and releases the lock itself.
     if not self.dry_run and not open_ready_issue_count:
         resolved_merged_prs = _resolve_merged_prs(merged_prs)
         merged_pr_bookkeeping_pending = False
@@ -237,12 +132,6 @@ def _dispatch_impl(
                 launch_lock=launch_lock,
             )
 
-    # Issue #2041/#2055: the shared worker-launch gate -- provider-throttle
-    # pre-check (lock-free), the fleet lock realized HERE with a bounded wait
-    # (never across the scans above), live_count computed under it, then the
-    # concurrency governor and the authoritative throttle read. Issue #1129:
-    # fresh-issue dispatch also applies open-PR backpressure
-    # (max_open_agent_prs), pacing new PR creation to the review/merge lane.
     permit = issue_worker_launch_permit(
         self,
         dispatch_limit,
@@ -251,8 +140,6 @@ def _dispatch_impl(
         remote_budget=True,
     )
 
-    # Compute the merged PR list (if already fetched) for the tripwire so
-    # loop() can reuse it and avoid a second GraphQL call per pass.
     merged_prs_for_tripwire: list[dict[str, Any]] | None = (
         merged_prs.items
         if merged_prs is not None and merged_prs.called and merged_prs.error is None
@@ -260,7 +147,6 @@ def _dispatch_impl(
     )
 
     if isinstance(permit, WorkerLaunchDeferral):
-        # Return immediately with deferral reason
         return _dispatch_deferral_result(
             permit,
             merged_prs_for_tripwire=merged_prs_for_tripwire,
@@ -269,8 +155,6 @@ def _dispatch_impl(
     gov = permit.governor
     dispatch_limit = permit.max_launches
 
-    # Issue #1993: the provider limit is per account, so consult the fleet-wide
-    # window (and staggered-resume probe) for this repo's worker adapter.
     resume = fleet_provider_throttle.decide_for_app(self, selection=permit.role_selection)
     if resume.deferred:
         return resume.deferred_result(
@@ -288,26 +172,14 @@ def _dispatch_impl(
         )
     dispatch_limit = resume.cap_limit(dispatch_limit)
 
-    # Dry-run: read-only planning — compute selection and would-be SessionRequests,
-    # but skip all state writes, label transitions, and file mutations.
     if self.dry_run:
-        # Issue #2055: nothing below launches, so the fleet lock the permit
-        # realized has served its purpose (governor decision) -- release it
-        # before the read-only planning scan rather than holding it to the
-        # lane's ``finally`` (release is idempotent; that finally still runs).
         launch_lock.release()
         selected_issue_numbers: list[int] = []
         skipped_issue_numbers: list[int] = []
-        # Detect stalled sessions (read-only for dry-run)
         stalled_entries = _detect_stalled_sessions(sessions_dir, self.config)
         stalled_issues = {entry["issue"] for entry in stalled_entries}
         live_worker_issues = self.host.sessions.live_issue_numbers(sessions_dir)
         prs = self.gh.pr_list()
-        # No ready issues means _merged_pr_referenced_issue_numbers() would
-        # return empty sets regardless of what merged_pr_list() returns
-        # (it intersects against the ready-issue-number set) — skip the
-        # expensive listing query entirely rather than fetch-and-discard
-        # (issue #361).
         resolved_merged_prs = _resolve_merged_prs(merged_prs)
         (
             merged_pr_bound_issue_numbers,
@@ -320,13 +192,6 @@ def _dispatch_impl(
             merged_pr_bound_issue_numbers | merged_pr_mention_only_issue_numbers
         )
         pr_by_issue = {}
-        # Issue #1229: validate branch-name-derived issue numbers against the
-        # real open-issue set so a stale branch name (e.g. agent/issue-709-…
-        # left over from a merged issue/PR #709, reused by an unrelated
-        # issue-less PR) cannot populate pr_by_issue[<wrong n>] and make the
-        # dry-run report wrongly claim a real, dispatchable issue already has
-        # an open PR. Same validator as the real dispatch-claim path below so
-        # the two cannot diverge.
         branch_validator = self._make_branch_issue_validator()
         for pr in prs:
             issue_number = _wf.linked_issue_number(
@@ -336,7 +201,6 @@ def _dispatch_impl(
                 branch_issue_validator=branch_validator,
             )
             if issue_number is not None:
-                # If multiple PRs link to the same issue, keep the lowest PR number
                 if issue_number not in pr_by_issue or int(pr["number"]) < int(
                     pr_by_issue[issue_number]["number"]
                 ):
@@ -344,8 +208,6 @@ def _dispatch_impl(
 
         with _wf.state_lock(self.paths.state_file):
             state = _wf.load_state(self.paths.state_file)
-            # Same dispatchability logic as the real dispatch, but read-only
-            # Issue #5: also check worker liveness for "dispatched" status
             now = self.host.clock.now()
             exclusions = scan_state_cache_exclusions(
                 state.get("issues", {}),
@@ -361,9 +223,6 @@ def _dispatch_impl(
             live_dispatched = exclusions.live_dispatched
             dispatch_blocked = exclusions.dispatch_blocked
             issues_with_open_tracked_prs = set(pr_by_issue.keys())
-            # Issue #1336: lift the mention-only exclusion for re-armed
-            # issues (read-only detection for dry-run parity with the
-            # real dispatch path -- never stamps state).
             _already_flagged_dry = {
                 int(num)
                 for num, entry in state.get("issues", {}).items()
@@ -390,17 +249,12 @@ def _dispatch_impl(
             and int(issue["number"]) not in dispatch_blocked
         ]
 
-        # Apply dependency gate: skip issues with open blockers (dry-run)
-        # Done outside the lock to avoid holding it during GitHub API calls
         candidates, blocked_issues, _open_blockers_by_issue = self._filter_blocked_issues(
             candidates
         )
 
-        # Dispatch order, then priority labels (TIS-CW-7) -- the same order as the real pass
         candidates = self._order_dispatch_candidates(candidates)
 
-        # Fill fresh candidates first; recovery retries only get leftover slots
-        # and are capped at one per pass (issue #506).
         (
             selected,
             skipped_issue_numbers,
@@ -413,25 +267,11 @@ def _dispatch_impl(
             self._branch_name,
             only_issues=only_issues,
         )
-        # Issue #1005 review: this dry-run branch never persists an event
-        # or calls _build_failure_map, but truncate for display parity
-        # with the real-dispatch payload below -- keep the untruncated
-        # list around under its own name so nothing downstream mistakes
-        # it for complete.
         deferred_by_concurrency = deferred_by_concurrency_full[:_MAX_DEFERRED_CONCURRENCY_EXAMPLES]
         selected_issue_numbers = [int(issue["number"]) for issue in selected]
 
-        # Compute would-be SessionRequests without state mutation
         session_requests: list[SessionRequest] = []
         full_issues: dict[int, dict[str, Any]] = {}
-        # Issue #1010: dry-run cross-repo gate — report which issues would
-        # be escalated without mutating state or labels.
-        # Issue #1244: dry-run cross-repo *scope* gate — report issues whose
-        # title names another managed repo.
-        # Issues #1756-#1758: the gate's decision rule needs the fleet's
-        # managed repo roots (never a hardcoded repo list) to check a
-        # missing path for positive sibling-repo evidence — see
-        # cross_repo_gate.py's "Positive-evidence redesign" docstring.
         dry_run_cross_repo_escalated: dict[int, str] = {}
         dry_run_cross_repo_overridden: list[int] = []
         fleet_repos = managed_repo_names(self.fleet_dir_override)
@@ -442,15 +282,9 @@ def _dispatch_impl(
             full_issues[issue_number] = full_issue
             branch_name = self._branch_name(full_issue)
 
-            # Issue #1758's override valve: an issue carrying the cross-repo
-            # override label skips BOTH gates entirely — the operator's
-            # one-step recovery for a residual false positive, applied
-            # before either gate runs so it also short-circuits the scope
-            # gate, not just the file-path gate.
             if self.config.labels.cross_repo_override in label_names(full_issue):
                 dry_run_cross_repo_overridden.append(issue_number)
             else:
-                # Pre-flight gate: report cross-repo targets without escalating.
                 gate_result = cross_repo_gate(
                     str(full_issue.get("body") or ""),
                     self.repo_root,
@@ -461,7 +295,6 @@ def _dispatch_impl(
                     dry_run_cross_repo_escalated[issue_number] = gate_result.reason
                     continue
 
-                # Pre-flight scope gate: report cross-repo scope targets.
                 scope_result = cross_repo_scope_gate(
                     str(full_issue.get("title") or ""),
                     str(full_issue.get("body") or ""),
@@ -474,7 +307,6 @@ def _dispatch_impl(
 
             prompt_path = self._write_worker_prompt(full_issue, dry_run=True)
 
-            # Check if this is a dead-worker recovery (same logic as real dispatch)
             recovery_record: dict[str, Any] | None = None
             prev_entry = state.get("issues", {}).get(str(issue_number), {})
             prev_branch = prev_entry.get("branch_name")
@@ -487,7 +319,6 @@ def _dispatch_impl(
                 )
             )
 
-        # Return planning data without touching state, labels, or manifest/results files
         data = {
             "selected_count": len(session_requests),
             "attempted_count": len(session_requests),
@@ -499,9 +330,6 @@ def _dispatch_impl(
             "merged_pr_referenced_issue_numbers": sorted(merged_pr_issue_numbers),
             "merged_pr_mention_only_issue_numbers": sorted(merged_pr_mention_only_issue_numbers),
             "merged_pr_mention_rearmed_issue_numbers": sorted(rearmed_mention_issues),
-            # Issue #1803: same per-PR mention evidence the real dispatch
-            # path reports -- dry-run callers get flag diagnostics without
-            # reading events.db.
             "merged_pr_mention_details": merged_pr_mention_details_by_issue,
             "label_errors": [],
             "cross_repo_escalated_issue_numbers": sorted(dry_run_cross_repo_escalated),
@@ -522,18 +350,11 @@ def _dispatch_impl(
             data,
         )
 
-    # Real dispatch: claim issues, launch workers, update state and labels
-    # First lock: claim issues by marking them as dispatch_pending
     selected_issue_numbers: list[int] = []
     skipped_issue_numbers: list[int] = []
-    # Use pre-computed stalled_entries from the stall detection above
     stalled_issues = {entry["issue"] for entry in stalled_entries}
     live_worker_issues = self.host.sessions.live_issue_numbers(sessions_dir)
     prs = self.gh.pr_list()
-    # No ready issues means _merged_pr_referenced_issue_numbers() would
-    # return empty sets regardless of what merged_pr_list() returns (it
-    # intersects against the ready-issue-number set) — skip the expensive
-    # listing query entirely rather than fetch-and-discard (issue #361).
     resolved_merged_prs = _resolve_merged_prs(merged_prs)
     (
         merged_pr_bound_issue_numbers,
@@ -544,9 +365,6 @@ def _dispatch_impl(
     ) = self._merged_pr_referenced_issue_numbers(issues, resolved_merged_prs)
     merged_pr_issue_numbers = merged_pr_bound_issue_numbers | merged_pr_mention_only_issue_numbers
 
-    # Issue #432: cap merge-finalization per pass so a large backlog cannot
-    # monopolize the pass budget. Oldest first (by creation date, then issue
-    # number) drains the backlog deterministically.
     issue_by_number = {int(issue["number"]): issue for issue in issues}
     finalize_limit = self.config.dispatch.finalize_limit
 
@@ -564,17 +382,6 @@ def _dispatch_impl(
     ]
 
     pr_by_issue = {}
-    # Issue #1229: validate branch-name-derived issue numbers against the
-    # real open-issue set so a stale branch name (e.g. agent/issue-709-…
-    # left over from a merged issue/PR #709, reused by an unrelated
-    # issue-less PR) cannot populate pr_by_issue[<wrong n>] and make the
-    # dispatcher believe a real, dispatchable issue already has an open PR,
-    # silently skipping dispatch for it. This is the same phantom-binding
-    # failure class already fixed at the dead-session escalation guard
-    # (_classify_dead_sessions_and_update_throttle_state) and the
-    # orphaned-worker sweep (_detect_and_handle_orphaned_workers); all
-    # route through _make_branch_issue_validator so the open-issue fetch
-    # cannot diverge between call surfaces.
     branch_validator = self._make_branch_issue_validator()
     for pr in prs:
         issue_number = _wf.linked_issue_number(
@@ -584,27 +391,13 @@ def _dispatch_impl(
             branch_issue_validator=branch_validator,
         )
         if issue_number is not None:
-            # If multiple PRs link to the same issue, keep the lowest PR number
             if issue_number not in pr_by_issue or int(pr["number"]) < int(
                 pr_by_issue[issue_number]["number"]
             ):
                 pr_by_issue[issue_number] = pr
 
-    # Close ready issues whose merged PR safely binds to them (hijack-safe:
-    # same-repo branch-prefix or closing-action verb — the same trust
-    # level issue #220 uses to close at merge time). This is
-    # belt-and-suspenders in case #220's merge-time close hasn't landed
-    # yet. These are network calls, so they run outside the state lock;
-    # the successful closures are persisted to state.json inside the lock
-    # below, and the issue numbers are excluded from dispatch candidates
-    # regardless of closure success. Issue #432: only the oldest
-    # finalize_limit issues are processed per pass, so a one-time backlog
-    # cannot monopolize the pass budget.
     closed_merged_pr_issues: set[int] = set()
     for issue_number in finalizable_bound_issue_numbers:
-        # Best-effort label transition and issue close. A failure here is
-        # non-fatal; the issue is still excluded from dispatch because the
-        # merged PR reference exists, and the next pass will retry.
         _wf.transition(
             self.gh,
             self.config.labels,
@@ -619,50 +412,6 @@ def _dispatch_impl(
         if self.gh.close_issue(issue_number):
             closed_merged_pr_issues.add(issue_number)
 
-    # Issue #203 (redesigned per review): a merged PR that only
-    # *mentions* the issue in free text has no hijack-safe binding and
-    # must never authorize a close. Flag it for a human instead — the
-    # issue is excluded from this pass's candidates (via
-    # merged_pr_issue_numbers below) and left OPEN for the operator to
-    # decide whether to close it, wire up a proper closing reference, or
-    # redispatch it. Issue #432: capped to finalize_limit per pass.
-    #
-    # Issue #564: one-shot flagging. The flag must fire once per issue,
-    # not every pass — otherwise the operator's removal of
-    # agent:human-needed is overridden on the next pass and the event
-    # stream is spammed with one dispatch_merged_pr_mention_flagged event
-    # per pass while the mention persists. Skip issues whose state entry
-    # already records merged_pr_mention_flagged_at (set the first time
-    # this path flagged them). This follows the emit-on-change dedup
-    # pattern established in #556 for dispatch_skip_blocked/janitor_gate.
-    #
-    # Re-flag semantics: keyed on the timestamp's absence — once flagged,
-    # an issue is never re-flagged, even if a NEW merged PR mentions it.
-    # The simplest acceptable semantics per issue #564; pinned by
-    # test_dispatch_merged_pr_mention_flag_is_one_shot.
-    #
-    # Issue #1336 follow-up to #564 point 2: the mention-only *dispatch
-    # exclusion* previously keyed off the raw mention scan
-    # (merged_pr_issue_numbers below) alone, so an operator who removed
-    # agent:human-needed to re-arm automation could NOT re-enter dispatch
-    # -- the scan-based exclusion kept blocking the issue until it closed
-    # or the mentioning PRs were no longer merged/referenced. The
-    # exclusion now lifts for an issue once it was flagged in a prior pass
-    # and the operator has removed agent:human-needed: the re-arm is
-    # detected from the already-loaded issue labels (no new per-pass API
-    # call) and recorded durably in state.json as ``mention_rearmed_at``,
-    # so the candidate filter keys the lift off the state signal rather
-    # than a per-pass label read -- the blast-radius concern the original
-    # comment raised. ``bound`` exclusions stay scan-based; the safe
-    # default (never-flagged or still-carries-human-needed stays
-    # excluded) is preserved. See ``_mention_rearmed_issue_numbers`` and
-    # the re-arm block inside the state lock below.
-    # load_state_locked (not raw load_state) so the read holds the
-    # advisory state lock — required by the invariant enforced in
-    # test_no_unlocked_load_state_in_production_code. The authoritative
-    # timestamp write below is a separate locked critical section; this
-    # read is best-effort relative to it but must still hold the lock to
-    # avoid racing a concurrent tmp+replace writer (issue #310).
     mention_state = _wf.load_state_locked(self.paths.state_file)
     already_flagged_mention_issues = {
         int(num)
@@ -672,18 +421,6 @@ def _dispatch_impl(
     newly_flagged_mention_issues = [
         n for n in finalizable_mention_issue_numbers if n not in already_flagged_mention_issues
     ]
-    # Capture the transition outcome per issue so the dedup marker below
-    # is only stamped for issues whose label edge actually took effect.
-    # Stamping unconditionally (the pre-fix behavior) meant a
-    # PARTIAL_FAILURE label write still recorded
-    # merged_pr_mention_flagged_at, permanently suppressing retry (the
-    # one-shot guard above keys off the timestamp's presence) with no
-    # diagnostic beyond transition()'s own log line. NOTHING_CHANGED is
-    # treated the same as APPLIED: per labels.py's _edges(),
-    # "merged_pr_mention_flagged" always has a non-empty add tuple, so
-    # NOTHING_CHANGED is unreachable for this event today, but it is
-    # handled here defensively since a retry would recompute the exact
-    # same static edge and produce the same NOTHING_CHANGED outcome again.
     mention_flag_results = [
         (
             issue_number,
@@ -702,34 +439,20 @@ def _dispatch_impl(
         issue_number for issue_number, result in mention_flag_results if result.ok
     ]
 
-    # Issue #429/#433: closed-unmerged stripping is handled by
-    # _finalize_externally_merged_issues, which already performs the
-    # capped per-issue merged-PR lookup and removes stale ready/active labels.
-
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
-        # Persist the fact that merged PRs already covered these ready issues.
-        # This keeps state.json consistent with the closed GitHub issue and lets
-        # reconcile skip the active-status-on-closed-issue drift sweep.
         for issue_number in closed_merged_pr_issues:
             _issue_key = str(issue_number)
             _issue_entry = state["issues"].get(_issue_key, {})
-            # Issue #1493: same merged-issue field set the merge doors apply,
-            # derived from the shared helper so this third door cannot drift.
             state["issues"][_issue_key] = _wf._merged_issue_fields(_issue_entry, issue_number)
         if closed_merged_pr_issues:
             state = _wf.append_event(
                 state,
-                # event-consumer: audit-only -- records the issue-status "closed" mutation
-                # already applied inline above; no downstream consumer needed
                 "dispatch_merged_pr_references_closed",
                 {"issue_numbers": sorted(closed_merged_pr_issues)},
                 state_path=self.paths.state_file,
             )
             _wf.save_state(self.paths.state_file, state)
-        # Issue #427: finalize state.json entries for the merged PRs so
-        # externally-merged PRs (Aviator mergequeue handoff) do not leave
-        # stale prs[...].status == "mergequeue" behind.
         for pr_number in merged_pr_bound_pr_numbers:
             _pr_key = str(pr_number)
             _pr_entry = state["prs"].get(_pr_key, {})
@@ -738,26 +461,11 @@ def _dispatch_impl(
                 "status": "merged",
                 "merged": True,
             }
-            # Issue #747: stamp ``merged_at`` only on a genuine non-merged
-            # -> merged transition; preserve the original observation time
-            # on entries already recorded as merged.
             if _pr_entry.get("status") != "merged":
                 _bound_pr_state["merged_at"] = _wf.utc_now()
             state["prs"][_pr_key] = _bound_pr_state
         if merged_pr_bound_pr_numbers:
             _wf.save_state(self.paths.state_file, state)
-        # Record a flag timestamp so operators/tooling (e.g. a doctor
-        # check) can surface mention-only coverage without re-deriving
-        # the mention scan. "status" is deliberately untouched — the
-        # issue stays open and its normal state machine intact.
-        # Issue #564: only record/emit for issues flagged *this* pass
-        # (newly_flagged_mention_issues); already-flagged issues are
-        # skipped so the event fires once and the operator's label
-        # removal is not overridden on the next pass.
-        # Only issues whose transition() outcome was not PARTIAL_FAILURE
-        # (stamped_mention_issues, computed above) get the dedup marker —
-        # a failed label write must leave it unset so the next pass
-        # retries instead of silently leaving the wrong labels forever.
         for issue_number in stamped_mention_issues:
             _issue_key = str(issue_number)
             _issue_entry = state["issues"].get(_issue_key, {})
@@ -765,19 +473,9 @@ def _dispatch_impl(
                 **_issue_entry,
                 "number": issue_number,
                 "merged_pr_mention_flagged_at": _wf.utc_now(),
-                # Issue #783: a merged PR that only mentions the issue in
-                # free text is a hijack-safety judgment call, not a
-                # process failure -- never auto-de-escalated. "status" is
-                # deliberately untouched (see above), so this reason_class
-                # is carried for completeness/consistency even though the
-                # de-escalation sweep never visits this issue via status.
                 "reason_class": escalation_reason_class("judgment"),
             }
         if stamped_mention_issues:
-            # Issue #1803: carry the per-issue mention evidence (which
-            # merged PRs caused the flag, whether the temporal check ran).
-            # ``merged_at_unknown`` makes the fail-open share of flags
-            # countable from the event stream.
             mentioning_prs = {
                 str(issue_number): merged_pr_mention_details_by_issue.get(issue_number, [])
                 for issue_number in stamped_mention_issues
@@ -800,29 +498,6 @@ def _dispatch_impl(
                 state_path=self.paths.state_file,
             )
             _wf.save_state(self.paths.state_file, state)
-        # Issue #1336: lift the mention-only dispatch exclusion once the
-        # operator has re-armed a previously-flagged issue (removed
-        # agent:human-needed). The re-arm is recorded durably as
-        # ``mention_rearmed_at`` so the exclusion keys off a state.json
-        # signal rather than a per-pass GitHub label read in the
-        # candidate filter -- the blast-radius concern the #564 point-2
-        # comment raised when it documented this as out of scope.
-        #
-        # Safe default preserved: an issue never flagged, flagged this
-        # pass, or flagged and still carrying agent:human-needed stays
-        # excluded. ``bound`` exclusions are never lifted -- those PRs
-        # genuinely bound to the issue by a hijack-safe signal.
-        #
-        # The durable stamp + event emission is routed through
-        # ``_stamp_mention_rearm`` (Convention A: ``self.write_gate.*``)
-        # rather than raw ``append_event``/``save_state`` so the R9
-        # shrink-only ratchet on workflow.py's raw-primitive count
-        # (issue #1264 W6 PR4) is not increased -- the re-arm writes are
-        # new territory this wave does not convert, and a raw
-        # ``append_event``+``save_state`` pair would trip the ratchet
-        # (baseline 266). The existing flag block above stays raw (it is
-        # part of the ratchet's baseline); only the NEW re-arm writes go
-        # through the gate.
         rearmed_mention_issues, newly_rearmed_mention_issues = self._mention_rearmed_issue_numbers(
             merged_pr_mention_only_issue_numbers,
             issues,
@@ -830,21 +505,9 @@ def _dispatch_impl(
             already_flagged_mention_issues,
         )
         state = self._stamp_mention_rearm(state, newly_rearmed_mention_issues)
-        # Recompute the exclusion set so the candidate filter below and
-        # the result payload reflect the lifted mention-only exclusions.
-        # ``bound`` exclusions are never lifted.
         merged_pr_issue_numbers = merged_pr_bound_issue_numbers | (
             merged_pr_mention_only_issue_numbers - rearmed_mention_issues
         )
-        # Defence-in-depth against double-dispatch: an issue whose state records
-        # a live launched worker (status "dispatched") or a fresh pending claim
-        # (status "dispatch_pending" not yet stale) is not re-dispatchable even
-        # if its GitHub label write failed after the worker launched.
-        # _is_dispatchable is label-only; this closes the launched-but-unlabeled
-        # window that would otherwise spawn a second worker on the same issue.
-        # Stale claims (crashed phase-2) are excluded to allow re-dispatch.
-        # Issue #5: also check worker liveness for "dispatched" status to recover
-        # from crashed workers before PR opens.
         now = self.host.clock.now()
         exclusions = scan_state_cache_exclusions(
             state.get("issues", {}),
@@ -876,36 +539,21 @@ def _dispatch_impl(
         if operator_claimed_ready:
             state = _wf.append_event(
                 state,
-                # event-consumer: audit-only -- records a skip already enforced by the
-                # `candidates` filter above; the skip itself already happened
                 "dispatch_skip_operator_claimed",
                 {"issue_numbers": operator_claimed_ready},
                 state_path=self.paths.state_file,
             )
             _wf.save_state(self.paths.state_file, state)
 
-    # Apply dependency gate: skip issues with open blockers
-    # Done outside the lock to avoid holding it during GitHub API calls
     candidates, blocked_issues, open_blockers_by_issue = self._filter_blocked_issues(candidates)
 
-    # Dispatch order, then priority labels: critical claims first (TIS-CW-7)
     candidates = self._order_dispatch_candidates(candidates)
 
-    # Re-enter lock to log events and claim issues
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
 
-        # Log dispatch_skip_blocked events for blocked issues. Dedup
-        # (cost-spirals.md Finding 3): a still-blocked issue re-selects
-        # every pass with the identical blocker list -- 784 byte-identical
-        # events over 18h in the investigated window -- so only emit when
-        # the (issue, blockers) content actually changed since the last
-        # emission, tracked via a compact snapshot on the issue record.
         if blocked_issues:
             for issue_number, raw_blockers in blocked_issues.items():
-                # Issue #2005: repo-qualified, JSON-stable refs -- a bare
-                # CrossRepoBlocker would round-trip through state.json to a
-                # local issue number and defeat this dedupe.
                 blockers = blocker_refs(raw_blockers)
                 issue_key = str(issue_number)
                 issue_entry = state["issues"].get(issue_key, {})
@@ -924,14 +572,6 @@ def _dispatch_impl(
                         {"issue": issue_number, "blockers": blockers},
                     )
 
-                # Blocked-chain attention (pr-lifecycle.md/cost-spirals.md
-                # Finding 3/4): an issue whose every currently-open
-                # blocker is itself dead (escalated, or its tracked PR is
-                # escalated/janitor_blocked) can never unblock through any
-                # automated path. Alert once on transition into that
-                # state -- no label changes, diagnostic only -- instead
-                # of silently re-skipping forever (observed: 4+ days
-                # stuck with zero signal).
                 open_blockers = open_blockers_by_issue.get(issue_number, [])
                 dead_blockers = sorted(
                     b for b in open_blockers if self._is_dead_blocker(b, state, pr_by_issue)
@@ -951,9 +591,6 @@ def _dispatch_impl(
                         {"issue": issue_number, "chain_root": dead_blockers},
                     )
                 elif not chain_dead and previously_alerted is not None:
-                    # Recovered (or the dead set changed) -- clear the
-                    # marker so a future transition back into all-dead
-                    # alerts again instead of staying silent forever.
                     state["issues"][issue_key] = {
                         **issue_entry,
                         "number": issue_number,
@@ -961,8 +598,6 @@ def _dispatch_impl(
                     }
             _wf.save_state(self.paths.state_file, state)
 
-        # Fill fresh candidates first; recovery retries only get leftover slots
-        # and are capped at one per pass (issue #506).
         (
             selected,
             skipped_issue_numbers,
@@ -975,23 +610,11 @@ def _dispatch_impl(
             self._branch_name,
             only_issues=only_issues,
         )
-        # Issue #1005 review: _build_failure_map must see every deferred
-        # issue (deferred_by_concurrency_full) so each one keeps its
-        # per-issue "failures" entry -- only the persisted event and
-        # CommandResult.data payloads truncate, via
-        # deferred_by_concurrency below. Truncating before
-        # _build_failure_map silently dropped failures entries for the
-        # 6th+ deferred issue; caught in review before merge.
         deferred_by_concurrency = deferred_by_concurrency_full[:_MAX_DEFERRED_CONCURRENCY_EXAMPLES]
         selected_issue_numbers = [int(issue["number"]) for issue in selected]
-        # Capture previous entries for recovery detection BEFORE overwriting status
-        # Issue #81: we need to know if an issue was previously "dispatched" on the same branch
-        # to recover from a crashed worker. This snapshot must be taken before we overwrite
-        # the status to "dispatch_pending".
         previous_entries: dict[int, dict[str, Any]] = {}
         for issue_number in selected_issue_numbers:
             previous_entries[issue_number] = state["issues"].get(str(issue_number), {})
-        # Mark selected issues as "dispatch_pending" to claim them before launching
         for issue_number in selected_issue_numbers:
             entry = {
                 **state["issues"].get(str(issue_number), {}),
@@ -999,37 +622,15 @@ def _dispatch_impl(
                 "status": "dispatch_pending",
                 "dispatch_pending_at": _wf.utc_now(),
             }
-            # A fresh dispatch supersedes any previous orphan flag.
             entry.pop("orphan_flagged_at", None)
             entry.pop("orphan_drift_fingerprint", None)
             entry.pop("orphan_drift_at", None)
-            # Issue #1917: and the previous death's classification, so a
-            # stale provider-throttle kind cannot exempt a later,
-            # genuinely different death from the orphan-sweep caps.
             _wf.clear_dead_worker_failure_kind(entry)
             state["issues"][str(issue_number)] = entry
         _wf.save_state(self.paths.state_file, state)
-    # Do all network calls, file writes, and worker launches outside the lock
     session_requests: list[SessionRequest] = []
     full_issues: dict[int, dict[str, Any]] = {}
-    # Issue #1000: per-issue citation-drift verdicts and the fingerprint that
-    # dedups the flag-comment across passes. Populated in the loop below;
-    # consumed in the second state-lock section to stamp the issue record and
-    # emit one ``dispatch_citation_drift_flagged`` event per drift change.
     citation_drift_stamps: dict[int, tuple[str, list[CitationVerdict]]] = {}
-    # Issue #1010: pre-flight cross-repo gate. Issues whose referenced
-    # file paths are all absent from the target repo are escalated to
-    # human-needed instead of dispatching a worker that will wander to a
-    # sibling repo's shared checkout.
-    # Issue #1244: pre-flight cross-repo *scope* gate. Issues whose title
-    # names another managed repo in the fleet (e.g. "other-repo: ...") are
-    # escalated too — their deliverables live in that repo, not this one,
-    # so the dispatching lane can never finalize them.  The managed-repo
-    # set is derived from the fleet registry, never a hardcoded list.
-    # Issues #1756-#1758: the gate's decision rule needs the fleet's managed
-    # repo roots (never a hardcoded repo list) to check a missing path for
-    # positive sibling-repo evidence — see cross_repo_gate.py's
-    # "Positive-evidence redesign" docstring.
     cross_repo_escalated: dict[int, CrossRepoGateResult] = {}
     cross_repo_overridden: list[int] = []
     fleet_repos = managed_repo_names(self.fleet_dir_override)
@@ -1040,16 +641,9 @@ def _dispatch_impl(
         full_issues[issue_number] = full_issue
         branch_name = self._branch_name(full_issue)
 
-        # Issue #1758's override valve: an issue carrying the cross-repo
-        # override label skips BOTH gates entirely — the operator's
-        # one-step recovery for a residual false positive, applied before
-        # either gate runs so it also short-circuits the scope gate, not
-        # just the file-path gate.
         if self.config.labels.cross_repo_override in label_names(full_issue):
             cross_repo_overridden.append(issue_number)
         else:
-            # Pre-flight gate: refuse to dispatch when the issue's referenced
-            # code does not exist in this repo (issue #1010).
             gate_result = cross_repo_gate(
                 str(full_issue.get("body") or ""),
                 self.repo_root,
@@ -1060,8 +654,6 @@ def _dispatch_impl(
                 cross_repo_escalated[issue_number] = gate_result
                 continue
 
-            # Pre-flight scope gate: refuse to dispatch when the issue's title
-            # names another managed repo (issue #1244).
             scope_result = cross_repo_scope_gate(
                 str(full_issue.get("title") or ""),
                 str(full_issue.get("body") or ""),
@@ -1074,26 +666,14 @@ def _dispatch_impl(
 
         prompt_path = self._write_worker_prompt(full_issue)
 
-        # Issue #1000: verify path:line citations in the issue body against
-        # the working tree before a worker is sent to them. Drift is flagged
-        # (a comment on the issue, which the worker sees via $issue_comments)
-        # rather than auto-edited -- the correction needs judgment. The flag
-        # is deduped by fingerprint so a still-stale issue is not re-commented
-        # every pass, and a newly-stale citation re-alerts. Non-blocking: a
-        # verification failure never aborts dispatch, and dispatch itself is
-        # not gated on drift -- the comment is the signal, not a hold.
         citation_drift_stamps.update(
             self._check_issue_citations(issue_number, full_issue, previous_entries)
         )
 
-        # Check if this is a dead-worker recovery: the issue has a previous
-        # dispatch record with the same branch name (i.e., our own crashed attempt)
-        # Use the snapshot captured before status overwrite (Issue #81 fix)
         recovery_record: dict[str, Any] | None = None
         prev_entry = previous_entries.get(issue_number, {})
         prev_branch = prev_entry.get("branch_name")
         if prev_branch == branch_name and prev_entry.get("status") == "dispatched":
-            # This is our own crashed attempt - pass the record for recovery
             recovery_record = prev_entry
 
         session_requests.append(
@@ -1105,23 +685,8 @@ def _dispatch_impl(
     results_path = self._layout.session_results
     dispatch_results = _launch_workers(self, permit, self._adapter_settings(), session_requests)
     fleet_provider_throttle.note_probe_from_results(self, resume, dispatch_results)
-    # Issue #2055: the sessions the fleet cap counts are on disk now -- the
-    # governor -> claim -> launch window the lock exists to serialize is
-    # closed. Release before the result bookkeeping below instead of holding
-    # it to the lane's ``finally`` (release is idempotent; that finally
-    # still runs and covers every other exit path).
     launch_lock.release()
     successful_issue_numbers = {result.issue_number for result in dispatch_results if result.ok}
-    # Issue #523: a live_worker_redispatch_averted result claims the prior
-    # worker is still alive, but the adapter's probe (_probe_recovery_liveness)
-    # can fail closed on an inconclusive real-activity signal (probe_error) or
-    # report fresh sessions.db activity even when the recorded wrapper PID is
-    # dead/recycled. Verify the PID against the OS (with start-time identity)
-    # at the single point where live worker slots are counted — the same
-    # is_pid_alive + process_start_time check the review lane uses via
-    # _reviewer_pid_alive. A session whose recorded PID is dead is a phantom
-    # slot and is routed through the dead-session path below (sidecar reap,
-    # label repair) instead of starving fresh dispatch.
     live_worker_issue_numbers: set[int] = set()
     phantom_live_worker_issue_numbers: set[int] = set()
     for result in dispatch_results:
@@ -1147,7 +712,6 @@ def _dispatch_impl(
         for result in dispatch_results
         if not result.ok and result.failure_kind == "worktree_foreign_writer"
     }
-    # Second lock: upgrade claim from dispatch_pending to dispatched/dispatch_failed
     manual = self.config.worker.harness == "manual"
     label_errors: list[int] = []
     label_error_failures: dict[int, str] = {}
@@ -1157,16 +721,7 @@ def _dispatch_impl(
         label_errors=label_errors,
         label_error_failures=label_error_failures,
     )
-    # B6: fates the phantom-worker lane resolves, reported (rule-1 stale
-    # evidence) once the lock below is released.
     phantom_fates: dict[int, list[worker_fate.WorkerFate]] = {}
-    # Issue #2262: the phantom lane's salvage probe (park a committed local
-    # branch for review / push + PR on a PR-capable backend) takes
-    # ``state_lock`` itself and does git + label I/O, so it must run BEFORE
-    # the lock below — the same pre-lock/two-phase pattern the dead-worker
-    # sweep uses. ``_precheck_phantom_live_worker`` also resolves each
-    # phantom sidecar's fate here (pure reads); the in-lock route consumes
-    # the verdicts.
     phantom_prechecks: dict[int, Any] = {}
     for request in session_requests:
         if request.issue_number in phantom_live_worker_issue_numbers:
@@ -1186,24 +741,6 @@ def _dispatch_impl(
             is_live_worker = request.issue_number in live_worker_issue_numbers
             is_phantom_live_worker = request.issue_number in phantom_live_worker_issue_numbers
             prev_entry = state["issues"].get(str(request.issue_number), {})
-            # Issues #837 / #779: the dispatch outcome (status/dispatched_at)
-            # and its escalation bookkeeping (dispatch_failed_at /
-            # escalation_reason / reason_class) used to be decided in two
-            # textually separate if/elif chains keyed on the same four
-            # predicates (ok / is_live_worker / is_phantom_live_worker /
-            # else) -- one chain bound all_attempts/failed_result/
-            # terminal_failure only in its `else`, a second chain ~70 lines
-            # down read them only in its matching `elif`/`else`. That was
-            # safe only because the two enumerations happened to agree;
-            # nothing enforced it, and pyright could not prove it (reported
-            # possibly-unbound). Collapsed into one chain below so each
-            # branch binds and consumes its own locals -- there is no
-            # second enumeration left to drift out of sync with the first.
-            # status/dispatched_at are the only values that still cross out
-            # of this chain (applied after it; a success also records them in the
-            # shared call); every arm binds them unconditionally, so a future
-            # arm that forgets to set one is a possibly-unbound error at
-            # type-check time, not a silently stale value copied from prev_entry.
             entry = worker_launch_outcome.launch_base_entry(
                 prev_entry,
                 issue_number=request.issue_number,
@@ -1215,9 +752,6 @@ def _dispatch_impl(
             if ok:
                 status = "manifest_written" if manual else "dispatched"
                 dispatched_at = _wf.utc_now()
-                # Store worker PID and process start time for state-based liveness
-                # detection (issue #207); the shared outcome also drops the orphan
-                # flags and the previous death's failure kind.
                 worker_launch_outcome.record_successful_launch(
                     entry,
                     status=status,
@@ -1233,7 +767,6 @@ def _dispatch_impl(
             elif is_live_worker:
                 status = "dispatched"
                 dispatched_at = prev_entry.get("dispatched_at") or _wf.utc_now()
-                # A live-worker recovery supersedes any previous orphan flag.
                 entry.pop("orphan_flagged_at", None)
                 entry.pop("orphan_drift_fingerprint", None)
                 entry.pop("orphan_drift_at", None)
@@ -1242,16 +775,6 @@ def _dispatch_impl(
                 clear_escalation(entry)
                 clear_escalation_on_issue_prs(state, request.issue_number)
             elif is_phantom_live_worker:
-                # Issue #523: the adapter reported a live worker, but the
-                # recorded PID failed the OS-level liveness + identity
-                # check. Route through the dead-session path (sidecar reap,
-                # label repair) instead of keeping the phantom slot
-                # occupied. The slot is freed and the issue becomes
-                # dispatchable again without burning a redispatch attempt.
-                # A dispatched request's issue can never have an open
-                # tracked PR -- candidate selection excludes every issue in
-                # pr_by_issue -- so the rework-routing case is handled by
-                # the dead-session reaper lane, not here.
                 status, dispatched_at, state = self._route_phantom_live_worker(
                     state,
                     request,
@@ -1259,10 +782,6 @@ def _dispatch_impl(
                     sessions_dir,
                     precheck=phantom_prechecks[request.issue_number],
                 )
-                # A phantom live worker is being routed as dead; do not
-                # preserve a stale worker_pid that would keep the slot
-                # occupied, and do not burn a redispatch attempt (the launch
-                # was averted, not failed).
                 entry.pop("orphan_flagged_at", None)
                 entry.pop("orphan_drift_fingerprint", None)
                 entry.pop("orphan_drift_at", None)
@@ -1273,9 +792,6 @@ def _dispatch_impl(
                 entry.pop("worker_pid", None)
                 entry.pop("worker_process_start_time", None)
             else:
-                # Issues #461 / #1393 / #1423 / #515: a failed launch is recorded
-                # by the launch-outcome module, blocked-environment and generic
-                # branches alike; the lane declares how it differs from rework.
                 now = self.host.clock.now()
                 failed_result = next(
                     (r for r in dispatch_results if r.issue_number == request.issue_number),
@@ -1315,20 +831,9 @@ def _dispatch_impl(
                 status = outcome.status
                 dispatched_at = None
                 reason_class = outcome.reason_class
-                # An escalation hands back the stored record; keep ``entry`` a
-                # decoupled copy so the mutations below do not reach state until
-                # the single atomic write at the end of this block.
                 entry = dict(outcome.entry) if reason_class is not None else outcome.entry
             entry["status"] = status
             entry["dispatched_at"] = dispatched_at
-            # Issue #1000: stamp the citation-drift fingerprint computed in
-            # the outside-lock loop. The comment was already posted there
-            # (best-effort); this persists the dedup marker so a still-stale
-            # issue is not re-commented next pass, and emits one event per
-            # drift change. ``citation_drift_flagged_at`` records the last
-            # time drift was observed, not the first -- it moves with every
-            # newly-detected drift state, matching the fingerprint's
-            # re-alert semantics.
             drift_stamp = citation_drift_stamps.get(request.issue_number)
             if drift_stamp is not None:
                 fp, drift_verdicts = drift_stamp
@@ -1357,29 +862,9 @@ def _dispatch_impl(
                         },
                     )
                 else:
-                    # Drift resolved since the last pass: clear the marker
-                    # so a future regression re-alerts. No event -- the
-                    # interesting transition is into drift, not out of it.
                     entry.pop("citation_drift_flagged_at", None)
             state["issues"][str(request.issue_number)] = entry
-            # Persist the launched worker BEFORE touching GitHub labels: a
-            # transient label-write failure (or crash) must never leave a live
-            # worker unrecorded and therefore re-dispatchable next wave. The
-            # transition is isolated per-issue so one failure never aborts the
-            # rest of the batch (orphaning already-launched workers).
             _wf.save_state(self.paths.state_file, state)
-            # This re-tests the same four predicates as the outcome chain
-            # above for a fourth time (label transitions), rather than
-            # branching on the outcome directly. It cannot be folded into
-            # that chain: GitHub labels must only be touched after
-            # save_state has persisted the launched worker (comment above),
-            # so this enumeration is structurally separated from the one
-            # that decides status/escalation. It does not read
-            # all_attempts/failed_result/terminal_failure (issues #837,
-            # #779 do not apply here), only the already-bound ok /
-            # is_live_worker / status locals, so there is no possibly-
-            # unbound hazard -- just a fourth place that must be kept in
-            # sync with the outcome predicates if a new outcome is added.
             if ok or is_live_worker:
                 target = "queued" if manual else "dispatched"
                 result = _wf.transition(
@@ -1410,13 +895,6 @@ def _dispatch_impl(
                     )
                     _wf.save_state(self.paths.state_file, state)
             elif status == "escalated":
-                # Issue #461: dispatch-failed retry cap exceeded — or a
-                # deterministic launch failure that retrying cannot fix
-                # (escalation_reason carries the failure_kind) — escalate to
-                # human-needed and remove the issue from the dispatch pool.
-                # Issue #807: a deterministic judgment failure uses
-                # ``reason_class="judgment"`` so the label lands on
-                # human-needed, not operator_queued.
                 edge = _escalation_edge("redispatch_escalated", reason_class)
                 result = _wf.transition(
                     self.gh,
@@ -1428,12 +906,6 @@ def _dispatch_impl(
                 )
                 record_label_error(state, entry, result, request.issue_number, edge)
 
-        # Issue #1010: escalate issues blocked by the cross-repo pre-flight
-        # gate. Their referenced file paths are all absent from the target
-        # repo, so dispatching a worker would send it to a sibling repo's
-        # shared checkout. Escalate to human-needed with a cross_repo_target
-        # reason and record the event — the issue stays in the dispatch
-        # pool's state as escalated, not dispatch_pending.
         for issue_number, gate_result in sorted(cross_repo_escalated.items()):
             reason = gate_result.reason
             prev_entry = state["issues"].get(str(issue_number), {})
@@ -1452,20 +924,6 @@ def _dispatch_impl(
                 reason_class="mechanical",
                 issue_extra=entry,
             )
-            # Issue #1583: report ``neutral_paths`` and ``missing_paths``
-            # in the event payload so the operator can see from the
-            # event alone which citation tripped the gate (today the
-            # payload carried only the count, embedded in ``reason``).
-            # For the cross-repo *scope* gate (issue #1244) both tuples
-            # are empty by construction -- the scope gate does not deal
-            # in file paths -- so the fields are present but empty,
-            # which is accurate.
-            # Issues #1756-#1758: also surface ``found_in_repo`` -- the
-            # single sibling repo the positive-evidence check matched --
-            # so the event alone turns a blind "go check other repos"
-            # triage action into a one-glance fix. ``None`` for a
-            # cross_repo_scope_gate escalation, which has no notion of a
-            # missing path's owning repo.
             state = _wf.append_event(
                 state,
                 "dispatch_cross_repo_escalated",
@@ -1479,8 +937,6 @@ def _dispatch_impl(
                 state_path=self.paths.state_file,
             )
             _wf.save_state(self.paths.state_file, state)
-            # Transition labels (operator_queue for mechanical, following
-            # the same pattern as the redispatch_escalated path above).
             edge = _escalation_edge("redispatch_escalated", "mechanical")
             result = _wf.transition(
                 self.gh,
@@ -1495,11 +951,6 @@ def _dispatch_impl(
                 state["issues"][str(issue_number)] = escalated_entry
                 record_label_error(state, escalated_entry, result, issue_number, edge)
 
-        # Issue #1758: audit event for the cross-repo gate override valve.
-        # The issue already skipped both gates during the network-call loop
-        # above and proceeded through the normal dispatch path unchanged —
-        # this only records that the override fired, it does not escalate,
-        # transition labels, or otherwise alter dispatch outcome.
         for issue_number in sorted(cross_repo_overridden):
             state = _wf.append_event(
                 state,
@@ -1509,9 +960,6 @@ def _dispatch_impl(
             )
             _wf.save_state(self.paths.state_file, state)
 
-        # Build dispatch-alert transitions for the notify digest. Averted
-        # redispatches surface as DISPATCH_AVERTED; a later successful or
-        # non-averted dispatch clears the alert back to OK.
         dispatch_alert_transitions: dict[int, dict[str, Any]] = {}
         live_worker_redispatch_averted: list[dict[str, Any]] = []
         for request in session_requests:
@@ -1575,9 +1023,6 @@ def _dispatch_impl(
             dispatch_limit,
             extra_failures=label_error_failures,
         )
-        # Issue #3139: the cadence bookkeeping + staleness payload are shared
-        # with the never-realized-lock path so an empty pass cannot drift
-        # from the launch path's ``dispatch`` event.
         state, dispatch_staleness_for_event = _dispatch_staleness_bookkeeping(
             self,
             state,
@@ -1605,28 +1050,8 @@ def _dispatch_impl(
                 "merged_pr_mention_rearmed_issue_numbers": sorted(newly_rearmed_mention_issues),
                 "failures": dispatch_failure_map,
                 **launch_lock.event_fields(),
-                # Issue #944: why zero, when it is zero. Every other field
-                # here describes issues the ready-filtered query returned;
-                # this one describes the backlog that query cannot see.
                 "backlog_reachability": backlog_reachability,
-                # Issue #946: cadence-staleness diagnostic, always present so
-                # the capped state.json ring carries the signal. Uses the
-                # `should_emit`-stripped copy (review finding #7): the
-                # control-flow field carries no information here either.
                 "dispatch_staleness": dispatch_staleness_for_event,
-                # Issue #1005: the capacity axis. backlog_reachability answers
-                # "why zero" for supply (which issues exist/are reachable);
-                # this answers it for capacity (whether there was a slot to put
-                # one in). Always present -- gov.report_fields() is safe to call
-                # unclamped -- and explicit about `clamped` so a reader does not
-                # have to redo the arithmetic (available_slots == 0 alone does
-                # not say whether the repo cap or the fleet cap was binding).
-                # `dispatch_limit` is included explicitly (report_fields() does
-                # not carry it) because it is the only field that reflects a
-                # fleet-cap clamp: `available_slots` is only recomputed when the
-                # repo governor itself is enabled, so a fleet-only clamp leaves
-                # `available_slots` at its pre-fleet value while `dispatch_limit`
-                # still shows the true (possibly zero) effective limit.
                 "concurrency_governor": {
                     "clamped": gov.clamped,
                     "dispatch_limit": gov.dispatch_limit,
@@ -1680,11 +1105,6 @@ def _dispatch_impl(
         "merged_pr_closed_issue_numbers": sorted(closed_merged_pr_issues),
         "merged_pr_flagged_issue_numbers": sorted(newly_flagged_mention_issues),
         "merged_pr_mention_rearmed_issue_numbers": sorted(newly_rearmed_mention_issues),
-        # Issue #1803: issue_number -> per-mentioning-PR detail
-        # ({"number", "merged_at", "merged_at_unknown"}) — the same map the
-        # dispatch_merged_pr_mention_flagged event payload carries, kept
-        # here so dispatch callers get the flag evidence without querying
-        # events.db.
         "merged_pr_mention_details": merged_pr_mention_details_by_issue,
         "label_errors": sorted(label_errors),
         "session_manifest": str(manifest_path),
@@ -1703,13 +1123,8 @@ def _dispatch_impl(
     if gov.any_term_enabled:
         data.update(gov.report_fields())
 
-    # Emit notification digest if there are health transitions (stalled sessions)
-    # This will be enhanced by #165 to include RUNAWAY/DEAD/escalated transitions
     _wf._emit_stalled_session_digest(self, stalled_entries)
 
-    # Emit dispatch-alert digest for live-worker redispatch averted outcomes.
-    # This surfaces the silent-stall class of dispatch failures in the same
-    # attention pipeline used for stalled workers (issue #506 / #497).
     _wf._emit_attention_digest(self, dispatch_alert_transitions, state_field="dispatch_alert")
 
     return CommandResult(

@@ -1,30 +1,3 @@
-"""The legacy ``GitHub.run(argv)`` edge (ADR-0006, design section 0 item 3).
-
-``GitHubLike.run(argv)`` stays because ``FakeGitHub`` is unchanged and a
-handful of callers outside the capability layer still pass gh argv. This
-module is the closed, test-pinned table that maps those argv shapes onto
-requests. It is an edge adapter for old callers, not the contract: the table
-only shrinks (``tests/test_github_transport_legacy_argv.py`` pins the row
-count).
-
-Every argv maps to exactly one of:
-
-* a ``RestRequest`` for the ``gh api`` REST-GET shape,
-* a ``JsonRead`` for the ``gh issue|pr ... --json`` reads (executed over
-  GraphQL, ``json_read.py``),
-* a ``CliRequest`` for the gh-local commands, or
-* ``None``: not in the table. ``GitHub.run`` raises ``GitHubError`` for it;
-  there is no verbatim ``gh`` passthrough.
-
-Each row fails closed: any flag, second positional or header the row does not
-model is ``None``, so a mutating ``gh api`` spelling (``-X POST``, ``-f``,
-``--input``) can never reach the transport through ``run``. Mutation-ness of
-a translated request comes from its method or operation.
-
-This module imports only ``request``; the transport package sits below the
-capability layer.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -33,23 +6,14 @@ from urllib.parse import parse_qsl
 
 from .request import ACCEPT_JSON, CliCommand, CliRequest, Request, RestRequest
 
-if TYPE_CHECKING:  # json_read imports the guard, which imports this module
+if TYPE_CHECKING:
     from .json_read import JsonRead
 
-# Endpoint path suffix whose request follows a redirect: the Actions job-log
-# endpoint answers 302 to a signed URL with a raw-text body (gt-design G3).
 _REDIRECT_PATH_SUFFIXES = ("/logs",)
-
-
-# ---------------------------------------------------------------------------
-# the request values
-# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
 class Translated:
-    """One table lookup: the request to send and whether to follow pages."""
-
     request: "Request | JsonRead"
     paginate: bool = False
 
@@ -60,11 +24,6 @@ def _split_route(path: str) -> tuple[str, list[tuple[str, str]]]:
 
 
 def _rest_row(args: list[str], long_call: bool) -> Translated | None:
-    """`gh api [--paginate] [-H Accept: X] PATH`: the REST-GET row.
-
-    Fails closed: any other flag, a second positional, or a header other than
-    ``Accept`` is not in the table.
-    """
     path: str | None = None
     accept = ACCEPT_JSON
     paginate = False
@@ -119,8 +78,6 @@ _STATES = frozenset({"open", "closed", "merged", "all"})
 def _flag_values(
     args: list[str], start: int, allowed: frozenset[str]
 ) -> dict[str, list[str]] | None:
-    """``--flag value`` pairs from *start* on; None for anything not in *allowed*
-    (a bare token, a ``--flag=value`` spelling, a missing value)."""
     found: dict[str, list[str]] = {}
     i = start
     while i < len(args):
@@ -145,11 +102,6 @@ def _limit(values: dict[str, list[str]], default: int) -> int | None:
 
 
 def _json_row(args: list[str], long_call: bool) -> Translated | None:
-    """`gh issue|pr view|list|checks ... --json F`: the dialect reads.
-
-    ``--json F`` must be the last pair. Lists take ``--state/--limit/--label/
-    --head/--search``; anything else is not in the table (fails closed).
-    """
     from .json_read import JsonRead
 
     if len(args) < 4 or args[0] not in ("issue", "pr") or args[-2] != "--json":
@@ -176,8 +128,6 @@ def _json_row(args: list[str], long_call: bool) -> Translated | None:
     head, search = _single(values, "--head"), _single(values, "--search")
     labels = tuple(values.get("--label", ()))
     if len(labels) > 1:
-        # GraphQL `issues(labels:)` is OR; `gh --label a --label b` is AND. No row
-        # matches, so `run_legacy` raises GitHubError("unsupported argv"); nothing is sent.
         return None
     if search is not None:
         if resource != "pr" or head is not None or labels:
@@ -209,14 +159,10 @@ def _json_row(args: list[str], long_call: bool) -> Translated | None:
     )
 
 
-# gh-local commands that never touch the HTTP API (B14: ``auth token`` is
-# resolved by the guard itself; ``auth status`` stays a gh call).
 _CLI_ROWS = {command.value: command for command in CliCommand}
 
 
 def request_for_argv(args: list[str], *, long_call: bool = False) -> Translated | None:
-    """Map gh argv (without the leading ``gh``) onto a request, or ``None``
-    when the argv is not in the table."""
     if tuple(args) in _CLI_ROWS:
         return Translated(CliRequest(_CLI_ROWS[tuple(args)]))
     if args and args[0] in ("issue", "pr"):

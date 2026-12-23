@@ -1,9 +1,3 @@
-"""Permanent ``gh run rerun`` refusals: one attempt, one escalation (#2445).
-
-GitHub answers a rerun of a run created over a month ago with HTTP 403 forever
-(seen on a downstream repo PR). The driver used to re-request it every pass.
-"""
-
 from __future__ import annotations
 
 import json
@@ -75,7 +69,6 @@ def test_classifier(error: str, expected: bool) -> None:
 )
 def test_already_running_classifier(error: str, expected: bool) -> None:
     assert is_rerun_already_running(error) is expected
-    # workflow's `_wf.` seam delegates to the same classifier (one source of truth).
     assert _is_rerun_already_running_error(error) is expected
 
 
@@ -104,7 +97,6 @@ def test_403_one_attempt_one_escalation(tmp_path: Path) -> None:
 
 
 def test_refused_run_skipped_even_without_escalation_record(tmp_path: Path) -> None:
-    """The per-run refusal record alone stops re-requests (state, not escalation)."""
     fake_gh = FakeGitHubWithRerunCapture(
         checks=list(_CHECKS), rerun_ok=False, rerun_error=_REFUSAL_403
     )

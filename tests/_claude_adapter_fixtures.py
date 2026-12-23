@@ -1,12 +1,3 @@
-"""Shared fixtures/helpers for the claude-code adapter test modules.
-
-The checkout-phase fakes live in ``tests/_adapter_launch_fixtures.py`` and are
-re-exported here so the seam-named adapter test modules keep their existing
-imports. The remaining helpers are shared launch argv/repository scaffolding
-under the ``tests/_*.py`` hoisted-fixture convention sanctioned by
-``tests/test_zero_cross_test_import_guard.py``.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -25,24 +16,6 @@ from _adapter_launch_fixtures import (  # noqa: F401 (deliberate re-export)
 
 
 def _install_fake_popen_worker(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Fake ``claude_code.popen_worker`` so a launch never spawns a real process.
-
-    For tests that assert only on the rendered argv (issue #2922). Left real,
-    the spawn seam makes such a test's cost and behavior depend on whether the
-    host has the ``claude`` CLI: where it is installed, the conftest guard
-    swaps argv[0] for ``sys.executable`` and a live interpreter starts; where
-    it is not (every CI runner), ``Popen`` fails and ``launch_claude_worker``
-    runs its failure teardown -- four ``git worktree``/``git branch``
-    subprocesses against a non-repo directory, ~10x the call time -- and still
-    returns a record whose ``command`` passes the same assertions. Pair this
-    with ``assert record.ok`` so a launch that never reached the spawn seam
-    cannot pass.
-
-    The fake process reports an immediate clean exit (``poll() == 0``) so the
-    terminal-status watcher thread ends at once instead of polling forever.
-    Opt-in: modules that exercise a real spawn (``_fake_claude_script``) do not
-    call it.
-    """
     from charlie_work import claude_code
 
     def fake_popen_worker(command, *args, **kwargs):
@@ -52,8 +25,6 @@ def _install_fake_popen_worker(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def _fake_claude_script(tmp_path: Path) -> tuple[str, ...]:
-    """A Python script standing in for the `claude` binary: reads stdin (the
-    prompt), writes a marker file next to cwd, and exits 0."""
     script_path = tmp_path / "fake_claude.py"
     script_path.write_text(
         textwrap.dedent(

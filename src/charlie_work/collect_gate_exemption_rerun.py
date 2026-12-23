@@ -1,14 +1,3 @@
-"""Stale Collect-only gate failures waived by a later operator exemption label.
-
-The gate reads the exemption label when its job executes. A failed run that
-started before the label was applied is therefore evidence about an older
-repository state, not about the current one. This module is the single
-decision/apply seam for that case at review()'s janitor CI-failure gate: it
-requests the run's failed jobs once per head and label application, excludes
-the stale check from that pass while the re-run is pending, and otherwise
-leaves the ordinary CI-failure path untouched.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
@@ -35,17 +24,12 @@ COLLECT_GATE_EXEMPTION_RERUN_UNPROVEN_TERMINAL = "collect_gate_exemption_rerun_u
 COLLECT_GATE_EXEMPTION_RERUN_STATE_KEY = "collect_gate_exemption_reruns"
 COLLECT_GATE_EXEMPTION_RERUN_DEFERRED_STATE_KEY = "collect_gate_exemption_rerun_deferred"
 
-# Actions run-listing eventual consistency is normally seconds, not tens of
-# minutes. Past this horizon an unproven terminal state no longer justifies
-# hiding a failed required check from the ordinary CI path.
 UNPROVEN_TERMINAL_GRACE = timedelta(minutes=30)
 UNPROVEN_TERMINAL_REPORTED_AT = "unproven_terminal_reported_at"
 
 
 @dataclass(frozen=True)
 class CollectGateExemptionRerunPlan:
-    """How the stale exempted gate should shape this review pass."""
-
     suppress_check: bool = False
     triggered: bool = False
     in_progress: bool = False
@@ -60,7 +44,6 @@ def _stamp_key(moment: datetime) -> str:
 
 
 def latest_label_application(events: list[dict[str, Any]], label: str) -> datetime | None:
-    """Latest ``labeled`` timeline event for *label*, or None when absent/unparseable."""
     matches: list[datetime] = []
     for event in events:
         if not isinstance(event, dict) or event.get("event") != "labeled":
@@ -124,7 +107,6 @@ def _label_entry(
 def _deferred_removal_patch(
     pr_state: dict[str, Any], head_sha: str, label_key: str
 ) -> dict[str, Any]:
-    """PR-state fragment removing one deferred marker, empty when nothing changed."""
     raw_entries = pr_state.get(COLLECT_GATE_EXEMPTION_RERUN_DEFERRED_STATE_KEY)
     if not isinstance(raw_entries, dict):
         return {}
@@ -153,7 +135,6 @@ def _record_requested(
     label_key: str,
     requested_at: datetime,
 ) -> None:
-    """Persist the one-shot marker, the flake-debounce marker, and the audit event."""
     with state_lock(state_file):
         state = load_state(state_file)
         existing = state["prs"].get(str(pr_number), {})
@@ -232,8 +213,6 @@ def _record_failure(
                 }
         state = write_gate.append_event(
             state,
-            # event-consumer: audit-only -- the ordinary CI failure remains the actionable path;
-            # this records why the exemption re-run itself was not started
             COLLECT_GATE_EXEMPTION_RERUN_FAILED,
             {
                 "pr_number": pr_number,
@@ -258,7 +237,6 @@ def _record_deferred(
     stale_started_at: datetime,
     now: datetime,
 ) -> None:
-    """Persist an already-running refusal without consuming the one-shot marker."""
     with state_lock(state_file):
         state = load_state(state_file)
         existing = state["prs"].get(str(pr_number), {})
@@ -300,7 +278,6 @@ def _clear_deferred(
     head_sha: str,
     label_key: str,
 ) -> None:
-    """Drop a refusal deferral whose containing attempt is now fresh evidence."""
     with state_lock(state_file):
         state = load_state(state_file)
         existing = state["prs"].get(str(pr_number), {})
@@ -329,7 +306,6 @@ def _record_unproven_terminal(
     waiting_since: str | None,
     now: datetime,
 ) -> None:
-    """Emit the bounded-suppression alarm once for one head/label marker."""
     with state_lock(state_file):
         state = load_state(state_file)
         existing = state["prs"].get(str(pr_number), {})
@@ -359,8 +335,6 @@ def _record_unproven_terminal(
         }
         state = write_gate.append_event(
             state,
-            # event-consumer: scripts/heartbeat_event_alarms.py::check_warning_events --
-            # unbucketed warning-level rows are the operator-facing anomaly surface
             COLLECT_GATE_EXEMPTION_RERUN_UNPROVEN_TERMINAL,
             {
                 "pr_number": pr_number,
@@ -379,7 +353,6 @@ def _record_unproven_terminal(
 def _suppressing_config(
     config: OrchestratorConfig, checks: list[dict[str, Any]]
 ) -> tuple[OrchestratorConfig, list[dict[str, Any]]]:
-    """The janitor input with the stale gate check and requirement removed."""
     auto_merge = replace(
         config.auto_merge,
         required_checks=tuple(
@@ -539,21 +512,6 @@ def prepare_collect_gate_exemption_rerun(
     pr_state: dict[str, Any] | None,
     now: datetime,
 ) -> CollectGateExemptionRerunPlan:
-    """Classify and, when needed, act on a stale exempted Collect-only gate.
-
-    Every fail-closed proof gap (no current label, no timeline event, no
-    workflow-run start time, or a run that started after the label) returns the
-    inactive plan, so the pre-existing flake/rework path is byte-for-byte in
-    charge. A requested re-run is marked both in this feature's one-shot ledger
-    and in ``check_rerun_attempts`` so the older flake debounce cannot spend a
-    second rerun once the exemption re-run comes back red. An already-running
-    refusal instead occupies a separate deferral ledger: it waits for the
-    containing run to turn terminal, accepts a terminal post-label attempt as
-    fresh evidence, and spends the same one-shot rerun only when the terminal
-    attempt is still the stale pre-label one. When the containing run cannot be
-    proven terminal, suppression is bounded by ``UNPROVEN_TERMINAL_GRACE``;
-    beyond it the pass falls through as ordinary CI and emits one warning event.
-    """
     if checks is None or COLLECT_ONLY_GATE_CHECK_NAME not in config.auto_merge.required_checks:
         return CollectGateExemptionRerunPlan()
     run_id = _failed_gate_run_id(checks, config.auto_merge.required_checks)
@@ -581,10 +539,6 @@ def prepare_collect_gate_exemption_rerun(
 
     requested = _label_entry(state, COLLECT_GATE_EXEMPTION_RERUN_STATE_KEY, head_sha, label_key)
     if requested is not None:
-        # The check rollup commonly still shows the old failed job while the
-        # re-run is underway. Keep the gate out of this pass only while the run
-        # is either observably non-terminal or inside the bounded unproven
-        # grace window; a terminal red re-run then falls through as ordinary CI.
         if run is not None:
             if _run_is_terminal(run):
                 return CollectGateExemptionRerunPlan()

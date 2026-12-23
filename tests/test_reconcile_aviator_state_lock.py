@@ -1,6 +1,3 @@
-"""The stale-blocked requeue-cap check must not re-take the state lock that
-``_reconcile_locked`` already holds."""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -42,8 +39,6 @@ def _stale_blocked_gh() -> FakeGitHub:
 def test_reconcile_stale_blocked_approved_pr_is_not_deferred_by_own_state_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fix: bool
 ) -> None:
-    # Keep the test fast: the self-deadlock otherwise waits out the full
-    # 30 s lock budget before StateLockBusy.
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", 1)
     config = _config()
     assert config.auto_merge.mergequeue_requeue_cap > 0

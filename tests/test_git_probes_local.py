@@ -1,5 +1,3 @@
-"""Local git probe readings against real repositories and runner faults."""
-
 from __future__ import annotations
 
 import dataclasses

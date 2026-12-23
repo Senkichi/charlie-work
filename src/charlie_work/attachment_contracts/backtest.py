@@ -1,18 +1,3 @@
-"""G1 (Deliverable 0): positive-control backtest over the repo's own git history.
-
-Two halves, deliberately separated:
-
-- Pure logic (`select_samples`, `evaluate`, report formatting) takes plain
-  data in and plain data out — no git subprocess calls — so it is unit
-  testable without a git checkout at all.
-- Orchestration (`run_backtest`) is the only part that shells out to git. It
-  samples commits, materializes each one into a disposable detached
-  `git worktree add`, runs scan_tree + saturation against it, and always
-  removes the worktree via `git worktree remove --force` — never `rm -rf`
-  (a worktree can hold a junction/reparse point back into the real checkout;
-  a recursive delete would follow it).
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,7 +11,6 @@ from charlie_work.attachment_contracts.model import AttachmentPoint, Kind, ScanR
 from charlie_work.attachment_contracts.outliers import saturate
 from charlie_work.attachment_contracts._windows import no_console_window_kwargs
 
-# The three explicit anchor SHAs named in the spec (Deliverable 0, G1).
 ANCHOR_SHAS: tuple[str, ...] = ("1ead858", "7373d47", "9de0b9f")
 
 ORCHESTRATOR_FILE = "src/charlie_work/workflow.py"
@@ -34,9 +18,6 @@ ORCHESTRATOR_IDENTITY = "OrchestratorApp"
 TEST_CHARLIE_WORK_FILE = "tests/test_charlie_work.py"
 TEST_WORKTREE_FILE = "tests/test_worktree.py"
 
-# The 13 counterexample modules named in the spec: small, legitimately-scoped
-# modules that must NEVER produce a saturated attachment point. A false
-# positive on any of these means the outlier test is miscalibrated.
 COUNTEREXAMPLE_MODULES: tuple[str, ...] = (
     "prompt_sections.py",
     "event_kinds.py",
@@ -54,32 +35,20 @@ COUNTEREXAMPLE_MODULES: tuple[str, ...] = (
 )
 
 
-# ---------------------------------------------------------------------------
-# Pure data model
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class CommitRef:
-    """One sampled commit: enough identity to run a backtest sample."""
-
     sha: str
-    date: str  # ISO "YYYY-MM-DD", commit author date
-    label: str  # e.g. "2026-03" (first-of-month) or "anchor"
-    changed_file_count: int = 0  # G3: feeds Excludes.is_codemod_commit
+    date: str
+    label: str
+    changed_file_count: int = 0
 
 
 @dataclass(frozen=True)
 class SampleResult:
-    """The outcome of scanning + saturating one sampled commit's checkout."""
-
     ref: CommitRef
     points: tuple[AttachmentPoint, ...]
-    saturated_keys: frozenset[tuple[Kind, str, str]]  # (kind, file, identity)
+    saturated_keys: frozenset[tuple[Kind, str, str]]
     parse_failures: tuple[str, ...] = ()
-    # Every scanned file, not just files that produced an AttachmentPoint --
-    # needed to see bare-function / no-archetype-match modules at all (the
-    # Cluster-B probe; see `_cluster_b_informational`).
     scanned_files: frozenset[str] = frozenset()
 
 
@@ -94,9 +63,9 @@ class CriterionResult:
 class BacktestVerdict:
     samples: tuple[SampleResult, ...]
     criteria: tuple[CriterionResult, ...]
-    cluster_b_score: int  # informational only, never gates pass/fail
+    cluster_b_score: int
     cluster_b_detail: str
-    requested_months: int = 0  # honest reporting: requested vs available window
+    requested_months: int = 0
 
     @property
     def passed(self) -> bool:
@@ -107,35 +76,12 @@ class BacktestVerdict:
         return tuple(sorted({s.ref.label for s in self.samples if s.ref.label != "anchor"}))
 
 
-# ---------------------------------------------------------------------------
-# Pure sampling
-# ---------------------------------------------------------------------------
-
-
 def select_samples(
     commits: tuple[CommitRef, ...],
     months: int,
     anchor_shas: tuple[str, ...] = ANCHOR_SHAS,
     excludes: Excludes | None = None,
 ) -> tuple[CommitRef, ...]:
-    """Pick the first commit of each of the most recent `months` calendar
-    months present in `commits`, plus the explicit anchor commits.
-
-    `commits` may be given in any order and need not be pre-filtered; this
-    function derives the (year, month) grouping itself from each ref's date.
-    Anchors are matched by SHA prefix (git short-SHA semantics) against
-    `commits` and always included, even if their month was not otherwise
-    selected — they are explicit, not derived. Deduplicated by sha; result is
-    sorted chronologically by date.
-
-    G3: when `excludes` is given, the "first commit of the month" pick skips
-    any commit that is blame-ignored or codemod-shaped (falling through to
-    the next-earliest commit that month), so a bulk-reformat commit doesn't
-    become the sample representing real, human-driven growth for that month.
-    Anchors are explicit spec-named checkpoints and are never filtered by
-    this — they are included regardless.
-    """
-
     def _is_excluded(ref: CommitRef) -> bool:
         if excludes is None:
             return False
@@ -147,9 +93,9 @@ def select_samples(
     for ref in sorted(commits, key=lambda r: r.date):
         if _is_excluded(ref):
             continue
-        month_key = ref.date[:7]  # "YYYY-MM"
+        month_key = ref.date[:7]
         if month_key not in by_month:
-            by_month[month_key] = ref  # first (earliest) non-excluded commit of that month
+            by_month[month_key] = ref
 
     recent_months = sorted(by_month.keys())[-months:] if months > 0 else []
     selected: dict[str, CommitRef] = {
@@ -163,11 +109,6 @@ def select_samples(
             selected[match.sha] = CommitRef(sha=match.sha, date=match.date, label="anchor")
 
     return tuple(sorted(selected.values(), key=lambda r: r.date))
-
-
-# ---------------------------------------------------------------------------
-# Pure criteria evaluation
-# ---------------------------------------------------------------------------
 
 
 def _find_point(sample: SampleResult, file: str, identity: str) -> AttachmentPoint | None:
@@ -255,32 +196,10 @@ def _criterion_test_worktree_at_anchors(
     return CriterionResult(name="test_worktree_saturated_at_anchors", passed=passed, detail=detail)
 
 
-# A "zero false positives" result only counts as a validated pass when at
-# least this fraction of the 13 counterexamples actually appeared in the
-# scanned AP inventory -- below the floor, "zero hits" is dominated by
-# untested queries (modules that never emitted an AP at all) rather than
-# real negatives, which is exactly the hole G1 exists to close (finding #3a).
 _COUNTEREXAMPLE_MIN_COVERAGE = 0.5
 
 
 def _criterion_counterexamples_clean(samples: tuple[SampleResult, ...]) -> CriterionResult:
-    """ZERO of the 13 counterexample modules may produce a saturated AP --
-    AND enough of them must have actually been present in the tree at some
-    sample for that zero to mean something.
-
-    Round-2 review finding #8: coverage previously meant "module produced an
-    AttachmentPoint", which made the criterion structurally near-unsatisfiable
-    -- most of these 13 are legitimately bare-function modules with no
-    class/router archetype, so they can NEVER mint an AP and were being
-    treated as untested no matter how many samples covered them. But a
-    bare-function module that was actually walked by the scanner and
-    correctly produced no AP IS the evidence this control exists to gather:
-    the archetype detector did not invent a false attachment point for it.
-    "Untested" should mean the file was never even in the checkout at any
-    sampled commit (renamed, added later, etc.) -- that is what
-    `scanned_files` (every file the scan walked, independent of whether it
-    produced a point) lets this distinguish from "present and clean".
-    """
     hits: list[str] = []
     scanned: set[str] = set()
     for sample in samples:
@@ -321,18 +240,6 @@ def _criterion_counterexamples_clean(samples: tuple[SampleResult, ...]) -> Crite
 
 
 def _cluster_b_informational(samples: tuple[SampleResult, ...]) -> tuple[int, str]:
-    """Informational only (reported, never gates pass/fail).
-
-    Counts, per sample, files that were scanned but matched NO archetype at
-    all (no class/typer/blueprint/migration_runner/test_module AttachmentPoint
-    of any kind) -- the bare-function / no-archetype-coverage gap G1's
-    Cluster-B probe exists to surface (finding #3b: the previous
-    `kind == "migration_runner"` counter could never fire, because a
-    non-ledger bare-function module produces zero points to begin with --
-    it was structurally guaranteed to read 0, not measured). `scanned_files`
-    (every file the scan walked, independent of whether it produced a point)
-    is what makes a bare module visible to this probe at all.
-    """
     hits = 0
     examples: list[str] = []
     for sample in samples:
@@ -351,7 +258,6 @@ def evaluate(
     anchor_shas: tuple[str, ...] = ANCHOR_SHAS,
     requested_months: int = 0,
 ) -> BacktestVerdict:
-    """Evaluate the PASS criteria (spec section `backtest.py`) over `samples`."""
     criteria = (
         _criterion_orchestrator(samples),
         _criterion_test_charlie_work(samples),
@@ -366,11 +272,6 @@ def evaluate(
         cluster_b_detail=cluster_b_detail,
         requested_months=requested_months,
     )
-
-
-# ---------------------------------------------------------------------------
-# Report formatting (pure)
-# ---------------------------------------------------------------------------
 
 
 def render_markdown(verdict: BacktestVerdict) -> str:
@@ -437,11 +338,6 @@ def render_json(verdict: BacktestVerdict) -> str:
     return json.dumps(document, indent=1, sort_keys=True) + "\n"
 
 
-# ---------------------------------------------------------------------------
-# Orchestration (git subprocess) — the only impure part of this module
-# ---------------------------------------------------------------------------
-
-
 def _run_git(repo_path: Path, *args: str) -> str:
     result = subprocess.run(
         ["git", *args],
@@ -455,13 +351,6 @@ def _run_git(repo_path: Path, *args: str) -> str:
 
 
 def load_commit_log(repo_path: Path, branch: str = "main") -> tuple[CommitRef, ...]:
-    """`git log` on `branch`, one CommitRef per commit (full sha + author date +
-    changed file count -- G3's `is_codemod_commit` input).
-
-    `--name-only` output is grouped into per-commit blocks by a `@@`-prefixed
-    header line (`@@` is not a legal path character, so it can't collide with
-    a real filename) so each block's line count becomes `changed_file_count`.
-    """
     output = _run_git(
         repo_path, "log", "--pretty=format:@@%H|%ad", "--date=short", "--name-only", branch
     )
@@ -487,8 +376,6 @@ def load_commit_log(repo_path: Path, branch: str = "main") -> tuple[CommitRef, .
 
 def _scan_sample(repo_root: Path, ref: CommitRef) -> SampleResult:
     excludes = load_excludes(repo_root)
-    # Imported lazily to avoid a hard import-time dependency cycle between
-    # backtest.py and archetypes.py during concurrent development.
     from charlie_work.attachment_contracts.archetypes import iter_source_files, scan_tree
 
     scan: ScanResult = scan_tree(repo_root, excludes)
@@ -514,10 +401,6 @@ def _worktree_add(repo_path: Path, worktree_dir: Path, sha: str) -> None:
 
 
 def _worktree_remove(repo_path: Path, worktree_dir: Path) -> None:
-    # NEVER rm -rf a worktree directory: it can contain a junction/reparse
-    # point back into the real checkout (e.g. a .venv junction), and a
-    # recursive delete would follow it. `git worktree remove` is the only
-    # sanctioned removal path.
     _run_git(repo_path, "worktree", "remove", "--force", str(worktree_dir))
 
 
@@ -527,9 +410,6 @@ def run_backtest(
     anchor_shas: tuple[str, ...] = ANCHOR_SHAS,
     branch: str = "main",
 ) -> BacktestVerdict:
-    """Full orchestration: sample commits, materialize each into a disposable
-    detached worktree under `repo_path`'s parent, scan + saturate, tear down.
-    """
     excludes = load_excludes(repo_path)
     commits = load_commit_log(repo_path, branch=branch)
     samples_to_run = select_samples(commits, months, anchor_shas, excludes=excludes)
@@ -549,7 +429,6 @@ def run_backtest(
 
 
 def write_report(verdict: BacktestVerdict, out_dir: Path) -> tuple[Path, Path]:
-    """Write the markdown + JSON report next to each other; return their paths."""
     out_dir.mkdir(parents=True, exist_ok=True)
     md_path = out_dir / "attachment-contracts-backtest-report.md"
     json_path = out_dir / "attachment-contracts-backtest-report.json"

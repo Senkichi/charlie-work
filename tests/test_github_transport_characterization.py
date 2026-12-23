@@ -1,11 +1,3 @@
-"""Observable contracts the ADR-0006 migration had to keep (gt-design M1).
-
-Each case drives a real ``GitHub`` over scripted adapters (``make_github``):
-the dry-run returns, the error text downstream matchers read, and the
-pending / no-checks / absent-label outcomes. Nothing touches the network,
-``gh`` or the host clock.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

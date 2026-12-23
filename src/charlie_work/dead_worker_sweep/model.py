@@ -1,19 +1,3 @@
-"""Types for the dead-worker sweep: facts in, requests and commits out.
-
-The sweep is a decide -> apply -> decide-again loop (see ``decide.py``).
-``decide`` is pure: it reads :class:`SweepFacts` plus an ``observed`` map of
-results for requests the shell already ran, and answers with a
-:class:`SweepPlan` -- at most one new *request* (an effect whose result the
-decision still needs) and the *commits* (state/event/label effects whose
-content is already decided) that precede it.
-
-Requests are frozen and hashable (ints, strings and tuples only): a request's
-value is its key in ``observed``. Context that is too big to hash -- issue
-dicts, PR dicts, the mutable state copy -- stays in the shell and is looked up
-by issue number. Results are arbitrary data. Commits are compared by equality
-or position, never hashed, so their payloads may hold lists and dicts.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -28,8 +12,6 @@ Phase = Literal["pre", "lock", "post"]
 
 @dataclass(frozen=True)
 class RepoFacts:
-    """Which repo-shaped inputs the shell has (presence only, never paths)."""
-
     has_repo_root: bool
     has_worktrees: bool
     repo_root_is_path: bool
@@ -37,47 +19,31 @@ class RepoFacts:
 
 @dataclass(frozen=True)
 class SweepFacts:
-    """Everything ``decide`` may read besides ``observed``. Never mutated."""
-
     phase: Phase
     now: datetime
-    stamp: str  # ISO-8601 timestamp the shell minted for this phase (``ports.stamp``)
+    stamp: str
     config: OrchestratorConfig
-    snapshot: Mapping[str, Any]  # pre-lock state
-    locked: Mapping[str, Any] | None  # state loaded under the lock (lock/post phases)
-    pid_alive: Mapping[int, bool]  # per ``dispatched`` issue with a dict entry
+    snapshot: Mapping[str, Any]
+    locked: Mapping[str, Any] | None
+    pid_alive: Mapping[int, bool]
     repo: RepoFacts
-    review_available: bool  # a review callback was supplied
-
-
-# ---------------------------------------------------------------- requests
+    review_available: bool
 
 
 @dataclass(frozen=True)
-class ReadClock:
-    """Refresh ``now`` (the pre-review block re-reads the clock in the original)."""
+class ReadClock: ...
 
 
 @dataclass(frozen=True)
-class CollectLiveHandoff:
-    """Stale live-PID handoff candidates; also resolves their fates."""
+class CollectLiveHandoff: ...
 
 
 @dataclass(frozen=True)
-class FetchOpenPrs:
-    """Open PRs keyed by linked issue number."""
+class FetchOpenPrs: ...
 
 
 @dataclass(frozen=True)
 class FetchOpenIssues:
-    """Open issues by number, plus the cross-repo scope context.
-
-    ``lane`` names the consumer. The no-PR triage fetches once; the later
-    lanes (``unreviewed``, ``live_handoff``) re-fetch when the cached set is
-    empty, as the original lanes did (``if not issues_by_number``), so one
-    transient empty listing cannot blank every later consumer.
-    """
-
     lane: Literal["no_pr", "unreviewed", "live_handoff"] = "no_pr"
 
 
@@ -97,8 +63,6 @@ class StripAndFlag:
 
 @dataclass(frozen=True)
 class CloseVerifiedNoChanges:
-    """Guard a ``verified_no_changes`` claim and, when it holds, close the issue (#2185)."""
-
     issue: int
     detail: str
 
@@ -170,26 +134,12 @@ class AdvanceToPrOpen:
 class CreditDeadWorker:
     issue: int
     classify_log: bool = True
-    # Issue #2282: the dead epoch's ``dispatched_at`` (captured before the flow
-    # clears it) and the PR, so a provider-throttle death can refund its own
-    # dispatch stamp and flag the PR (``rework_attempt_exemption``).
     dispatched_at: str | None = None
     pr_number: int | None = None
 
 
 @dataclass(frozen=True)
 class ExemptThrottleCleanExit:
-    """Issue #2286: exempt an exit-0 session whose log ENDS in a provider throttle.
-
-    The clean-exit no-op branch cannot run the full tail classifier -- a real
-    completion's prose may quote throttle markers anywhere in the transcript
-    (the #656 false-positive class). This request answers the narrow question
-    "is the LAST non-blank log content a provider-throttle signature" and, when
-    it is, routes the death through ``rework_attempt_exemption`` so the attempt
-    is never counted. ``dispatched_at``/``pr_number`` mirror ``CreditDeadWorker``
-    for the refund and the PR flag.
-    """
-
     issue: int
     dispatched_at: str | None = None
     pr_number: int | None = None
@@ -220,13 +170,6 @@ class ApplyOutcomes:
 
 @dataclass(frozen=True)
 class ReadAppliedHeads:
-    """``APPLIED_HEADS_KEY`` as persisted after the outcome apply.
-
-    ``issue`` keys the read per route: the original re-read the map before every
-    completed-outcome route, so an earlier route's ``review()`` can never leave
-    a later route gating on a stale snapshot.
-    """
-
     issue: int
 
 
@@ -239,23 +182,6 @@ class Review:
 
 @dataclass(frozen=True)
 class GuardedUpdate:
-    """Post-phase merge-update of one issue entry, guarded on a fresh load.
-
-    A request, not a commit: the shell answers ``True`` when both guards held
-    and the merge was written, ``False`` when a concurrent writer won. The flow
-    reads the answer before it records the matching event, recovery or label
-    edge, so none of those can outlive a refused write (the original did check,
-    flip and event in one ``state_lock``).
-
-    ``set_items`` is a tuple of pairs (requests are dict keys); ``stamp_fields``
-    names fields set to the clock at *write* time, after ``review()`` returned.
-
-    ``event`` is the audit row for this disposition as ``(kind, payload_pairs)``.
-    The shell appends it inside the same lock window as the write, only when the
-    guards pass, so status and event are durable together or not at all. The kind
-    stays a decide-chosen literal; the shell knows no event kinds.
-    """
-
     issue: int
     set_items: tuple[tuple[str, Any], ...]
     stamp_fields: tuple[str, ...] = ()
@@ -266,7 +192,7 @@ class GuardedUpdate:
 
 @dataclass(frozen=True)
 class DrainNoOp:
-    routes: tuple[Any, ...]  # NoOpRoute values
+    routes: tuple[Any, ...]
 
 
 Request = (
@@ -301,9 +227,6 @@ Request = (
 )
 REQUEST_TYPES = tuple(Request.__args__)
 
-# Requests the lock phase may issue (design section 8: lock-window discipline).
-# Network I/O in the lock is limited to the two PR-open lanes the original ran
-# there; everything else is a cheap local read.
 LOCK_LEGAL = (
     OpenPrForBranch,
     AdvanceToPrOpen,
@@ -315,9 +238,6 @@ LOCK_LEGAL = (
     ReadReviewDecision,
 )
 POST_LEGAL = (ApplyOutcomes, ReadAppliedHeads, Review, GuardedUpdate, DrainNoOp)
-
-
-# ----------------------------------------------------------------- results
 
 
 @dataclass(frozen=True)
@@ -333,12 +253,12 @@ class IssuesResult:
 @dataclass(frozen=True)
 class FateResult:
     branch: str
-    kind: str  # fate class name
-    blocked_escalatable: bool  # Blocked fate whose outcome may reach the operator
+    kind: str
+    blocked_escalatable: bool
     blocked_reason_kind: str = ""
     blocked_detail: str = ""
-    throttled: bool = False  # fate is a provider-throttle death
-    verified_no_changes: bool = False  # fresh outcome declares verified_no_changes (#2185)
+    throttled: bool = False
+    verified_no_changes: bool = False
     pushed_without_pr: bool = False
     worker_outcome: Mapping[str, Any] | None = None
 
@@ -353,7 +273,7 @@ class LabelWrite:
 class VerifiedCloseResult:
     ok: bool
     removed_labels: tuple[str, ...] = ()
-    reason: str | None = None  # why the claim was refused when ``ok`` is False
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -383,7 +303,6 @@ class RemoteProbe:
     ahead_count: int | None
     ahead_error: str | None
     head_sha: str | None
-    # True only when head_sha is None because the remote probe failed, not absence on origin.
     head_probe_failed: bool = False
 
 
@@ -421,13 +340,9 @@ class ReviewResult:
     escalation_deferred_live_worker: bool
     is_no_op_rework: bool
     raised_error: str | None
-    # Fresh state read under the drain's lock, after the callback returned.
     entry_status: str | None
     pr_reviewed_head_sha: str | None
     entry_branch: str | None
-
-
-# ----------------------------------------------------------------- commits
 
 
 @dataclass(frozen=True)
@@ -435,15 +350,11 @@ class Emit:
     kind: str
     payload: Mapping[str, Any]
     level: str | None = None
-    # Post-phase only: write to events.db alone (``WriteGate.log_event``), not the
-    # capped state.json ring -- for diagnostics the original never ring-buffered.
     audit_only: bool = False
 
 
 @dataclass(frozen=True)
 class UpdateIssue:
-    """Merge-update of one issue entry (ADR-0001: never a dict replace)."""
-
     issue: int
     set_fields: Mapping[str, Any] = field(default_factory=dict)
     clear_fields: tuple[str, ...] = ()
@@ -506,32 +417,26 @@ class ReviewRoute:
     live_head_sha: str | None
     fingerprint: str
     reason: str
-    # Issue #2826: the route carries a fresh completed outcome, so the post phase
-    # holds the review until the live head is recorded in ``APPLIED_HEADS_KEY``
-    # (a transient apply failure then retries next pass instead of reviewing the
-    # stale body). ``dead_worker_completed_outcome`` routes always hold.
     awaits_applied_head: bool = False
 
 
 @dataclass(frozen=True)
 class PreOutcome:
-    """What the pre phase decided, replayed by the lock and post phases."""
-
     orphans: tuple[int, ...]
     no_pr_orphans: tuple[int, ...]
     pr_by_issue: Mapping[int, Mapping[str, Any]]
-    details: Mapping[int, Mapping[str, Any]]  # per no-PR issue facts
-    candidates: Mapping[int, Mapping[str, Any]]  # pushed-branch candidates
-    escalations: Mapping[int, tuple[str, Mapping[str, Any]]]  # kind, payload
-    deferred: Mapping[int, str]  # park backstop deferrals
+    details: Mapping[int, Mapping[str, Any]]
+    candidates: Mapping[int, Mapping[str, Any]]
+    escalations: Mapping[int, tuple[str, Mapping[str, Any]]]
+    deferred: Mapping[int, str]
     reclaim_results: Mapping[int, Mapping[str, Any]]
-    unreviewed: Mapping[int, tuple[str, ...]]  # issue -> sorted active labels
+    unreviewed: Mapping[int, tuple[str, ...]]
     live_candidates: Mapping[int, Mapping[str, Any]]
     pr_already_open: Mapping[int, Mapping[str, Any]]
     salvage_events: tuple[tuple[str, Mapping[str, Any]], ...]
-    heads: Mapping[int, str | None]  # observed PR head per issue (post-salvage)
+    heads: Mapping[int, str | None]
     early_exit: bool
-    now: datetime  # the refreshed clock the lock phase uses
+    now: datetime
 
 
 @dataclass(frozen=True)

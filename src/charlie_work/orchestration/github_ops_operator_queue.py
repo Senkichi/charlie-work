@@ -1,16 +1,3 @@
-"""Operator-queue command delegate moved out of ``OrchestratorApp``.
-
-Track 2 Phase B, L04 batch 2 (design doc
-``docs/design/2026-09-04-orchestratorapp-mikado-graph-and-delegation-plan.md``,
-Sections 3.1/3.2). Body relocated verbatim from ``charlie_work.workflow``;
-``workflow_delegation._install_delegates`` re-attaches the top-level ``def``
-unwrapped onto ``OrchestratorApp``. ``CommandResult`` and ``load_state_locked``
-are reached through ``_wf.``: ``CommandResult`` is a ``charlie_work.workflow``
-module-level class, and ``load_state_locked`` is patched on
-``charlie_work.workflow`` by the suite (Tier D, string form). All other free
-names are imported directly (no test patches them on ``charlie_work.workflow``).
-"""
-
 from __future__ import annotations
 
 import charlie_work.workflow as _wf
@@ -26,35 +13,6 @@ from charlie_work.state import (
 
 
 def operator_queue(self) -> CommandResult:
-    """List issues currently parked on ``agent:operator-queue`` (issue #1314 item 1).
-
-    An operator-facing inspection command that joins three data sources
-    so the queue is workable without hand-rolling ``gh`` queries:
-
-    - GitHub issues carrying the ``operator_queue`` label (via
-      ``gh.issue_list``), for title/URL/label context.
-    - ``state.json``'s ``issues`` map, for ``reason_class`` provenance,
-      ``escalation_reason``, ``terminal_since`` (age), and the
-      de-escalation cap marker (``deescalation_cap_notified_at``).
-    - ``events.db``, for the last escalation-transition event per issue
-      (the ``kind`` and ``ts`` of the most recent event whose kind is in
-      ``ESCALATION_REASON_CLASS_BY_EVENT_KIND`` or
-      ``DELIBERATELY_UNCLASSIFIED_ESCALATION_EVENT_KINDS``), so an
-      operator can see *when* and *why* the issue was parked.
-
-    Issues on the label but missing from state (a manual label add with
-    no escalation event) are included with ``reason_class: null`` and
-    ``age_days: null`` so they are visible rather than silently dropped.
-    Issues in state but missing from the GitHub label query (a label
-    transition that has not yet propagated) are included from state
-    alone.
-
-    Returns a ``CommandResult`` with a ``queue`` list sorted by
-    ``terminal_since`` ascending (oldest first), each entry carrying
-    ``number``, ``title``, ``url``, ``labels``, ``reason_class``,
-    ``escalation_reason``, ``terminal_since``, ``age_days``,
-    ``deescalation_cap_notified_at``, and ``last_escalation_event``.
-    """
     operator_queue_label = self.config.labels.operator_queue
     issues = self.gh.issue_list(operator_queue_label)
     state = _wf.load_state_locked(self.paths.state_file)
@@ -68,7 +26,6 @@ def operator_queue(self) -> CommandResult:
         | DELIBERATELY_UNCLASSIFIED_ESCALATION_EVENT_KINDS
     )
 
-    # Build a set of issue numbers from the GitHub label query.
     gh_numbers: set[int] = set()
     issues_by_number: dict[int, dict[str, Any]] = {}
     for issue in issues:
@@ -77,13 +34,6 @@ def operator_queue(self) -> CommandResult:
             gh_numbers.add(int(num))
             issues_by_number[int(num)] = issue
 
-    # Build a set of issue numbers from state that match the operator-queue
-    # criteria (status == "escalated", reason_class == "mechanical").
-    # Sourced from the single shared predicate (issue #1768 review finding
-    # 3) instead of re-declaring the check here -- this used to duplicate
-    # ``workflow.operator_queue_depth``'s logic verbatim, which had drifted
-    # into being the ONLY caller of that predicate's semantics while
-    # ``operator_queue_depth()`` itself sat with no caller in ``src/``.
     state_numbers = _wf.operator_queue_depth(state)
 
     all_numbers = sorted(gh_numbers | state_numbers)
@@ -99,7 +49,6 @@ def operator_queue(self) -> CommandResult:
         terminal_since = tracked_entry.get("terminal_since")
         age_days = age_days_since(terminal_since, now=now)
 
-        # Query events.db for the last escalation-transition event.
         last_escalation_event: dict[str, Any] | None = None
         events = query_events(
             self.paths.state_file,
@@ -127,8 +76,6 @@ def operator_queue(self) -> CommandResult:
             }
         )
 
-    # Sort by terminal_since ascending (oldest first); issues with no
-    # terminal_since sort last.
     queue.sort(key=lambda e: (e["terminal_since"] is None, e["terminal_since"] or ""))
 
     return CommandResult(

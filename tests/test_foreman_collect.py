@@ -1,10 +1,3 @@
-"""Collect step: briefing builder and lifecycle fingerprint (issue #3118).
-
-The seeded world every scenario builds on lives in
-``tests/_foreman_collect_helpers.py`` — see its docstring for the fixture
-layout and the golden-regeneration command.
-"""
-
 from __future__ import annotations
 
 import json
@@ -32,10 +25,6 @@ from charlie_work.layout import status_snapshot_path
 from charlie_work.paths import runtime_paths
 from charlie_work.workflow import OrchestratorApp
 
-# ---------------------------------------------------------------------------
-# Golden render tests
-# ---------------------------------------------------------------------------
-
 
 def test_render_golden(tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     world = _build_world(tmp_path, wt_scratch, monkeypatch)
@@ -51,15 +40,9 @@ def test_render_golden_truncated(
     result = collect.build_briefing(world.foreman(), NOW)
     assert result.ok, result.error
     rendered = result.value.render()
-    # Every reachable cap shows its visible truncated/dropped marker.
-    assert "dropped over the" in rendered  # memory cap
+    assert "dropped over the" in rendered
     assert "truncated" in rendered
     _assert_golden(rendered, "briefing_truncated.golden.md")
-
-
-# ---------------------------------------------------------------------------
-# lifecycle_fingerprint
-# ---------------------------------------------------------------------------
 
 
 def test_fingerprint_stable(
@@ -115,14 +98,8 @@ def test_fingerprint_missing_snapshot_records_absent(
     with_fp = collect.lifecycle_fingerprint(world.foreman())
     status_snapshot_path(world.state_root).unlink()
     without = collect.lifecycle_fingerprint(world.foreman())
-    # Still deterministic, and the recorded register reads as all-absent.
     assert without == collect.lifecycle_fingerprint(world.foreman())
     assert without != with_fp
-
-
-# ---------------------------------------------------------------------------
-# Ownership: authored vs tracked
-# ---------------------------------------------------------------------------
 
 
 def test_owned_issue_marks_authored_and_tracked(
@@ -134,9 +111,7 @@ def test_owned_issue_marks_authored_and_tracked(
     rendered = result.value.render()
     assert "#11 'Slice one' — authored" in rendered
     assert "#13 'Tracked slice' — tracked" in rendered
-    # Issue 12 was recorded last Turn but is gone from the snapshot.
     assert "#12 — ABSENT from the snapshot (was authored" in rendered
-    # Another foreman's label is not ownership.
     assert "#15 " not in rendered
     assert "#14 " not in rendered
 
@@ -145,7 +120,6 @@ def test_hand_labelled_issue_is_tracked(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _build_world(tmp_path, wt_scratch, monkeypatch)
-    # Issue 13 carries the label but no body hash anywhere → tracked.
     result = collect.build_briefing(world.foreman(), NOW)
     assert result.ok, result.error
     register = {issue.number: issue for issue in result.value.issue_register}
@@ -163,16 +137,9 @@ def test_deleting_state_json_turns_authored_into_tracked(
     second = collect.build_briefing(world.foreman(), NOW)
     assert second.ok, second.error
     rendered = second.value.render()
-    # The cache is gone: both recorded issues now read as tracked, and both
-    # still show as owned (the label is truth, not the cache).
     assert "#11 'Slice one' — tracked" in rendered
     assert "#13 'Tracked slice' — tracked" in rendered
-    assert "#12 — ABSENT" not in rendered  # nothing recorded about it anymore
-
-
-# ---------------------------------------------------------------------------
-# signal_marked and the instruction/data boundary
-# ---------------------------------------------------------------------------
+    assert "#12 — ABSENT" not in rendered
 
 
 def test_signal_marked_with_unread_signal(
@@ -192,7 +159,7 @@ def test_not_signal_marked_with_only_findings(
     assert result.ok, result.error
     assert result.value.signal_marked is False
     rendered = result.value.render()
-    assert "request_changes" in rendered  # findings are there
+    assert "request_changes" in rendered
     assert "untrusted external data" not in rendered
 
 
@@ -224,11 +191,6 @@ def test_signal_text_stays_fenced_in_data(
     assert "Big refactor landed upstream." in rendered[data_at:]
 
 
-# ---------------------------------------------------------------------------
-# Snapshot freshness gate
-# ---------------------------------------------------------------------------
-
-
 def test_missing_snapshot_is_an_error_naming_the_repo(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -243,7 +205,6 @@ def test_stale_snapshot_is_an_error_naming_the_repo(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _build_world(tmp_path, wt_scratch, monkeypatch)
-    # Default full_pass_interval_seconds is 300 → bound is 600s; 900s is stale.
     stale_at = (
         (NOW - timedelta(seconds=900)).replace(microsecond=0).isoformat().replace("+00:00", "Z")
     )
@@ -253,11 +214,6 @@ def test_stale_snapshot_is_an_error_naming_the_repo(
     assert not result.ok
     assert REPO_KEY in result.error
     assert "stale" in result.error
-
-
-# ---------------------------------------------------------------------------
-# No network / no gh, Collect persists nothing
-# ---------------------------------------------------------------------------
 
 
 def test_collect_makes_no_network_or_gh_call(
@@ -277,15 +233,12 @@ def test_collect_makes_no_network_or_gh_call(
         assert argv[0] != "gh", f"gh invocation: {argv}"
         if argv[0] == "git":
             assert not (set(argv[1:]) & network_verbs), f"network git call: {argv}"
-            # `git remote` is local config only for get-url/-v; other
-            # subcommands (show, update) contact the remote.
             if argv[1:2] == ["remote"]:
                 assert argv[2:3] in (["get-url"], ["-v"]), f"network git call: {argv}"
         return real(argv, **kwargs)
 
     monkeypatch.setattr(tree_mod, "run_captured", spy)
     monkeypatch.setattr(worktree_mod, "run_captured", spy)
-    # A transport that fails on use: constructing either GitHub backend aborts.
     monkeypatch.setattr(
         "charlie_work.github.GitHub.__init__",
         lambda *a, **k: pytest.fail("GitHub constructed during Collect"),
@@ -308,18 +261,11 @@ def test_collect_persists_nothing(
     after = {
         path.name: path.read_bytes() for path in world.foreman_root.iterdir() if path.is_file()
     }
-    # state.json, journal/inbox/signals/items are byte-identical; Collect's
-    # only filesystem effect is the sanctioned tree/ worktree sync.
     assert before == after
     briefing_result = result.value
-    assert briefing_result.event_cursor > 5  # new watermarks are carried, not written
+    assert briefing_result.event_cursor > 5
     assert briefing_result.inbox_cursor == 1
     assert briefing_result.signal_cursor == 1
-
-
-# ---------------------------------------------------------------------------
-# Cursors and issue register carried on the Briefing
-# ---------------------------------------------------------------------------
 
 
 def test_briefing_carries_new_cursors_and_register(
@@ -334,19 +280,10 @@ def test_briefing_carries_new_cursors_and_register(
     assert briefing_result.inbox_cursor == 1
     assert briefing_result.signal_cursor == 1
     register = {issue.number: issue.body_hash for issue in briefing_result.issue_register}
-    # The union: present owned plus the recorded-but-absent issue 12.
     assert register == {11: "hashAAA", 12: "hashBBB", 13: ""}
 
 
-# ---------------------------------------------------------------------------
-# Hub change: foreman-labelled open issues reach the status snapshot
-# ---------------------------------------------------------------------------
-
-
 class _StatusFakeGitHub:
-    """Minimal stub sufficient for OrchestratorApp.status() (shape proven by
-    tests/test_status_snapshot_cache.py)."""
-
     def __init__(self, issues: list[dict]) -> None:
         self.issues = issues
 
@@ -376,7 +313,6 @@ class _StatusFakeGitHub:
 
 
 def test_status_snapshot_includes_foreman_labelled_issues(tmp_path: Path) -> None:
-    """A non-Ready issue carrying a foreman: label reaches data["issues"]."""
     gh = _StatusFakeGitHub(
         [
             {
@@ -410,12 +346,10 @@ def test_status_snapshot_includes_foreman_labelled_issues(tmp_path: Path) -> Non
     assert numbers == {1, 2}
     foreman_entry = next(e for e in result.data["issues"] if e["number"] == 2)
     assert "foreman:g1" in foreman_entry["labels"]
-    # Ready counts stay ready-only.
     assert result.data["ready_issue_count"] == 1
 
 
 def test_status_foreman_issues_without_label_match_unchanged(tmp_path: Path) -> None:
-    """An empty foreman prefix or non-foreman issues never enter via the seam."""
     gh = _StatusFakeGitHub(
         [
             {
@@ -432,11 +366,6 @@ def test_status_foreman_issues_without_label_match_unchanged(tmp_path: Path) -> 
     result = app.status()
     assert result.ok, result.message
     assert result.data["issues"] == []
-
-
-# ---------------------------------------------------------------------------
-# load_foreman failure values
-# ---------------------------------------------------------------------------
 
 
 def test_load_foreman_unknown_name_is_error_value(tmp_path: Path) -> None:

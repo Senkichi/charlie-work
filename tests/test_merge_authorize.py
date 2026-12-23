@@ -1,31 +1,3 @@
-"""Tests for issue #934: record an authorized override at merge time.
-
-The unauthorized-merge tripwire (#673) and the ``merge-check`` preflight (#894)
-both infer authorization from ``decision == "approved"`` and
-``reviewed_head_sha == live_head_sha``. An operator who legitimately adjudicates
-a worker PR whose recorded decision is stale, absent, or pending — and merges
-it — has no way to record that adjudication, so every legitimate operator merge
-becomes a tripwire finding.
-
-``merge_authorize`` writes an ``authorized_override`` into the PR's
-``review-decision.json``, bound to the SHA and carrying a mandatory reason. The
-tripwire and ``merge-check`` treat a matching override as explicit
-authorization (via ``_authorized_override_matches``), so the control reads a
-**recorded** authorization rather than inferring one.
-
-Three properties from the issue are tested here:
-
-1. **Does not weaken the control** — an unrecorded merge is still a finding;
-   a malformed or SHA-mismatched override does not authorize.
-2. **The reason stays mandatory** — matching ``tripwire ack``.
-3. **Bind to the SHA** — a rebase after authorization invalidates the override.
-
-Reuses the tripwire fixtures from ``test_charlie_work.py``
-(``_arm_unauthorized_merge_tripwire``, ``_merged_worker_pr``, ``FakeGitHub``)
-and the merge-check fixtures (``_merge_check_app``, ``_write_decision``) per the
-existing convention in this test suite.
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,14 +18,7 @@ from _merge_tripwire_fixtures import (
 )
 
 
-# ---------------------------------------------------------------------------
-# merge_authorize command
-# ---------------------------------------------------------------------------
-
-
 def test_merge_authorize_requires_reason(tmp_path: Path) -> None:
-    """A tripwire that can be silenced silently is no control — before the
-    merge as much as after it (issue #934, property 2)."""
     app, _, _ = _merge_check_app(tmp_path)
 
     result = app.merge_authorize(456, "", by="operator")
@@ -63,8 +28,6 @@ def test_merge_authorize_requires_reason(tmp_path: Path) -> None:
 
 
 def test_authorize_requires_reason_whitespace(tmp_path: Path) -> None:
-    """A tripwire that can be silenced silently is no control — before the
-    merge as much as after it (issue #934, property 2)."""
     app, _, _ = _merge_check_app(tmp_path)
 
     result = app.merge_authorize(456, "   ", by="operator")
@@ -73,8 +36,6 @@ def test_authorize_requires_reason_whitespace(tmp_path: Path) -> None:
 
 
 def test_merge_authorize_records_override_bound_to_live_head(tmp_path: Path) -> None:
-    """The override is written into review-decision.json with the SHA and
-    reason (issue #934, properties 2 and 3)."""
     app, paths, _ = _merge_check_app(tmp_path)
 
     result = app.merge_authorize(456, "CI green, stale decision overridden", by="senkichi")
@@ -96,9 +57,6 @@ def test_merge_authorize_records_override_bound_to_live_head(tmp_path: Path) -> 
 
 
 def test_merge_authorize_preserves_existing_review_verdict(tmp_path: Path) -> None:
-    """The override is merge-updated into the existing decision record, so the
-    reviewer's original verdict is preserved alongside the operator's
-    authorization (issue #934)."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(tmp_path, 456, {"decision": "request_changes", "reviewed_head_sha": "sha-old"})
 
@@ -108,25 +66,14 @@ def test_merge_authorize_preserves_existing_review_verdict(tmp_path: Path) -> No
     decision_path = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456" / "review-decision.json"
     with decision_path.open("r", encoding="utf-8") as handle:
         decision = json.load(handle)
-    # Original verdict preserved
     assert decision["decision"] == "request_changes"
     assert decision["reviewed_head_sha"] == "sha-old"
-    # Override added
     assert decision["authorized_override"]["authorized_sha"] == "sha-abc123"
 
 
 def test_authorized_override_survives_subsequent_record_review(tmp_path: Path) -> None:
-    """Regression test for issue #934 review finding: ``record_review`` builds a
-    fresh ``decision_payload`` and overwrites ``review-decision.json`` in full,
-    so an ``authorized_override`` written by ``merge_authorize`` would be
-    silently discarded — resurrecting the false-positive tripwire finding this
-    PR exists to eliminate. The override must survive a later ``record_review``
-    call for the same PR (a plausible sequential scenario, not just a race:
-    issue #934's own 'pending review' use case is a reviewer re-recording a
-    verdict after the operator already authorized)."""
     app, paths, _ = _merge_check_app(tmp_path)
 
-    # 1. Operator records an authorization at the live head.
     auth_result = app.merge_authorize(456, "CI green, stale decision overridden", by="senkichi")
     assert auth_result.ok is True
 
@@ -137,15 +84,11 @@ def test_authorized_override_survives_subsequent_record_review(tmp_path: Path) -
     assert override_before["authorized_sha"] == "sha-abc123"
     assert override_before["reason"] == "CI green, stale decision overridden"
 
-    # 2. A reviewer subsequently records a verdict for the same PR. This is the
-    #    sequential (not racy) scenario: the operator authorized, then a review
-    #    round completes and record_review overwrites the decision file.
     review_result = app.record_review(
         456, "approved", summary="lgtm after rebase", verdict_provenance="fresh_llm_review"
     )
     assert review_result.ok is True
 
-    # 3. The override must survive the full-file overwrite.
     with decision_path.open("r", encoding="utf-8") as handle:
         decision = json.load(handle)
     assert decision["decision"] == "approved"
@@ -159,18 +102,12 @@ def test_authorized_override_survives_subsequent_record_review(tmp_path: Path) -
     assert override_after["reason"] == "CI green, stale decision overridden"
     assert override_after["by"] == "senkichi"
 
-    # 4. The surviving override must still authorize via merge_check — proving
-    #    the preserved override is structurally valid, not just present as a
-    #    stale key.
     check_result = app.merge_check(456)
     assert check_result.ok is True
     assert check_result.data["reason"] == "authorized_override"
 
 
 def test_merge_authorize_creates_decision_file_when_absent(tmp_path: Path) -> None:
-    """If no review-decision.json exists, one is created with just the
-    override — the reviewer verdict is absent, and the override is the
-    authorization (issue #934)."""
     app, paths, _ = _merge_check_app(tmp_path)
     assert not (paths.prs / "pr-456" / "review-decision.json").exists()
 
@@ -186,8 +123,6 @@ def test_merge_authorize_creates_decision_file_when_absent(tmp_path: Path) -> No
 
 
 def test_merge_authorize_explicit_sha_binds_to_specified_sha(tmp_path: Path) -> None:
-    """--sha overrides the live head, binding the authorization to a specific
-    SHA (issue #934, property 3)."""
     app, _, _ = _merge_check_app(tmp_path)
 
     result = app.merge_authorize(456, "authorized specific commit", by="op", sha="sha-explicit")
@@ -197,8 +132,6 @@ def test_merge_authorize_explicit_sha_binds_to_specified_sha(tmp_path: Path) -> 
 
 
 def test_merge_authorize_reachable_through_cli(tmp_path: Path) -> None:
-    """Wiring check (L3): a hook or operator shelling out to
-    `charlie merge-authorize` reaches it through this path only."""
     app, _, _ = _merge_check_app(tmp_path)
 
     args = cli.build_parser().parse_args(
@@ -213,23 +146,6 @@ def test_merge_authorize_reachable_through_cli(tmp_path: Path) -> None:
 
 
 def test_merge_authorize_records_info_level_event(tmp_path: Path) -> None:
-    """Issue #934 rework finding: ``merge_authorize`` emits a ``merge_authorized``
-    event via ``self._record_event`` (dual-written to ``events.db``). That kind
-    must be registered in ``_LEVEL_BY_KIND`` -- ``test_event_kind_registry_exhaustive``
-    fails the build for any unregistered emit-site kind. An operator
-    authorization is an audit fact, not a fault, so it must classify as
-    ``info`` (sibling to ``unauthorized_merge_acknowledged``), never ``error``
-    or ``warning``.
-
-    The explicit ``_LEVEL_BY_KIND`` membership assertion is load-bearing:
-    ``_classify_level`` defaults unknown kinds to ``"info"``, so the
-    recorded-event level alone would pass even with the registry entry
-    missing. Asserting the kind is a registered key with an ``info`` value
-    makes this test fail against the unfixed (unregistered) code, not just
-    against a releveling.
-    """
-    # The kind must be explicitly registered, not just falling through the
-    # info default.
     assert "merge_authorized" in _LEVEL_BY_KIND, (
         "merge_authorized must be registered in _LEVEL_BY_KIND -- an "
         "unregistered emit-site kind fails test_event_kind_registry_exhaustive"
@@ -254,14 +170,7 @@ def test_merge_authorize_records_info_level_event(tmp_path: Path) -> None:
         close_db(paths.state_file)
 
 
-# ---------------------------------------------------------------------------
-# merge_check honors the override
-# ---------------------------------------------------------------------------
-
-
 def test_merge_check_authorizes_via_override_at_current_head(tmp_path: Path) -> None:
-    """A PR with a stale request_changes decision but a valid override at the
-    live head is authorized — this is the Class B case from issue #934."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(
         tmp_path,
@@ -287,8 +196,6 @@ def test_merge_check_authorizes_via_override_at_current_head(tmp_path: Path) -> 
 
 
 def test_merge_check_override_with_wrong_sha_does_not_authorize(tmp_path: Path) -> None:
-    """Property 3 (bind to the SHA): an override for a different SHA than the
-    live head does not authorize — the head moved, re-authorize."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(
         tmp_path,
@@ -308,13 +215,10 @@ def test_merge_check_override_with_wrong_sha_does_not_authorize(tmp_path: Path) 
     result = app.merge_check(456)
 
     assert result.ok is False
-    # Falls through to the existing not_approved check
     assert result.data["reason"] == "not_approved"
 
 
 def test_merge_check_override_with_empty_reason_does_not_authorize(tmp_path: Path) -> None:
-    """Property 2 (reason mandatory): an override with an empty reason is not a
-    valid override — a control that can be silenced silently is no control."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(
         tmp_path,
@@ -338,8 +242,6 @@ def test_merge_check_override_with_empty_reason_does_not_authorize(tmp_path: Pat
 
 
 def test_merge_check_override_missing_sha_does_not_authorize(tmp_path: Path) -> None:
-    """A malformed override without a SHA is treated as absent — the control
-    never reads a malformed record as authorization (issue #934, property 1)."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(
         tmp_path,
@@ -364,8 +266,6 @@ def test_merge_check_override_missing_sha_does_not_authorize(tmp_path: Path) -> 
 def test_merge_check_approved_at_head_still_works_alongside_override(
     tmp_path: Path,
 ) -> None:
-    """The existing approved-at-head path is not displaced by the override
-    check — a PR with a genuine approval and no override still authorizes."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(tmp_path, 456, {"decision": "approved", "reviewed_head_sha": "sha-abc123"})
 
@@ -373,11 +273,6 @@ def test_merge_check_approved_at_head_still_works_alongside_override(
 
     assert result.ok is True
     assert result.data["reason"] == "approved_at_head"
-
-
-# ---------------------------------------------------------------------------
-# Tripwire (_detect_unauthorized_merges) honors the override
-# ---------------------------------------------------------------------------
 
 
 def _tripwire_app(tmp_path: Path, merged_prs: list[dict]) -> tuple[OrchestratorApp, object]:
@@ -399,11 +294,8 @@ def _tripwire_app(tmp_path: Path, merged_prs: list[dict]) -> tuple[OrchestratorA
 
 
 def test_tripwire_does_not_flag_pr_with_valid_override(tmp_path: Path) -> None:
-    """The Class B case: a dispatched worker PR merged by the operator after
-    recording an override. The tripwire must not flag it (issue #934)."""
     pr = _merged_worker_pr(601, 494, "sha-601")
     app, paths = _tripwire_app(tmp_path, [pr])
-    # Write a stale decision with a valid override at the merged head
     _write_decision(
         tmp_path,
         601,
@@ -425,8 +317,6 @@ def test_tripwire_does_not_flag_pr_with_valid_override(tmp_path: Path) -> None:
 
 
 def test_tripwire_flags_pr_with_override_at_wrong_sha(tmp_path: Path) -> None:
-    """Property 3 (bind to the SHA): an override for a different SHA than the
-    merged head is still a finding — the head moved after authorization."""
     pr = _merged_worker_pr(602, 495, "sha-602")
     app, paths = _tripwire_app(tmp_path, [pr])
     _write_decision(
@@ -451,8 +341,6 @@ def test_tripwire_flags_pr_with_override_at_wrong_sha(tmp_path: Path) -> None:
 
 
 def test_tripwire_flags_pr_with_override_empty_reason(tmp_path: Path) -> None:
-    """Property 2 (reason mandatory): an override with an empty reason does not
-    suppress the finding."""
     pr = _merged_worker_pr(603, 496, "sha-603")
     app, paths = _tripwire_app(tmp_path, [pr])
     _write_decision(
@@ -477,8 +365,6 @@ def test_tripwire_flags_pr_with_override_empty_reason(tmp_path: Path) -> None:
 
 
 def test_tripwire_flags_pr_with_no_override(tmp_path: Path) -> None:
-    """Property 1 (do not weaken the control): an unrecorded merge is still a
-    finding. The override mechanism adds a way to record, not a way to skip."""
     pr = _merged_worker_pr(604, 497, "sha-604")
     app, paths = _tripwire_app(tmp_path, [pr])
     _write_decision(
@@ -494,11 +380,8 @@ def test_tripwire_flags_pr_with_no_override(tmp_path: Path) -> None:
 
 
 def test_tripwire_override_suppresses_finding_for_missing_decision(tmp_path: Path) -> None:
-    """An override in a decision file with no reviewer verdict (decision
-    absent) still authorizes — the override is the authorization."""
     pr = _merged_worker_pr(605, 498, "sha-605")
     app, paths = _tripwire_app(tmp_path, [pr])
-    # Only the override, no decision field
     _write_decision(
         tmp_path,
         605,
@@ -515,11 +398,6 @@ def test_tripwire_override_suppresses_finding_for_missing_decision(tmp_path: Pat
     detected = app._detect_unauthorized_merges()
 
     assert detected == []
-
-
-# ---------------------------------------------------------------------------
-# _authorized_override_matches unit tests
-# ---------------------------------------------------------------------------
 
 
 def test_authorized_override_matches_valid_override() -> None:

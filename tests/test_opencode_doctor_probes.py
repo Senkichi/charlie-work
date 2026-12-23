@@ -1,11 +1,3 @@
-"""Doctor probes for the opencode harness: CLI/bin, argv drift, review posture.
-
-Split out of ``tests/test_opencode_worker.py`` (800-line file-size ratchet,
-same convention as ``test_opencode_log_parser.py`` / ``test_opencode_review_summary.py``).
-These exercise ``doctor._probe_opencode*`` through ``run_doctor`` with a fake
-``probe_claude`` seam, so no real binary is spawned here.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -31,7 +23,6 @@ def _doctor(tmp_path: Path, config: OrchestratorConfig):
 
 
 def _fake_run_help(command: tuple[str, ...]) -> RunResult | None:
-    """A realistic `opencode run --help` body for the argv probe."""
     if len(command) > 1 and command[1] == "run":
         return RunResult(
             returncode=0,
@@ -69,19 +60,12 @@ def test_doctor_probes_opencode_as_primary_harness(
     assert ("opencode", "run", "--help") in seen
     assert by_name["opencode CLI probe"].ok is True
     assert "opencode v2.3.0" in by_name["opencode CLI probe"].detail
-    # The launch argv is validated against the installed binary's help, so a
-    # flag the binary dropped (or a value it rejects) fails the doctor probe
-    # instead of every launch.
     assert by_name["opencode run argv probe"].ok is True
 
 
 def test_doctor_opencode_argv_probe_catches_drifted_flags(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A binary without --variant (2.x) and lowercase-only --log-level
-    choices rejects the 1.x-era template: the argv probe fails loudly (the
-    version-only probe cannot see this -- `opencode --version` exits 0)."""
-
     def fake_probe(repo_root, *, command=None, **_kw):
         command = tuple(command)
         if len(command) > 1 and command[1] == "run":
@@ -117,9 +101,6 @@ def test_doctor_opencode_argv_probe_catches_drifted_flags(
 def test_doctor_opencode_argv_probe_accepts_equals_form_and_checks_its_value(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """``--log-level=<value>`` is the other spelling operators use; the value
-    must be validated there too (an earlier probe silently skipped it)."""
-
     def fake_probe(repo_root, *, command=None, **_kw):
         command = tuple(command)
         if len(command) > 1 and command[1] == "run":
@@ -155,9 +136,6 @@ def test_doctor_opencode_argv_probe_accepts_equals_form_and_checks_its_value(
 def test_doctor_opencode_unparseable_log_level_choices_is_not_a_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A help format change must degrade to "unverified", never to a red
-    doctor: failing here would report a healthy install as broken."""
-
     def fake_probe(repo_root, *, command=None, **_kw):
         command = tuple(command)
         if len(command) > 1 and command[1] == "run":
@@ -187,9 +165,6 @@ def test_doctor_opencode_unparseable_log_level_choices_is_not_a_failure(
 def test_doctor_reports_the_review_argv_posture(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The env-only review posture depends on argv shape: the probe asserts the
-    effective review template carries --standalone and reports an operator
-    --server (which the sanitizer strips for reviews)."""
     monkeypatch.setattr(
         "charlie_work.claude_code.probe_claude",
         lambda repo_root, *, command=None, **_kw: (
@@ -209,8 +184,6 @@ def test_doctor_reports_the_review_argv_posture(
         ),
     )
     by_name = _doctor(tmp_path, with_server)
-    # The sanitizer strips --server and pins --standalone, so the review
-    # posture itself still holds; the operator is told their flag is ignored.
     assert by_name["opencode review argv posture"].ok is True
     server_note = by_name["opencode review --server override"]
     assert server_note.ok is True
@@ -221,11 +194,6 @@ def test_doctor_reports_the_review_argv_posture(
 def test_doctor_flags_a_reviewer_provider_declared_only_in_host_config(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A review launch pins an empty OPENCODE_CONFIG_DIR, so a reviewer model
-    whose provider is custom (declared only in the operator's global config)
-    cannot route. Doctor surfaces the overlap -- as a warning, because a host
-    entry may equally be an override of a BUILT-IN provider, which a reviewer
-    reaches without it."""
     monkeypatch.setattr(
         "charlie_work.claude_code.probe_claude",
         lambda repo_root, *, command=None, **_kw: RunResult(returncode=0, stdout="ok", stderr=""),
@@ -244,8 +212,6 @@ def test_doctor_flags_a_reviewer_provider_declared_only_in_host_config(
     assert "empty OPENCODE_CONFIG_DIR" in check.detail
     assert "provider.no-route" in check.detail
 
-    # A host provider the reviewer chain does not use is still mentioned
-    # (informational), never a failure.
     monkeypatch.setattr(
         "charlie_work.doctor._host_opencode_providers",
         lambda: (frozenset({"unrelated"}), "C:/home/.config/opencode/opencode.json"),
@@ -254,7 +220,6 @@ def test_doctor_flags_a_reviewer_provider_declared_only_in_host_config(
     assert warning.ok is True
     assert warning.severity == "warning"
 
-    # No host provider block at all: silent (nothing to say).
     monkeypatch.setattr("charlie_work.doctor._host_opencode_providers", lambda: (frozenset(), ""))
     assert "opencode review provider visibility" not in _doctor(tmp_path, config)
 
@@ -286,8 +251,6 @@ def test_doctor_probes_opencode_when_only_a_fallback(
 def test_doctor_probes_opencode_in_the_reviewer_chain(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """An opencode REVIEW fallback launches the same CLI, so a missing binary
-    must surface at doctor time even when the worker chain is claude-code."""
     seen: list[tuple[str, ...]] = []
 
     def fake_probe(repo_root, *, command=None, **_kw):

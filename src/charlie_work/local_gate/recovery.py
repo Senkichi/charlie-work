@@ -1,12 +1,3 @@
-"""Post-merge crash recovery proof for the Local merge gate (issue #3844).
-
-A crash can land between the gate's successful base advance and its terminal
-state write. The branch is already deleted in that window, so the ordinary
-missing-branch error cannot distinguish the landed shape from a branch that
-never merged. This proof accepts the retained green pairing only when the
-exact tested head is already contained in the base.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -23,15 +14,6 @@ def recovered_landed_head(
     reviewed_head: Any,
     base_ref: str,
 ) -> str | None:
-    """Return the retained green head only when it proves a landed pairing.
-
-    The passed head is the gate's base-sync integration of the reviewed head:
-    identical when no sync was needed, otherwise a merge commit descending
-    from it. Requiring that chain keeps recovery pinned to the approved
-    review. The tested base must be inside the tested head, and that exact
-    tested head must already be inside the current base; any missing link is
-    an unproven missing branch, not a recoverable post-merge crash.
-    """
     passed_head = record.get("local_suite_passed_head")
     passed_base = record.get("local_suite_passed_base")
     base_sha = resolve_ref_sha(repo_root, base_ref)

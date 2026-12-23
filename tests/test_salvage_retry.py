@@ -1,19 +1,3 @@
-"""Issue #2847: a transient salvage-push failure must not strand a dead worker's commit.
-
-The orphan sweep tries ``salvage_push_stranded_commits`` once. When that push
-times out, the commit stays in the worktree and the next redispatch used to
-read it as divergent local work (``worktree_unsafe_local_commits``, a judgment
-escalation). ``create_worktree`` now re-pushes it first, bounded by
-``dispatch.salvage_push_retries``, and escalates exactly as before when the
-budget is spent, the push is rejected, or the remote moved. The result of the
-retry's push is handled by cause: work already on origin attaches, a push
-timeout or an unanswered probe defers, anything that means a second writer
-falls through to the guards.
-
-The #807/#257 refusal tests in ``test_worktree_recovery.py`` call ``create_worktree``
-without a ``config``; they are the unchanged control for the no-retry path.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -71,8 +55,6 @@ TIMEOUT_ERROR = "push_failed: command timed out after 60s"
 
 
 def _config(tmp_path: Path, **dispatch: Any) -> OrchestratorConfig:
-    # Isolate post_mortem from the host's real Devin sessions.db (see
-    # ``_unescalate_fixtures._app``): recovery's liveness probe reads it.
     config = OrchestratorConfig(
         post_mortem=PostMortemConfig(db_path=str(tmp_path / "missing-sessions.db"))
     )
@@ -88,7 +70,6 @@ def _state_file(repo: Path, config: OrchestratorConfig) -> Path:
 
 
 def _stranded_bed(tmp_path: Path) -> tuple[Path, Path, WorktreeInfo]:
-    """Bare origin + clone + a worktree holding one committed, never-pushed commit."""
     remote, repo = _init_bare_remote_and_clone(tmp_path)
     _seed_diverged_branch(repo, BRANCH, content="stranded work")
     worktree_path = worktree_path_for_branch(repo, BRANCH)
@@ -98,7 +79,6 @@ def _stranded_bed(tmp_path: Path) -> tuple[Path, Path, WorktreeInfo]:
 
 
 def _record_salvage_failure(state_file: Path, error: str) -> None:
-    """What the orphan sweep leaves behind when its one salvage push fails."""
     state_file.parent.mkdir(parents=True, exist_ok=True)
     state = append_event(
         load_state(state_file),
@@ -145,8 +125,6 @@ def _used_attempts(state_file: Path) -> int | None:
 
 
 class _FakePush:
-    """Stands in for ``salvage_push_stranded_commits``; counts how often it is tried."""
-
     def __init__(self, result: SalvagePushResult) -> None:
         self.result = result
         self.calls = 0
@@ -174,7 +152,6 @@ def test_ebc_template_stays_warm_in_stranded_bed_arrangement(
     _warm_ebc_git_template: _git_templates.EnvKey | None,  # noqa: F811 (fixture by name)
     tmp_path: Path,
 ) -> None:
-    """The stranded bed copies the bare-remote/clone template instead of rebuilding it."""
     warmed_env = _warm_ebc_git_template
     assert warmed_env is not None, (
         "module setup did not leave the ebc template registered "
@@ -195,8 +172,6 @@ def test_ebc_template_stays_warm_in_stranded_bed_arrangement(
 
 
 def _reject_pushes(remote: Path) -> Path:
-    """Make the bare remote refuse every push, the way a protected branch or a
-    failing pre-receive gate does. Returns the hook so a test can lift it."""
     hook = remote / "hooks" / "pre-receive"
     hook.write_text("#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n", newline="\n")
     hook.chmod(0o755)
@@ -205,7 +180,6 @@ def _reject_pushes(remote: Path) -> Path:
 
 @pytest.fixture
 def refusal_path(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Disable rescue capture so a refused reset surfaces as ``WorktreeUnsafeError``."""
     monkeypatch.setattr(
         "charlie_work.worktree._capture_worktree_work_to_rescue_ref",
         lambda *args, **kwargs: RescueCapture(
@@ -217,16 +191,6 @@ def refusal_path(monkeypatch: pytest.MonkeyPatch) -> None:
 def test_stranded_bed_seeds_the_worktree_without_create_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The arrangement is seeded, not built through the machinery under test.
-
-    Every real-git test in this module starts from the same committed branch
-    and worktree. Building that arrangement through ``create_worktree`` paid
-    the production guard's probes once per test even though the redispatch
-    below is the call under test; the ledger read the repeated arrange cost as
-    shard time (issue #3603). The bed must therefore be a direct git seed that
-    still leaves the exact stranded shape.
-    """
-
     def forbidden_create_worktree(*args: Any, **kwargs: Any) -> WorktreeInfo:
         raise AssertionError("the stranded bed must not use create_worktree")
 
@@ -256,8 +220,6 @@ def test_transient_failure_is_retried_and_redispatch_proceeds_on_pushed_branch(
 
     redispatched = _redispatch(repo, config, recovery=recovery)
 
-    # The commit reached origin and the worker resumes on it: same worktree,
-    # same tip, same file -- not a fresh branch forked from base.
     assert _remote_sha(remote) == local_tip
     assert redispatched.path == info.path
     assert _git(redispatched.path, "rev-parse", "HEAD").stdout.strip() == local_tip
@@ -266,7 +228,6 @@ def test_transient_failure_is_retried_and_redispatch_proceeds_on_pushed_branch(
     assert [(p["issue_number"], p["branch"], p["retry_attempt"]) for p in pushed] == [
         (ISSUE, BRANCH, 1)
     ]
-    # A landed push ends the episode, so a later stranding gets a fresh budget.
     assert _used_attempts(state_file) is None
 
 
@@ -281,13 +242,10 @@ def test_persistent_failure_escalates_as_before_once_retries_are_used_up(
     limit = config.dispatch.salvage_push_retries
     assert limit == 3
 
-    # Attempts 1..limit-1 fail transiently: the launch is deferred through the
-    # ordinary redispatch path (worktree_probe_failed), NOT escalated.
     for attempt in range(1, limit):
         with pytest.raises(WorktreeProbeFailedError, match=rf"retry {attempt}/{limit}"):
             _redispatch(repo, config)
         assert _used_attempts(state_file) == attempt
-    # The last attempt fails too: retries are used up, so the guard refuses.
     with pytest.raises(WorktreeUnsafeError) as final:
         _redispatch(repo, config)
     assert final.value.kind == "worktree_unsafe_local_commits"
@@ -296,7 +254,6 @@ def test_persistent_failure_escalates_as_before_once_retries_are_used_up(
     failures = _events(state_file, SALVAGE_PUSH_FAILED)
     assert [f.get("retry_attempt") for f in failures] == [None, 1, 2, 3]
 
-    # Budget spent: no further push, the same escalation, nothing is lost.
     with pytest.raises(WorktreeUnsafeError):
         _redispatch(repo, config)
     assert push.calls == limit
@@ -307,18 +264,15 @@ def test_persistent_failure_escalates_as_before_once_retries_are_used_up(
 def test_rejection_recorded_by_the_real_push_path_is_never_retried(
     tmp_path: Path, refusal_path: None
 ) -> None:
-    """Acceptance (c), end to end: the failure text is whatever the real sweep push
-    records for a refused push, not a hand-written string."""
     remote, repo, info = _stranded_bed(tmp_path)
     config = _config(tmp_path)
     state_file = _state_file(repo, config)
     hook = _reject_pushes(remote)
     swept = salvage_push_stranded_commits(repo, BRANCH, info.path, base_ref="origin/main")
-    # Production records ``command exited N``; the server's wording is not in it.
     assert swept.error == "push_failed: command exited 1"
     assert not is_transient_push_failure(swept.error)
     _record_salvage_failure(state_file, swept.error)
-    hook.unlink()  # a retry that wrongly fired would land the commit now
+    hook.unlink()
 
     with pytest.raises(WorktreeUnsafeError) as raised:
         _redispatch(repo, config)
@@ -331,8 +285,6 @@ def test_rejection_recorded_by_the_real_push_path_is_never_retried(
 def test_rejected_retry_escalates_at_once_and_is_never_retried_again(
     tmp_path: Path, refusal_path: None
 ) -> None:
-    """The recorded timeout earns one retry; the retry's own push is refused by the
-    remote. That is not transient: escalate on first sight, do not defer."""
     remote, repo, _info = _stranded_bed(tmp_path)
     config = _config(tmp_path)
     state_file = _state_file(repo, config)
@@ -348,8 +300,6 @@ def test_rejected_retry_escalates_at_once_and_is_never_retried_again(
     assert [f.get("retry_attempt") for f in failures] == [None, 1]
     assert not is_transient_push_failure(failures[-1]["error"])
 
-    # The refusal is now the newest outcome: no second push, even once the
-    # remote would accept one.
     hook.unlink()
     with pytest.raises(WorktreeUnsafeError):
         _redispatch(repo, config)
@@ -360,18 +310,10 @@ def test_rejected_retry_escalates_at_once_and_is_never_retried_again(
 def test_remote_that_moved_since_the_failure_is_a_second_writer_and_escalates(
     tmp_path: Path, refusal_path: None
 ) -> None:
-    """Real git, no patched push: the retry re-probes the remote, finds work that
-    is not the worker's, and pushes nothing.
-
-    Fresh dispatch on purpose: recovery with a branch already on origin never
-    reaches the refuse-to-reset guard (the rework attach snapshots the old tip
-    and resets to origin), which is existing behavior this change leaves alone.
-    """
     remote, repo, info = _stranded_bed(tmp_path)
     config = _config(tmp_path)
     state_file = _state_file(repo, config)
     _record_salvage_failure(state_file, TIMEOUT_ERROR)
-    # Someone else pushes to the branch after the failed salvage.
     other = tmp_path / "other-clone"
     _clone_repo(remote, other)
     _git(other, "checkout", "-b", BRANCH, "origin/main")
@@ -408,8 +350,6 @@ def test_kill_switch_zero_restores_escalate_on_first_sight(
 def test_no_recorded_salvage_failure_means_no_retry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, refusal_path: None
 ) -> None:
-    """Control: without a ``salvage_push_failed`` on record the guard decides
-    alone, exactly as in the #807 tests."""
     _remote, repo, _info = _stranded_bed(tmp_path)
     config = _config(tmp_path)
     push = _patch_push(monkeypatch, TIMEOUT_ERROR)
@@ -486,8 +426,6 @@ def test_only_a_push_timeout_is_transient(error: str | None, expected: bool) -> 
 
 
 def test_transient_signature_is_what_run_captured_actually_records(tmp_path: Path) -> None:
-    """The allow-list is anchored to the real producer, not to a string I typed: a
-    command that times out reads transient, one that exits non-zero does not."""
     slept = run_captured(
         [sys.executable, "-c", "import time; time.sleep(30)"], cwd=tmp_path, timeout_seconds=1
     )
@@ -497,11 +435,6 @@ def test_transient_signature_is_what_run_captured_actually_records(tmp_path: Pat
 
     assert is_transient_push_failure(f"push_failed: {slept.error}") is True
     assert is_transient_push_failure(f"push_failed: {failed.error}") is False
-
-
-# ---------------------------------------------------------------------------
-# The retry's own result, handled by cause
-# ---------------------------------------------------------------------------
 
 
 def _ledger_push(
@@ -531,9 +464,6 @@ def _skipped(reason: str) -> SalvagePushResult:
         (SalvagePushResult(pushed=True, new_remote_sha="a" * 40, commit_count=1), True, False),
         (SalvagePushResult(pushed=False, error=TIMEOUT_ERROR), False, True),
         (SalvagePushResult(pushed=False, error="push_failed: command exited 1"), False, False),
-        # Positional ids: pytest numbers the set-derived cases `result{index}`
-        # and the collect-only gate (#1538) reads a mid-list insertion as a
-        # rename. New members of a *SKIPS set are appended here, not sorted in.
         pytest.param(_skipped("ancestry_failed"), False, True, id="ancestry_failed"),
     ],
 )
@@ -572,7 +502,6 @@ def test_work_found_on_origin_is_recorded_as_landed_and_ends_the_episode(tmp_pat
         (1, True, tip)
     ]
     assert _used_attempts(state_file) is None
-    # The stale timeout is no longer the newest outcome: nothing left to retry.
     assert _ledger_push(state_file, _skipped("up_to_date")).attempted is False
 
 
@@ -580,8 +509,6 @@ def test_work_found_on_origin_is_recorded_as_landed_and_ends_the_episode(tmp_pat
 def test_work_already_on_origin_attaches_instead_of_resetting(
     tmp_path: Path, refusal_path: None, recovery: bool
 ) -> None:
-    """The sweep's push landed and only its verification timed out. The retry finds
-    the branch up to date: a fresh dispatch must attach to it, not reset to base."""
     remote, repo, info = _stranded_bed(tmp_path)
     config = _config(tmp_path)
     state_file = _state_file(repo, config)
@@ -602,9 +529,6 @@ def test_work_already_on_origin_attaches_instead_of_resetting(
 def test_unanswered_probe_defers_instead_of_escalating_and_a_later_launch_recovers(
     tmp_path: Path, refusal_path: None
 ) -> None:
-    """Real git: origin is unreachable for the retry's re-probe. That is a failed
-    probe (``remote_probe_failed``), not a second writer -- defer, keep the commit,
-    and push it on the next redispatch once origin answers."""
     remote, repo, info = _stranded_bed(tmp_path)
     config = _config(tmp_path)
     state_file = _state_file(repo, config)
@@ -670,8 +594,6 @@ def test_second_writer_skip_falls_through_to_the_guards(
 
 
 def _declared_skip_kinds() -> set[str]:
-    """Every ``skip_reason=`` ``salvage_push_stranded_commits`` can return, read from
-    its source. An expression this cannot read fails the test instead of passing it."""
     kinds: set[str] = set()
     for node in ast.walk(ast.parse(inspect.getsource(salvage_push_stranded_commits))):
         if not (isinstance(node, ast.keyword) and node.arg == "skip_reason"):
@@ -696,7 +618,6 @@ def test_every_skip_reason_has_exactly_one_cause_class() -> None:
     groups = (TRANSIENT_SKIPS, ON_ORIGIN_SKIPS, FALL_THROUGH_SKIPS)
     classified = set().union(*groups)
 
-    # Positive control: the scan found the reasons it is supposed to find.
     assert {"remote_probe_failed", "up_to_date", "diverged", "invalid_branch"} <= declared
     assert sum(len(group) for group in groups) == len(classified), "a reason is in two classes"
     assert declared == classified, (
@@ -704,14 +625,7 @@ def test_every_skip_reason_has_exactly_one_cause_class() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Fail-safe paths: bookkeeping trouble never blocks or loses a launch
-# ---------------------------------------------------------------------------
-
-
 class _LockedState:
-    """``charlie_work.state`` with the advisory lock held by another writer."""
-
     def __getattr__(self, name: str) -> Any:
         return getattr(state_module, name)
 
@@ -729,7 +643,7 @@ def test_unavailable_state_lock_means_no_retry_and_the_guards_decide(
     push = _patch_push(monkeypatch, TIMEOUT_ERROR)
     monkeypatch.setattr(salvage_retry, "_state", _LockedState())
 
-    with pytest.raises(WorktreeUnsafeError) as raised:  # NOT StateLockBusy
+    with pytest.raises(WorktreeUnsafeError) as raised:
         _redispatch(repo, config)
 
     assert raised.value.kind == "worktree_unsafe_local_commits"
@@ -751,20 +665,14 @@ def test_failed_outcome_write_after_a_landed_push_still_reports_the_push(
 
     monkeypatch.setattr(salvage_retry, "_record_outcome", _disk_full)
 
-    # Fresh dispatch: it only attaches (rework=True) if the push was reported.
     redispatched = _redispatch(repo, config, recovery=False)
 
     assert _remote_sha(remote) == local_tip
     assert redispatched.path == info.path
     assert _git(redispatched.path, "rev-parse", "HEAD").stdout.strip() == local_tip
     assert (redispatched.path / "work.txt").read_text(encoding="utf-8") == "stranded work\n"
-    assert _events(state_file, SALVAGE_PUSHED) == []  # the write failed, the push did not
+    assert _events(state_file, SALVAGE_PUSHED) == []
     assert _used_attempts(state_file) == 1
-
-
-# ---------------------------------------------------------------------------
-# Un-escalate re-arms the retry budget
-# ---------------------------------------------------------------------------
 
 
 def test_unescalate_drops_the_retry_count_so_a_later_stranding_gets_a_fresh_budget(
@@ -790,7 +698,7 @@ def test_unescalate_drops_the_retry_count_so_a_later_stranding_gets_a_fresh_budg
         )
         save_state(state_file, state)
     failed = SalvagePushResult(pushed=False, error=TIMEOUT_ERROR, commit_count=1)
-    assert _ledger_push(state_file, failed).attempted is False  # budget spent before the re-arm
+    assert _ledger_push(state_file, failed).attempted is False
 
     result = app.unescalate(issue_number=ISSUE)
 

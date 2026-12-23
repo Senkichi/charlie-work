@@ -1,11 +1,3 @@
-"""The watcher's ``CLOUD_UNAVAILABLE`` marker classifies as ``cloud_unavailable``.
-
-Classification keys on a log line that begins with the marker, not on the
-watcher's exit code, and only for harnesses whose profile opts in. A provider
-limit in the echoed CLI output wins over the marker; a JSON error body echoed
-from the fire endpoint is not matched and leaves the marker to classify.
-"""
-
 from __future__ import annotations
 
 import json
@@ -59,7 +51,6 @@ def test_a_provider_limit_in_the_echoed_output_wins_over_the_marker(tmp_path: Pa
 
 
 def _watcher_failed_start_log(echo: str) -> str:
-    """What the watcher writes for a failed start whose CLI printed ``echo``."""
     lines = [BANNER, "cloud: starting"]
     watch._log_unavailable(lines.append, "no cloud session was created (exit 1)", echo)
     return "\n".join(lines) + "\n"
@@ -189,9 +180,6 @@ def test_classify_for_passes_the_profile_flag(
     assert kind == expected
 
 
-# --- a log with no watcher banner -----------------------------------------------------
-
-
 def test_the_banner_matches_the_one_the_watcher_writes() -> None:
     assert failure_classifier.CLOUD_WATCHER_BANNER == watch.WATCHER_BANNER == BANNER
 
@@ -262,7 +250,6 @@ def test_a_banner_quoted_mid_line_does_not_count(tmp_path: Path) -> None:
 def test_a_banner_written_after_prefix_output_with_no_newline_still_counts(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A launch prefix can leave the log mid-line; the banner must still start its own line."""
     monkeypatch.setattr(watch, "_watch", lambda args, log_line: watch.EXIT_OK)
     argv = [
         "--issue", "7",
@@ -308,7 +295,6 @@ def test_main_writes_the_banner_before_anything_else(
 def test_the_banner_reaches_a_block_buffered_log_before_the_watcher_runs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The log is a file the launcher opened: a banner left in a buffer would not survive a kill."""
     seen: list[list[str]] = []
     log = tmp_path / "w.log"
 

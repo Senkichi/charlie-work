@@ -1,12 +1,3 @@
-"""Merged-PR enumeration tests: ``merged_pr_list`` REST pagination,
-``merged_prs_for_issue`` search binding, and the ``_normalize_rest_pr``
-field contract the two producers share.
-
-Split out of ``tests/test_github.py`` (issue #1572, Track 1 shoulder) --
-bodies are verbatim relocations; shared helpers live in
-``tests/_github_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -20,14 +11,10 @@ from _github_fixtures import _read_fixture
 
 
 def search_reply(nodes: list) -> object:
-    """The reply to the merged-PR ``search`` document: *nodes* are PR nodes."""
     return graphql_ok({"search": {"nodes": nodes}})
 
 
 def test_merged_pr_list_uses_rest_pagination_and_filters_merged(tmp_path: Path) -> None:
-    """merged_pr_list() now paginates through the REST pulls endpoint and
-    filters to merged PRs, avoiding the GraphQL query entirely.
-    """
     page1 = [
         {
             "number": 1,
@@ -78,7 +65,6 @@ def test_merged_pr_list_uses_rest_pagination_and_filters_merged(tmp_path: Path) 
 
 
 def test_merged_pr_list_raises_on_rest_pagination_error(tmp_path: Path) -> None:
-    """A terminal REST failure during pagination raises GitHubError."""
     merged_pr = {
         "number": 1,
         "title": "x",
@@ -100,35 +86,14 @@ def test_merged_pr_list_raises_on_rest_pagination_error(tmp_path: Path) -> None:
 def test_merged_pr_list_raises_on_empty_stdout_not_silent_empty(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """gh exiting 0 with empty stdout is an unusable response, not an empty page.
-
-    As of issue #756, run() itself raises GitHubError for that case (the
-    ambiguous success-with-empty-stdout path). Before #756 it returned None,
-    which merged_pr_list's own isinstance check also raised on — this test
-    is unaffected by where the raise originates. A genuine empty page comes
-    back as the JSON array ``[]`` (a list). The previous idiom
-    ``result if isinstance(result, list) else []`` coerced None to [] and
-    silently broke the pagination loop, returning [] as though the repository
-    had no merged PRs — indistinguishable from a successful empty fetch. This
-    is the silent-empty path that would arm the #502 post-merge tripwire with
-    an empty baseline and leave it permanently blind (issue #633).
-    """
-    # A 2xx reply with an empty body is unusable, not an empty page.
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok("")]))
     with pytest.raises(github_module.GitHubError):
         gh.merged_pr_list()
 
-    # The first page is where the unusable response is detected.
     assert len(http.api_requests) == 1
 
 
 def test_merged_pr_list_empty_page_terminates_cleanly(tmp_path: Path) -> None:
-    """A genuine empty page (``[]``) terminates pagination without raising.
-
-    This is the positive counterpart to test_merged_pr_list_raises_on_empty_stdout:
-    a real empty page is a list (``[]``) and must keep being treated as "no more
-    results", not as an unusable response.
-    """
     gh, _, _ = make_github(tmp_path, http=FakeAdapter("http", [ok([])]))
 
     assert gh.merged_pr_list() == []
@@ -137,9 +102,6 @@ def test_merged_pr_list_empty_page_terminates_cleanly(tmp_path: Path) -> None:
 def test_merged_prs_for_issue_returns_bound_pr_without_graphql_budget_check(
     tmp_path: Path,
 ) -> None:
-    """Issue #433: per-issue merged-PR lookup bypasses the 500-window cap and does
-    not consume the GraphQL budget check used by merged_pr_list().
-    """
     nodes = json.loads(_read_fixture("gh_pr_list_search_merged.json"))
     http = FakeAdapter("http", [search_reply(nodes)])
     gh, http, _ = make_github(tmp_path, http=http)
@@ -149,8 +111,6 @@ def test_merged_prs_for_issue_returns_bound_pr_without_graphql_budget_check(
     assert len(result) == 1
     assert result[0]["number"] == 335
     assert result[0]["state"] == "MERGED"
-    # Exactly one search request, scoped to merged PRs mentioning the issue,
-    # and no rate-limit read: this method is intentionally budget-agnostic.
     (request,) = http.api_requests
     assert graphql_variables(request) == {
         "q": 'repo:octo/hello is:pr is:merged "#326"',
@@ -159,9 +119,6 @@ def test_merged_prs_for_issue_returns_bound_pr_without_graphql_budget_check(
 
 
 def test_merged_prs_for_issue_returns_empty_when_pr_is_not_bound(tmp_path: Path) -> None:
-    """A merged PR that only mentions the issue (no branch prefix / closing keyword)
-    must not be returned, even if the issue number appears in its title/body.
-    """
     prs = [
         {
             "number": 1,
@@ -180,7 +137,6 @@ def test_merged_prs_for_issue_returns_empty_when_pr_is_not_bound(tmp_path: Path)
 
 
 def test_merged_prs_for_issue_returns_empty_on_gh_failure(tmp_path: Path) -> None:
-    """Per-issue lookup is best-effort; a failed read returns an empty list."""
     gh, _http, _ = make_github(
         tmp_path, http=FakeAdapter("http", [ok({"message": "Bad gateway"}, status=502)])
     )
@@ -192,16 +148,6 @@ def test_merged_prs_for_issue_returns_empty_on_gh_failure(tmp_path: Path) -> Non
 
 
 def test_normalize_rest_pr_satisfies_merged_pr_list_field_contract() -> None:
-    """_normalize_rest_pr() must emit exactly MERGED_PR_LIST_FIELDS plus the
-    declared REST-only extras.
-
-    MERGED_PR_LIST_FIELDS is the single source of truth for the shared shape;
-    MERGED_PR_REST_ONLY_FIELDS declares the fields gh's `--json` list cannot
-    express (see the comment at its definition). This asserts the REST path
-    honors both rather than restating the field lists, so adding a field to
-    either contract forces the normalizer to supply it — and an undeclared
-    extra still fails, keeping the two producers' drift visible.
-    """
     expected: set[str] = set(github_module.MERGED_PR_LIST_FIELDS.split(",")) | set(
         github_module.MERGED_PR_REST_ONLY_FIELDS
     )
@@ -230,9 +176,6 @@ def test_normalize_rest_pr_satisfies_merged_pr_list_field_contract() -> None:
 
 
 def test_normalize_rest_pr_maps_head_sha_to_head_ref_oid() -> None:
-    """REST spells the merged head OID `head.sha`; consumers read gh's GraphQL
-    name `headRefOid`. Post-merge audits use it to prove *which* commit was
-    merged, so a None here silently defeats any approved-SHA comparison."""
     gh = github_module.GitHub(Path("."))
 
     normalized = gh._normalize_rest_pr(
@@ -247,12 +190,6 @@ def test_normalize_rest_pr_maps_head_sha_to_head_ref_oid() -> None:
 
 
 def test_normalize_rest_pr_maps_merge_commit_sha_to_merge_commit_oid() -> None:
-    """Issue #1194: REST spells the landing merge commit `merge_commit_sha`;
-    the #502 tripwire's queue-sync-merge recognition anchors its reachability
-    check at this commit's first parent, and reads it as `mergeCommitOid`
-    (gh's GraphQL-style naming, matching headRefOid's convention). A None
-    here silently defeats condition 3 of `_queue_sync_merge_covered` for
-    every REST-sourced merged PR."""
     gh = github_module.GitHub(Path("."))
 
     normalized = gh._normalize_rest_pr(
@@ -268,11 +205,6 @@ def test_normalize_rest_pr_maps_merge_commit_sha_to_merge_commit_oid() -> None:
 
 
 def test_normalize_rest_pr_merge_commit_oid_is_none_when_absent() -> None:
-    """A REST payload with no `merge_commit_sha` (should not happen for a
-    genuinely merged PR, but the field is attacker/API-controlled input) must
-    map to None rather than KeyError, so `_queue_sync_merge_covered` sees its
-    documented fail-closed `not merge_commit_sha` branch instead of crashing
-    the tripwire pass (issue #1194)."""
     gh = github_module.GitHub(Path("."))
 
     normalized = gh._normalize_rest_pr(
@@ -287,8 +219,6 @@ def test_normalize_rest_pr_merge_commit_oid_is_none_when_absent() -> None:
 
 
 def test_merged_pr_list_exposes_head_ref_oid_end_to_end(tmp_path: Path) -> None:
-    """The full REST path — not just the normalizer — must surface headRefOid,
-    since merged_pr_list() is REST-only by construction (issue #361)."""
     page = [
         {
             "number": 501,

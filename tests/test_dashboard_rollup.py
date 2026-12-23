@@ -1,5 +1,4 @@
 # ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
-"""Tests for the dashboard rollup (``dashboard/rollup.py``); fixtures in ``_dashboard_rollup_fixtures``."""
 
 from __future__ import annotations
 
@@ -36,7 +35,6 @@ def test_facts_exact_values(fleet) -> None:
     result = rollup.run_rollup(fleet.sources(), NOW)
     assert result.errors == ()
     by = {s.source: s for s in result.sources}
-    # handled-kind events only: unhandled supervisor_started and the 2 noise rows never count
     assert (by[ALPHA].ingested, by[BETA].ingested, by["fleet"].ingested) == (19, 2, 4)
     db = fleet.db()
 
@@ -145,7 +143,6 @@ def test_facts_exact_values(fleet) -> None:
         " FROM verdict_missed ORDER BY ts",
     ) == [
         (2087, "launch_failed", "launch_failed", None, None, 0, 0, 0),
-        # pre-#2476 rows kept free text in reason: it survives as detail
         (
             2088,
             "PR #2088 is MERGED on GitHub",
@@ -209,7 +206,6 @@ def test_facts_exact_values(fleet) -> None:
     ) == [
         (ALPHA, "ed62ee91e2e5", "2026-10-01T08:00:00Z", "2026-10-01T08:01:42Z", 1, 102.17, 2, 3, 9)
     ]
-    # coverage is honest about everything in the source, including noise and unhandled kinds
     assert _all(
         db,
         "SELECT kind, first_ts, last_ts, n FROM coverage WHERE source = ? AND kind IN ('*', 'unauthorized_merge_queue_sync_covered', 'dispatch')",
@@ -233,14 +229,13 @@ def test_noise_and_per_repo_global_copies_excluded(fleet) -> None:
     rollup.run_rollup(fleet.sources(), NOW)
     db = fleet.db()
     assert _all(db, "SELECT COUNT(*) FROM runner_samples WHERE source != 'fleet'") == [(0,)]
-    assert _all(db, "SELECT COUNT(*) FROM runner_samples") == [(2,)]  # global only, not 4
-    assert _all(db, "SELECT COUNT(*) FROM job_observations") == [(2,)]  # j1 seen 3x, counted once
+    assert _all(db, "SELECT COUNT(*) FROM runner_samples") == [(2,)]
+    assert _all(db, "SELECT COUNT(*) FROM job_observations") == [(2,)]
     for table in ("issue_milestones", "escalations"):
         assert _all(
             db,
             f"SELECT COUNT(*) FROM {table} WHERE event_kind IN ('unauthorized_merge_queue_sync_covered') OR ts = '2026-10-01T08:09:00Z'",
         ) == [(0,)]
-    # source attribution ignores the (wrong) repo column logged with every event
     assert {r[0] for r in _all(db, "SELECT DISTINCT repo FROM pass_samples")} == {ALPHA, BETA}
 
 
@@ -251,7 +246,7 @@ def test_second_run_is_idempotent(fleet) -> None:
     assert result.errors == ()
     assert result.ingested == 0
     assert {s.source: s.rederived for s in result.sources} == {ALPHA: 19, BETA: 2, "fleet": 4}
-    assert _facts(fleet.db()) == before  # re-derived window leaves no duplicates
+    assert _facts(fleet.db()) == before
 
 
 def test_new_events_ingest_incrementally(fleet) -> None:
@@ -283,34 +278,23 @@ def test_rebuild_from_scratch_reproduces_identical_facts(fleet) -> None:
 
 @pytest.fixture
 def deduped_fleet(fleet):
-    """Arrange for the rederive-window test, outside the measured call phase.
-
-    A baseline rollup, two source rows deleted (what ``_dedupe_events`` would
-    have removed), and one pass whose window starts after both -- so the test
-    body pays for only the pass under test. Ledger-regress #2528: three rollup
-    passes in the call phase made the test the file's most sensitive to host
-    I/O contention (median 0.15s -> 0.80s under a host-wide ~5x spike).
-    """
     rollup.run_rollup(fleet.sources(), NOW)
     fleet.close()
     conn = sqlite3.connect(fleet.alpha / "events.db")
-    # an old (outside the 6h window) and a recent (inside) event vanish from the source
-    conn.execute("DELETE FROM events WHERE kind = 'dispatch'")  # 08:00, 4h before NOW: inside
+    conn.execute("DELETE FROM events WHERE kind = 'dispatch'")
     conn.execute("DELETE FROM events WHERE kind = 'unescalate'")
     conn.commit()
     conn.close()
-    later = NOW + timedelta(hours=3)  # window now starts 09:00Z; both deleted rows are older
+    later = NOW + timedelta(hours=3)
     rollup.run_rollup(fleet.sources(), later)
     return fleet
 
 
 def test_rederive_window_drops_deduped_rows_but_keeps_old_ones(deduped_fleet) -> None:
-    # the fixture's 09:00Z-window pass could not see the deleted 08:0x rows,
-    # so it left their stale facts alone
     assert _all(
         deduped_fleet.db(), "SELECT COUNT(*) FROM pass_samples WHERE source = ?", ALPHA
-    ) == [(1,)]  # stale, kept
-    rollup.run_rollup(deduped_fleet.sources(), NOW)  # window from 06:00Z reaches 08:00Z rows
+    ) == [(1,)]
+    rollup.run_rollup(deduped_fleet.sources(), NOW)
     db = deduped_fleet.db()
     assert _all(db, "SELECT COUNT(*) FROM pass_samples WHERE source = ?", ALPHA) == [(0,)]
     assert _all(db, "SELECT COUNT(*) FROM escalations WHERE event_kind = 'unescalate'") == [(0,)]
@@ -332,7 +316,7 @@ def test_schema_version_mismatch_drops_and_rebuilds(fleet) -> None:
     result = rollup.run_rollup(fleet.sources(), NOW)
     assert result.db_rebuilt is True
     assert result.ingested == 25
-    assert _facts(fleet.db()) == before  # ghost row gone, facts reproduced
+    assert _facts(fleet.db()) == before
 
 
 def test_missing_source_is_an_error_value_not_a_failure(fleet) -> None:
@@ -375,8 +359,6 @@ def test_reason_group(reason, group) -> None:
 
 
 def test_reaper_sweep_summaries_expand_into_per_issue_milestones(fleet, monkeypatch) -> None:
-    """The real reaper writer folds same-kind events into ``<kind>_sweep`` (numbers only);
-    the rollup must still give every issue in the batch its PR-open milestone."""
     from charlie_work import instrumentation
     from charlie_work.stalled_review_reap import _append_sweep_events
     from charlie_work.write_gate import WriteGate
@@ -436,20 +418,12 @@ def test_sweep_expansion_only_wraps_ref_only_handlers() -> None:
 
 
 def test_unhandled_kind_is_counted_unclassified_per_source(fleet) -> None:
-    """#2269: a kind with no handler, level file, or KNOWN_IGNORED entry must surface.
-
-    Emitted through the real ``log_event`` (the fixture's writer); before this
-    change it produced no fact rows and no signal. Now the rollup counts it per
-    source and persists the set on ``meta`` for the History page.
-    """
     fleet.emit(fleet.alpha, "2026-10-01T10:30:00Z", "brand_new_unclassified_kind", {"x": 1})
     fleet.emit(fleet.alpha, "2026-10-01T10:31:00Z", "brand_new_unclassified_kind", {"x": 2})
     result = rollup.run_rollup(fleet.sources(), NOW)
     assert result.errors == ()
     by = {s.source: s for s in result.sources}
     assert by[ALPHA].unclassified == {"brand_new_unclassified_kind": 2}
-    # ignored (supervisor_started, unauthorized_merge_queue_sync_covered: level files) and
-    # handled kinds never land in the count
     assert by[BETA].unclassified == {}
     assert by["fleet"].unclassified == {}
     stored = _all(fleet.db(), "SELECT value FROM meta WHERE key = 'unclassified_kinds'")
@@ -459,15 +433,6 @@ def test_unhandled_kind_is_counted_unclassified_per_source(fleet) -> None:
 def test_unclassified_warning_fires_only_when_the_set_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog
 ) -> None:
-    """#2269: each rollup pass warns when the unclassified-kind set changes -- a new
-    kind appearing, one disappearing -- and stays quiet while it is stable.
-
-    #2529: one events.db, two events, five single-source passes. The ``fleet``
-    fixture's ~45 WAL inserts, two ``touch_repo`` writes and three-source rollup
-    paid host-bound I/O the set-change warning never reads (0.19 s -> 1.13 s
-    median); the transient-error carry-forward test below still exercises the
-    multi-source shape.
-    """
     state = tmp_path / "repo" / ".var" / "charlie-work" / "state.json"
     events_db = state.parent / "events.db"
 
@@ -475,7 +440,7 @@ def test_unclassified_warning_fires_only_when_the_set_changes(
         monkeypatch.setattr(instrumentation, "_now_iso", lambda: ts)
         instrumentation.log_event(state, kind, {})
 
-    emit("2026-10-01T10:00:00Z", "supervisor_started")  # known-ignored: a clean pass
+    emit("2026-10-01T10:00:00Z", "supervisor_started")
     (tmp_path / "fleet").mkdir()
     sources = rollup.RollupSources(
         db_path=tmp_path / "fleet" / "dashboard.db",
@@ -483,15 +448,14 @@ def test_unclassified_warning_fires_only_when_the_set_changes(
         repos=(),
     )
     with caplog.at_level(logging.WARNING, "charlie_work.dashboard"):
-        assert rollup.run_rollup(sources, NOW).errors == ()  # nothing unclassified yet
+        assert rollup.run_rollup(sources, NOW).errors == ()
         emit("2026-10-01T10:30:00Z", "brand_new_unclassified_kind")
         assert rollup.run_rollup(sources, NOW).errors == ()
     assert "1 event kind(s) not interpreted: brand_new_unclassified_kind" in caplog.text
     caplog.clear()
     with caplog.at_level(logging.WARNING, "charlie_work.dashboard"):
-        rollup.run_rollup(sources, NOW)  # same set: quiet
+        rollup.run_rollup(sources, NOW)
     assert "not interpreted" not in caplog.text
-    # a previously unclassified kind disappearing is a set change too: warn once
     instrumentation.close_db(state)
     conn = sqlite3.connect(events_db)
     conn.execute("DELETE FROM events WHERE kind = 'brand_new_unclassified_kind'")
@@ -503,20 +467,13 @@ def test_unclassified_warning_fires_only_when_the_set_changes(
     assert "0 event kind(s) not interpreted: " in caplog.text
     caplog.clear()
     with caplog.at_level(logging.WARNING, "charlie_work.dashboard"):
-        rollup.run_rollup(sources, NOW)  # still empty: quiet again
+        rollup.run_rollup(sources, NOW)
     assert "not interpreted" not in caplog.text
 
 
 def test_unclassified_kinds_survive_a_transient_source_error(fleet, caplog) -> None:
-    """#2269: an errored source keeps its last recorded unclassified kinds.
-
-    A pass that cannot open a source's events.db must not read as "that source
-    has no unclassified kinds": the stored entry carries forward, so neither the
-    error pass nor the recovery pass fires the set-changed warning, and the
-    History page note keeps naming the kind throughout.
-    """
     fleet.emit(fleet.alpha, "2026-10-01T10:30:00Z", "brand_new_unclassified_kind", {"x": 1})
-    rollup.run_rollup(fleet.sources(), NOW)  # pass 1: records the kind
+    rollup.run_rollup(fleet.sources(), NOW)
     stored = _all(fleet.db(), "SELECT value FROM meta WHERE key = 'unclassified_kinds'")
     assert json.loads(stored[0][0]) == {ALPHA: {"brand_new_unclassified_kind": 1}}
 
@@ -529,10 +486,10 @@ def test_unclassified_kinds_survive_a_transient_source_error(fleet, caplog) -> N
             path.unlink()
     caplog.clear()
     with caplog.at_level(logging.WARNING, "charlie_work.dashboard"):
-        errored = rollup.run_rollup(fleet.sources(), NOW)  # pass 2: source unopenable
+        errored = rollup.run_rollup(fleet.sources(), NOW)
     alpha_error = {s.source: s for s in errored.sources}[ALPHA].error
     assert alpha_error is not None and alpha_error.startswith("missing:")
-    assert "not interpreted" not in caplog.text  # a transient error is not a set change
+    assert "not interpreted" not in caplog.text
     stored = _all(fleet.db(), "SELECT value FROM meta WHERE key = 'unclassified_kinds'")
     assert json.loads(stored[0][0]) == {ALPHA: {"brand_new_unclassified_kind": 1}}
     view = history_data.load_tab(fleet.sources().db_path, "flow", "7d", NOW)
@@ -543,14 +500,13 @@ def test_unclassified_kinds_survive_a_transient_source_error(fleet, caplog) -> N
         (fleet.alpha / f"events.db{suffix}").write_bytes(blob)
     caplog.clear()
     with caplog.at_level(logging.WARNING, "charlie_work.dashboard"):
-        recovered = rollup.run_rollup(fleet.sources(), NOW)  # pass 3: source back
+        recovered = rollup.run_rollup(fleet.sources(), NOW)
     assert {s.source: s for s in recovered.sources}[ALPHA].error is None
-    assert "not interpreted" not in caplog.text  # recovery is not a set change either
+    assert "not interpreted" not in caplog.text
     stored = _all(fleet.db(), "SELECT value FROM meta WHERE key = 'unclassified_kinds'")
     assert json.loads(stored[0][0]) == {ALPHA: {"brand_new_unclassified_kind": 1}}
 
 
-# Issue #2459: the 25 kinds the live "not interpreted" warning listed on 2026-10-06.
 _ISSUE_2459_KINDS = (
     "cross_family_regen_not_reached",
     "cross_family_report_regen_exhausted",
@@ -586,17 +542,16 @@ def test_issue_2459_kind_is_classified(kind: str) -> None:
 
 
 def test_ignored_sweep_variant_inherits_its_sibling_classification() -> None:
-    """A ``<kind>_sweep`` of an ignored kind is classified without its own entry."""
     for base in (
         "dead_dispatched_worker_reaped",
         "salvage_push_failed",
         "orphaned_worker_recovered",
     ):
         assert base not in HANDLERS
-        assert has_level_entry(base)  # ignored by default (issue #3093)
+        assert has_level_entry(base)
         assert base + "_sweep" not in KNOWN_IGNORED
         assert is_classified(base + "_sweep")
-        assert base + "_sweep" not in HANDLERS  # ignored, not silently handled
+        assert base + "_sweep" not in HANDLERS
 
 
 def test_sweep_of_unknown_kind_stays_unclassified() -> None:
@@ -613,13 +568,6 @@ def test_issue_2459_kinds_are_not_counted_unclassified_by_the_rollup(fleet) -> N
 
 
 def test_orchestrator_source_backfills_self_deploy_history(fleet, tmp_path) -> None:
-    """Issue #2475: a heartbeat-stamped checkout contributes its self_deploy_* events.
-
-    Deploys were frozen since 08-14 because the supervisor's deployment checkout
-    writes them to its own events.db, which no source read. The heartbeat's
-    ``orchestrator_root`` names that checkout; a fresh watermark then backfills
-    its entire history on first read (the 08-14 event is months before ``NOW``).
-    """
     checkout = tmp_path / "daemon-checkout"
     state_dir = checkout / ".var" / "charlie-work"
     fleet.emit(
@@ -638,7 +586,7 @@ def test_orchestrator_source_backfills_self_deploy_history(fleet, tmp_path) -> N
         state_dir,
         "2026-08-15T09:31:00Z",
         "self_deploy_sync_starved",
-        {"pending": 3},  # bookkeeping kind: coverage only, no fact rows
+        {"pending": 3},
     )
     instrumentation.close_db(state_dir / "state.json")
     write_supervisor_heartbeat(fleet.fleet_state, {"orchestrator_root": str(checkout)})
@@ -647,9 +595,7 @@ def test_orchestrator_source_backfills_self_deploy_history(fleet, tmp_path) -> N
 
     assert result.errors == ()
     by = {s.source: s for s in result.sources}
-    assert (
-        by["orchestrator"].ingested == 2
-    )  # starved has a level file and no handler: ignored, not a fact
+    assert by["orchestrator"].ingested == 2
     assert _all(
         fleet.db(),
         "SELECT source, ok, changed, from_sha, to_sha, error FROM deploys ORDER BY ts",
@@ -658,7 +604,6 @@ def test_orchestrator_source_backfills_self_deploy_history(fleet, tmp_path) -> N
         ("orchestrator", 0, 0, None, None, "merge conflict"),
         (ALPHA, 1, 1, "32e8", "d6c3", None),
     ]
-    # coverage is honest about everything in the source, including ignored kinds
     assert _all(
         fleet.db(),
         "SELECT kind, n FROM coverage WHERE source = 'orchestrator' ORDER BY kind",
@@ -671,19 +616,15 @@ def test_orchestrator_source_backfills_self_deploy_history(fleet, tmp_path) -> N
 
 
 def test_orchestrator_source_deduped_against_a_registered_repo(fleet, tmp_path) -> None:
-    """A supervisor running from a registered checkout adds no second source."""
     write_supervisor_heartbeat(fleet.fleet_state, {"orchestrator_root": str(tmp_path / "alpha")})
     resolved = fleet.sources()
-    assert resolved.orchestrator_events_db is None  # alpha's own events.db
+    assert resolved.orchestrator_events_db is None
     result = rollup.run_rollup(resolved, NOW)
     assert "orchestrator" not in {s.source for s in result.sources}
-    # alpha's self_deploy row is still present exactly once, under its repo key
     assert _all(fleet.db(), "SELECT source FROM deploys") == [(ALPHA,)]
 
 
 def test_orchestrator_source_deduped_against_the_fleet_db(tmp_path) -> None:
-    """When the supervisor's state dir IS the fleet dir, its DB is already the
-    fleet source -- the orchestrator source must not double-read it."""
     root = tmp_path / "checkout"
     fleet_dir = root / ".var" / "charlie-work"
     fleet_dir.mkdir(parents=True)
@@ -698,8 +639,6 @@ def test_orchestrator_source_deduped_against_the_fleet_db(tmp_path) -> None:
 
 
 def test_orchestrator_source_excluded_from_repos_metric_scope(fleet, tmp_path) -> None:
-    """Issue #2475: the orchestrator source is not a registry repo; ``repos``
-    scopes must not count its activity as repository evidence."""
     checkout = tmp_path / "daemon-checkout"
     state_dir = checkout / ".var" / "charlie-work"
     fleet.emit(state_dir, "2026-10-01T10:30:00Z", "self_deploy_succeeded", {"ok": True})

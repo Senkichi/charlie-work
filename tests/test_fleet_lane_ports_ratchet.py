@@ -1,20 +1,3 @@
-"""Fleet Lane ports ratchet.
-
-``LATE_BOUND_CALL_SITES`` is the exact number of calls to
-``late_bound_ports`` in ``src/charlie_work/`` (an AST count of a Name or
-Attribute call func). The late binding is removed; the count may leave zero
-only if a later series deliberately reintroduces one.
-
-``LANE_PATCH_ALLOWLIST`` is the exact set of test files that may still steer
-a Lane through string patches on ``charlie_work.fleet_dispatch``. A test file
-is lane-patching when one of its functions calls ``fleet_loop(...)`` without
-a ``lane_opener=`` keyword and, in its body or decorators, holds a string
-constant ``"charlie_work.fleet_dispatch.<name>"`` for one of the six
-``LanePorts`` names or ``_load_registry``, or calls a module-level function
-of the same file that holds one. A file may leave the allowlist when it is
-converted; a file may never join it.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -75,7 +58,6 @@ def _plain_called_names(function: ast.AST) -> set[str]:
 
 
 def _lane_patching_functions(tree: ast.Module) -> tuple[str, ...]:
-    """Names of functions in one test module that meet the lane-patching rule."""
     module_functions = {node.name: node for node in tree.body if _is_function(node)}
     patch_holding_helpers = frozenset(
         name for name, node in module_functions.items() if _holds_lane_patch_string(node)
@@ -149,7 +131,6 @@ def _fleet_loop_docstring() -> str:
 
 
 def test_late_bound_ports_has_exactly_one_src_call_site() -> None:
-    """Leaf name kept for the collect-only gate; covers late-binding residue."""
     assert _unused_late_binding_host_imports() == ()
     fleet_loop_docstring = _fleet_loop_docstring()
     assert "transitional late-bound" not in fleet_loop_docstring

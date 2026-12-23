@@ -1,5 +1,3 @@
-"""Worker and gate launches tag their test runs for the ci-fleet test ledger."""
-
 from __future__ import annotations
 
 import ast
@@ -32,7 +30,6 @@ def _calls_ledger_env(path: Path, context: str) -> bool:
 
 
 def test_every_launcher_exports_the_ledger_context() -> None:
-    # One assertion per launch path: claude-code and api share launch_claude_worker.
     assert _calls_ledger_env(SRC / "claude_code.py", "worker")
     assert _calls_ledger_env(SRC / "devin_shell.py", "worker")
     assert _calls_ledger_env(SRC / "env_sanitize.py", "gate")

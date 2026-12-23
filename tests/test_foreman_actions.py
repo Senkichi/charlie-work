@@ -1,11 +1,3 @@
-"""Turn output schema and action parsing (issue #3119).
-
-The schema fails the *whole* Turn output as one error value — and the
-forbidden effects (other label edits, verdicts, merging, unescalating,
-escape hatches, config/charter edits) must be unexpressible by any
-schema-valid action.
-"""
-
 from __future__ import annotations
 
 import json
@@ -89,7 +81,6 @@ def test_empty_actions_list_is_valid() -> None:
 
 
 def test_schema_document_is_self_consistent() -> None:
-    """Every $defs action branch validates a doc carrying that action type."""
     for action_type in sorted(ACTION_TYPES):
         assert any(
             branch.get("$ref") == f"#/$defs/{action_type}"
@@ -152,19 +143,9 @@ def test_load_turn_output_errors_on_missing_and_bad_json(tmp_path: Path) -> None
     assert not result.ok and "invalid JSON" in result.error
 
 
-# ---------------------------------------------------------------------------
-# Forbidden effects (issue #3119 step 3): no schema-valid action may express
-# other label edits, verdicts, merging, unescalating, escape hatches, or
-# config/charter edits — one test per effect.
-# ---------------------------------------------------------------------------
-
-
 def test_no_schema_valid_action_edits_other_labels() -> None:
-    """Only Ready may ever be added (by Apply's arming step, never a field)."""
-    # A dedicated label action type does not exist.
     for action_type in ("set_labels", "add_label", "remove_label", "label_issue"):
         assert not parse_turn_output(_doc({"type": action_type, "number": 1, "labels": ["x"]})).ok
-    # And no existing action carries a labels field.
     assert not parse_turn_output(_doc(_file_issue(labels=["agent:done"]))).ok
     assert not parse_turn_output(
         _doc(
@@ -195,7 +176,6 @@ def test_no_schema_valid_action_records_a_verdict() -> None:
         assert not parse_turn_output(
             _doc({"type": action_type, "number": 1, "verdict": "approved"})
         ).ok
-    # Nor can a verdict be smuggled onto an existing action.
     assert not parse_turn_output(
         _doc(
             {
@@ -215,7 +195,6 @@ def test_no_schema_valid_action_merges() -> None:
 
 
 def test_no_schema_valid_action_unescalates() -> None:
-    """Removing human-needed/operator-queue is a label edit with no action."""
     for action_type in ("unescalate", "deescalate", "resolve_escalation"):
         assert not parse_turn_output(_doc({"type": action_type, "number": 1})).ok
 
@@ -234,9 +213,6 @@ def test_no_schema_valid_action_edits_config_or_charter() -> None:
         "set_bounds",
     ):
         assert not parse_turn_output(_doc({"type": action_type})).ok
-    # A charter path cannot be reached through write_memory either: the
-    # schema keeps ``path`` shape-only (a bare stem), and the escape refusal
-    # lives in Apply's ``memory/`` containment — covered by the apply tests.
     assert not validate_turn_output(
         _doc({"type": "write_memory", "path": "../charter.yaml", "content": "x"})
     )

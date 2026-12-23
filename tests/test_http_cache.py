@@ -1,15 +1,3 @@
-"""The pooled HTTP transport's ETag cache (``github_capabilities.http_cache``).
-
-No network and no transport here: these tests drive the cache's own functions
-against files under ``tmp_path``. The transport's use of the cache (a
-conditional GET served from a 304) is covered in ``test_http_transport.py``.
-
-Covers: round trip and fail-closed reads; the version 2 layout (a small index
-plus one body file per entry, issue #3138); what a lookup and a record each
-touch on disk; eviction by entry count and by total body bytes; and concurrent
-index saves (issue #2265).
-"""
-
 from __future__ import annotations
 
 import json
@@ -48,7 +36,7 @@ def test_cache_evicts_oldest_beyond_max_entries(tmp_path: Path, monkeypatch):
     http_cache.record_response(path, "/c", etag="3", status=200, body="c")
     entries = http_cache.load_cache(path)
     assert len(entries) == 2
-    assert "/c" in entries  # most recent survives
+    assert "/c" in entries
 
 
 def _etag_index(path: Path) -> dict:
@@ -60,8 +48,6 @@ def _etag_body_files(path: Path) -> list[Path]:
 
 
 def test_cache_index_holds_no_body_text(tmp_path: Path):
-    """Issue #3138: bodies live out of line, so the index stays small however
-    large the responses are."""
     path = tmp_path / "http-etag-cache.json"
     bodies = {f"/repos/a/b/pulls?page={n}": f"page-{n}-" + "x" * 200_000 for n in range(4)}
     for request_path, body in bodies.items():
@@ -123,7 +109,6 @@ def test_cache_get_parses_an_unchanged_index_once(tmp_path: Path, monkeypatch):
         assert http_cache.get_cached(path, "/a") is not None
     assert len(parses) <= 1
 
-    # A changed index is picked up: the memo is keyed on the file, not on time.
     http_cache.record_response(path, "/b", etag='"b1"', status=200, body="body-b")
     assert http_cache.get_cached(path, "/b") is not None
 
@@ -148,7 +133,6 @@ def test_cache_truncated_body_file_is_a_miss(tmp_path: Path):
 
 
 def test_cache_body_file_name_outside_the_bodies_dir_is_ignored(tmp_path: Path):
-    """A corrupt index must never make the cache read an arbitrary file."""
     path = tmp_path / "http-etag-cache.json"
     (tmp_path / "secret.txt").write_text("secret", encoding="utf-8")
     entry = {
@@ -230,7 +214,6 @@ def test_cache_rerecord_replaces_the_superseded_body(tmp_path: Path):
 
 
 def test_cache_body_round_trips_exactly(tmp_path: Path):
-    """Binary body files: no newline translation, non-ASCII intact."""
     path = tmp_path / "http-etag-cache.json"
     body = json.dumps({"a": "line1\r\nline2\n", "b": "café ☃"}, ensure_ascii=False)
     body = body + "\r\n"
@@ -240,11 +223,6 @@ def test_cache_body_round_trips_exactly(tmp_path: Path):
 
 
 def test_save_cache_concurrent_writes_use_distinct_temps(tmp_path: Path, patch_path_replace):
-    """Issue #2265: two concurrent ``_save_index`` calls shared one fixed
-    ``http-etag-cache.json.tmp`` name, colliding on open/truncate/rename and
-    surfacing ``PermissionError`` [WinError 5] on Windows. Each save now
-    stages a unique temp file, so both complete and the destination holds
-    one intact payload with no ``.tmp`` orphans."""
     path = tmp_path / "http-etag-cache.json"
     barrier = threading.Barrier(2, timeout=30)
     rendezvous_done = threading.Event()
@@ -254,12 +232,6 @@ def test_save_cache_concurrent_writes_use_distinct_temps(tmp_path: Path, patch_p
 
     def _blocking_replace(self: Path, target: object) -> Path:
         used.append(self)
-        # Rendezvous the writers' first replace calls while BOTH temp files
-        # exist -- under the fixed-name scheme this is exactly where the two
-        # writers shared one file. A retried replace (transient
-        # PermissionError -- the exact Windows condition the retry exists
-        # for) re-enters this hook, so it must pass straight through or the
-        # barrier would deadlock on its second phase.
         if not rendezvous_done.is_set():
             barrier.wait()
             rendezvous_done.set()
@@ -283,8 +255,6 @@ def test_save_cache_concurrent_writes_use_distinct_temps(tmp_path: Path, patch_p
 
     assert not any(thread.is_alive() for thread in threads), "barrier deadlock"
     assert errors == []
-    # Two DISTINCT tmp files coexisted at the barrier (a PermissionError
-    # retry re-uses the same tmp, so compare the set, not the count).
     assert len(set(used)) == 2
     assert used[0] != used[1]
     loaded = http_cache._load_index(path)

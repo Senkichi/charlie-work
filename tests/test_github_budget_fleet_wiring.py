@@ -1,12 +1,3 @@
-"""``fleet_loop`` hands each lane the fleet-level state path (#2439).
-
-The lane emits ``github_budget_pass`` into whatever ``fleet_state_path`` it is
-given, so a call site that dropped the argument would silently disable the
-accounting. ``fleet_state_path`` is a required parameter of the lane (a missing
-one is a ``TypeError``); this drives the real call site end to end and checks
-the event lands in the fleet-level ``events.db``.
-"""
-
 from __future__ import annotations
 
 import dataclasses

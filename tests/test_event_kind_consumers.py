@@ -1,58 +1,3 @@
-"""Issue #1364: every emitted event ``kind`` is either consumed or declared audit-only.
-
-The single most recurrent defect class in this codebase's review history is
-*signal without a consumer*: an event kind gets emitted (into ``state.json``'s
-ring and ``events.db``) and nothing ever reads it. The signal exists, so the
-author and reviewer both believe the condition is "handled"; in reality it is
-write-only. Standing review guidance is "grep per EVENT KIND, not per
-subsystem" -- this test applies that check structurally, once, the same way
-``tests/test_dormant_fleet_marking.py`` derives the dormant-module set from
-the import graph instead of hand-maintaining it.
-
-Two sets are built by static analysis (AST, not regex -- kinds are string
-literals but call *shapes* vary):
-
-**Emitted kinds** -- every string-literal ``kind``/``event_kind`` argument
-passed to the sanctioned emitters (``append_event``, ``log_event``,
-``OrchestratorApp._record_event``, the ``WriteGate`` equivalents that share
-their name, and the ``_route_to_rework`` wrapper), across every module under
-``src/charlie_work``. A call site whose kind argument cannot be reduced to a
-literal string is a **failure** unless the emitting line carries a
-``# event-consumer:`` marker (see below) -- a variable or f-string kind is
-exactly how a kind escapes the registry unnoticed.
-
-**Consumed kinds** -- a kind counts as consumed if its literal string turns
-up in a read position: a ``query_events(kind=...)`` call, an equality/
-membership comparison against an event's ``kind`` field (including via a
-dict/frozenset classification table), anywhere in the heartbeat scripts --
-``scripts/heartbeat_check.py`` plus ``scripts/heartbeat_event_alarms.py``,
-the module #1895 extracted the events.db anomaly checks into -- or anywhere
-under ``tests/`` (a weak, test-only consumer, reported separately
-so it can be upgraded deliberately).
-
-**The escape hatch** is declared at the emission site, never in a
-hand-maintained central list (which would itself rot): a trailing comment
-``# event-consumer: audit-only <justification>``, ``# event-consumer:
-<pointer>``, or ``# event-consumer: pending #NNNN``. The marker's own source
-line is read directly (line-based, but only over a *comment*, never over code
-structure) against the AST call site it decorates -- a marker that decorates
-no real emission site is orphaned and fails the same as a missing one.
-
-Baseline handling (issue's own explicit instruction): the backlog this test
-surfaced was NOT mass-marked audit-only. Every one of the 13 ``audit-only``
-markers below carries a one-clause justification tied to the surrounding
-code (usually: the real state mutation already happened inline, or a sibling
-kind is the actionable one). The two kinds that originally looked like they
-should have a real consumer -- ``draft_pr_blocked`` and
-``venv_editable_anchor_violation`` -- carried ``pending #1366`` markers until
-issue #1366 added real heartbeat consumers for each
-(``check_draft_pr_blocked_events`` -- since #1895 in
-``scripts/heartbeat_event_alarms.py`` -- and
-``check_supervisor_venv_refusal`` in ``scripts/heartbeat_check.py``); the
-markers were dropped at the emission sites and the pending backlog is now
-empty.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -65,60 +10,18 @@ from _event_kind_scan import Report, _analyze, _parse_marker, _scan_emit_sites
 REPO_ROOT = Path(__file__).resolve().parents[1]
 SRC = REPO_ROOT / "src" / "charlie_work"
 TESTS_DIR = REPO_ROOT / "tests"
-# The heartbeat consumers are physically split across the entry script and
-# the sibling module #1895 extracted the events.db anomaly checks into --
-# scanning only heartbeat_check.py would silently reclassify the moved
-# kinds' literal strings as test-only consumption.
 HEARTBEAT = (
     REPO_ROOT / "scripts" / "heartbeat_check.py",
     REPO_ROOT / "scripts" / "heartbeat_event_alarms.py",
 )
 
 
-# ---------------------------------------------------------------------------
-# Tests
-# ---------------------------------------------------------------------------
-
-
 @pytest.fixture(scope="module")
 def _real_tree_report() -> Report:
-    """Own the full-tree extractor scan so the measured call stays the assertion.
-
-    The three real-tree tests below (`test_the_extractor_actually_reaches_things`,
-    `test_every_emitted_kind_is_consumed_or_declared`, and the #1895 regression
-    pin) each used to run the whole `_analyze(SRC, TESTS_DIR, HEARTBEAT)` walk in
-    their own call phase. One walk costs the per-process cold `ast.parse` of every
-    top-level ``test_*.py`` under ``tests/`` (~850 files -- ``tests/`` is
-    deliberately outside the ``_src_ast`` cache) plus two full AST passes over the
-    888-module ``src/charlie_work`` tree -- what the ledger flagged 2.1x on the
-    canary (issue #2885: recent median 14.126 s / n=10 vs baseline 6.886 s / n=499).
-
-    One module-scoped fixture computes the report ONCE per pytest process and
-    hands the same :class:`Report` to every consumer: the assertions stay in the
-    tests, verbatim, while the shared scaffold charges to fixture setup where
-    ``ci-fleet ledger report --section slow-fixtures`` owns it (the accepted
-    #2662/#2867/#2875/#2882 remedy family). Sharing also removes the two
-    redundant whole-tree walks a module run used to pay after the first
-    consumer's call. The ``Report`` is frozen, derived, read-only scan data --
-    same discipline as the ``_src_ast`` shared trees ("shared trees must not be
-    mutated"); the consumers only read/iterate, and the synthetic-tmp-tree tests
-    below keep building their own reports.
-    """
     return _analyze(SRC, TESTS_DIR, HEARTBEAT)
 
 
 def test_the_extractor_actually_reaches_things(_real_tree_report: Report) -> None:
-    """Positive control / canary (AC1).
-
-    An empty or near-empty emitted set would mean the extractor is broken,
-    and every assertion below would be measuring nothing -- the same "an
-    absence is not evidence until you show it could have been non-empty"
-    shape as ``test_dormant_fleet_marking.py``'s reachability control. Pin a
-    floor, and pin the specific kinds this session's real incidents relied
-    on, so a regression in the AST walk (or in the Call-to-local-function
-    resolution ``self_deploy_{failed,succeeded}`` specifically exercises)
-    fails loudly instead of silently under-collecting.
-    """
     report = _real_tree_report
     assert len(report.emitted_kinds) > 100, (
         f"emitted-kind extraction found only {len(report.emitted_kinds)} kinds -- "
@@ -139,15 +42,6 @@ def test_the_extractor_actually_reaches_things(_real_tree_report: Report) -> Non
 def test_every_emitted_kind_is_consumed_or_declared(
     _real_tree_report: Report, request: object
 ) -> None:
-    """The core assertion (AC5/AC6): the real repo's current inventory.
-
-    Every literal emitted kind is either consumed (src/heartbeat/tests) or
-    carries a valid ``# event-consumer:`` marker at one of its emission
-    sites. Every dynamic (non-literal) call site carries a marker too (AC4).
-    A failure here names the offending kind(s)/site(s) and the two remedies:
-    add a consumer, or mark it (audit-only with a justification, or
-    ``pending #NNNN`` pointing at a real tracking issue).
-    """
     report = _real_tree_report
 
     if report.unaccounted:
@@ -183,14 +77,6 @@ def test_every_emitted_kind_is_consumed_or_declared(
         lines = [f"  {path}:{lineno}: {error}" for path, lineno, error in report.invalid_markers]
         assert False, "invalid `# event-consumer:` marker(s):\n" + "\n".join(lines)
 
-    # Issue #1366 resolved the entire pending backlog: ``draft_pr_blocked``
-    # and ``venv_editable_anchor_violation`` now have real heartbeat consumers
-    # (``check_draft_pr_blocked_events`` in scripts/heartbeat_event_alarms.py
-    # since #1895 / ``check_supervisor_venv_refusal`` in
-    # scripts/heartbeat_check.py), so no emitted kind should carry a
-    # ``pending #NNNN`` marker. A kind regressing back to pending means a
-    # consumer was removed or a marker was re-added -- investigate rather
-    # than silently accepting it.
     assert not report.pending, (
         "event kind(s) carry a `pending #NNNN` marker -- resolve the tracking "
         "issue by adding a real consumer instead of leaving the marker: "
@@ -199,19 +85,6 @@ def test_every_emitted_kind_is_consumed_or_declared(
 
 
 def test_extracted_alarms_module_consumers_are_scanned(_real_tree_report: Report) -> None:
-    """Regression pin for the #1895 extraction blind spot (PR #1908 review).
-
-    The events.db anomaly checks physically moved out of
-    ``scripts/heartbeat_check.py`` into ``scripts/heartbeat_event_alarms.py``,
-    taking the ``draft_pr_blocked`` / ``ci_headroom_unavailable`` /
-    ``infra_blocked_escalated`` literal strings with them. All three kinds
-    also appear in ``tests/`` -- so a heartbeat scan covering only
-    ``heartbeat_check.py`` would not leave them unaccounted (the test
-    literals still satisfy ``is_consumed``); it would silently demote them
-    to *test-only* consumers, the exact weak signal ``test_only_consumed``
-    exists to flag. Pin that each kind is found in the scanned heartbeat
-    literals and absent from ``report.test_only_consumed``.
-    """
     report = _real_tree_report
     moved_kinds = {
         "ci_headroom_unavailable",
@@ -237,10 +110,6 @@ def test_extracted_alarms_module_consumers_are_scanned(_real_tree_report: Report
 
 
 def test_new_unconsumed_kind_without_marker_fails(tmp_path: Path) -> None:
-    """AC2: a fresh ``log_event(..., "totally_new_kind", ...)`` with no
-    consumer and no marker must be caught, naming the kind and file:line --
-    proven via a synthetic module rather than mutating the real source tree.
-    """
     module = tmp_path / "src"
     module.mkdir()
     (module / "injected.py").write_text(
@@ -287,7 +156,6 @@ def _sweep_fixture(tmp_path: Path, body: str) -> Path:
 
 
 def test_sweep_decide_emit_without_consumer_or_marker_fails(tmp_path: Path) -> None:
-    """#2112: ``emit("<kind>", ...)`` in a ``dead_worker_sweep/decide*.py`` is an emit site."""
     root = _sweep_fixture(
         tmp_path,
         "def decide():\n"
@@ -322,14 +190,12 @@ def test_emit_outside_a_decide_module_is_not_a_sweep_site(tmp_path: Path) -> Non
 
 
 def test_the_real_sweep_decide_modules_yield_emit_sites() -> None:
-    """Positive control: the real package is reached, so a clean report is not a blind one."""
     sites = [s for s in _scan_emit_sites(SRC) if s.func_name in {"emit", "event_kind"}]
     assert len(sites) > 10, f"only {len(sites)} sweep emit sites found -- the walk is broken"
     assert all(is_decide_module(s.path) for s in sites)
 
 
 def test_non_literal_kind_argument_without_marker_fails(tmp_path: Path) -> None:
-    """AC4: a variable/f-string kind with no marker fails, explaining why."""
     module = tmp_path / "src"
     module.mkdir()
     (module / "injected.py").write_text(
@@ -400,7 +266,6 @@ def test_marker_grammar_pointer_form() -> None:
 
 
 def test_orphan_marker_on_non_emitting_line_fails(tmp_path: Path) -> None:
-    """AC3: a marker decorating a line with no real emission call site fails."""
     module = tmp_path / "src"
     module.mkdir()
     (module / "injected.py").write_text(
@@ -412,10 +277,6 @@ def test_orphan_marker_on_non_emitting_line_fails(tmp_path: Path) -> None:
 
 
 def test_self_match_is_not_a_consumer(tmp_path: Path) -> None:
-    """The literal kind string appearing a second time in the SAME function
-    that emits it (e.g. a comment, or an unrelated local comparison) must
-    not be mistaken for a genuine downstream consumer.
-    """
     module = tmp_path / "src"
     module.mkdir()
     (module / "injected.py").write_text(
@@ -454,14 +315,6 @@ def test_genuine_downstream_consumer_in_a_different_scope_counts(tmp_path: Path)
 
 
 def test_subpackage_emit_site_is_seen_without_a_declared_list(tmp_path: Path) -> None:
-    """Coverage control (#1687): a package directory that exists only in the
-    tree -- named by no tuple, list, or set in this guard -- is scanned.
-
-    Fails against the pre-#1687 implementation: ``_SCANNED_SUBPACKAGES`` only
-    ever named ``orchestration``, so ``new_delegate_pkg/emitter.py`` would
-    never reach the extractor and ``subpkg_emitted_kind`` would not enter
-    ``emitted_kinds`` at all.
-    """
     module = tmp_path / "src"
     module.mkdir()
     pkg = module / "new_delegate_pkg"
@@ -483,14 +336,6 @@ def test_subpackage_emit_site_is_seen_without_a_declared_list(tmp_path: Path) ->
 def test_same_basename_in_two_subpackages_attributes_by_relative_path(
     tmp_path: Path,
 ) -> None:
-    """Collision control (#1687): two files sharing a basename in different
-    subpackages attribute emit sites and markers to their own relative path.
-
-    Fails under basename keying: both files share the ``file_markers`` /
-    ``file_sites`` slot ``"emit.py"``, so the later scan clobbers the earlier
-    one's marker map -- ``pkg_a``'s own ``audit-only`` marker would be lost and
-    its kind would turn up unaccounted.
-    """
     module = tmp_path / "src"
     module.mkdir()
     for pkg_name, kind in (("pkg_a", "kind_from_pkg_a"), ("pkg_b", "kind_from_pkg_b")):

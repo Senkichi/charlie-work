@@ -1,10 +1,3 @@
-"""``_extract_attention_events``: event-to-attention-entry mapping.
-
-Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1) --
-bodies are verbatim relocations; shared helpers and the autouse hermeticity
-fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from _fleet_dispatch_fixtures import (
@@ -20,15 +13,6 @@ from charlie_work.command_result import CommandResult
 
 
 def test_extract_attention_events_deferred_by_concurrency_truncation_desync() -> None:
-    """Issue #1005 review: ``deferred_by_concurrency`` is truncated to
-    ``_MAX_DEFERRED_CONCURRENCY_EXAMPLES`` (5) in the persisted payload, but
-    the ``failures`` map it feeds is not. A set-membership exclusion check
-    against the truncated list would silently re-report the 6th+ deferred
-    issue as a genuine launch failure -- a diagnostic regression in exactly
-    the dimension #1005 is about. Exclusion is matched by reason-string
-    prefix instead (``DEFERRED_BY_CONCURRENCY_REASON_PREFIX``), which is
-    immune to truncation of the list.
-    """
     deferred_issue_numbers = [101, 102, 103, 104, 105, 106, 107]
     result = CommandResult(
         True,
@@ -39,7 +23,6 @@ def test_extract_attention_events_deferred_by_concurrency_truncation_desync() ->
             "intake": {"failed": []},
             "dispatch": {
                 "selected_count": 0,
-                # Truncated to 5, mirroring the real persisted payload shape.
                 "deferred_by_concurrency": deferred_issue_numbers[:5],
                 "deferred_by_concurrency_count": len(deferred_issue_numbers),
                 "failures": {
@@ -56,7 +39,6 @@ def test_extract_attention_events_deferred_by_concurrency_truncation_desync() ->
 
 
 def test_extract_attention_events_empty() -> None:
-    """_extract_attention_events returns empty list for result with no events."""
     result = CommandResult(True, "loop complete", {"stalled": [], "errors": []})
 
     events = _extract_attention_events("owner/repo1", result)
@@ -65,7 +47,6 @@ def test_extract_attention_events_empty() -> None:
 
 
 def test_extract_attention_events_errors() -> None:
-    """_extract_attention_events extracts PR errors."""
     result = CommandResult(
         True,
         "loop complete",
@@ -91,7 +72,6 @@ def test_extract_attention_events_errors() -> None:
 
 
 def test_extract_attention_events_errors_prefer_issue_number() -> None:
-    """_extract_attention_events surfaces the linked issue number for errors that carry one (issue #502)."""
     result = CommandResult(
         True,
         "loop complete",
@@ -112,13 +92,6 @@ def test_extract_attention_events_errors_prefer_issue_number() -> None:
 
 
 def test_extract_attention_events_escalated_label_repair_deferred_silent() -> None:
-    """Issue #1088: subjects held back by the per-pass cap must NOT produce an event.
-
-    ``deferred`` counts subjects beyond ``escalated_label_repair_max_per_pass``;
-    the sweep converges over subsequent passes by design, so this is normal
-    steady-state progress, not a fault worth an operator's attention.
-    """
-    # Positive control -- same shape, `errored` populated, must fire.
     control_result = CommandResult(
         True,
         "review dispatch disabled",
@@ -139,16 +112,6 @@ def test_extract_attention_events_escalated_label_repair_deferred_silent() -> No
 
 
 def test_extract_attention_events_escalated_label_repair_errored() -> None:
-    """Issue #1088: a subject whose GitHub call raised must surface in the digest.
-
-    ``errored`` is the only durable record that an escalated-label repair was
-    attempted and failed to reach GitHub -- state.json gets nothing written for
-    it, so events.db and this digest are the sole places an operator could ever
-    learn about it. This also serves as the positive control for the
-    success/deferred/steady-state tests below: it proves the collector CAN
-    produce an event from this payload shape before those tests assert it does
-    not.
-    """
     result = CommandResult(
         True,
         "review dispatch disabled",
@@ -164,13 +127,6 @@ def test_extract_attention_events_escalated_label_repair_errored() -> None:
 
 
 def test_extract_attention_events_escalated_label_repair_failures() -> None:
-    """Issue #1088: a subject whose transition() ran but did not fully apply.
-
-    ``failures`` (label add/remove partially rejected by GitHub) is a distinct
-    operational state from ``errored`` (nothing written) -- both are things a
-    human eventually has to look at, so both must produce an entry. ``errored``
-    is empty here to isolate that ``failures`` alone is sufficient.
-    """
     result = CommandResult(
         True,
         "review dispatch disabled",
@@ -185,15 +141,6 @@ def test_extract_attention_events_escalated_label_repair_failures() -> None:
 
 
 def test_extract_attention_events_escalated_label_repair_malformed_input() -> None:
-    """Issue #1088: malformed ``escalated_labels_repaired`` shapes must not raise.
-
-    This payload comes from a per-repo ``CommandResult.data`` that ultimately
-    traces back to another process's JSON. A shape drift there (e.g. a future
-    refactor that changes ``errored`` from a list to a dict, or the whole key
-    to a bool) must degrade to "no event" in the fleet digest builder, not
-    crash the whole attention-extraction pass for every other repo in the
-    fleet loop.
-    """
     not_a_dict_result = CommandResult(
         True,
         "review dispatch disabled",
@@ -219,19 +166,6 @@ def test_extract_attention_events_escalated_label_repair_malformed_input() -> No
 
 
 def test_extract_attention_events_escalated_label_repair_mixed_prefers_errored_anchor() -> None:
-    """Issue #1088: with both `errored` and `failures` populated, `errored` anchors.
-
-    A single real pass can produce both: one subject's ``issue_view``/``transition()``
-    call raises (-> ``errored``) while a *different* subject's ``transition()``
-    completes but doesn't fully apply (-> ``failures``). Every other test in this
-    file exercises a payload where one of the two lists is empty, so the collector's
-    ``(errored or failures)[0]`` choice is never actually exercised elsewhere --
-    it degrades to "return the only non-empty list" and would pass just as well
-    under a reversed `(failures or errored)[0]`. This pins the real tie-break: the
-    unreachable subject (nothing durable in state.json, so this digest is its only
-    record) anchors the entry over the diagnosable one (already recorded via
-    `label_error` in state.json).
-    """
     result = CommandResult(
         True,
         "review dispatch disabled",
@@ -252,13 +186,6 @@ def test_extract_attention_events_escalated_label_repair_mixed_prefers_errored_a
 
 
 def test_extract_attention_events_escalated_label_repair_steady_state_silent() -> None:
-    """Issue #1088: the idle steady state (nothing to repair at all) is silent.
-
-    This is the ``empty`` sentinel ``_repair_escalated_labels`` returns when
-    there were no escalated subjects needing repair -- the common case on a
-    healthy fleet. It must not manufacture a digest entry every single pass.
-    """
-    # Positive control -- same shape, `errored` populated, must fire.
     control_result = CommandResult(
         True,
         "review dispatch disabled",
@@ -279,17 +206,6 @@ def test_extract_attention_events_escalated_label_repair_steady_state_silent() -
 
 
 def test_extract_attention_events_escalated_label_repair_success_silent() -> None:
-    """Issue #1088: a fully successful repair must NOT produce an attention event.
-
-    Deliberate, per the collector's docstring: a self-healed success is not
-    something needing attention, and it is already durable in events.db via
-    the ``escalated_label_repaired`` state event. Flooding the digest with a
-    healthy sweep's output would bury the ``errored``/``failures`` signal this
-    whole feature exists to surface.
-    """
-    # Positive control: the same call shape, but with `errored` populated,
-    # must produce an event -- otherwise the "no event" assertion below is
-    # equally consistent with a broken test harness as with correct behavior.
     control_result = CommandResult(
         True,
         "review dispatch disabled",
@@ -310,7 +226,6 @@ def test_extract_attention_events_escalated_label_repair_success_silent() -> Non
 
 
 def test_extract_attention_events_health_transitions() -> None:
-    """_extract_attention_events extracts health transitions."""
     result = CommandResult(
         True,
         "loop complete",
@@ -338,7 +253,6 @@ def test_extract_attention_events_health_transitions() -> None:
 
 
 def test_extract_attention_events_includes_live_worker_redispatch_averted() -> None:
-    """Issue #506: fleet attention digest surfaces live-worker redispatch averted outcomes."""
     from charlie_work.fleet_dispatch import _build_fleet_attention_digest
 
     result = CommandResult(
@@ -376,11 +290,6 @@ def test_extract_attention_events_includes_live_worker_redispatch_averted() -> N
 
 
 def test_extract_attention_events_nested_dispatch_failures() -> None:
-    """Issue #497: worker/rework/reviewer launch failures in nested dispatch
-    sub-results are surfaced as attention events with the actual error text
-    and a non-sentinel issue/PR identifier. Concurrency deferrals are not
-    treated as launch failures.
-    """
     review_error = (
         "failed to launch claude: [WinError 2] The system cannot find the file specified"
     )
@@ -429,15 +338,6 @@ def test_extract_attention_events_nested_dispatch_failures() -> None:
 
 
 def test_extract_attention_events_nested_escalated_label_repair() -> None:
-    """Issue #1088: the key nested under ``dispatch_reviews`` (as loop() nests it).
-
-    ``dispatch_reviews()``'s own CommandResult carries ``escalated_labels_repaired``
-    at its top level; ``loop()`` nests that whole dict under a ``dispatch_reviews``
-    key in its own result. Mirrors
-    ``test_extract_attention_events_nested_review_verdicts`` -- if only the
-    top-level form were checked, every deployed fleet pass (which goes through
-    ``loop()``) would never surface this event at all.
-    """
     result = CommandResult(
         True,
         "loop complete",
@@ -458,9 +358,6 @@ def test_extract_attention_events_nested_escalated_label_repair() -> None:
 
 
 def test_extract_attention_events_nested_loop_skip() -> None:
-    """Nested loop() sub-results (intake/dispatch/rework/reviews) carry their
-    own skip signals, so extraction must recurse one level and surface them.
-    """
     result = CommandResult(
         True,
         "loop complete",
@@ -483,7 +380,6 @@ def test_extract_attention_events_nested_loop_skip() -> None:
 
 
 def test_extract_attention_events_nested_review_verdicts() -> None:
-    """Issue #507: review verdict events in nested dispatch_reviews sub-results are extracted."""
     result = CommandResult(
         True,
         "loop complete",
@@ -506,7 +402,6 @@ def test_extract_attention_events_nested_review_verdicts() -> None:
 
 
 def test_extract_attention_events_review_verdicts() -> None:
-    """Issue #507: recorded/missed review verdicts surface in fleet attention events."""
     result = CommandResult(
         True,
         "review dispatch: 0 launched, 0 failed; 1 verdict(s) recorded, 1 missed",
@@ -519,7 +414,6 @@ def test_extract_attention_events_review_verdicts() -> None:
                     "pr": 101,
                     "issue": 11,
                     "reason": "no parseable verdict",
-                    # issue #2476: the refusal's message rides along as detail
                     "detail": "PR #101 is MERGED on GitHub; verdict not recorded",
                     "cause": {"cause": "died_mid_session", "api_error_status": 429},
                 }
@@ -543,12 +437,6 @@ def test_extract_attention_events_review_verdicts() -> None:
 
 
 def test_review_verdict_missed_digest_renders_detail_over_reason_token() -> None:
-    """Issue #2476 review: ``review_verdict_missed`` now carries the refusal's
-    free-text message in ``detail`` and a stable token in ``reason``. The
-    rendered ``AttentionEntry`` must show the message in ``last_log_line``
-    (the digest is for a human reader), falling back to the token for misses
-    that carry no ``detail`` (e.g. turn-limit/launch-failure classifications).
-    """
     result = CommandResult(
         True,
         "review dispatch: 0 launched, 0 failed; 0 verdict(s) recorded, 2 missed",
@@ -578,7 +466,6 @@ def test_review_verdict_missed_digest_renders_detail_over_reason_token() -> None
 
 
 def test_extract_attention_events_stalled() -> None:
-    """_extract_attention_events extracts stalled sessions."""
     result = CommandResult(
         True,
         "loop complete",

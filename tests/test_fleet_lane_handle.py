@@ -1,5 +1,3 @@
-"""The Lane resource handle (issue #3483)."""
-
 from __future__ import annotations
 
 import dataclasses

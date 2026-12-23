@@ -1,11 +1,3 @@
-"""Scripted fakes for the GitHub transport (ADR-0006). No network, no clock.
-
-``FakeAdapter`` stands in for one adapter at the ``Adapter`` seam: it plays
-back a queue of ``Outcome`` values (or exceptions) and records every call.
-``FakeTransport`` stands in for the whole ``GitHubTransport`` (the seam the
-capabilities and ``pagination`` depend on) and records every request.
-"""
-
 from __future__ import annotations
 
 import json
@@ -35,22 +27,16 @@ def ok(body: object = "", *, headers: dict[str, str] | None = None, status: int 
 
 
 def graphql_ok(data: object) -> Response:
-    """A GraphQL ``{"data": ...}`` reply."""
     return ok({"data": data})
 
 
 def graphql_failure(message: str, kind: str = "NOT_FOUND") -> Response:
-    """A GraphQL reply whose ``errors`` array is populated (``Response.ok`` is False)."""
     return Response(
         200, (), '{"data": null}', "http", graphql_errors=(GraphQLError(message, kind),)
     )
 
 
 def check_run(name: str, state: str = "SUCCESS", url: str = "", started: str = "") -> dict:
-    """One ``CheckRun`` rollup context in the shape the checks document selects.
-
-    *state* is a conclusion for a finished run, or ``IN_PROGRESS`` / ``QUEUED``.
-    """
     done = state not in ("IN_PROGRESS", "QUEUED", "PENDING")
     return {
         "__typename": "CheckRun",
@@ -65,29 +51,21 @@ def check_run(name: str, state: str = "SUCCESS", url: str = "", started: str = "
 
 
 def checks_reply(*contexts: dict, next_cursor: str | None = None) -> Response:
-    """The reply to the ``pr checks`` document for a PR with *contexts*.
-
-    *next_cursor* marks a page with more contexts after it.
-    """
     page_info = {"hasNextPage": next_cursor is not None, "endCursor": next_cursor}
     rollup = {"contexts": {"nodes": list(contexts), "pageInfo": page_info}}
     return graphql_ok({"repository": {"pullRequest": {"statusCheckRollup": rollup}}})
 
 
 def graphql_variables(request: Request) -> dict:
-    """The variables of a ``GraphQLRequest`` as a dict."""
     return json.loads(request.variables)  # type: ignore[attr-defined]
 
 
 def connection_page(connection: str, nodes: list, *, next_cursor: str | None = None) -> Response:
-    """One page of ``repository { <connection> { nodes pageInfo } }``."""
     page_info = {"hasNextPage": next_cursor is not None, "endCursor": next_cursor}
     return graphql_ok({"repository": {connection: {"nodes": nodes, "pageInfo": page_info}}})
 
 
 def paged_connection(connection: str, total: int, page_size: int = 100):
-    """A handler serving *total* ``{"number": i}`` nodes in pages of *page_size*."""
-
     def handler(request: Request) -> Response:
         after = graphql_variables(request).get("after")
         start = int(after) if after else 0
@@ -111,18 +89,10 @@ class Call:
 
 @dataclass
 class FakeAdapter:
-    """Plays back *script* in order; the last entry repeats once exhausted.
-
-    ``token`` (gh fakes): ``gh auth token`` requests are answered with it and
-    do not consume the script, so a test scripts only the API traffic.
-    """
-
     name: str = "http"
     script: list[Outcome | BaseException] = field(default_factory=list)
     calls: list[Call] = field(default_factory=list)
     token: str | None = None
-    # When set, answers every non-token request instead of ``script`` (for
-    # reads whose reply depends on the request, e.g. a per-number issue view).
     handler: Callable[[Request], Outcome] | None = None
     _served: int = 0
 
@@ -154,13 +124,10 @@ class FakeAdapter:
 
 
 def rest_sent(adapter: FakeAdapter) -> list[tuple[str, str, object]]:
-    """``sent`` restricted to REST requests (drops GraphQL reads)."""
     return [call for call in sent(adapter) if call[0]]
 
 
 def merge_adapter(put_reply: Outcome, state: str = "CLEAN") -> FakeAdapter:
-    """Answers the ``mergeStateStatus`` read with *state*, every REST call with *put_reply*."""
-
     def handler(request: Request) -> Outcome:
         if isinstance(request, GraphQLRequest):
             return graphql_ok({"repository": {"pullRequest": {"mergeStateStatus": state}}})
@@ -171,8 +138,6 @@ def merge_adapter(put_reply: Outcome, state: str = "CLEAN") -> FakeAdapter:
 
 @dataclass
 class FakeTransport:
-    """Whole-transport fake: ``handler(request) -> Outcome`` per request."""
-
     handler: Callable[[Request], Outcome]
     requests: list[Request] = field(default_factory=list)
 
@@ -183,8 +148,6 @@ class FakeTransport:
 
 @dataclass
 class Sleeps:
-    """Injected sleep: records delays instead of waiting."""
-
     delays: list[float] = field(default_factory=list)
 
     def __call__(self, seconds: float) -> None:
@@ -197,8 +160,6 @@ def token_ok(token: str = "tok-1") -> Response:
 
 @dataclass(frozen=True)
 class Runtime:
-    """Stand-in for ``RuntimeConfig`` (satisfies ``RuntimePort``)."""
-
     gh_transport: str = "http"
     gh_max_retries: int = 2
     gh_retry_base_seconds: float = 1.0
@@ -218,11 +179,6 @@ def build_guard(
     exceeded: Callable[[], bool] | None = None,
     owner_repo: tuple[str, str] | None = ("octo", "hello"),
 ) -> tuple[GuardedTransport, FakeAdapter, FakeAdapter, Sleeps]:
-    """A ``GuardedTransport`` over fakes with deterministic sleep/jitter/clock.
-
-    Pass a gh fake with ``token=`` so ``http`` calls get a token; API requests
-    that reached gh are in ``gh.api_requests``.
-    """
     http = http if http is not None else FakeAdapter("http", [ok({})])
     gh = gh if gh is not None else FakeAdapter("gh", token="tok-1")
     sleeps = sleeps if sleeps is not None else Sleeps()
@@ -249,15 +205,6 @@ def make_github(
     runtime: object | None = None,
     dry_run: bool = False,
 ):
-    """A real ``GitHub`` whose adapters are scripted fakes (no network, no gh).
-
-    The owner/repo slug is pre-seeded, so ``{owner}/{repo}`` placeholders
-    resolve without a git remote. The default runtime uses a zero retry base:
-    retry-count behavior is unchanged, but a scripted transient failure does
-    not wait seven real seconds for backoff on every test. Sleep is not
-    injected here; tests measuring backoff pass their own runtime or patch
-    ``charlie_work.github.time.sleep`` as they always have.
-    """
     from charlie_work.config import RuntimeConfig
     from charlie_work.github import GitHub
 
@@ -270,12 +217,7 @@ def make_github(
         adapters=Adapters(http=http, gh=gh),
     )
     github._list_cache[("_repo_owner_name",)] = ("octo", "hello")
-    # invalidate_list_cache() (once per pass) clears the cache seed above, so pin the
-    # resolver itself: the slug never falls through to a real `git remote get-url`.
     object.__setattr__(github, "_repo_owner_name", lambda: ("octo", "hello"))
-    # The Transport collaborator owns the real resolver and calls its own copy, so
-    # pin that one too: otherwise a list read after invalidate_list_cache() shells
-    # out to git. It still reads the cache first, so a test can seed another slug.
     github._transport._repo_owner_name = lambda: github._list_cache.setdefault(  # type: ignore[method-assign]
         ("_repo_owner_name",), ("octo", "hello")
     )
@@ -283,20 +225,12 @@ def make_github(
 
 
 def gh_kill_switch_runtime(**overrides: object):
-    """A ``RuntimeConfig`` with ``gh_transport: gh``: every request is a gh
-    subprocess, so tests that patch ``subprocess.run`` keep seeing real argv."""
     from charlie_work.config import RuntimeConfig
 
     return RuntimeConfig(gh_transport="gh", **overrides)  # type: ignore[arg-type]
 
 
 def sent(adapter: FakeAdapter) -> list[tuple[str, str, object]]:
-    """(method, route, decoded JSON body) of every REST request *adapter* saw.
-
-    The guard fills ``{owner}/{repo}`` before the adapter sees a request; this
-    maps ``make_github``'s seeded slug back so assertions read like the
-    capability's own route templates.
-    """
     out: list[tuple[str, str, object]] = []
     for request in adapter.api_requests:
         route = getattr(request, "route", "").replace("repos/octo/hello/", "repos/{owner}/{repo}/")
@@ -325,8 +259,6 @@ class FakeSock:
 
 
 class FakeConn:
-    """Stand-in for HTTPSConnection: queue of responses or exceptions."""
-
     def __init__(self, script: list, *, connect_error: BaseException | None = None) -> None:
         self.script = list(script)
         self.connect_error = connect_error

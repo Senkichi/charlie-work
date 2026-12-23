@@ -1,5 +1,3 @@
-"""Contract tests for named GitHub operations and their test scaffolding."""
-
 from __future__ import annotations
 
 from pathlib import Path

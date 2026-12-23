@@ -1,41 +1,3 @@
-"""Issue #2262: pin every dead-worker requeue locus to the shared
-"dead worker with commits" salvage seam.
-
-A dead-worker requeue locus is a production module that hands a dead
-worker's issue back to dispatch — i.e. one that emits the
-``session_failed_relabeled`` event. The locus set is DERIVED by AST scan
-of ``src/charlie_work/**``, never hardcoded: any module that
-
-- contains an ``ast.Constant`` equal to ``"session_failed_relabeled"``
-  (``emit(...)``, ``append_event(...)``, ``DriftItem(kind=...)``), or
-- passes the ``SESSION_FAILED_RELABELED`` constant (``Name``/``Attribute``)
-  as a positional argument or keyword value of any call -- the same emit
-  spelled through the constant owned by ``decide_common``. A reference in a
-  module-level tuple/frozenset is a read filter (e.g. attempt_resume's
-  death-kind list), not a producer, so it does not count; or
-- calls one of the relabeled-event emitters
-  (``_emit_session_failed_relabeled``, ``session_failed_relabeled_payload``,
-  ``_session_failed_relabeled_payload``)
-
-is a locus. Modules that DEFINE the emitters are the seam plumbing itself
-and are exempt (derivable exemption, not an allow-list).
-
-Every locus must reference the shared salvage seam — a name from the
-``_attempt_salvage`` → ``park_unpublishable_work`` / local-park family
-(including the ``ParkOrReclaim`` sweep request the decide phase uses to
-reach ``park_or_reclaim_local_orphan``). A fourth locus that requeues a
-dead worker without consulting the seam fails this test — that is exactly
-the regression this issue fixes, so the pin must not be softened by
-hardcoding today's module set.
-
-Derived locus set at the time this test was added (for the reader only —
-the test does not use it):
-``orchestration/misc_worker_dispatch.py`` (phantom-live-worker route),
-``dead_worker_sweep/dead_sessions_reclaim.py`` (sidecar reaper),
-``dead_worker_sweep/decide_no_pr.py`` (state/PID orphan sweep), and
-``reconcile.py`` (operator mop-up lane).
-"""
-
 from __future__ import annotations
 
 import ast
@@ -48,8 +10,6 @@ _SRC = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 
 _REQUEUE_EVENT = "session_failed_relabeled"
 
-# Function-level emitters of the requeue event. A module DEFINING one of
-# these is the seam plumbing, not a locus.
 _EMITTER_DEFS = frozenset(
     {
         "_emit_session_failed_relabeled",
@@ -58,15 +18,6 @@ _EMITTER_DEFS = frozenset(
     }
 )
 
-# The shared "dead worker with commits" seam family: the probe+publish
-# helper, the publish tail it calls, the local-park lane members, and the
-# sweep's ParkOrReclaim request that reaches them. A locus referencing ANY
-# of these consults the seam before requeueing. ``inspect_worktree_state``
-# is the committed-work probe the shared helper wraps; the reconcile lane
-# (reconcile_worker_sweep.py, extracted from reconcile.py for the file-size
-# ratchet) predates the seam and consults it directly -- its requeue branch
-# only runs when ``inspection.ahead_count == 0``, so committed work always
-# takes the ``session_unpublished_work_salvaged`` route first.
 _SALVAGE_SEAM_NAMES = frozenset(
     {
         "salvage_dead_worker_commits",
@@ -101,7 +52,6 @@ def _is_const_ref(node: ast.expr) -> bool:
 
 
 def _module_facts(tree: ast.Module) -> tuple[bool, bool, set[str]]:
-    """Return (is_producer, is_definer, referenced_names) for one module."""
     is_producer = False
     is_definer = False
     names: set[str] = set()
@@ -128,7 +78,6 @@ def _module_facts(tree: ast.Module) -> tuple[bool, bool, set[str]]:
 
 
 def _requeue_loci() -> dict[str, set[str]]:
-    """Derive {module_relpath: referenced_names} for every requeue locus."""
     loci: dict[str, set[str]] = {}
     for path in source_files(_SRC):
         tree = parsed(path)
@@ -140,28 +89,16 @@ def _requeue_loci() -> dict[str, set[str]]:
 
 @pytest.fixture(scope="module")
 def requeue_loci() -> dict[str, set[str]]:
-    """The derived locus set, computed once per module (issue #2679).
-
-    The derivation parses and walks all of ``src/charlie_work`` — the first
-    ``parsed()`` caller in a worker also pays the per-file digest charge. In a
-    test body that whole-tree scan lands in the measured ``call`` phase of
-    whichever test runs first; as a module fixture it is charged to ``setup``
-    and shared by every consumer.
-    """
     return _requeue_loci()
 
 
 def test_derived_locus_set_is_nonempty(requeue_loci: dict[str, set[str]]) -> None:
-    """The derivation must not silently produce an empty set — that would
-    make the pin vacuous the day the emitters get renamed."""
     assert requeue_loci, "no session_failed_relabeled loci found — the derivation is broken"
 
 
 def test_every_dead_worker_requeue_locus_routes_through_salvage_seam(
     requeue_loci: dict[str, set[str]],
 ) -> None:
-    """Every module that can hand a dead worker's issue back to dispatch
-    must consult the shared committed-work salvage seam."""
     offenders = {path for path, names in requeue_loci.items() if not names & _SALVAGE_SEAM_NAMES}
     assert not offenders, (
         "dead-worker requeue loci that do not reference the shared salvage "
@@ -174,8 +111,6 @@ def test_every_dead_worker_requeue_locus_routes_through_salvage_seam(
 
 
 def test_park_salvageable_local_orphan_delegates_to_shared_helper() -> None:
-    """The no-PR-backend gate must stay a thin gate over the shared helper —
-    the probe+publish tail must live in exactly one place."""
     path = _SRC / "local_work_park.py"
     tree = parsed(path)
     fn = next(

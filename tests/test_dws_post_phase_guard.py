@@ -1,13 +1,3 @@
-"""Review-drain guard atomicity (dws-6 review fixes).
-
-The old review drain checked ``status == "dispatched"`` and the unchanged
-reviewed head, flipped the status, and recorded the event in ONE ``state_lock``;
-the label edge ran only for flips that committed. The post phase re-checks the
-same guards under a fresh lock, so a concurrent writer that lands between the
-``review()`` result and the guarded write must suppress the dependent event,
-recovery and label edge too -- never leave the label and state.json disagreeing.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -35,7 +25,6 @@ def _refused(pr_number: int) -> CommandResult:
 
 
 def _concurrent_writer(paths: Any, mutate: Any) -> Any:
-    """A ``serve`` wrapper that lands ``mutate`` right after ``Review`` is served."""
     real_serve = sweep_apply.serve
 
     def serve(ctx: Any, request: Any) -> Any:
@@ -93,15 +82,11 @@ def test_reviewed_head_moved_in_gap_suppresses_rework_label_and_recovery(
     assert events_of(paths, "orphaned_worker_recovered") == []
 
 
-# ---------------------------------------------------------------- nits from the review
-
-
 def _advance_head(gh: Any) -> None:
     gh.prs[0]["headRefOid"] = "def456"
 
 
 def test_review_route_failure_is_audit_only_not_a_ring_event(tmp_path: Path, monkeypatch) -> None:
-    """N1: the original wrote it with ``log_event`` (events.db), never the state ring."""
     from charlie_work.instrumentation import query_events
 
     config, paths, gh, _ = _dead_worker_rework_bed(tmp_path)
@@ -118,13 +103,12 @@ def test_review_route_failure_is_audit_only_not_a_ring_event(tmp_path: Path, mon
 
 
 def test_drift_anchor_is_stamped_after_review_returns(tmp_path: Path, monkeypatch) -> None:
-    """N2: ``orphan_drift_at`` feeds the #654 backstop; it must not predate review()."""
     config, paths, gh, _ = _dead_worker_rework_bed(tmp_path)
     _advance_head(gh)
     clock = {"now": "2026-09-30T10:00:00Z"}
 
     def slow_refusal(pr_number: int) -> CommandResult:
-        clock["now"] = "2026-09-30T10:10:00Z"  # the reviewer took ten minutes
+        clock["now"] = "2026-09-30T10:10:00Z"
         return _refused(pr_number)
 
     run_sweep(
@@ -141,7 +125,6 @@ def test_drift_anchor_is_stamped_after_review_returns(tmp_path: Path, monkeypatc
 
 
 def test_later_lane_refetches_an_empty_issue_listing() -> None:
-    """N4: a transient empty listing must not blank every later consumer."""
     from types import SimpleNamespace
 
     from charlie_work.dead_worker_sweep.apply_requests_pre import fetch_open_issues
@@ -152,19 +135,13 @@ def test_later_lane_refetches_an_empty_issue_listing() -> None:
     ctx = SimpleNamespace(gh=gh, issues=None)
 
     assert fetch_open_issues(ctx, FetchOpenIssues("no_pr")).issues_by_number == {}
-    assert fetch_open_issues(ctx, FetchOpenIssues("no_pr")).issues_by_number == {}  # no_pr: once
+    assert fetch_open_issues(ctx, FetchOpenIssues("no_pr")).issues_by_number == {}
     assert list(fetch_open_issues(ctx, FetchOpenIssues("unreviewed")).issues_by_number) == [7]
-    assert not listings  # and a populated cache is not fetched again
+    assert not listings
     assert list(fetch_open_issues(ctx, FetchOpenIssues("live_handoff")).issues_by_number) == [7]
 
 
 def test_applied_heads_are_read_per_route() -> None:
-    """N3: the original re-read the map before each completed-outcome route.
-
-    Drive ``_route_flow`` for two completed-outcome routes against an applied-heads
-    map that matches only the first: the flow must ask for heads once per route
-    (keyed by that route's issue) and route ONLY the route whose live head matches.
-    """
     from charlie_work.dead_worker_sweep.decide_post import _route_flow
     from charlie_work.dead_worker_sweep.model import ReadAppliedHeads, ReviewRoute
 
@@ -189,13 +166,7 @@ def test_applied_heads_are_read_per_route() -> None:
     ]
 
 
-# ------------------------------------------------- #2113: status and event share a lock window
-
-
 def test_append_event_failure_leaves_neither_status_nor_event(tmp_path: Path, monkeypatch) -> None:
-    """The audit event rides the guarded write: if ``append_event`` raises, the status
-    flip is not saved, there is no recovery row and no label edge, and the sweep
-    does not swallow it."""
     import pytest
 
     from charlie_work.write_gate import WriteGate
@@ -229,7 +200,6 @@ def test_append_event_failure_leaves_neither_status_nor_event(tmp_path: Path, mo
 
 
 def test_recovery_event_and_status_land_together(tmp_path: Path, monkeypatch) -> None:
-    """Positive control for the test above: the same bed, unpatched, records both."""
     config, paths, gh = _run_with_gap(tmp_path, lambda state: None, monkeypatch=monkeypatch)
 
     assert issue_entry(paths, 207)["status"] == "rework_requested"

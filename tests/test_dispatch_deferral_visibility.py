@@ -1,10 +1,3 @@
-"""Silent dispatch deferrals emit events and trip a starvation alarm (issue #1986).
-
-Before the fix a deferred ``dispatch`` / ``dispatch_rework`` pass returned
-``ok=True`` with no event and no log line, so a starved repo looked exactly
-like a repo with nothing to do.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -38,22 +31,12 @@ _CHAINED_WORKER = WorkerRoleConfig(
 
 
 def _app(tmp_path: Path, worker: WorkerRoleConfig | None = None) -> OrchestratorApp:
-    # launch_lock_wait_seconds=0: these tests pin the deferral's visibility,
-    # not the issue-#2055 retry -- a blocked acquirer should not stall the
-    # suite for the production wait budget on every call. A non-manual worker
-    # harness is required so dispatch_rework reaches the launch gate (the
-    # manual adapter early-returns before it).
     config = OrchestratorConfig(
         worker=worker or WorkerRoleConfig(harness="claude-code"),
         fleet=FleetConfig(global_max_concurrent_sessions=2, launch_lock_wait_seconds=0),
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
-    # Issue #3139: a rework pass with no candidate returns before the launch
-    # permit, so it can never defer on fleet_lock_held. Seed issue 123
-    # rework_requested (FakeGitHub's open PR 456 links it) so dispatch_rework
-    # reaches the permit -- the fresh lane is unaffected (it selects on GH
-    # labels, not state status).
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
         state["issues"]["123"] = {"number": 123, "status": "rework_requested"}
@@ -147,7 +130,7 @@ def test_exhausted_worker_chain_emits_dispatch_deferred_for_not_ok_deferral(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
     app = _app(tmp_path, worker=_CHAINED_WORKER)
-    app.gh.prs[0]["state"] = "CLOSED"  # leave the ready issue dispatchable
+    app.gh.prs[0]["state"] = "CLOSED"
     _restrict_worker_chain()
 
     with caplog.at_level(logging.WARNING, logger="charlie_work.dispatch_deferral"):
@@ -233,16 +216,14 @@ def test_consecutive_deferrals_trip_starvation_once_and_success_resets(
         assert starved["level"] == "error"
         assert starved["payload"]["consecutive_deferrals"] == DEFAULT_STARVATION_THRESHOLD
 
-        app.dispatch()  # past the threshold: still one alarm per episode
+        app.dispatch()
         assert len(_events(app, "dispatch_starved")) == 1
 
-    # A pass that is not deferred (empty backlog, real dispatch result) resets.
     result = app.dispatch()
     assert "deferred_reason" not in result.data
     with monkeypatch.context() as m:
         _defer_fleet_lock(m, app, "dispatch")
         app.dispatch()
-    # 1,2,3,4 before the reset, then the streak restarts at 1 (order-agnostic).
     counts = sorted(
         e["payload"]["consecutive_deferrals"] for e in _events(app, "dispatch_deferred")
     )
@@ -255,7 +236,7 @@ def test_streaks_are_tracked_per_lane(tmp_path: Path, monkeypatch: pytest.Monkey
     _defer_fleet_lock(monkeypatch, app, "dispatch_rework")
     for _ in range(DEFAULT_STARVATION_THRESHOLD - 1):
         app.dispatch()
-    app.dispatch_rework()  # rework's first deferral must not inherit fresh dispatch's streak
+    app.dispatch_rework()
 
     assert _events(app, "dispatch_starved") == []
 

@@ -1,13 +1,3 @@
-"""``selection_answer``: the once-per-pass memo and the durable change baseline (issue #2921).
-
-``worker_selection`` runs for every candidate on every pass. The memo makes the repo's
-answer a once-per-pass fact; the baseline makes the fallback event a once-per-change
-fact. The behaviour through ``worker_selection`` itself is pinned in
-``tests/test_selection_wrapper_probe.py``; these tests pin the two halves in isolation,
-including the failure directions the module docstring promises (a bookkeeping failure
-never swallows a report and never raises into a prompt render).
-"""
-
 from __future__ import annotations
 
 import json
@@ -28,7 +18,6 @@ NO_EXE = ("no-executable", "no ci-fleet.exe beside python")
 
 @pytest.fixture(autouse=True)
 def _empty_memo() -> None:
-    """Tests must not share the module-level memo."""
     selection_answer._memo.clear()
 
 
@@ -38,19 +27,12 @@ def baseline(tmp_path: Path) -> Path:
 
 
 class Counter:
-    """A ``compute`` that returns a distinct value per call, so reuse is visible."""
-
     def __init__(self) -> None:
         self.calls = 0
 
     def __call__(self) -> int:
         self.calls += 1
         return self.calls
-
-
-# ---------------------------------------------------------------------------
-# 1. once_per_pass
-# ---------------------------------------------------------------------------
 
 
 def test_the_value_is_computed_once_per_pass_and_key() -> None:
@@ -72,14 +54,12 @@ def test_a_new_pass_computes_again() -> None:
 
 
 def test_outside_a_pass_nothing_is_memoized() -> None:
-    """No correlation id means no pass to scope a memo to: every call resolves."""
     compute = Counter()
     assert [selection_answer.once_per_pass("repo-a", compute) for _ in range(3)] == [1, 2, 3]
     assert selection_answer._memo == {}
 
 
 def test_a_falsy_value_is_memoized_too() -> None:
-    """``worker_selection`` returns None for a fallback; None must not read as a miss."""
     calls: list[None] = []
 
     def compute() -> None:
@@ -113,14 +93,8 @@ def test_the_memo_is_bounded_and_evicts_the_oldest(monkeypatch: pytest.MonkeyPat
         for key in ("a", "b", "c", "d"):
             selection_answer.once_per_pass(key, compute)
         assert len(selection_answer._memo) == 3
-        # "a" was evicted, so it computes again; "d" is still held.
         assert selection_answer.once_per_pass("a", compute) == 5
         assert selection_answer.once_per_pass("d", compute) == 4
-
-
-# ---------------------------------------------------------------------------
-# 2. settle_answer: the change table
-# ---------------------------------------------------------------------------
 
 
 def test_a_usable_answer_with_nothing_recorded_writes_nothing(baseline: Path) -> None:
@@ -159,10 +133,6 @@ def test_the_document_is_versioned_and_timestamped(baseline: Path) -> None:
     assert document["answer"] == {"reason": FULL[0], "detail": FULL[1]}
     assert document["generated_at"].endswith("Z")
 
-
-# ---------------------------------------------------------------------------
-# 3. Fail-safe direction
-# ---------------------------------------------------------------------------
 
 _UNUSABLE_FILES = [
     pytest.param("{not json", id="malformed-json"),
@@ -204,8 +174,6 @@ def test_a_failed_write_still_reports_an_unavailable_answer(
     answer: selection_answer.Answer | None,
     reports: bool,
 ) -> None:
-    """Telemetry is not lost to a bookkeeping failure, and a usable answer never reports."""
-    # A prior ``FULL`` makes ``None`` a real change, so the write path is reached for both.
     selection_answer.settle_answer(baseline, FULL if answer is None else NO_MAP)
 
     def fail(*args: object, **kwargs: object) -> None:
@@ -231,13 +199,7 @@ def test_a_permission_error_on_the_read_never_raises_and_reads_as_nothing_report
     assert selection_answer.settle_answer(baseline, None) is False
 
 
-# ---------------------------------------------------------------------------
-# 4. Concurrency
-# ---------------------------------------------------------------------------
-
-
 def test_concurrent_observers_of_one_new_answer_report_it_exactly_once(baseline: Path) -> None:
-    """The comparison is repeated under the lock, so racing settlers cannot both report."""
     workers = 8
     barrier = threading.Barrier(workers)
 
@@ -249,11 +211,6 @@ def test_concurrent_observers_of_one_new_answer_report_it_exactly_once(baseline:
         results = list(pool.map(lambda _: settle(), range(workers)))
     assert results.count(True) == 1
     assert selection_answer.load_answer(baseline) == FULL
-
-
-# ---------------------------------------------------------------------------
-# 5. layout
-# ---------------------------------------------------------------------------
 
 
 def test_layout_places_the_baseline_beside_state_json(tmp_path: Path) -> None:

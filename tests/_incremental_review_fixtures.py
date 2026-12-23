@@ -1,14 +1,3 @@
-"""Shared fixtures for the issue #2837 incremental-review tests.
-
-The round-history acceptance tests (``test_charlie_work_review_round_history``)
-and the incremental-review suites (``test_issue_2837_incremental_review``,
-``test_review_interdiff``, ``test_issue_2837_local_lane``) plant the same
-round-1/round-2 PR diffs and assert on the same launcher argv. Hoisted here
-(the ``tests/_*.py`` convention sanctioned by
-``tests/test_zero_cross_test_import_guard.py``) so the suites share one
-definition instead of importing from each other.
-"""
-
 from __future__ import annotations
 
 import json
@@ -40,13 +29,6 @@ ROUND1_PR_DIFF = (
     " beta\n"
 )
 
-# The planted rework's PR diff. one.py is byte-identical above everything but
-# the hunk header's line numbers (the base merge shifted them -- a pure
-# base-merge re-chunking is NOT a content change); two.py's only delta is
-# shifted line numbers too; three.py is the one genuinely changed (new) file.
-# base_noise.txt is deliberately ABSENT from both PR diffs: a rework that also
-# merges base commits must not surface those files in ANY list (the old
-# three-dot interdiff included them; the PR-relative one cannot).
 ROUND2_PR_DIFF = (
     "diff --git a/one.py b/one.py\n"
     "--- a/one.py\n"
@@ -68,12 +50,6 @@ ROUND2_PR_DIFF = (
     "+hello\n"
 )
 
-# What GitHub's three-dot ``compare_diff(prior_head, new_head)`` returns for a
-# rework that merged the base branch: the base's own commits ride along. Tests
-# plant this as ``fake_gh.compare_diff_overrides[(ROUND1_HEAD, <live head>)]``
-# so any "base_noise absent" assertion is non-vacuous -- were the packet built
-# from ``compare_diff`` instead of the archived PR diffs, this file would
-# appear in the interdiff.
 BASE_NOISE_COMPARE_DIFF = (
     "diff --git a/base_noise.txt b/base_noise.txt\n"
     "--- a/base_noise.txt\n"
@@ -99,11 +75,6 @@ def plant_round1(
     diff: str | None = ROUND1_PR_DIFF,
     head: str = ROUND1_HEAD,
 ) -> None:
-    """Round-1 archive plus the flat mirror, as ``record_review`` leaves them.
-
-    ``diff=None`` plants a legacy round: the decision is archived but there is
-    no ``diff.patch`` beside it (recorded before #2837).
-    """
     round_dir = decision_dir / "rounds" / "round-1"
     round_dir.mkdir(parents=True, exist_ok=True)
     payload = json.dumps(round1_decision(head=head))
@@ -116,16 +87,6 @@ def plant_round1(
 def capture_real_review_launches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> list[dict[str, Any]]:
-    """Route review launches through the REAL ``launch_claude_worker``, stopping
-    short of spawning a process, and return one capture per launch.
-
-    Each capture holds the kwargs the dispatch passed (``max_turns_override``)
-    and ``argv`` -- the command the launcher actually rendered, where the
-    ``--max-turns`` pin lives. The launcher records its rendered command on
-    the error record it returns when the spawn step fails, so both spawn seams
-    (the direct ``popen_worker`` and the stream-json tee) are stubbed to fail:
-    no ``claude`` binary and no splitter child is ever started.
-    """
     captures: list[dict[str, Any]] = []
     real_launch = claude_code.launch_claude_worker
 
@@ -153,6 +114,5 @@ def capture_real_review_launches(
 
 
 def max_turns_in(argv: tuple[str, ...]) -> str:
-    """The value following the single ``--max-turns`` flag in ``argv``."""
     assert argv.count("--max-turns") == 1, argv
     return argv[argv.index("--max-turns") + 1]

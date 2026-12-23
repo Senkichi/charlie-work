@@ -1,12 +1,3 @@
-"""The Needs-you panel: the count, four group tiles, and one list at a time.
-
-Rows arrive grouped and sorted by ``now_model`` (the single point of grouping); this module
-only draws the decisions (``NEEDS_ME_GROUPS`` minus Exceptions, which are the header health
-pill). Every group's rows are on the page; ``now.js`` picks the active group (tile click,
-kept in the URL hash across refreshes) and expands rows. A collapsed row is two lines; its
-commands and copy buttons exist only inside the expanded detail.
-"""
-
 from __future__ import annotations
 
 import re
@@ -17,7 +8,6 @@ from .now_fmt import age, age_compact, esc, issue_url, repo_url, short_repo, sta
 from .now_health import needs_rows
 from .routes import routed
 
-# severity -> (tone class, glyph, word). Kept for the drill-down pages that share it.
 TONE = {
     "anomaly": ("danger", "✕", "failing"),
     "warn": ("warn", "▲", "at risk"),
@@ -27,8 +17,8 @@ TONE = {
 
 @dataclass(frozen=True)
 class Group:
-    name: str  # NEEDS_ME_GROUPS value
-    slug: str  # data-g / URL hash value
+    name: str
+    slug: str
     tile: str
     hint: str
 
@@ -39,8 +29,8 @@ GROUPS = (
     Group("Operator queue", "requeue", "Requeue", "escalated, waiting to be requeued"),
     Group("Foremen", "foremen", "Foremen", "a foreman item awaits your answer"),
 )
-ACTIVE_ROWS = 6  # rows the active group shows before "N more"
-THEN_ROWS = 4  # rows a background group shows (CSS hides the rest; clicking activates it)
+ACTIVE_ROWS = 6
+THEN_ROWS = 4
 
 _REPO_PREFIX = re.compile(r"^charlie --repo (?:'[^']*'|\S+) ")
 _CHOICES = re.compile(r"<[^<>|]+(?:\|[^<>|]+)+>")
@@ -53,7 +43,6 @@ _PR_REF = re.compile(r"PR #(\d+)")
 
 
 def _short_command(command: str) -> str:
-    """What the row shows; the copy button always carries the full command."""
     return _CHOICES.sub("<…>", _REPO_PREFIX.sub("", command, count=1))
 
 
@@ -72,7 +61,6 @@ def row_why(item: NeedsMeItem) -> str:
 
 
 def _target(item: NeedsMeItem) -> str | None:
-    """The row's drill-down (issue, else repo), or ``None`` while unrouted."""
     if item.number is not None and item.repo != "fleet":
         return routed(issue_url(item.repo, item.number))
     return routed(repo_url(item.repo))
@@ -157,7 +145,6 @@ def _tile(group: Group, rows: tuple[NeedsMeItem, ...], active: str) -> str:
 
 
 def render_needs(model: NowModel) -> str:
-    """The left panel: count, tiles and the grouped list, or the calm line when empty."""
     rows = needs_rows(model)
     by_group = {g: tuple(i for i in rows if i.group == g.name) for g in GROUPS}
     active = next((g.slug for g in GROUPS if by_group[g]), GROUPS[0].slug)

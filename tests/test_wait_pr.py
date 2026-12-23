@@ -1,9 +1,3 @@
-"""``charlie wait-pr`` (#2444): REST-only polling, exit codes, zero GraphQL.
-
-Driven at the ``Adapter`` seam with the shared scripted fakes, so the real
-``GuardedTransport`` sits between the poll loop and the counting fake.
-"""
-
 from __future__ import annotations
 
 import io
@@ -25,8 +19,6 @@ def _run(name: str, status: str = "completed", conclusion: str | None = "success
 
 
 class FakePR:
-    """Serves the REST routes wait-pr reads; ``runs``/``statuses`` can change per poll."""
-
     def __init__(self, *rounds: tuple[list[dict], list[dict]], headers: dict | None = None):
         self.rounds = list(rounds)
         self.headers = headers or {}
@@ -42,7 +34,7 @@ class FakePR:
         if route.endswith("/check-runs"):
             return ok({"total_count": len(runs), "check_runs": runs})
         if route.endswith("/status"):
-            self.poll += 1  # status is the last read of a poll
+            self.poll += 1
             return ok({"statuses": statuses}, headers=self.headers)
         if route.endswith("/required_status_checks"):
             if self.required is None:
@@ -85,7 +77,6 @@ def test_all_passed_exits_0_with_zero_graphql_calls() -> None:
     assert http.requests, "control: the fake must have seen traffic"
     assert not any(isinstance(r, GraphQLRequest) for r in http.requests)
     assert all(isinstance(r, RestRequest) and r.method == "GET" for r in http.requests)
-    # Positive control for the counter: a GraphQL request would have been recorded.
     probe = FakeAdapter("http", handler=lambda r: ok({}))
     probe.send(GraphQLRequest.of("query { viewer { login } }"), token=None, timeout=1)
     assert any(isinstance(r, GraphQLRequest) for r in probe.requests)
@@ -165,7 +156,7 @@ def test_required_only_empty_required_set_considers_all_checks() -> None:
     fake = FakePR(([_run("lint"), _run("other", conclusion="failure")], []))
     fake.required = {"contexts": [], "checks": []}
     result, _, _ = _wait(fake, required_only=True, timeout=30.0)
-    assert result.exit_code == 1  # not an idle-to-timeout; all checks considered
+    assert result.exit_code == 1
 
     fake = FakePR(([_run("lint")], []))
     fake.required = {"contexts": []}
@@ -175,7 +166,7 @@ def test_required_only_empty_required_set_considers_all_checks() -> None:
 
 def test_required_only_falls_back_to_all_checks_when_unreadable() -> None:
     fake = FakePR(([_run("lint"), _run("optional", conclusion="failure")], []))
-    result, _, _ = _wait(fake, required_only=True)  # protection route 404s
+    result, _, _ = _wait(fake, required_only=True)
     assert result.exit_code == 1
 
 
@@ -201,7 +192,7 @@ def test_cli_main_maps_outcomes_to_exit_codes(
 def test_cli_client_without_rest_transport_is_usage_error_exit_2(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    gh = SimpleNamespace(_repo_owner_name=lambda: ("octo", "hello"))  # no _transport_v2
+    gh = SimpleNamespace(_repo_owner_name=lambda: ("octo", "hello"))
     monkeypatch.setattr(cli, "bootstrap_command", lambda args: SimpleNamespace(gh=gh))
     assert cli.main(["wait-pr", "7"]) == 2
 

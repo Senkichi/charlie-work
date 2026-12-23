@@ -1,12 +1,3 @@
-"""One-shot local read of the fleet sources into ``SourcesRead`` (read-only).
-
-The long-lived collector (a later step) will reuse this; the CLI ``dashboard now``
-calls it once. Every input is read from where the fleet itself keeps it: caps from the
-layered config loader, ages and live reviewers from ``state.json``, busy listeners from
-the newest ``runner_health`` event, merges from ``dashboard.db``. An input that cannot be
-read stays ``None`` / empty (the model treats that as "unknown", never as zero).
-"""
-
 from __future__ import annotations
 
 from datetime import datetime
@@ -57,7 +48,6 @@ def collect_sources_read(
     fleet_dir_override: str | None = None,
     collector_interval_seconds: float = float(DashboardConfig.collector_interval_seconds),
 ) -> SourcesRead:
-    """Read every local Now-model input; unreadable pieces degrade to ``None``/error values."""
     fs = src.fleet_sources(fleet_dir_override)
     repo_sources = src.enumerate_repos(fleet_dir_override)
     configs = {r.key: read_repo_config(r.repo_root, fleet_dir_override) for r in repo_sources}
@@ -81,8 +71,6 @@ def collect_sources_read(
             conn.close()
     return SourcesRead(
         repos=repos,
-        # The fleet.* caps are host-wide: every repo's merged config carries the same global
-        # layer, so the first readable one speaks for the fleet.
         global_worker_cap=loaded[0].global_worker_cap if loaded else None,
         global_review_cap=loaded[0].global_review_cap if loaded else None,
         runner_allocation=event,

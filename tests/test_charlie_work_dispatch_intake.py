@@ -1,9 +1,3 @@
-"""Dispatch intake and claims: command dispatch labeling, per-issue intake isolation, slot/claim bookkeeping.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1554,
-Track-1 wave 8/8).
-"""
-
 from __future__ import annotations
 
 import json
@@ -79,8 +73,6 @@ def test_command_dispatch_failure_does_not_label_in_progress(tmp_path: Path) -> 
 
 
 def test_intake_isolates_per_issue_github_error(tmp_path: Path) -> None:
-    """One failing gh issue view must not abort intake or lose other issues'
-    progress."""
     from charlie_work.github import GitHubError as _GitHubError
 
     class FlakyIntakeGitHub(FakeGitHub):
@@ -129,8 +121,6 @@ def test_intake_isolates_per_issue_github_error(tmp_path: Path) -> None:
 
 
 def test_intake_labels_prose_only_dependencies(tmp_path: Path) -> None:
-    """Issue #225: intake should label issues with prose-only dependencies."""
-
     class ProseOnlyDepsGitHub(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
@@ -166,33 +156,19 @@ def test_intake_labels_prose_only_dependencies(tmp_path: Path) -> None:
     result = app.intake()
 
     assert result.ok is True
-    # Issue 908 should be labeled with prose-only-deps
     assert 908 in result.data["prose_only_deps_issues"]
-    # Issues 909 and 910 should not be labeled
     assert 909 not in result.data["prose_only_deps_issues"]
     assert 910 not in result.data["prose_only_deps_issues"]
 
-    # Check that the label was added to issue 908
     assert (908, config.labels.prose_only_deps) in fake_gh.labels_added
 
-    # Check state event was logged
     state = load_state(paths.state_file)
     assert any(e.get("kind") == "intake_prose_only_deps" for e in state["events"])
     prose_event = next(e for e in state["events"] if e.get("kind") == "intake_prose_only_deps")
-    # The event structure uses "payload" key with "issue_numbers" inside
     assert prose_event.get("payload", {}).get("issue_numbers") == [908]
 
 
 def test_intake_clears_prose_only_deps_label_when_trigger_gone(tmp_path: Path) -> None:
-    """Issue #1902: ``agent:prose-only-deps`` has an automated removal path.
-
-    A previously flagged issue whose body no longer trips
-    ``detect_prose_only_dependencies`` (e.g. the #1819 self-referential false
-    positive, reworded away) must get the terminal label stripped by the next
-    intake pass instead of being parked forever behind a raw
-    ``gh issue edit --remove-label``.
-    """
-
     class ClearedProseOnlyDepsGitHub(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
@@ -233,9 +209,6 @@ def test_intake_clears_prose_only_deps_label_when_trigger_gone(tmp_path: Path) -
 def test_intake_clears_prose_only_deps_label_once_structured_blockers_declared(
     tmp_path: Path,
 ) -> None:
-    """Issue #1902: declaring structured blockers satisfies the label's own
-    purpose ("needs structured blocker declarations"), so a labeled issue
-    that now declares them is cleared on the next intake pass."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -263,12 +236,6 @@ def test_intake_clears_prose_only_deps_label_once_structured_blockers_declared(
 def test_intake_keeps_reapplying_prose_only_deps_label_while_trigger_persists(
     tmp_path: Path,
 ) -> None:
-    """Issue #3439: the removal path fires only when the re-check is clean.
-    While the body still trips the heuristic, the hold remains in effect, but
-    intake must not rewrite a label the issue already carries — a redundant
-    GitHub label write moves the issue's ``updated_at`` on every pass. The
-    function name is pinned for collect-only gate leaf continuity (issue
-    #1538); the assertions pin the non-reapplication behavior."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -296,7 +263,6 @@ def test_intake_keeps_reapplying_prose_only_deps_label_while_trigger_persists(
 
 
 def test_concurrent_dispatch_claims_prevent_double_launch(tmp_path: Path) -> None:
-    """A dispatch_pending claim must block a second dispatch for the same issue."""
     config = OrchestratorConfig(
         devin=DevinConfig(dispatch_command=(sys.executable, "-c", "import sys; sys.exit(0)")),
         worker=WorkerRoleConfig(harness="command"),
@@ -305,34 +271,26 @@ def test_concurrent_dispatch_claims_prevent_double_launch(tmp_path: Path) -> Non
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # First dispatch creates a dispatch_pending claim
     app.gh.prs[0]["state"] = "CLOSED"
     first_result = app.dispatch(limit=1)
     assert first_result.data["attempted_count"] == 1
 
-    # Verify the claim was created
     state = load_state(paths.state_file)
-    assert state["issues"]["123"]["status"] == "dispatched"  # Upgraded after successful launch
+    assert state["issues"]["123"]["status"] == "dispatched"
 
-    # Simulate a crashed phase-2 by manually setting status back to dispatch_pending
     state["issues"]["123"]["status"] = "dispatch_pending"
-    state["issues"]["123"]["dispatch_pending_at"] = (
-        "2099-01-01T00:00:00Z"  # Far future = not stale
-    )
+    state["issues"]["123"]["dispatch_pending_at"] = "2099-01-01T00:00:00Z"
     save_state(paths.state_file, state)
 
-    # Second dispatch should be blocked by the fresh claim
     app.gh.prs[0]["state"] = "CLOSED"
     second_result = app.dispatch(limit=1)
-    assert second_result.data["attempted_count"] == 0  # Blocked by claim
+    assert second_result.data["attempted_count"] == 0
 
-    # Verify the claim is still in place
     state = load_state(paths.state_file)
     assert state["issues"]["123"]["status"] == "dispatch_pending"
 
 
 def test_stale_dispatch_pending_claim_is_redispatchable(tmp_path: Path, monkeypatch) -> None:
-    """A stale dispatch_pending claim (crashed phase-2) must be re-dispatchable."""
     from charlie_work.state import is_claim_stale
 
     config = OrchestratorConfig(
@@ -343,14 +301,12 @@ def test_stale_dispatch_pending_claim_is_redispatchable(tmp_path: Path, monkeypa
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Seed state with a stale dispatch_pending claim (simulating crashed phase-2)
     seed = load_state(paths.state_file)
-    # We need to mock is_claim_stale to return True for our test timestamp
     original_is_claim_stale = is_claim_stale
 
     def _mock_is_claim_stale(claim_timestamp: str | None) -> bool:
         if claim_timestamp == "2020-01-01T00:00:00+00:00":
-            return True  # Treat this specific timestamp as stale
+            return True
         return original_is_claim_stale(claim_timestamp)
 
     monkeypatch.setattr("charlie_work.state.is_claim_stale", _mock_is_claim_stale)
@@ -359,39 +315,28 @@ def test_stale_dispatch_pending_claim_is_redispatchable(tmp_path: Path, monkeypa
     seed["issues"]["123"] = {
         "number": 123,
         "status": "dispatch_pending",
-        "dispatch_pending_at": "2020-01-01T00:00:00+00:00",  # Stale timestamp
+        "dispatch_pending_at": "2020-01-01T00:00:00+00:00",
     }
     save_state(paths.state_file, seed)
 
-    # Dispatch should re-dispatch the stale claim
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(limit=1)
 
-    assert result.data["attempted_count"] == 1  # Re-dispatched
+    assert result.data["attempted_count"] == 1
     state = load_state(paths.state_file)
-    # Status should now be "dispatched" (upgraded from stale claim)
     assert state["issues"]["123"]["status"] == "dispatched"
-    # Stale claim timestamp should be cleared
     assert "dispatch_pending_at" not in state["issues"]["123"]
 
 
 def test_blocked_issue_does_not_consume_slot(tmp_path: Path) -> None:
-    """Test that blocked issues don't consume dispatch slots (slot invariant).
-
-    When a blocked issue is ordered ahead of an eligible candidate with
-    dispatch_limit=1, the eligible one should dispatch and the blocked one
-    should be in the skip event.
-    """
     config = OrchestratorConfig(
         devin=DevinConfig(),
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Create a fake GitHub with blocked issue first, then eligible issue
     class FakeGitHubWithSlotTest(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
-            # Override with test issues: blocked first, then eligible
             self.issues = [
                 {
                     "number": 100,
@@ -415,12 +360,11 @@ def test_blocked_issue_does_not_consume_slot(tmp_path: Path) -> None:
                     "url": "https://example.test/issues/200",
                     "body": "Foundation work",
                     "labels": [],
-                    "state": "OPEN",  # Still open, blocks #100
+                    "state": "OPEN",
                 },
             ]
 
         def issue_list(self, labels=None, state=None):
-            # Support both old and new signature
             if isinstance(labels, str):
                 ready_label = labels
                 return [
@@ -448,22 +392,18 @@ def test_blocked_issue_does_not_consume_slot(tmp_path: Path) -> None:
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(limit=1)
 
-    # Only the eligible issue should dispatch (blocked issue doesn't consume slot)
     assert result.data["selected_count"] == 1
     assert result.data["attempted_count"] == 1
 
-    # Verify the dispatched issue is exactly 101 (the eligible one), not 100 (blocked)
     assert len(result.data["sessions"]) == 1
     assert result.data["sessions"][0]["issue_number"] == 101
     assert len(result.data["dispatch_results"]) == 1
     assert result.data["dispatch_results"][0]["issue_number"] == 101
 
-    # Verify issue 100 is absent from dispatch results and sessions
     dispatched_issue_numbers = {session["issue_number"] for session in result.data["sessions"]}
     assert 100 not in dispatched_issue_numbers
     assert 100 not in {result["issue_number"] for result in result.data["dispatch_results"]}
 
-    # Check that the blocked issue was skipped
     state = load_state(paths.state_file)
     blocked_events = [
         e for e in state.get("events", []) if e.get("kind") == "dispatch_skip_blocked"
@@ -476,15 +416,6 @@ def test_blocked_issue_does_not_consume_slot(tmp_path: Path) -> None:
 def test_standalone_dispatch_and_rework_advance_inconclusive_probe_counter_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """dispatch() and dispatch_rework() called standalone still run the stall lane once.
-
-    Issue #356: loop() hands a pre-computed ``stalled_entries`` result to
-    ``dispatch()`` and ``dispatch_rework()`` so the stall-lane sweep runs exactly
-    once per ``loop()`` pass. Standalone callers (CLI ``work``, fleet
-    ``work_only``) do not receive that result, so each must still run the sweep
-    internally and advance a not-alive, inconclusive-probe worker's
-    ``inconclusive_probe_deferred_count`` exactly once per call.
-    """
     from datetime import UTC, datetime
     from charlie_work.devin_shell import SessionRecord
     from charlie_work.post_mortem import ActivitySource, RealActivityProbe

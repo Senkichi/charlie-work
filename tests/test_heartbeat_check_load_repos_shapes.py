@@ -1,15 +1,3 @@
-"""``heartbeat_check.load_repos`` reports a malformed fleet.json entry, never crashes.
-
-Issues 3344 and 3348 taught ``load_repos`` to report a non-mapping ``repos``
-and to skip an entry with no recorded ``repo_root``, but an entry that is not
-an object, a ``repo_root`` that is present but not a string, and a
-``state_dir`` that is present but null, blank or not a string still raised
-out of the heartbeat (``AttributeError`` or ``TypeError``) or read the
-process cwd. And a relative ``config_path`` was read against the cwd, while
-every ``charlie_work`` registry reader anchors it at ``repo_root``
-(``repo_retirement.entry_config_path``, issue 3350).
-"""
-
 from __future__ import annotations
 
 import json
@@ -122,7 +110,6 @@ def test_relative_config_path_is_anchored_at_repo_root(
     root: Path = setup["root"]
     (root / "conf").mkdir()
     (root / "conf" / "orch.yaml").write_text("local_issues:\n  enabled: true\n", encoding="utf-8")
-    # The same relative path under the cwd says the opposite; it must not be read.
     (setup["elsewhere"] / "conf").mkdir()
     (setup["elsewhere"] / "conf" / "orch.yaml").write_text(
         "local_issues:\n  enabled: false\n", encoding="utf-8"

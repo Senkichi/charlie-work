@@ -1,30 +1,3 @@
-"""The GitHub transport seen through ``GitHub.run`` and the argv table (issue #1834, ADR-0006).
-
-No live network anywhere in this file. The pooled-HTTP code this file was
-written against (``http_transport`` / ``http_translate``) is gone: a ``gh``
-argv is now looked up in the closed ``legacy_argv`` table and sent as a typed
-request through the ``GuardedTransport``. The adapters underneath are the
-scripted ``FakeAdapter``s from ``tests/_fake_transport.py`` (one real
-``HttpAdapter`` over a fake connection for the ETag case).
-
-Covers, in order:
-  * ``legacy_argv.request_for_argv`` -- the closed table: which shapes
-    translate, which fail closed (no row).
-  * (``http_cache`` itself is covered in ``test_http_cache.py``.)
-  * ``config.RuntimeConfig.gh_transport`` -- defaults to "http"; validation.
-  * ``GitHub.run`` end to end against the fakes: success, REST/graphql error
-    translation, 401 token re-resolution, pagination, ETag conditional GET,
-    per-call fallback with the ``github_transport_fallback`` event,
-    connection-level failures.
-  * Parity: for each translated error shape, ``transient_errors.
-    is_transient_network_error``, ``github._is_not_found_gh_error`` and
-    ``circuit_breaker.classify_gh_failure`` agree with what the identical text
-    coming from a real ``gh`` subprocess would already classify -- the "error
-    translation at the seam" requirement.
-  * The circuit breaker is one shared state across both adapters; the kill
-    switch (``gh_transport: gh``) sends the same requests through gh.
-"""
-
 from __future__ import annotations
 
 import json
@@ -60,17 +33,12 @@ from charlie_work.github_transport.legacy_argv import request_for_argv
 from charlie_work.instrumentation import query_events
 from charlie_work.transient_errors import is_transient_network_error
 
-# ---------------------------------------------------------------------------
-# Helpers -- scripted adapters, no live network anywhere in this file.
-# ---------------------------------------------------------------------------
-
 
 def _state_path(tmp_path: Path) -> Path:
     return tmp_path / ".var" / "charlie-work" / "state.json"
 
 
 def _runtime(tmp_path: Path, **overrides: object) -> RuntimeConfig:
-    """No retries (a scripted failure must not consume the next reply)."""
     return RuntimeConfig(
         state_dir=str(tmp_path / ".var" / "charlie-work"),
         gh_max_retries=0,
@@ -86,7 +54,6 @@ def _run_http(
     gh: FakeAdapter | None = None,
     runtime: RuntimeConfig | None = None,
 ):
-    """``GitHub.run(args)`` over a scripted http adapter: ``(result, http, gh)``."""
     github, http, gh_adapter = make_github(
         tmp_path,
         http=FakeAdapter("http", script),
@@ -106,7 +73,6 @@ def _send_graphql(
     gh: FakeAdapter | None = None,
     json_output: bool = False,
 ):
-    """A typed GraphQL request over scripted HTTP, rendered as ``gh api graphql``."""
     github, http, gh_adapter = make_github(
         tmp_path,
         http=FakeAdapter("http", script),
@@ -126,11 +92,6 @@ def _page(items: list, next_url: str | None = None):
 _NEXT = "https://api.github.com/repos/a/b/issues?page=2"
 
 
-# ---------------------------------------------------------------------------
-# Candidacy / translation (pure functions, no I/O)
-# ---------------------------------------------------------------------------
-
-
 def test_rest_get_is_candidate():
     translated = request_for_argv(["api", "rate_limit"])
     assert translated is not None
@@ -141,8 +102,6 @@ def test_graphql_mutation_is_not_candidate():
     assert request_for_argv(["api", "graphql", "-f", "query=mutation { addLabel }"]) is None
 
 
-# Shapes that the table now models on purpose (a dialect read, a log
-# download); every other shape below has no row at all.
 _MODELLED_ELSEWHERE = {
     ("api", "repos/{owner}/{repo}/actions/jobs/1/logs"): RestRequest,
     ("issue", "list", "--json", "number"): JsonRead,
@@ -160,9 +119,6 @@ _MODELLED_ELSEWHERE = {
         ["pr", "view", "1", "--json", "state"],
         ["pr", "merge", "1", "--squash"],
         ["api", "repos/{owner}/{repo}/issues", "--jq", ".[].number"],
-        # Issue #1834 review defect 1: unknown flags must fail CLOSED (not
-        # be silently dropped and served over HTTP with different output
-        # than gh's own).
         ["api", "repos/{owner}/{repo}/issues", "--slurp"],
         ["api", "repos/{owner}/{repo}/issues", "-i"],
         ["api", "repos/{owner}/{repo}/issues", "--include"],
@@ -174,10 +130,7 @@ _MODELLED_ELSEWHERE = {
         ["api", "repos/{owner}/{repo}/issues", "-p", "1"],
         ["api", "repos/{owner}/{repo}/issues", "--preview", "x"],
         ["api", "-q", ".foo", "repos/{owner}/{repo}/issues"],
-        # A second positional (not a recognized flag's value) is also not a
-        # single unambiguous endpoint.
         ["api", "repos/{owner}/{repo}/issues", "repos/{owner}/{repo}/pulls"],
-        # No GraphQL argv shape has a row: queries use typed GraphQLRequest values.
         ["api", "graphql", "-f", "query=query { viewer { login } }"],
         ["api", "graphql", "-f", "query=query { x }", "-H", "Accept: application/json"],
         ["api", "graphql", "-f", "query=query { x }", "-f", "unknownfield=bar"],
@@ -194,11 +147,6 @@ def test_excluded_shapes_are_not_candidates(args):
 
 
 def test_paginate_before_path_is_candidate():
-    """Issue #1834 review defect 2: `workflow._gh_api_list` -- the only
-    `--paginate` call site in this codebase -- puts the flag before the
-    path (`["api", "--paginate", path]`). The shape must translate, or
-    pagination is dead code.
-    """
     translated = request_for_argv(["api", "--paginate", "repos/{owner}/{repo}/pulls"])
     assert translated is not None
     assert translated.paginate is True
@@ -227,8 +175,6 @@ def test_build_request_plan_detects_paginate_flag():
 
 
 def test_build_request_plan_detects_paginate_flag_before_path():
-    """Issue #1834 review defect 2: the real `--paginate` call shape
-    (`workflow._gh_api_list`) puts the flag before the path."""
     translated = request_for_argv(["api", "--paginate", "repos/{owner}/{repo}/pulls"])
     assert translated.paginate is True
     assert translated.request.route == "repos/{owner}/{repo}/pulls"
@@ -248,11 +194,6 @@ def test_build_request_plan_graphql_body(tmp_path: Path):
     assert json.loads(request.variables) == {"owner": "acme", "name": "widgets"}
 
 
-# ---------------------------------------------------------------------------
-# Config default
-# ---------------------------------------------------------------------------
-
-
 def test_gh_transport_defaults_to_http():
     assert RuntimeConfig().gh_transport == "http"
 
@@ -268,21 +209,12 @@ def test_gh_transport_accepts_gh_kill_switch():
 
 
 def test_runtime_none_falls_back_to_gh_transport():
-    """ADR-0006 inverted this: a GitHub built without a RuntimeConfig uses
-    HTTP like every other instance (the name is kept for the collect-only
-    gate; the kill switch is an explicit ``gh_transport: gh``).
-    """
     assert github_module.GitHub(Path("."))._transport_v2.kill_switch is False
     assert (
         github_module.GitHub(Path("."), runtime=RuntimeConfig())._transport_v2.kill_switch is False
     )
     gh_runtime = RuntimeConfig(gh_transport="gh")
     assert github_module.GitHub(Path("."), runtime=gh_runtime)._transport_v2.kill_switch is True
-
-
-# ---------------------------------------------------------------------------
-# GitHub.run: success paths
-# ---------------------------------------------------------------------------
 
 
 def test_rest_get_success(tmp_path: Path):
@@ -295,7 +227,7 @@ def test_rest_get_success(tmp_path: Path):
     (request,) = http.api_requests
     assert request.method == "GET"
     assert request.route == "rate_limit"
-    assert http.calls[0].token == "tok-1"  # the bearer token the adapter signs with
+    assert http.calls[0].token == "tok-1"
 
 
 def test_graphql_success(tmp_path: Path):
@@ -313,8 +245,6 @@ def test_graphql_success(tmp_path: Path):
 
 
 def test_non_candidate_never_touches_http(tmp_path: Path):
-    """An argv with no row is refused outright: it reaches neither adapter,
-    never resolving a token or opening a connection."""
     github, http, gh_adapter = make_github(tmp_path, runtime=_runtime(tmp_path))
     with pytest.raises(github_module.GitHubError, match="unsupported argv"):
         github.run(["pr", "merge", "1", "--squash"])
@@ -330,11 +260,6 @@ def test_gh_kill_switch_never_touches_http(tmp_path: Path):
     assert result == "{}"
     assert http.calls == []
     assert len(gh_adapter.api_requests) == 1
-
-
-# ---------------------------------------------------------------------------
-# Error translation parity -- the hard requirement.
-# ---------------------------------------------------------------------------
 
 
 def test_rest_404_translates_and_classifies_not_found(tmp_path: Path):
@@ -380,9 +305,6 @@ def test_rest_502_translates_and_classifies_transient(tmp_path: Path):
 
 
 def test_graphql_not_found_error_matches_real_gh_format(tmp_path: Path):
-    """Verified against this repo's own live `gh api graphql` output for a
-    nonexistent object: `GraphQL: Could not resolve to a X with ... (path)`.
-    """
     body = {
         "data": None,
         "errors": [
@@ -416,11 +338,6 @@ def test_graphql_not_found_error_matches_real_gh_format(tmp_path: Path):
     assert github_module._is_not_found_gh_error(result.stderr) is True
 
 
-# ---------------------------------------------------------------------------
-# 401 re-resolution, pagination, ETag conditional GET
-# ---------------------------------------------------------------------------
-
-
 def test_401_re_resolves_token_once_then_succeeds(tmp_path: Path):
     gh_adapter = FakeAdapter("gh", [token_ok("stale-token"), token_ok("fresh-token")])
     result, http, _ = _run_http(
@@ -446,10 +363,6 @@ def test_paginate_follows_link_header_and_concatenates(tmp_path: Path):
 
 
 def test_paginate_flag_before_path_paginates_across_two_pages(tmp_path: Path):
-    """Issue #1834 review defect 2, end to end: the real `--paginate` call
-    shape (`workflow._gh_api_list`) is `["api", "--paginate", path]` -- flag
-    before the path. It must actually paginate, not return page 1.
-    """
     next_url = "https://api.github.com/repos/octo/hello/pulls?page=2"
     result, http, _ = _run_http(
         tmp_path,
@@ -463,14 +376,6 @@ def test_paginate_flag_before_path_paginates_across_two_pages(tmp_path: Path):
     assert dict(http.api_requests[1].query) == {"page": "2"}
 
 
-# ---------------------------------------------------------------------------
-# A partial pagination is never returned as a (truncated) success (issue
-# #1834 review defect 3). B6: each page is its own guarded call, so a failing
-# page IS the outcome -- there is no gh replay of the whole walk any more, and
-# so no fallback event either.
-# ---------------------------------------------------------------------------
-
-
 def _run_paginate(tmp_path: Path, script: list):
     result, _, _ = _run_http(
         tmp_path, args=["api", "repos/{owner}/{repo}/issues", "--paginate"], script=script
@@ -480,15 +385,12 @@ def _run_paginate(tmp_path: Path, script: list):
 
 
 def test_paginate_page_two_error_falls_back_to_gh_and_emits_event(tmp_path: Path):
-    """A non-2xx later page must not be returned as a (silently partial)
-    success -- before the fix, a break here returned page 1's items alone
-    with returncode 0. Now the failing page is the outcome."""
     result, events = _run_paginate(
         tmp_path, [_page([{"n": 1}], _NEXT), ok("Internal Server Error", status=500)]
     )
     assert result.ok is False
     assert "HTTP 500" in result.stderr
-    assert events == []  # an HTTP status is an answer, not a transport fallback
+    assert events == []
 
 
 def test_paginate_page_two_unparseable_json_falls_back(tmp_path: Path):
@@ -504,9 +406,6 @@ def test_paginate_page_two_non_list_falls_back(tmp_path: Path):
 
 
 def test_paginate_cap_reached_with_next_link_falls_back(tmp_path: Path):
-    """Hitting the page cap while a `rel="next"` link is still present means
-    the result would have been truncated -- it is an error, never the pages
-    collected so far."""
     from charlie_work.github_transport import pagination
 
     github, http, _ = make_github(
@@ -523,20 +422,12 @@ def test_paginate_cap_reached_with_next_link_falls_back(tmp_path: Path):
 
 
 def test_paginate_object_first_page_falls_back(tmp_path: Path):
-    """`gh --paginate` merges object-shaped pages by key; the transport does
-    not replicate that, so an object first page is refused rather than being
-    returned as page 1 unmodified (a different, and wrong, shape than gh's own
-    merged-object output)."""
     result, _ = _run_paginate(tmp_path, [ok({"total_count": 1})])
     assert result.ok is False
     assert result.stdout != '{"total_count": 1}'
 
 
 def test_etag_cache_serves_body_on_304(tmp_path: Path):
-    """The real ``HttpAdapter`` + the on-disk ``FileEtagCache`` over a fake
-    connection: the second GET carries the cached ETag and a 304 is answered
-    from the cache as a 200 -- Link included, so a paginated read is not
-    truncated by a 304 that omits it."""
     from _fake_transport import FakeConn, FakeRaw
 
     link = '<https://api.github.com/rate_limit?page=2>; rel="next"'
@@ -556,13 +447,7 @@ def test_etag_cache_serves_body_on_304(tmp_path: Path):
     assert second.status == 200
     assert second.body == '{"n": 1}'
     assert second.header("link") == link
-    # The second request carried the cached ETag as If-None-Match.
     assert conn.requests[1][3]["If-None-Match"] == '"v1"'
-
-
-# ---------------------------------------------------------------------------
-# Per-call fallback: token failure, unexpected shape -- with event emission.
-# ---------------------------------------------------------------------------
 
 
 def test_token_resolution_failure_falls_back_to_gh_and_emits_event(tmp_path: Path):
@@ -573,14 +458,13 @@ def test_token_resolution_failure_falls_back_to_gh_and_emits_event(tmp_path: Pat
         tmp_path, args=["api", "rate_limit"], script=[], gh=gh_adapter
     )
     assert result.stdout == "{}"
-    assert http.calls == []  # no token: HTTP was never attempted
+    assert http.calls == []
     events = query_events(_state_path(tmp_path), kind="github_transport_fallback")
     assert len(events) == 1
     assert "token" in events[0]["payload"]["reason"].lower()
 
 
 def test_unexpected_graphql_shape_falls_back_and_emits_event(tmp_path: Path):
-    """An unusable reply (adapter defect) is replayed through gh, once."""
     gh_adapter = FakeAdapter("gh", [ok({})], token="tok-1")
     result, _, _ = _send_graphql(
         tmp_path,
@@ -593,16 +477,7 @@ def test_unexpected_graphql_shape_falls_back_and_emits_event(tmp_path: Path):
     assert len(events) == 1
 
 
-# ---------------------------------------------------------------------------
-# Connection-level failures: translated for the retry path.
-# ---------------------------------------------------------------------------
-
-
 def test_connection_refused_is_translated_not_fallback(tmp_path: Path):
-    """B4: a CONNECT failure is provably pre-send, so it replays through gh
-    (the one failure kind that does), and a replay that also fails surfaces the
-    translated "error connecting to" text the mutating-call retry path keys on.
-    """
     gh_adapter = FakeAdapter(
         "gh",
         [failure(FailureKind.CONNECT, "error connecting to api.github.com", "gh")],
@@ -620,8 +495,6 @@ def test_connection_refused_is_translated_not_fallback(tmp_path: Path):
 
 
 def test_socket_timeout_raises_timeout_expired(tmp_path: Path):
-    """A timeout maps to the 124 exit ``gh`` itself would report, and
-    ``run()`` without ``allow_failure`` raises it as a ``GitHubError``."""
     github, _, _ = make_github(
         tmp_path,
         http=FakeAdapter("http", [failure(FailureKind.TIMEOUT, "timed out")]),
@@ -633,16 +506,7 @@ def test_socket_timeout_raises_timeout_expired(tmp_path: Path):
         github.run(["api", "rate_limit"])
 
 
-# ---------------------------------------------------------------------------
-# GitHub.run() integration: shared circuit breaker, retry loop reuse.
-# ---------------------------------------------------------------------------
-
-
 def test_circuit_breaker_shared_across_http_and_gh_transports(tmp_path: Path):
-    """One breaker state trips from HTTP-transport-class failures, and once
-    open, a subsequent call that would have gone to the gh adapter also fails
-    fast without reaching it -- proving the breaker is not per-adapter.
-    """
     from charlie_work.config import GhCircuitBreakerConfig
 
     connect = failure(FailureKind.CONNECT, "error connecting to api.github.com")
@@ -650,8 +514,6 @@ def test_circuit_breaker_shared_across_http_and_gh_transports(tmp_path: Path):
         gh_max_retries=0,
         gh_circuit_breaker=GhCircuitBreakerConfig(failure_threshold=3, cooldown_seconds=60.0),
     )
-    # The gh replay of each CONNECT failure fails the same way, so the breaker
-    # counts the call as a transport-class failure.
     gh_adapter = FakeAdapter("gh", [connect], token="tok-1")
     github, http, gh_adapter = make_github(
         tmp_path, http=FakeAdapter("http", [connect]), gh=gh_adapter, runtime=runtime
@@ -664,9 +526,6 @@ def test_circuit_breaker_shared_across_http_and_gh_transports(tmp_path: Path):
 
     gh_calls_before = len(gh_adapter.calls)
     http_calls_before = len(http.calls)
-    # A call routed to the *other* adapter (a gh-local command) must now also
-    # fail fast, proving the shared breaker gates ``run()`` itself, upstream
-    # of adapter selection.
     result = github.run(["auth", "status"], allow_failure=True)
     assert result.ok is False
     assert "circuit breaker open" in (result.error or "").lower()
@@ -675,10 +534,6 @@ def test_circuit_breaker_shared_across_http_and_gh_transports(tmp_path: Path):
 
 
 def test_runtime_none_github_instance_uses_gh_subprocess_for_api_calls(tmp_path: Path):
-    """Kill switch (issue #1834): `gh_transport: gh` sends `gh api`-shaped
-    calls through the gh adapter. (Name kept for the collect-only gate; a
-    runtime-less GitHub now uses HTTP, ADR-0006.)
-    """
     gh_adapter = FakeAdapter("gh", [ok({})], token="tok-1")
     github, http, gh_adapter = make_github(
         tmp_path, gh=gh_adapter, runtime=gh_kill_switch_runtime()

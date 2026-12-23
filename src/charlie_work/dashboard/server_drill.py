@@ -1,13 +1,3 @@
-"""Drill-down routing: path parsing, validation, model call and page render for one request.
-
-``HANDLERS`` is the server side of the route registry (``pages.routes.ROUTES``):
-``tests/test_dashboard_drill_server.py`` holds the two equal, so a link renders only for a
-route that really has a handler. Path segments are percent-decoded one at a time, after
-splitting, so an encoded ``/`` can never smuggle an extra segment into a slug; every value is
-then validated by the drill model before anything is opened. Errors come back as house-style
-pages (404 for bad or unknown input, 503 for an unreadable source), never as exceptions.
-"""
-
 from __future__ import annotations
 
 import re
@@ -40,13 +30,10 @@ class DrillContext:
     now: datetime
 
 
-# A guaranteed-missing path anchored at this module, not the process cwd: without a
-# configured dashboard.db every drill model reads it as "unavailable", an error value.
 _NOT_CONFIGURED = Path(__file__).resolve().parent / "dashboard.db-not-configured"
 
 
 def _db(ctx: DrillContext) -> Path:
-    # No configured dashboard.db reads as "missing" in every model (an error value).
     return ctx.history_db if ctx.history_db is not None else _NOT_CONFIGURED
 
 
@@ -129,7 +116,6 @@ HANDLERS: Mapping[str, Callable[[list[str], Mapping[str, list[str]], DrillContex
 def drill_response(
     path: str, params: Mapping[str, list[str]], ctx: DrillContext
 ) -> Response | None:
-    """The response for a drill-down path, or ``None`` when ``path`` is not one."""
     head, _, rest = path.lstrip("/").partition("/")
     prefix = "/" + head
     handler = HANDLERS.get(prefix)

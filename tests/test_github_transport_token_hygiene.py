@@ -1,13 +1,3 @@
-"""The bearer token never reaches an event, a log line, a detail or a repr (ADR-0006, F-D).
-
-A token that is not a legal header value (an internal CR/LF) used to make
-``http.client`` raise ``ValueError("Invalid header value b'Bearer <token>'")``;
-the adapter turned that into an ADAPTER_DEFECT whose detail went, verbatim, into
-the ``github_transport_fallback`` event (events.db) and the log. These tests
-drive every failure kind through the real ``HttpAdapter`` and ``GuardedTransport``
-and grep everything they emit for the token value.
-"""
-
 from __future__ import annotations
 
 import http.client
@@ -37,8 +27,6 @@ GET = RestRequest.of("GET", "repos/{owner}/{repo}/pulls/7")
 
 
 class _RealHeaderConn(FakeConn):
-    """Validates headers exactly like http.client (raises on a bad value)."""
-
     def request(self, method, path, body=None, headers=None) -> None:
         conn = HTTPSConnection("api.github.com")
         conn._HTTPConnection__state = "Idle"  # type: ignore[attr-defined]
@@ -115,7 +103,7 @@ def test_a_malformed_token_from_gh_is_not_used_and_never_logged(
         out = guard.send(GET)
 
     assert isinstance(out, Response) and out.json() == {"via": "gh"}
-    assert http.calls == []  # the malformed token never reached the HTTP adapter
+    assert http.calls == []
     _assert_clean(_everything(tmp_path, caplog, out), token)
 
 
@@ -162,7 +150,6 @@ def test_no_failure_kind_leaks_the_token_into_events_logs_or_details(
 def test_the_fallback_event_redacts_a_detail_the_adapter_did_not_scrub(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Belt and braces: the guard scrubs on its own, whichever adapter built the detail."""
     leak = TransportFailure(FailureKind.ADAPTER_DEFECT, f"boom Bearer {SECRET}", "http")
     http = FakeAdapter("http", [leak])
     gh = FakeAdapter("gh", [ok({"via": "gh"})], token=SECRET)
@@ -182,12 +169,11 @@ def test_a_prepared_request_does_not_repr_its_authorization_header() -> None:
     adapter = HttpAdapter(connection_factory=lambda host, timeout: FakeConn([]))
     prepared = adapter._prepare(GET.resolve("o", "r"), SECRET, None)
     assert isinstance(prepared, _Prepared)
-    assert prepared.headers["Authorization"] == f"Bearer {SECRET}"  # still sent
+    assert prepared.headers["Authorization"] == f"Bearer {SECRET}"
     assert SECRET not in repr(prepared)
 
 
 def test_redact_scrubs_a_credential_that_is_not_the_cached_token() -> None:
-    """r4: the generic patterns must match mid-text (a literal backspace never did)."""
     mine = "ghp_MINE" + "m" * 20
     foreign = "ghp_" + "F" * 30
     for text in (
@@ -203,7 +189,6 @@ def test_redact_scrubs_a_credential_that_is_not_the_cached_token() -> None:
 
 @pytest.mark.parametrize("prefix", ["x", "_", "GH_TOKEN_", "9", "token="])
 def test_a_foreign_token_glued_to_a_word_character_is_still_redacted(prefix: str) -> None:
-    """r5 N5-1: no word boundary is required before a token shape."""
     for body in ("ghp_" + "F" * 30, "github_pat_" + "Z" * 30, "gho_" + "Q" * 30):
         out = redact(f"saw {prefix}{body} in text", "ghp_MINE" + "m" * 20)
         assert body not in out and body[-20:] not in out, out

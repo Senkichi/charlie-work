@@ -1,12 +1,3 @@
-"""Launch a claude-cloud worker, and let its session go when the watcher is reaped.
-
-The process the launch starts is the watcher (``cloud_session.watch``), which
-stands in for a cloud session: the fleet tracks its pid, log, worktree and
-outcome file exactly as it does a local worker's. The launch also records, in
-the worker's sidecar, the command that stops the session if the watcher dies
-before the session finishes; the reap starts it (``release_on_reap``).
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,7 +37,6 @@ RELEASE_ARGV_KEY = "release_argv"
 
 
 def _literal(value: str) -> str:
-    """``value`` escaped so ``str.format`` renders it unchanged."""
     return value.replace("{", "{{").replace("}", "}}")
 
 
@@ -58,22 +48,10 @@ def watcher_command(
     visibility: str | None = None,
     rework: bool = False,
 ) -> tuple[str, ...]:
-    """The watcher command template; the launcher expands the three placeholders.
-
-    ``cloud.launch_prefix`` comes first so a secret store can put the fire
-    token into this one process's environment. Every other part is escaped, so
-    braces in a configured value, a path or the interpreter reach the process
-    as written. ``visibility`` is the repo's visibility as the launcher read it
-    (:func:`_launcher_visibility`); the watcher looks it up itself without one.
-    ``rework`` tells the watcher the branch already has a pull request, which
-    changes the outcome it accepts and the protocol it gives the session.
-    """
     cloud = config.cloud
     return (
         *(_literal(part) for part in cloud.launch_prefix),
         _literal(sys.executable),
-        # -P: the working directory is a checkout a session may have written
-        # to, so it must not be importable ahead of the standard library.
         "-P",
         "-m",
         "charlie_work.cloud_session.watch",
@@ -100,21 +78,12 @@ def watcher_command(
         *(("--allow-public-repo",) if cloud.allow_public_repo else ()),
         *(("--rework",) if rework else ()),
         *(("--repo-visibility", visibility) if visibility in VISIBILITIES else ()),
-        # Last: it takes the rest of the argv.
         "--claude-command",
         *(_literal(part) for part in (cloud.command or ("claude",))),
     )
 
 
 def _launcher_visibility(repo_root: Path, config: OrchestratorConfig) -> str | None:
-    """The repo's visibility, read in this process's environment. Never raises.
-
-    The watcher runs in a sanitised worker environment (``env_sanitize``), which
-    has no ``gh`` login unless ``cloud.worker_env`` supplies a token, so its own
-    lookup fails there. ``None`` when the config allows a public repo (the watcher
-    does not check then) or the lookup fails; the watcher then looks it up itself
-    and refuses to start when it cannot read it either.
-    """
     if config.cloud.allow_public_repo:
         return None
     found = repo_visibility(repo_root)
@@ -134,15 +103,6 @@ def release_log_path(sessions_dir: Path, issue_number: int) -> Path:
 def release_command(
     issue_number: int, sessions_dir: Path, repo_root: Path, config: OrchestratorConfig
 ) -> list[str]:
-    """The argv that stops the issue's recorded session and removes its branches.
-
-    It carries no secret: the stop message and the branch removals need only
-    the CLI and git, run from ``repo_root``. It names the fire token's variable
-    (never its value) so the release process, and the reap that starts it,
-    can keep that variable out of their environments. It is a list, never a
-    template, so every part reaches the process as written. The reap appends
-    ``--expect-session`` (``release_on_reap``).
-    """
     token_env = config.cloud.fire_token_env
     return [
         sys.executable,
@@ -159,7 +119,6 @@ def release_command(
         "--log-file",
         str(release_log_path(sessions_dir, issue_number)),
         *(("--fire-token-env", token_env) if token_env.strip() else ()),
-        # Last: it takes the rest of the arguments up to the next flag.
         "--claude-command",
         *(config.cloud.command or ("claude",)),
     ]
@@ -168,11 +127,6 @@ def release_command(
 def _record_release_command(
     sessions_dir: Path, record: ClaudeWorkerRecord, repo_root: Path, config: OrchestratorConfig
 ) -> None:
-    """Add the release command to the launched worker's sidecar. Never raises.
-
-    ``ClaudeWorkerRecord`` has a fixed field set, so the command is added to the
-    sidecar's JSON after the launch has written it.
-    """
     profile = worker_fate.profile_for(ADAPTER_KIND)
     if profile is None or profile.sidecar is None:
         logger.warning("claude-cloud has no sidecar profile; no release command recorded")
@@ -194,7 +148,6 @@ def _record_release_command(
 
 
 def _stored_release_argv(sidecar: Path) -> list[str] | None:
-    """The release command the launch recorded in ``sidecar``, or None when there is no usable one."""
     try:
         payload = json.loads(sidecar.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -206,11 +159,6 @@ def _stored_release_argv(sidecar: Path) -> list[str] | None:
 
 
 def _release_env(argv: list[str]) -> dict[str, str]:
-    """The environment of the release process: the subscription's, less the fire token variable.
-
-    The variable is the one ``--fire-token-env`` in ``argv`` names; a command
-    without it leaves the environment as the subscription filter returns it.
-    """
     env = subscription_env(os.environ)
     if "--fire-token-env" in argv[:-1]:
         take_variable(env, argv[argv.index("--fire-token-env") + 1])
@@ -220,26 +168,6 @@ def _release_env(argv: list[str]) -> dict[str, str]:
 def release_on_reap(
     sidecar: Path, sessions_dir: Path, issue_number: int, *, write_gate: WriteGate | None
 ) -> None:
-    """Hand the issue's session to a detached release process, unless it already finished.
-
-    The release (a stop message and two branch removals over the network) runs
-    in its own process, so the dead-worker sweep that calls this never waits
-    on it. The command is pinned to the attempt and session recorded now
-    (``--expect-attempt``, ``--expect-session``), so a newer attempt's
-    session, begun before the release process looks, is left alone. A record
-    with no session id gets no release: an empty pin would match a newer
-    record. Nothing here raises for a session that cannot be released: the
-    next attempt's watcher retries the stop before it starts, and refuses to
-    start while the stop is undelivered and the session is younger than
-    ``cloud.max_session_minutes`` plus one poll interval. ``sidecar`` is
-    the worker's sidecar, which holds the command to run, and must still
-    exist. The release process's standard error is its log file, so a failure
-    before it can log leaves a trace there.
-
-    ``write_gate`` carries the ``cloud_session_release_started`` event; with
-    None the release starts and no event is written. Raises ``TypeError`` for a
-    ``write_gate`` that is neither None nor a ``WriteGate``, before anything starts.
-    """
     if write_gate is not None:
         write_gate = require_write_gate(write_gate)
     recorded = cloud_state.load(cloud_state.state_path(sessions_dir, issue_number))
@@ -300,7 +228,7 @@ def release_on_reap(
             recorded.session_id,
         )
         return
-    write_gate.log_event(  # event-consumer: audit-only -- the release process records its own outcome in the session record and its log; this marks only that the reap handed the session over.
+    write_gate.log_event(
         "cloud_session_release_started",
         {"issue_number": issue_number, "session_id": recorded.session_id},
     )
@@ -320,12 +248,6 @@ def launch_cloud_worker(
     base_ref: str = "",
     config: OrchestratorConfig | None = None,
 ) -> ClaudeWorkerRecord:
-    """Create the worktree and start the watcher in it. Never raises.
-
-    The watcher's environment never carries a billing variable, whether it came
-    from the orchestrator's own environment or from ``worker_env``. A launched
-    worker's sidecar also records the command that releases its session.
-    """
     resolved = config or OrchestratorConfig()
     record = launch_claude_worker(
         issue_number,
@@ -361,12 +283,6 @@ def run_claude_cloud_adapter(
     sessions_dir: Path,
     settings: AdapterSettings,
 ) -> SessionDispatchResult:
-    """Launch one claude-cloud worker for ``request``. Never raises.
-
-    The dispatch-table entry for ``claude-cloud`` in ``adapters`` calls this
-    for each request. A prompt that cannot be read and a launch that raises both
-    come back as failed results, each with one ``launch_failed`` event.
-    """
     model = settings.config.worker.model if settings.config else ""
     try:
         prompt_text = request.prompt_path.read_text(encoding="utf-8")

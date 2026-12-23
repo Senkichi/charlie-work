@@ -1,5 +1,3 @@
-"""Merge evidence, escalation categories, lifecycle names and global-kind history (rollup review)."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -40,7 +38,6 @@ def test_every_merge_kind_emits_a_merged_milestone() -> None:
     assert _merged("reconcile", {"kind": "merged_outside_orchestrator", "issue_number": 8}) == [
         (8, None)
     ]
-    # reaped names a PR only and cannot be joined to issue-only evidence: not a merge signal
     assert (
         _merged("review_dispatch_lifecycle_reaped", {"pr_number": 9, "github_state": "merged"})
         == []
@@ -85,11 +82,11 @@ def test_lifecycle_accepts_label_cache_and_human_names() -> None:
 def test_starved_event_is_attributed_to_the_named_repo() -> None:
     named = _rows("capped_demand", "runner_capacity_starved", {"demand": 3, "repo": "o/starved"})
     assert named[0]["repo"] == "o/starved"
-    assert "repo" in derive_event("fleet", _ev("runner_capacity_starved", {}))[0][1]  # == source
+    assert "repo" in derive_event("fleet", _ev("runner_capacity_starved", {}))[0][1]
 
 
 def _roll(f: Fleet):
-    for state in (f.alpha, f.beta, f.fleet_state):  # every source DB must exist
+    for state in (f.alpha, f.beta, f.fleet_state):
         f.emit(state, day(0), "supervisor_started", {})
     result = rollup.run_rollup(f.sources(), NOW)
     assert result.errors == ()
@@ -103,16 +100,13 @@ def test_union_of_merge_kinds_counts_once_and_feeds_lead_time(tmp_path, monkeypa
     f = Fleet(tmp_path, monkeypatch)
     a, b = f.alpha, f.beta
     dispatch(f, a, day(2, 0), [10])
-    # one merge, three signals: the orchestrator's own, the dispatch-side close, finalize
     f.emit(a, day(2, 3), "merge_succeeded", {"issue_number": 10, "pr_number": 110})
     f.emit(a, day(2, 4), "dispatch_merged_pr_references_closed", {"issue_numbers": [10]})
     f.emit(
         a, day(2, 5), "finalize_externally_merged", {"issue_numbers": [10], "pr_numbers": [110]}
     )
-    # issue-only close, no other evidence
     dispatch(f, a, day(2, 1), [11])
     f.emit(a, day(2, 7), "dispatch_merged_pr_references_closed", {"issue_numbers": [11]})
-    # local lane (no remote): only merge_succeeded
     dispatch(f, b, day(3, 0), [20])
     f.emit(b, day(3, 2), "merge_succeeded", {"issue_number": 20, "pr_number": 120, "local": True})
     db = _roll(f)
@@ -124,7 +118,6 @@ def test_union_of_merge_kinds_counts_once_and_feeds_lead_time(tmp_path, monkeypa
         "local/beta": 1.0,
     }
     lead = flow.lead_time(db, q)
-    # medians per day: day 2 holds issue 10 (3h) and 11 (6h); day 3 holds issue 20 (2h)
     assert sorted(v for _, v in lead.points) == [2.0, 4.5]
     db.close()
     f.close()
@@ -136,11 +129,11 @@ def test_global_kind_copies_are_taken_only_before_the_global_first_row(
     monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp_path / "fleet"))
     f = Fleet(tmp_path, monkeypatch)
     target = {"budget": 4, "targets": [{"repo": "o/x", "capacity": 2, "demand": 1, "running": 1}]}
-    for ts in (day(1, 0), day(2, 0)):  # before the global DB started writing: history
+    for ts in (day(1, 0), day(2, 0)):
         f.emit(f.alpha, ts, "runner_allocation", target)
-    f.emit(f.fleet_state, day(3, 0), "runner_allocation", target)  # global first row
-    f.emit(f.alpha, day(3, 0), "runner_allocation", target)  # same moment: not before, skipped
-    f.emit(f.alpha, day(4, 0), "runner_allocation", target)  # overlap period: skipped
+    f.emit(f.fleet_state, day(3, 0), "runner_allocation", target)
+    f.emit(f.alpha, day(3, 0), "runner_allocation", target)
+    f.emit(f.alpha, day(4, 0), "runner_allocation", target)
     f.emit(f.alpha, day(1, 1), "fleet_job_observations", {"jobs": [_job_done("old")]})
     f.emit(f.fleet_state, day(3, 1), "fleet_job_observations", {"jobs": [_job_done("new")]})
     db = _roll(f)

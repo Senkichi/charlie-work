@@ -1,38 +1,3 @@
-"""Terminal "already landed" edge for the local path (issue #2739).
-
-An empty three-dot ``git diff <base>...<branch>`` is the legitimate answer
-"everything the branch carried is on the base" -- the work landed, possibly
-by another path, and the gate's own sync merge has advanced the merge base
-past it. Before this module existed, both the packet phase and the merge
-gate treated that shape as ordinary churn: the packet phase voided the
-approval (``approval_survives_head_move`` rejected the empty diff), rebuilt
-the packet, dispatched a fresh reviewer, the reviewer re-approved, the
-gate's next sync merge moved the head again, and the cycle repeated
-forever. A closed tracker issue with stale ``agent:pr-open`` /
-``agent:reviewing`` labels converged the same way -- the drift reconciler
-stripped the labels and the packet phase re-applied ``review_started``
-every pass.
-
-Two delegates live here:
-
-* ``_local_finalize_landed`` -- the terminal edge. Kills a stray claimed
-  suite (its result is moot once the record is terminal) and hands the
-  record to the gate's existing merge bookkeeping, which reports ``already``
-  or performs a content-free merge, lands the issue at done, and closes it.
-* ``_local_landed_or_closed_skip`` -- the packet phase's pre-build check:
-  finalize the landed shape (behind the same ``auto_merge.enabled`` switch
-  that gates ``_local_merge_approved`` -- it mutates the base, tears down
-  the branch and closes the issue); decline to rebuild a packet (or apply
-  the ``review_started`` edge) for a record whose tracker issue is already
-  closed when the branch cannot prove unmerged content.
-
-Every top-level ``def`` is installed on ``OrchestratorApp`` by
-``workflow_delegation._install_delegates``; lane members are reached
-through ``self.`` and ``LOCAL_SUITE_CLAIM_FIELDS`` is imported from
-``local_merge_gate.py`` directly (one-directional -- the gate never
-imports this module back).
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -52,31 +17,6 @@ def _local_finalize_landed(
     live_head: str,
     decision: dict[str, Any],
 ) -> bool:
-    """Terminal edge for a lane record whose branch diff is empty (#2739).
-
-    The record goes straight through the gate's terminal bookkeeping:
-    ``merge_branch_into_base`` reports ``already`` or performs a
-    content-free merge, the issue lands at the done label and closes, and
-    the branch/worktree tear down per ``auto_merge.delete_branch``.
-
-    An in-flight suite claim on the record is killed first: its result is
-    moot once the record is terminal, and leaving it would let the next
-    gate walk abort it as "record left approved" -- one round of the churn
-    this issue is about.
-
-    The claim clear is its own locked write (a crash mid-finalize can never
-    leave a stale suite claim); the ``local_review_skipped_landed`` audit
-    event follows the merge outcome instead (review round 2, issue #2739):
-    on a deferred base advance the record is not terminal yet, so emitting
-    the event would repeat it on every pass while the diff stays empty.
-    The event fires only when the finalize reaches a merged / already-
-    contained outcome, and the durable terminal signal is the
-    ``merge_succeeded`` event inside ``_local_gate_finalize_merge``'s
-    locked terminal write.
-
-    Returns ``_local_gate_finalize_merge``'s bool: True only when the base
-    advance deferred (the gate stays held for a retry).
-    """
     pr_number = int(pr_key)
     issue_number = int(record.get("issue_number") or pr_number)
     pid = record.get("local_suite_pid")
@@ -126,35 +66,6 @@ def _local_landed_or_closed_skip(
     base_ref: str,
     head: str,
 ) -> dict[str, Any] | None:
-    """Pre-build decision for one lane record in ``_local_review_packets``.
-
-    Returns the ``results["skipped"]`` entry when the record is retired or
-    deferred here, or ``None`` when it should proceed to the packet
-    rebuild check.
-
-    Issue #2739, two cases:
-
-    * An empty three-dot diff is the "already landed" answer -- retire the
-      record through ``_local_finalize_landed`` instead of rebuilding a
-      packet (which would void an approval, dispatch a reviewer over an
-      empty diff, and let the gate's next sync merge restart the cycle).
-      Guarded by ``issue_live``: a worker still writing to the branch may
-      be mid-push.
-    * A record whose tracker issue is already ``closed`` and whose branch
-      cannot prove unmerged content (empty diff under a live writer, or an
-      uncomputable diff) gets no packet rebuild and no ``review_started``
-      edge -- otherwise the lane re-applies the pr-open/reviewing labels
-      the drift reconciler strips, forever. A non-empty diff still
-      surfaces (``are_issues_open`` treats the same shape as still-open).
-
-    The landed finalize is a ``_local_merge_approved`` action: it advances
-    the base, tears down the branch/worktree and closes the issue, so it
-    runs behind the same ``auto_merge.enabled`` switch ``_local_lane``
-    gates ``_local_merge_approved`` on (review round 2, issue #2739). With
-    the switch off the record is left untouched -- no finalize, no packet
-    rebuild -- and the skip is reported as ``landed_auto_merge_off`` so the
-    lane's result report shows why nothing moved.
-    """
     live_diff = branch_diff(self.repo_root, base_ref, branch)
     landed = live_diff == "" and not issue_live
     if landed and not self.config.auto_merge.enabled:

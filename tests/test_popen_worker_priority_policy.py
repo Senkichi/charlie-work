@@ -1,11 +1,3 @@
-"""Every ``popen_worker`` launch site states its CPU priority, and only the
-merge-gate suite runner runs at NORMAL (agent sessions are BELOW_NORMAL).
-
-Derived from the source tree, not a hardcoded site list: a new launch site is
-checked automatically, and one that omits ``priority=`` fails here even if its
-code path is never exercised by another test.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -38,7 +30,6 @@ def _launch_sites() -> list[tuple[str, int, str | None]]:
 
 
 def test_launch_sites_found() -> None:
-    """Positive control: the scan sees the known agent and gate launch sites."""
     files = {site[0] for site in _launch_sites()}
     assert {"claude_code.py", "devin_shell.py", "local_suite_runner.py"} <= files
 

@@ -1,5 +1,3 @@
-"""The Lane opener (issue #3484)."""
-
 from __future__ import annotations
 
 import json
@@ -43,7 +41,6 @@ def _prepare_repo(
     retired: bool = False,
     config_text: str | None = None,
 ) -> tuple[Path, Path, Path]:
-    """A real local-issues git repo, its fleet dir, and its config path."""
     repo = tmp_path / "repo"
     _init_repo(repo)
     (repo / "docs" / "issues").mkdir(parents=True)
@@ -70,7 +67,6 @@ def _registered_repo(
     config_path: Path | None = None,
     key: str = KEY,
 ) -> RegisteredRepo:
-    """One typed registry entry parsed from JSON text, never constructed by hand."""
     entry: dict[str, object] = {"name_with_owner": key}
     if repo_root is not None:
         entry["repo_root"] = str(repo_root)

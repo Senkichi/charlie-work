@@ -1,5 +1,3 @@
-"""Server hardening: exclusive bind, timeouts, headers on every path, watchdog, HEAD, 500."""
-
 from __future__ import annotations
 
 import http.client
@@ -79,7 +77,6 @@ def _host(srv: Any) -> bytes:
     return f"Host: 127.0.0.1:{srv.port}\r\n".encode()
 
 
-# (1) exclusive bind -------------------------------------------------------------------
 def test_second_dashboard_on_same_port_is_a_server_error(served) -> None:
     again = make_server(DashboardConfig(port=served.port), DashboardSources(_collect))
     assert isinstance(again, ServerError) and "cannot bind" in again.message
@@ -114,7 +111,6 @@ def test_exclusive_addr_use_set_on_windows(served) -> None:
     assert value
 
 
-# (2) timeouts / Host before body ----------------------------------------------------
 def test_idle_connection_is_dropped(served, monkeypatch) -> None:
     monkeypatch.setattr(server._Handler, "timeout", 0.3)
     start = time.monotonic()
@@ -123,7 +119,6 @@ def test_idle_connection_is_dropped(served, monkeypatch) -> None:
 
 
 def test_bad_host_post_answers_without_reading_body(served) -> None:
-    # Content-Length promises 100 bytes, only 3 arrive: reading first would hang.
     payload = b"POST / HTTP/1.1\r\nHost: evil.com\r\nContent-Length: 100\r\n\r\nabc"
     start = time.monotonic()
     out = _raw(served.port, payload, timeout=3)
@@ -137,7 +132,6 @@ def test_oversized_body_is_not_drained(served) -> None:
     assert b" 405 " in out.split(b"\r\n", 1)[0]
 
 
-# (3) headers on every response ------------------------------------------------------
 @pytest.mark.parametrize(
     ("payload", "status"),
     [
@@ -160,18 +154,17 @@ def test_every_response_carries_security_headers(served, payload: bytes, status:
     assert lowered.count(b"content-security-policy") == 1
 
 
-# (4) watchdog -----------------------------------------------------------------------
 def test_collector_stall_logic() -> None:
     fresh = ModelState(last_attempt_at=NOW)
     assert collector_stall(fresh, NOW + timedelta(seconds=29), 10) is None
     assert "stalled" in (collector_stall(fresh, NOW + timedelta(seconds=31), 10) or "")
-    assert collector_stall(ModelState(), NOW, 10) is None  # not started yet
+    assert collector_stall(ModelState(), NOW, 10) is None
     dead = ModelState(collector_dead="Boom: x", last_attempt_at=NOW)
     assert "died" in (collector_stall(dead, NOW, 10) or "")
 
 
 def test_hung_collector_is_visible_on_healthz_and_banner(served, clock: _Clock) -> None:
-    clock.now = NOW + timedelta(seconds=45)  # > 3 x 10s since the last tick started
+    clock.now = NOW + timedelta(seconds=45)
     conn = http.client.HTTPConnection("127.0.0.1", served.port, timeout=5)
     conn.request("GET", "/healthz")
     resp = conn.getresponse()
@@ -229,7 +222,6 @@ def test_exception_per_tick_keeps_model_and_thread(clock: _Clock) -> None:
     assert holder.get().model is good and holder.get().collector_error
 
 
-# (5) render error -> 500 --------------------------------------------------------------
 def test_render_error_is_a_500_with_escaped_page(served, monkeypatch) -> None:
     def boom(*a: Any, **k: Any) -> str:
         raise KeyError("<script>alert(1)</script>")
@@ -242,7 +234,6 @@ def test_render_error_is_a_500_with_escaped_page(served, monkeypatch) -> None:
     assert b"<script>" not in body and b"&lt;script&gt;" in body
 
 
-# (6) aborted-request noise ------------------------------------------------------------
 def test_aborted_connection_logs_one_line_no_traceback(served, caplog, capsys) -> None:
     with caplog.at_level(logging.INFO, logger="charlie_work.dashboard"):
         try:
@@ -262,7 +253,6 @@ def test_other_errors_still_reach_stdlib_handler(served, capsys) -> None:
     assert "real bug" in capsys.readouterr().err
 
 
-# (7) HEAD ---------------------------------------------------------------------------
 @pytest.mark.parametrize("path", ["/", "/now/fragment", "/healthz", "/api/now.json"])
 def test_head_matches_get_without_body(served, path: str) -> None:
     conn = http.client.HTTPConnection("127.0.0.1", served.port, timeout=5)
@@ -279,11 +269,8 @@ def test_head_on_bad_host_is_421(served) -> None:
     assert b" 421 " in out.split(b"\r\n", 1)[0]
 
 
-# (8) HEAD-drift baseline --------------------------------------------------------------
 def test_drift_watcher_uses_startup_baseline() -> None:
     stop, drifted = threading.Event(), threading.Event()
-    # The first read the watcher sees is already the NEW head: without a startup baseline
-    # it would adopt it and never restart.
     watch_head_drift(lambda: "new", stop, drifted, 0.01, baseline="old")
     assert drifted.is_set() and stop.is_set()
 
@@ -310,7 +297,6 @@ def test_serve_reads_baseline_before_sources_and_bind(tmp_path, monkeypatch) -> 
     assert not result.ok and order == ["head", "sources", "bind"]
 
 
-# (9) malformed issue number -----------------------------------------------------------
 def _needs(issue: dict[str, Any]):
     labels = SimpleNamespace(operator_queue="op", human_needed="hn")
     repo = SimpleNamespace(

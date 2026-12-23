@@ -1,13 +1,3 @@
-"""``--ignore-pause`` reaches the worker launch gate (issue #2766).
-
-The launch gate (``worker_launch_gate.issue_worker_launch_permit``) defers every
-worker launch while the fleet is paused, so the one-shot override from #2660
-only still means "run" if it travels from the CLI flag onto each per-repo app.
-These tests pin the three hops: ``cli.main`` -> ``fleet_loop`` / ``build_app`` ->
-``OrchestratorApp``. The gate's own behaviour lives in
-``tests/test_worker_launch_gate.py``.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -38,7 +28,6 @@ _RETIREMENT_SWEEP_PATCH_TARGET = "charlie_work.fleet_dispatch._run_fleet_config_
 def test_ignore_pause_requested_reads_only_the_flag() -> None:
     assert ignore_pause_requested(argparse.Namespace(ignore_pause=True)) is True
     assert ignore_pause_requested(argparse.Namespace(ignore_pause=False)) is False
-    # A command that does not carry the flag (hand-built Namespaces, unmarked parsers).
     assert ignore_pause_requested(argparse.Namespace()) is False
 
 
@@ -61,7 +50,6 @@ def test_fleet_entrypoints_hand_the_override_to_fleet_loop(
 
     rc = cli.main(argv)
 
-    # Paused and not overridden: refused before fleet_loop (#2660); overridden: runs.
     assert rc == (0 if flag else 5)
     if flag:
         assert loop.call_args.kwargs["ignore_pause"] is True
@@ -85,7 +73,6 @@ def test_build_app_carries_the_override_onto_the_app(monkeypatch: pytest.MonkeyP
     assert app_class.call_args.kwargs["ignore_pause"] is True
     cli.build_app(_args(ignore_pause=False))
     assert app_class.call_args.kwargs["ignore_pause"] is False
-    # An unmarked command has no such attribute at all: the gate stays armed.
     cli.build_app(_args())
     assert app_class.call_args.kwargs["ignore_pause"] is False
 
@@ -96,7 +83,6 @@ def test_fleet_loop_builds_each_lane_app_with_the_override(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """``None`` is the supervisor's call (it never passes the flag): the gate stays armed."""
     fleet_root = tmp_path / "fleet"
     repo1 = _make_repo(tmp_path, "repo1", api_worker=None)
     repo2 = _make_repo(tmp_path, "repo2", api_worker=None)

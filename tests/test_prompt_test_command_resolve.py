@@ -1,10 +1,3 @@
-"""``resolve_test_commands`` precedence and the ``dispatch.test_command`` config key.
-
-Precedence is fixed: the operator's ``dispatch.test_command`` first, then what the
-consumer's own ``pyproject.toml`` declares, then neither -- in which case no command is
-invented and the prompt points the worker at the repository's own docs.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -30,11 +23,6 @@ _HEADER = '[project]\nname = "x"\nversion = "0"\n'
 def _write_pyproject(root: Path, body: str, *, header: str = _HEADER) -> Path:
     (root / "pyproject.toml").write_text(header + body, encoding="utf-8")
     return root
-
-
-# ---------------------------------------------------------------------------
-# resolve_test_commands: precedence, and the shape of both strings
-# ---------------------------------------------------------------------------
 
 
 def _dev_extra_repo(root: Path) -> Path:
@@ -87,10 +75,7 @@ def test_unresolved_forms_point_the_worker_at_the_repos_own_docs() -> None:
     assert "CONTRIBUTING.md" in UNRESOLVED_TARGETED
     assert "CLAUDE.md" in UNRESOLVED_FULL_SUITE
     assert "CONTRIBUTING.md" in UNRESOLVED_FULL_SUITE
-    # The targeted form sits inside a ```bash fence, so it must be a comment line and
-    # must not read as an executable command.
     assert UNRESOLVED_TARGETED.startswith("# ")
-    # No command is invented: neither form names a runner.
     for text in (UNRESOLVED_TARGETED, UNRESOLVED_FULL_SUITE):
         assert "uv run" not in text
         assert "pytest" not in text
@@ -107,8 +92,6 @@ def test_resolved_forms_have_the_documented_shape(tmp_path: Path) -> None:
     )
     assert IMPACTED_TESTS_PLACEHOLDER == "<impacted test files>"
     assert PYTEST_FLAGS == "-q --tb=short"
-    # The full-suite form sits inside a parenthetical, so it is one backtick-wrapped
-    # span, and it must not name the impacted-files placeholder (it runs everything).
     assert commands.full_suite.startswith("`")
     assert commands.full_suite.endswith("`")
     assert commands.full_suite.count("`") == 2
@@ -147,17 +130,10 @@ def test_prompt_values_keys_are_exactly_the_four_template_placeholders(tmp_path:
 
 
 def test_prompt_values_are_declared_in_both_writers_key_sets() -> None:
-    """Wiring: the drift check subsets a template's placeholders against the writer's
-    declared keys, so the two test-command keys must be declared for worker AND rework."""
     keys = set(prompt_test_command_values("", None))
 
     assert keys <= WORKER_PROMPT_KEYS
     assert keys <= REWORK_PROMPT_KEYS
-
-
-# ---------------------------------------------------------------------------
-# dispatch.test_command config key
-# ---------------------------------------------------------------------------
 
 
 def test_dispatch_config_test_command_defaults_to_empty() -> None:
@@ -187,7 +163,6 @@ def test_config_loading_rejects_a_non_string_test_command(bad: object) -> None:
 
 
 def test_configured_test_command_reaches_the_prompt_values() -> None:
-    """End to end from config data to the placeholder values the writers splice in."""
     config = build_config_from_data(
         {"dispatch": {"test_command": "uv run --directory server pytest"}}
     )
@@ -199,7 +174,6 @@ def test_configured_test_command_reaches_the_prompt_values() -> None:
 
 
 def test_blank_yaml_test_command_resolves_like_the_default() -> None:
-    """A key left blank in YAML parses to None; config normalizes it to the empty default."""
     config = build_config_from_data({"dispatch": {"test_command": None}})
 
     assert config.dispatch.test_command == ""

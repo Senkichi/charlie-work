@@ -1,16 +1,3 @@
-"""Layer-pairing contract and ``fleet_loop`` wiring tests for the
-deprecated-config-key retirement sweep (issue #1976).
-
-Split out of ``tests/test_config_deprecations.py`` when that module grew past
-the 800-line file-size-ratchet cap. These tests pin the integration seams:
-``load_layered_config`` and the sweep enumerate the same layer slots through
-``config_layer_paths``, and ``fleet_loop`` invokes
-``_run_fleet_config_retirement_sweep`` once per pass, surfacing its attention
-entries (and degrading its failures) in the consolidated digest. The registry,
-read-time signal, sweep-behavior, and label-edge tests remain in the sibling
-module; shared helpers live in ``tests/_config_deprecations_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -30,17 +17,9 @@ from _fleet_dispatch_fixtures import (
 )
 
 
-# ---------------------------------------------------------------------------
-# Layer-pairing contract (loader <-> sweep)
-# ---------------------------------------------------------------------------
-
-
 def test_load_layered_config_consumes_config_layer_paths(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """The loader resolves its layer files through config_layer_paths — the
-    sweep enumerates the same function, so repointing it repoints the loader's
-    reads too (this is the pin that keeps the two from drifting)."""
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir()
     global_layer = fleet_dir / "config.yaml"
@@ -63,9 +42,6 @@ def test_load_layered_config_consumes_config_layer_paths(
 
 
 def test_config_layer_paths_match_what_the_loader_reads(tmp_path: Path):
-    """The set of existing layer files the loader reports in ``sources`` is
-    exactly the existing subset of config_layer_paths; absent layers are still
-    enumerated as slots for the sweep."""
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir()
     (fleet_dir / "config.yaml").write_text("labels:\n  ready: fleet-ready\n", encoding="utf-8")
@@ -80,17 +56,11 @@ def test_config_layer_paths_match_what_the_loader_reads(tmp_path: Path):
     }
     assert set(config.sources) == slot_paths
 
-    # An absent repo layer is still a slot (the sweep counts it "checked").
     empty_repo = tmp_path / "empty"
     empty_repo.mkdir()
     slots = dict(config_layer_paths(empty_repo, fleet_dir_override=str(fleet_dir)))
     assert slots["repo"] == empty_repo / "orchestrator.config.yaml"
     assert slots["user-global"] == fleet_dir / "config.yaml"
-
-
-# ---------------------------------------------------------------------------
-# fleet_loop wiring
-# ---------------------------------------------------------------------------
 
 
 @patch("charlie_work.fleet_dispatch.compute_api_worker_fleet_report")
@@ -126,7 +96,7 @@ def test_fleet_loop_runs_retirement_sweep_and_surfaces_attention(
 
     mock_sweep.assert_called_once()
     sweep_args = mock_sweep.call_args.args
-    assert sweep_args[0] == str(tmp_path / "fleet")  # fleet_dir_override
+    assert sweep_args[0] == str(tmp_path / "fleet")
     digest = result.data["digest"]
     assert digest["count"] >= 1
     assert any(e.get("type") == "config_retirement_armed" for e in digest["events"])
@@ -135,10 +105,6 @@ def test_fleet_loop_runs_retirement_sweep_and_surfaces_attention(
 def test_retirement_sweep_wrapper_survives_client_construction_failure(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ):
-    """If the GitHub client cannot even be constructed, the fleet-loop helper
-    degrades to a config_retirement_error attention entry instead of raising
-    into the pass (issue #1976 — 'the sweep never raises' at the call site)."""
-
     def _boom(**_kwargs):
         raise RuntimeError("gh ctor boom")
 

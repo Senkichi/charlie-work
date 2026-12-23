@@ -1,5 +1,3 @@
-"""Tests for the read-only Edge client handed to ci_fleet."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -61,78 +59,41 @@ def test_edge_client_matches_the_plain_client_rendering(tmp_path: Path) -> None:
     assert gh.run(argv, allow_failure=True) == gh.ci_fleet_client().run(argv, allow_failure=True)
 
 
-# Issue #3809's redundancy report marks these rows coverage-equal because
-# CiFleetClient.run rejects them in the same argv-shape guard. The assertions are
-# not interchangeable: each row pins one spelling outside the exact accepted
-# shape -- a mutation, a body input, an unsupported request feature, a malformed
-# or missing endpoint, or non-api argv. Keep every leaf id: removing one fails the
-# collect-only gate (#1538) unless the operator applies collect-gate-exempt.
 @pytest.mark.parametrize(
     "argv",
     [
-        # Unlike --field: the exact registration-token mint, a credential-minting
-        # POST that only the provisioning client may accept.
         pytest.param(
             ["api", "-X", "POST", "repos/{owner}/{repo}/actions/runners/registration-token"],
             id="mint-registration-token",
         ),
-        # Unlike --field: the exact remove-token mint, the second credential-minting
-        # POST that only the provisioning client may accept.
         pytest.param(
             ["api", "-X", "POST", "repos/{owner}/{repo}/actions/runners/remove-token"],
             id="mint-remove-token",
         ),
-        # Unlike --field: a separated short method override makes the request a DELETE.
         pytest.param(["api", "-X", "DELETE", "repos/o/r/git/refs/heads/x"], id="-X-DELETE"),
-        # Unlike --field: the equals-attached short method spelling of that DELETE.
         pytest.param(["api", "-X=DELETE", "repos/o/r/git/refs/heads/x"], id="-X=DELETE"),
-        # Unlike --field: the concatenated short method spelling of that DELETE.
         pytest.param(["api", "-XDELETE", "repos/o/r/git/refs/heads/x"], id="-XDELETE"),
-        # Unlike --field: the token-mint route stays forbidden with concrete owner/repo
-        # spelling, not only with the provisioning client's placeholders.
         pytest.param(
             ["api", "-X", "POST", "repos/o/r/actions/runners/remove-token"], id="-X-POST"
         ),
-        # Unlike --field: a separated long method override makes the request a PATCH.
         pytest.param(["api", "--method", "PATCH", "repos/o/r/issues/1"], id="--method-PATCH"),
-        # Unlike --field: the equals-attached long method spelling of a PUT.
         pytest.param(
             ["api", "--method=PUT", "repos/o/r/branches/main/protection"], id="--method=PUT"
         ),
-        # Unlike --field: a valueless short method flag occupies the endpoint position,
-        # pinning rejection of an option-like endpoint.
         pytest.param(["api", "-X"], id="-X-valueless"),
-        # Unlike --field: a valueless long method flag occupies the endpoint position,
-        # pinning rejection of that option spelling too.
         pytest.param(["api", "--method"], id="--method-valueless"),
-        # Unlike --field: the separated -f/--raw-field raw-string shorthand makes gh
-        # default to POST.
         pytest.param(["api", "repos/o/r/issues", "-f", "title=x"], id="-f-separated"),
-        # Kept leaf: the attached long typed-field spelling makes gh default to POST.
         pytest.param(["api", "repos/o/r/issues", "--field=labels[]=bug"], id="--field"),
-        # Unlike --field: the concatenated -f/--raw-field raw-string shorthand spelling.
         pytest.param(["api", "repos/o/r/issues", "-ftitle=x"], id="-f-attached"),
-        # Unlike --field: the concatenated -F/--field typed-parameter shorthand spelling.
         pytest.param(["api", "repos/o/r/issues", "-Flabels[]=bug"], id="-F-attached"),
-        # Unlike --field: a valueless -F/--field typed-parameter shorthand is malformed input that
-        # must still be rejected before either transport.
         pytest.param(["api", "repos/o/r/issues", "-F"], id="-F-valueless"),
-        # Unlike --field: the separated long raw-field spelling makes gh default to POST.
         pytest.param(["api", "repos/o/r/issues", "--raw-field", "title=x"], id="--raw-field"),
-        # Unlike --field: --input reads a request body from a file rather than adding a field.
         pytest.param(["api", "repos/o/r/issues", "--input", "body.json"], id="--input"),
-        # Unlike --field: --input=- reads the request body from stdin, another body
-        # source that must be rejected before either transport.
         pytest.param(["api", "repos/o/r/issues", "--input=-"], id="--input=-"),
-        # Unlike --field: no endpoint is present at all, pinning the missing-PATH side
-        # of the exact-shape allowlist.
         pytest.param(["api"], id="api-alone"),
-        # Unlike --field: --paginate is read-only but still outside the exact accepted argv.
         pytest.param(["api", "--paginate", "repos/o/r/pulls"], id="paginate"),
-        # Unlike --field: a custom header is read-only but still outside the exact argv.
         pytest.param(["api", "repos/o/r/pulls", "-H", "Accept: x"], id="header"),
         pytest.param(["api", "graphql"], id="graphql"),
-        # Unlike --field: noun-verb gh argv is outside the api namespace entirely.
         pytest.param(["pr", "view", "1"], id="pr-view"),
     ],
 )

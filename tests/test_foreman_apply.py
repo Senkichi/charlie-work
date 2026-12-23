@@ -1,12 +1,3 @@
-"""The Apply engine against ``LocalFileGitHub``, a real backend (issue #3119).
-
-Covers the design §8.3 contract: per-action check order (authority, bounds,
-type-specific, effect, one event), blocker keys resolving to real numbers,
-idempotent create via the hidden marker, arming rules (auto / propose /
-degraded / signal-marked), crash-resume through ``applied.jsonl``, pause,
-and dry-run. ``done_when.check`` lives in ``test_foreman_apply_done.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -36,8 +27,6 @@ REPO = "acme/widgets"
 OWNER = f"{LabelConfig().foreman_prefix}pepe"
 READY = LabelConfig().ready
 
-# A credential-shaped token the outbound guard's vendored rules match
-# (same construction as tests/test_outbound_body_guard.py).
 _TOKEN = "ghp_" + "x7K9pQ2mN4vB8wL1cR3tY6uI0oP5aS2dF4gH9jZq"
 
 
@@ -61,7 +50,6 @@ def _setup(
     bounds: CharterBounds | None = None,
     standing: bool = False,
 ) -> tuple[Path, LocalFileGitHub, Charter]:
-    """A foreman directory under ``foremen/pepe`` plus its repo's local client."""
     froot = tmp_path / "foremen" / "pepe"
     froot.mkdir(parents=True)
     save_state(froot, ForemanState(state=state))
@@ -100,11 +88,6 @@ def _outcomes(result, kind: str) -> list:
     return [o for o in result.value.outcomes if o.outcome == kind]
 
 
-# ---------------------------------------------------------------------------
-# file_issue: filing, arming, blockers, bounds, markers
-# ---------------------------------------------------------------------------
-
-
 def test_file_issue_files_arms_and_records(tmp_path: Path) -> None:
     froot, gh, charter = _setup(tmp_path)
     _write_actions(froot, "t1", _file_issue("a"))
@@ -120,11 +103,9 @@ def test_file_issue_files_arms_and_records(tmp_path: Path) -> None:
     assert "Blocked by" in issue["body"]
     assert "<!-- foreman:pepe turn:t1 key:a -->" in issue["body"]
 
-    # The hash recorded in state.json is what amend later compares against.
     assert read_state_snapshot(froot).issues[1].body_hash
 
     kinds = {(e["kind"], e["level"]) for e in _events(froot)}
-    # Arming goes through the label seam: the ready add emits lifecycle_transition.
     assert (EVENT_ACTION_APPLIED, "info") in kinds and ("lifecycle_transition", "info") in kinds
 
 
@@ -143,7 +124,6 @@ def test_blocked_by_key_resolves_to_a_real_number_and_lints_clean(
     assert [o.issue_number for o in result.value.outcomes] == [1, 2]
     body = gh.issue_view(2)["body"]
     assert "Blocked by #1" in body
-    # The rendered body passes the lint contract against exactly that set.
     assert lint_issue_body(body, frozenset({1})) == ()
     assert "<!-- foreman:pepe turn:t1 key:b -->" in body
 
@@ -160,7 +140,6 @@ def test_blocked_by_number_ref_renders_directly(tmp_path: Path) -> None:
 
 def test_file_issues_are_ordered_blockers_first(tmp_path: Path) -> None:
     froot, gh, charter = _setup(tmp_path)
-    # b is declared first but depends on a: a must still get the lower number.
     _write_actions(
         froot,
         "t1",
@@ -189,7 +168,6 @@ def test_blocked_by_cycle_is_refused(tmp_path: Path) -> None:
     assert by_key["a"].outcome == OUTCOME_REFUSED
     assert "cycle" in by_key["a"].reason
     assert by_key["b"].outcome == OUTCOME_REFUSED
-    # One refused action never stops the others.
     assert by_key["c"].outcome == OUTCOME_APPLIED
     assert by_key["c"].issue_number == 1
 
@@ -233,7 +211,6 @@ def test_refused_dependency_refuses_dependents(tmp_path: Path) -> None:
 
 
 def test_duplicate_file_issue_keys_are_refused(tmp_path: Path) -> None:
-    """Two actions sharing a key would mint colliding markers and item ids."""
     froot, gh, charter = _setup(tmp_path)
     _write_actions(froot, "t1", _file_issue("a"), _file_issue("a", title="Other"))
     result = apply_turn(froot, "t1", charter=charter, gh=gh)
@@ -256,7 +233,6 @@ def test_max_open_issues_bound_names_the_bound(tmp_path: Path) -> None:
 
 
 def test_escalated_owned_issue_still_counts_as_open(tmp_path: Path) -> None:
-    """An owned issue in Human needed is open for the bound on purpose."""
     froot, gh, charter = _setup(tmp_path, bounds=CharterBounds(max_open_issues=2))
     gh.create_issue("T1", "b", labels=[OWNER])
     escalated = gh.create_issue("T2", "b", labels=[OWNER, LabelConfig().human_needed])
@@ -281,7 +257,6 @@ def test_max_issues_per_turn_bound_names_the_bound(tmp_path: Path) -> None:
 
 
 def test_model_body_lint_refusal(tmp_path: Path) -> None:
-    """A stray dependency declaration in the model's own body is refused."""
     froot, gh, charter = _setup(tmp_path)
     _write_actions(froot, "t1", _file_issue("a", body="Depends on #99 first."))
     result = apply_turn(froot, "t1", charter=charter, gh=gh)
@@ -293,7 +268,6 @@ def test_model_body_lint_refusal(tmp_path: Path) -> None:
 
 
 def test_outbound_secret_refusal_is_a_refused_action(tmp_path: Path) -> None:
-    """A guard match is a refused action, not an exception (acceptance)."""
     froot, gh, charter = _setup(tmp_path)
     _write_actions(froot, "t1", _file_issue("a", body=f"token: {_TOKEN}"))
     result = apply_turn(froot, "t1", charter=charter, gh=gh)
@@ -316,11 +290,6 @@ def test_private_slug_refusal(tmp_path: Path) -> None:
     assert outcome.outcome == OUTCOME_REFUSED
     assert "private slug" in outcome.reason
     assert gh.issue_list() == []
-
-
-# ---------------------------------------------------------------------------
-# Arming
-# ---------------------------------------------------------------------------
 
 
 def test_arming_propose_leaves_unarmed_with_an_item(tmp_path: Path) -> None:
@@ -371,11 +340,6 @@ def test_arming_item_command_names_the_ready_label(tmp_path: Path) -> None:
     assert item.command == f'gh issue edit 1 --add-label "{READY}"'
 
 
-# ---------------------------------------------------------------------------
-# amend / withdraw / comment authority
-# ---------------------------------------------------------------------------
-
-
 def _file_authored(froot: Path, gh: LocalFileGitHub, charter: Charter) -> int:
     _write_actions(froot, "t0", _file_issue("seed", title="Seed", body="Seed body."))
     result = apply_turn(froot, "t0", charter=charter, gh=gh)
@@ -396,12 +360,10 @@ def test_amend_authored_issue_succeeds_and_preserves_marker(tmp_path: Path) -> N
     body = gh.issue_view(number)["body"]
     assert "New body." in body
     assert "<!-- foreman:pepe turn:t0 key:seed -->" in body
-    # The new live body is the hash any later amend must match.
     assert read_state_snapshot(froot).issues[number].body_hash
 
 
 def test_amend_refused_on_tracked_issue(tmp_path: Path) -> None:
-    """A tracked issue (label added by hand, no marker) can never be amended."""
     froot, gh, charter = _setup(tmp_path)
     tracked = gh.create_issue("Tracked", "hand-labelled", labels=[OWNER])
     _write_actions(
@@ -415,11 +377,8 @@ def test_amend_refused_on_tracked_issue(tmp_path: Path) -> None:
 
 
 def test_amend_refused_after_operator_edit(tmp_path: Path) -> None:
-    """The live body hashing differently than recorded means an operator edit."""
     froot, gh, charter = _setup(tmp_path)
     number = _file_authored(froot, gh, charter)
-    # An operator edit keeps the hidden marker (it is invisible to them) but
-    # changes the body — the recorded hash no longer matches.
     operator_body = gh.issue_view(number)["body"] + "\n\nOperator's own note."
     assert gh.edit_issue_body(number, operator_body)
     _write_actions(
@@ -520,11 +479,6 @@ def test_comment_deduped_on_replay(tmp_path: Path) -> None:
     assert len(gh.issue_view(number)["comments"]) == 1
 
 
-# ---------------------------------------------------------------------------
-# raise_item, memory, propose_done
-# ---------------------------------------------------------------------------
-
-
 def test_raise_item_decision_and_report(tmp_path: Path) -> None:
     froot, gh, charter = _setup(tmp_path)
     _write_actions(
@@ -551,8 +505,6 @@ def test_raise_item_decision_and_report(tmp_path: Path) -> None:
     outcomes = result.value.outcomes
     assert outcomes[0].outcome == OUTCOME_APPLIED
     assert outcomes[1].outcome == OUTCOME_APPLIED
-    # A decision item without options is a type-specific refusal, and the
-    # other actions still applied.
     assert outcomes[2].outcome == OUTCOME_REFUSED
     items = {i.id: i for i in _items(froot)}
     assert items["t1:d1"].kind == "decision"
@@ -576,7 +528,6 @@ def test_write_and_delete_memory(tmp_path: Path) -> None:
 
 
 def test_write_memory_escape_is_refused(tmp_path: Path) -> None:
-    """Memory authority: the resolved path must stay inside memory/."""
     froot, gh, charter = _setup(tmp_path)
     _write_actions(
         froot,
@@ -614,11 +565,6 @@ def test_propose_done_refused_when_standing(tmp_path: Path) -> None:
     assert _items(froot) == ()
 
 
-# ---------------------------------------------------------------------------
-# Pause, dry-run, replay, crash resume
-# ---------------------------------------------------------------------------
-
-
 def test_paused_foreman_skips_every_action(tmp_path: Path) -> None:
     froot, gh, charter = _setup(tmp_path, state="paused")
     _write_actions(froot, "t1", _file_issue("a"))
@@ -629,7 +575,6 @@ def test_paused_foreman_skips_every_action(tmp_path: Path) -> None:
     assert outcome.outcome == OUTCOME_SKIPPED
     assert outcome.reason == "foreman paused"
     assert gh.issue_list() == []
-    # Nothing was processed, so nothing was recorded: a resume applies it.
     assert not applied_path(froot, "t1").exists()
 
 
@@ -642,9 +587,6 @@ def test_pause_mid_turn_stops_remaining_actions(tmp_path: Path, monkeypatch) -> 
     def paused_after_first_check(root: Path) -> ForemanState:
         calls["n"] += 1
         state = original(root)
-        # First call is the main loop's before-action-0 check; every later
-        # call on this binding reports paused and stops the next loop check.
-        # Inside-action helpers bind their own copy — never gated on it.
         return ForemanState(state="paused") if calls["n"] > 1 else state
 
     monkeypatch.setattr(apply_mod, "read_state_snapshot", paused_after_first_check)
@@ -692,7 +634,6 @@ def test_replay_skips_recorded_actions(tmp_path: Path) -> None:
 
 
 def test_crash_between_create_and_record_files_exactly_once(tmp_path: Path, monkeypatch) -> None:
-    """A crash after the issue lands but before the record must not re-file."""
     froot, gh, charter = _setup(tmp_path)
     _write_actions(
         froot,
@@ -715,14 +656,12 @@ def test_crash_between_create_and_record_files_exactly_once(tmp_path: Path, monk
     by_key = {o.key: o for o in result.value.outcomes}
     assert by_key["a"].outcome == OUTCOME_APPLIED
     assert "reused" in by_key["a"].detail
-    # The dependent still resolves the dep's number — exactly one issue #1.
     assert by_key["b"].outcome == OUTCOME_APPLIED
     assert "Blocked by #1" in gh.issue_view(2)["body"]
     assert len(gh.issue_list()) == 2
 
 
 def test_property_apply_twice_equals_apply_once(tmp_path: Path) -> None:
-    """Applying a valid actions.json twice yields the same effects as once."""
     froot, gh, charter = _setup(tmp_path)
     _write_actions(
         froot,

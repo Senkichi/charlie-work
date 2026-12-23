@@ -1,16 +1,3 @@
-"""Is the repo's CI queue backlogged? (DD-13).
-
-Reads the freshest ``runner_allocation`` event that ``ci_fleet``'s allocation
-pass writes (the same event ``ci_headroom`` reads) and returns the target's
-``oldest_queued_seconds`` when it meets the caller's threshold. The value is
-per repo, not per lane: ``ci_fleet`` reports the oldest queued job across the
-repo's runs.
-
-Fails open: missing, stale, malformed or unconfigured data returns ``None``
-(the caller reruns as before). Never raises and never writes an event, so it
-adds no write-gate traffic to the merge driver's pass.
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -38,7 +25,6 @@ def infra_rerun_backlog_seconds(
     now: datetime | None = None,
     max_data_age_minutes: int = 30,
 ) -> int | None:
-    """``oldest_queued_seconds`` for ``repo`` when >= ``threshold_seconds``, else ``None``."""
     if threshold_seconds <= 0 or not repo or repo == "?":
         return None
     try:
@@ -67,7 +53,6 @@ def infra_rerun_backlog_seconds(
 
 
 def infra_rerun_backlog(app: Any) -> int | None:
-    """Oldest queued seconds for this repo when it meets the defer threshold."""
     threshold = app.config.auto_merge.infra_rerun_backlog_defer_seconds
     if threshold <= 0:
         return None
@@ -91,7 +76,6 @@ def defer_infra_rerun_for_backlog(
     ok: bool,
     extra_data: dict[str, Any] | None,
 ) -> CommandResult:
-    """Defer this pass's rerun; record the marker and event on the transition only."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         pr_state = state["prs"].get(str(pr_number), {})

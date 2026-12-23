@@ -1,38 +1,3 @@
-"""Tests for #1970: ``unescalate`` parks a finished local worker branch
-for the local path instead of dropping the issue to the fresh-dispatch
-baseline.
-
-On a backend that cannot publish pull requests (``LocalFileGitHub``)
-there is no PR to point a reviewer at -- the worker's branch IS the
-deliverable. The no-live-PR branch of ``unescalate`` used to drop such
-issues unconditionally: the next dispatch started a fresh worker that
-either discarded the finished commits or escalated straight back through
-#1944's diverged-branch check.
-
-Now a non-empty ``branch_diff`` against the local base parks the issue
-the same way ``park_unpublishable_work`` does at a dead worker --
-``open_passive`` + the ``local_work_ready`` edge (``agent:review-ready``)
-so ``_local_review_packets`` adopts the branch and mints a local review
-record on the next pass. ``--requeue`` keeps the old drop for an operator
-who wants a fresh worker anyway.
-
-Covered here:
-
-- happy path: label edge, status flip, branch preserved, event payload,
-  and a following ``_local_review_packets`` pass adopting the branch;
-- ``--requeue``: the old drop (``unescalated_requeued``) on identical git
-  state;
-- controls: branch at base (empty diff), recorded branch ref gone (diff
-  failure), and a PR-capable backend on identical git state -- the
-  capability probe, not the git state, selects the lane;
-- dry-run reports ``local_work_ready`` without mutating labels or state;
-- CLI wiring: ``--requeue`` reaches ``OrchestratorApp.unescalate``;
-- the rework finding (PR #1987 review): an EXISTING local lane record for
-  the issue is re-armed into the lane by the park (``local_pending``, or
-  ``approved`` when a still-valid approval is on file, with a still-valid
-  terminal verdict voided) instead of being stranded at ``open_passive``.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -66,7 +31,6 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _init_repo(repo_root: Path) -> None:
-    """A fresh git repo on ``main`` with one commit and NO origin remote."""
     repo_root.mkdir(parents=True, exist_ok=True)
     _git(repo_root, "init", "--initial-branch=main")
     _git(repo_root, "config", "user.email", "test@example.test")
@@ -75,7 +39,6 @@ def _init_repo(repo_root: Path) -> None:
 
 
 def _make_branch(repo_root: Path, branch: str) -> str:
-    """Branch off main with one committed file; return the new head sha."""
     _git(repo_root, "checkout", "-b", branch)
     (repo_root / "feat.py").write_text("x = 1\n", encoding="utf-8")
     _git(repo_root, "add", "feat.py")
@@ -115,9 +78,6 @@ def _local_app(repo_root: Path, issues_dir: Path) -> OrchestratorApp:
     config = build_config_from_data(
         {
             "local_issues": {"enabled": True, "issues_dir": "docs/issues"},
-            # Isolate the post-mortem activity probe from any real
-            # sessions.db on the host (same rationale as
-            # _unescalate_fixtures._app).
             "post_mortem": {"db_path": str(repo_root / "missing-sessions.db")},
         }
     )
@@ -127,8 +87,6 @@ def _local_app(repo_root: Path, issues_dir: Path) -> OrchestratorApp:
 
 
 def _seed_escalated(app: OrchestratorApp, issue_number: int, *, branch: str | None) -> None:
-    """The state entry an escalated local issue carries: sink status, the
-    dispatch-recorded ``branch_name``, and a cleared-by-reset reason."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state.setdefault("issues", {})[str(issue_number)] = {
@@ -152,9 +110,6 @@ def _seed_reviewing_lane_record(
     branch: str,
     head: str,
 ) -> None:
-    """Drive the real adoption + packet build so ``prs[N]`` is a live lane
-    record with a current packet (status ``reviewing``) -- the shape an
-    already-in-flight local issue has before something escalates it."""
     labels = app.config.labels
     _write_issue(issues_dir, issue_number, labels=(labels.review_ready,))
     with state_lock(app.paths.state_file):
@@ -180,8 +135,6 @@ def _escalate_lane(
     *,
     reason: str = "max_review_dispatch_attempts_exceeded",
 ) -> None:
-    """The reviewer-attempt-cap escalation shape: record AND issue in the
-    sink, ``agent:human-needed`` on the issue file, attempt budget spent."""
     labels = app.config.labels
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -202,16 +155,7 @@ def _escalate_lane(
     _write_issue(issues_dir, issue_number, labels=(labels.human_needed,))
 
 
-# ---------------------------------------------------------------------------
-# The #1970 regression: a finished local branch is parked, not dropped.
-# ---------------------------------------------------------------------------
-
-
 def test_unescalate_parks_finished_local_branch(tmp_path: Path) -> None:
-    """Escalated issue, local backend, no PR, branch ahead of base:
-    ``unescalate --issue`` leaves the issue ``open_passive`` with
-    ``agent:review-ready`` -- and the next local-path pass adopts the
-    branch into a local review record."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -229,19 +173,14 @@ def test_unescalate_parks_finished_local_branch(tmp_path: Path) -> None:
     assert result.data["label_edge"] == "local_work_ready"
     assert result.data["parked_branch"] == branch
 
-    # State: the open_passive placeholder keeps the branch locator --
-    # adoption resolves the branch through the same field.
     state = load_state(app.paths.state_file)
     entry = state["issues"]["1970"]
     assert entry["status"] == PASSIVE_OPEN_STATUS
     assert entry["branch_name"] == branch
     assert "escalation_reason" not in entry
 
-    # The local_work_ready edge applied: review_ready added, the rest of
-    # the workflow labels stripped.
     assert _label_names(app.gh, 1970) == {labels.review_ready}
 
-    # The event records the edge and the parked branch.
     unescalate_events = _events(state, "unescalate")
     assert len(unescalate_events) == 1
     payload = unescalate_events[0]["payload"]
@@ -249,8 +188,6 @@ def test_unescalate_parks_finished_local_branch(tmp_path: Path) -> None:
     assert payload["parked_branch"] == branch
     assert payload["transitions"]["issue.status"] == ["escalated", PASSIVE_OPEN_STATUS]
 
-    # The next local-path pass adopts the parked issue and mints a local
-    # review record for the branch.
     adopt = app._local_review_packets()
     assert adopt["adopted"] == [{"issue": 1970, "branch": branch, "head": head}]
     state = load_state(app.paths.state_file)
@@ -263,10 +200,6 @@ def test_unescalate_parks_finished_local_branch(tmp_path: Path) -> None:
 
 
 def test_unescalate_requeue_drops_finished_local_branch(tmp_path: Path) -> None:
-    """``--requeue`` on the identical git state keeps the old behavior:
-    status dropped and ``unescalated_requeued`` -- the operator asked for
-    a fresh worker, so the finished branch is left for the next dispatch
-    to resolve, not parked for review."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -288,8 +221,6 @@ def test_unescalate_requeue_drops_finished_local_branch(tmp_path: Path) -> None:
     entry = state["issues"]["1970"]
     assert "status" not in entry
 
-    # Every workflow label stripped, nothing added -- the issue is back
-    # at the fresh-dispatch baseline.
     assert _label_names(app.gh, 1970) == set()
 
     unescalate_events = _events(state, "unescalate")
@@ -297,23 +228,15 @@ def test_unescalate_requeue_drops_finished_local_branch(tmp_path: Path) -> None:
     assert unescalate_events[0]["payload"]["label_edge"] == "unescalated_requeued"
     assert unescalate_events[0]["payload"]["parked_branch"] is None
 
-    # Nothing parked: a local-path pass finds no review-ready issue.
     assert app._local_review_packets()["adopted"] == []
 
 
-# ---------------------------------------------------------------------------
-# Controls: only provably-finished local work is parked.
-# ---------------------------------------------------------------------------
-
-
 def test_unescalate_drops_local_branch_with_no_commits(tmp_path: Path) -> None:
-    """A branch that exists but carries no diff against the local base is
-    empty scaffolding, not finished work -- the old drop stands."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
     branch = "agent/issue-7-empty"
-    _git(repo_root, "branch", branch)  # at main HEAD: zero commits ahead
+    _git(repo_root, "branch", branch)
     app = _local_app(repo_root, issues_dir)
     labels = app.config.labels
     _write_issue(issues_dir, 7, labels=(labels.human_needed,))
@@ -330,9 +253,6 @@ def test_unescalate_drops_local_branch_with_no_commits(tmp_path: Path) -> None:
 
 
 def test_unescalate_drops_when_recorded_branch_missing(tmp_path: Path) -> None:
-    """A recorded ``branch_name`` whose ref no longer resolves cannot be
-    adopted; ``branch_diff`` failing is not proof of work, so the issue
-    drops like before."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -352,8 +272,6 @@ def test_unescalate_drops_when_recorded_branch_missing(tmp_path: Path) -> None:
 
 
 def test_unescalate_drops_when_no_branch_recorded(tmp_path: Path) -> None:
-    """An escalated issue with no ``branch_name`` and no convention-named
-    worktree branch has nothing to park -- the old drop stands."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -372,13 +290,9 @@ def test_unescalate_drops_when_no_branch_recorded(tmp_path: Path) -> None:
 
 
 def test_unescalate_pr_capable_backend_still_drops(tmp_path: Path) -> None:
-    """Identical git state (branch ahead of base) on a PR-capable backend
-    keeps the drop -- the capability probe, not the presence of commits,
-    selects the lane. On a remote backend the branch can be pushed and
-    PRed; there is nothing to park."""
     _init_repo(tmp_path)
     branch = _make_branch(tmp_path, "agent/issue-8-x")
-    app = _app(tmp_path)  # FakeGitHub: publishes_pull_requests defaults True
+    app = _app(tmp_path)
     _seed_escalated(app, 8, branch=branch)
 
     result = app.unescalate(issue_number=8)
@@ -394,8 +308,6 @@ def test_unescalate_pr_capable_backend_still_drops(tmp_path: Path) -> None:
 
 
 def test_unescalate_dry_run_reports_park_without_mutating(tmp_path: Path) -> None:
-    """Dry-run computes the same local_work_ready transition but writes
-    nothing: no status flip, no label edge, no event."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -417,11 +329,6 @@ def test_unescalate_dry_run_reports_park_without_mutating(tmp_path: Path) -> Non
     assert state["issues"]["1970"]["status"] == "escalated"
     assert _events(state, "unescalate") == []
     assert _label_names(app.gh, 1970) == {labels.in_progress, labels.human_needed}
-
-
-# ---------------------------------------------------------------------------
-# CLI wiring: --requeue reaches OrchestratorApp.unescalate.
-# ---------------------------------------------------------------------------
 
 
 def test_cli_unescalate_requeue_flag_reaches_app(tmp_path: Path, monkeypatch) -> None:
@@ -464,22 +371,7 @@ def test_cli_unescalate_requeue_flag_reaches_app(tmp_path: Path, monkeypatch) ->
     assert captured["requeue"] is False
 
 
-# ---------------------------------------------------------------------------
-# PR #1987 rework finding: a local lane record that ALREADY exists for the
-# issue must re-enter the lane under the park. The old behavior reset the
-# record to ``open_passive`` -- a status no local lane phase consumes:
-# adoption skips issues that already have a record, the packet pass sees a
-# current packet and does not rebuild, and the reviewer/merge lanes only
-# select ``reviewing``/``approved`` records. The issue sat at
-# agent:review-ready forever -- a silent strand.
-# ---------------------------------------------------------------------------
-
-
 def test_unescalate_park_rearms_existing_lane_record(tmp_path: Path, monkeypatch) -> None:
-    """Escalated lane record with a CURRENT packet + branch ahead of base:
-    ``unescalate --issue`` parks the issue AND re-arms the record to
-    ``local_pending`` so the next packet pass rebuilds it and the reviewer
-    dispatcher can claim it -- the issue is not stranded."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -498,8 +390,6 @@ def test_unescalate_park_rearms_existing_lane_record(tmp_path: Path, monkeypatch
 
     state = load_state(app.paths.state_file)
     record = state["prs"]["1970"]
-    # Not open_passive: the record re-enters the lane at local_pending,
-    # with the spent attempt budget and the escalation bookkeeping reset.
     assert record["status"] == "local_pending"
     assert record["review_dispatch_attempt_count"] == 0
     assert "escalation_reason" not in record
@@ -510,14 +400,11 @@ def test_unescalate_park_rearms_existing_lane_record(tmp_path: Path, monkeypatch
     transitions = _events(state, "unescalate")[0]["payload"]["transitions"]
     assert transitions["pr.status"] == ["escalated", "local_pending"]
 
-    # The next packet pass rebuilds the existing record (no fresh
-    # adoption) and re-enters it into review.
     rebuilt = app._local_review_packets()
     assert rebuilt["adopted"] == []
     state = load_state(app.paths.state_file)
     assert state["prs"]["1970"]["status"] == "reviewing"
 
-    # And the reviewer dispatcher really can claim it -- no strand.
     def _fake_launch(*args, **kwargs) -> ClaudeWorkerRecord:
         return ClaudeWorkerRecord(
             issue_number=1970,
@@ -539,11 +426,6 @@ def test_unescalate_park_rearms_existing_lane_record(tmp_path: Path, monkeypatch
 
 
 def test_unescalate_park_voids_still_valid_terminal_verdict(tmp_path: Path) -> None:
-    """An escalated lane record carrying a request_changes verdict still
-    valid at the branch head gets the same void the remote path performs:
-    the verdict is archived to a pending stub so the rebuilt record is
-    dispatchable -- a still-valid terminal decision would make
-    ``_local_dispatch_reviewers`` skip it forever."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -568,12 +450,9 @@ def test_unescalate_park_voids_still_valid_terminal_verdict(tmp_path: Path) -> N
     assert result.data["verdict_voided"] is True
     state = load_state(app.paths.state_file)
     assert state["prs"]["1970"]["status"] == "local_pending"
-    # The flat decision file is a pending stub again -- not the terminal
-    # verdict that would make dispatch skip the record.
     decision = app._review_decision(1970)
     assert decision["decision"] == "pending"
     assert decision["reviewed_head_sha"] == head
-    # The voided verdict is preserved in the rounds archive.
     assert (app.paths.prs / "pr-1970" / "rounds").is_dir()
 
     rebuilt = app._local_review_packets()
@@ -583,11 +462,6 @@ def test_unescalate_park_voids_still_valid_terminal_verdict(tmp_path: Path) -> N
 
 
 def test_unescalate_park_restores_valid_approval_to_merge_lane(tmp_path: Path) -> None:
-    """An escalated lane record whose approval is still valid at the
-    branch head re-enters through ``approved`` -- the merge gate's own
-    selection status -- instead of going back through review (the remote
-    path's deliberate never-void-approved rule, applied to the local
-    lane)."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -611,8 +485,6 @@ def test_unescalate_park_restores_valid_approval_to_merge_lane(tmp_path: Path) -
     assert result.data["verdict_voided"] is False
     state = load_state(app.paths.state_file)
     record = state["prs"]["1970"]
-    # ``_local_merge_approved`` selects exactly this status -- the record
-    # is back in a lane instead of stranded.
     assert record["status"] == "approved"
     assert record["review_dispatch_attempt_count"] == 0
     assert "escalation_reason" not in record

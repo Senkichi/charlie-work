@@ -1,22 +1,3 @@
-"""Tests for the recorded-vs-collected gate (issue #1621).
-
-Covers:
-
-* :func:`count_junit_testcases` -- counting ``<testcase>`` elements and
-  summing ``<testsuite tests=...>`` attributes (single + multiple suites,
-  xdist-style multi-suite, missing attributes, malformed XML).
-* :func:`count_collected_tests` -- the three collect-only formats: the
-  ``N tests collected`` summary line, the ``-q`` ``file: count`` per-file
-  format (summed), and the non-``-q`` node-ID-per-line format (counted).
-* :func:`compare_recorded_vs_collected` -- the recorded-vs-collected
-  assertion: pass on equality, fail on truncation (recorded < collected),
-  fail on internal junit inconsistency, fail on empty sides.
-* :func:`render_gate_report` -- report rendering for pass and fail.
-* The CLI command ``charlie junit-recorded-check``: pass, fail, missing
-  files, --output.
-* Rule #9 compliance: no hardcoded test count in the gate source.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -38,13 +19,7 @@ from charlie_work.junit_recorded_gate_command import (
 )
 
 
-# ---------------------------------------------------------------------------
-# count_junit_testcases
-# ---------------------------------------------------------------------------
-
-
 def test_count_junit_single_suite() -> None:
-    """A single <testsuite> with N <testcase> elements counts N."""
     xml = (
         '<?xml version="1.0" encoding="utf-8"?>'
         '<testsuites name="pytest tests">'
@@ -61,7 +36,6 @@ def test_count_junit_single_suite() -> None:
 
 
 def test_count_junit_multi_suite_xdist() -> None:
-    """Multiple <testsuite> blocks (xdist) are summed across the tree."""
     xml = (
         "<testsuites>"
         '<testsuite name="pytest" tests="2" errors="0" failures="0" skipped="0">'
@@ -81,9 +55,6 @@ def test_count_junit_multi_suite_xdist() -> None:
 
 
 def test_count_junit_internal_inconsistency_detected() -> None:
-    """testcase count != testsuite tests attr -> internal_consistency_ok False."""
-    # tests attribute says 5 but only 3 testcase elements exist -- the
-    # junit writer lost records (the #1621 failure shape).
     xml = (
         '<testsuites><testsuite name="pytest" tests="5" errors="0" failures="0" skipped="0">'
         '<testcase classname="t" name="a" time="0" />'
@@ -98,7 +69,6 @@ def test_count_junit_internal_inconsistency_detected() -> None:
 
 
 def test_count_junit_missing_tests_attr_falls_back_to_element_count() -> None:
-    """A suite without a tests attr does not spuriously flag inconsistency."""
     xml = (
         '<testsuites><testsuite name="pytest">'
         '<testcase classname="t" name="a" time="0" />'
@@ -112,20 +82,13 @@ def test_count_junit_missing_tests_attr_falls_back_to_element_count() -> None:
 
 
 def test_count_junit_malformed_xml_returns_zero() -> None:
-    """Malformed XML returns a zero count (fail-closed), not a raised exception."""
     result = count_junit_testcases("<not><closed>")
     assert result.testcase_count == 0
     assert result.suite_tests_attr == 0
     assert result.internal_consistency_ok is False
 
 
-# ---------------------------------------------------------------------------
-# count_collected_tests
-# ---------------------------------------------------------------------------
-
-
 def test_count_collected_summary_line() -> None:
-    """The 'N tests collected' summary line is the authoritative count."""
     output = (
         "tests/test_foo.py::test_a\n"
         "tests/test_foo.py::test_b\n"
@@ -136,16 +99,11 @@ def test_count_collected_summary_line() -> None:
 
 
 def test_count_collected_q_file_count_format() -> None:
-    """The -q 'file: count' format is summed across every per-file line."""
-    # pytest 9.x -q format: no summary line, one 'file: count' line per file.
     output = "tests/test_foo.py: 10\ntests/test_bar.py: 5\ntests/test_baz.py: 241\n"
     assert count_collected_tests(output) == 256
 
 
 def test_count_collected_q_format_matches_real_repo_total() -> None:
-    """The -q per-file sum reproduces the issue's observed collected total."""
-    # A representative slice of the real `pytest --collect-only -q` output
-    # (pytest 9.x -q format). The gate sums the per-file counts.
     output = (
         "tests/test_worktree.py: 241\ntests/test_charlie_work.py: 11\ntests/test_janitor.py: 1\n"
     )
@@ -153,7 +111,6 @@ def test_count_collected_q_format_matches_real_repo_total() -> None:
 
 
 def test_count_collected_node_id_format_no_summary() -> None:
-    """Non-q node-ID lines without a summary are counted directly."""
     output = (
         "tests/test_foo.py::test_a\n"
         "tests/test_foo.py::TestClass::test_b\n"
@@ -163,21 +120,14 @@ def test_count_collected_node_id_format_no_summary() -> None:
 
 
 def test_count_collected_empty_output_returns_zero() -> None:
-    """Empty / unrecognised output yields 0 (fail-closed)."""
     assert count_collected_tests("") == 0
     assert count_collected_tests("no tests collected\n") == 0
     assert count_collected_tests("some random stderr noise\n") == 0
 
 
 def test_count_collected_summary_line_wins_over_file_counts() -> None:
-    """When both a summary line and file counts are present, the summary wins."""
     output = "tests/test_foo.py: 10\ntests/test_bar.py: 5\n7 tests collected in 0.1s\n"
     assert count_collected_tests(output) == 7
-
-
-# ---------------------------------------------------------------------------
-# compare_recorded_vs_collected
-# ---------------------------------------------------------------------------
 
 
 _JUNIT_3 = (
@@ -191,7 +141,6 @@ _COLLECT_3 = "tests/test_foo.py: 3\n"
 
 
 def test_compare_passes_when_recorded_equals_collected() -> None:
-    """Equal recorded and collected counts pass the gate."""
     result = compare_recorded_vs_collected(_JUNIT_3, _COLLECT_3)
     assert result.ok is True
     assert result.recorded == 3
@@ -200,8 +149,6 @@ def test_compare_passes_when_recorded_equals_collected() -> None:
 
 
 def test_compare_fails_on_truncated_tail() -> None:
-    """recorded < collected is the #1621 truncation failure mode -> fail."""
-    # Collected 6245, junit recorded only 5269 (the L09 reviewer run 1 shape).
     collect = "tests/test_big.py: 6245\n"
     junit = (
         '<testsuites><testsuite name="pytest" tests="5269" errors="0" '
@@ -221,9 +168,6 @@ def test_compare_fails_on_truncated_tail() -> None:
 
 
 def test_compare_fails_on_internal_junit_inconsistency() -> None:
-    """testcase count != testsuite tests attr surfaces a junit_internal finding."""
-    # recorded elements == collected (3 == 3), but the tests attr says 5 --
-    # the junit writer lost records in its own bookkeeping.
     junit = (
         '<testsuites><testsuite name="pytest" tests="5" errors="0" failures="0" skipped="0">'
         '<testcase classname="t" name="a" time="0" />'
@@ -238,7 +182,6 @@ def test_compare_fails_on_internal_junit_inconsistency() -> None:
 
 
 def test_compare_fails_on_empty_junit() -> None:
-    """An empty / malformed junit surfaces empty_junit and recorded_vs_collected."""
     result = compare_recorded_vs_collected("<not><closed>", _COLLECT_3)
     assert result.ok is False
     kinds = {f.kind for f in result.findings}
@@ -247,7 +190,6 @@ def test_compare_fails_on_empty_junit() -> None:
 
 
 def test_compare_fails_on_empty_collect() -> None:
-    """An empty collect-only output surfaces empty_collect and recorded_vs_collected."""
     result = compare_recorded_vs_collected(_JUNIT_3, "")
     assert result.ok is False
     kinds = {f.kind for f in result.findings}
@@ -256,7 +198,6 @@ def test_compare_fails_on_empty_collect() -> None:
 
 
 def test_compare_extra_in_junit_fails() -> None:
-    """recorded > collected also fails (extra records, not just truncation)."""
     collect = "tests/test_foo.py: 2\n"
     junit = (
         '<testsuites><testsuite name="pytest" tests="3" errors="0" failures="0" skipped="0">'
@@ -272,13 +213,7 @@ def test_compare_extra_in_junit_fails() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# render_gate_report
-# ---------------------------------------------------------------------------
-
-
 def test_render_report_pass() -> None:
-    """A passing result renders a one-line PASSED summary."""
     result = compare_recorded_vs_collected(_JUNIT_3, _COLLECT_3)
     report = render_gate_report(result)
     assert "PASSED" in report
@@ -286,18 +221,12 @@ def test_render_report_pass() -> None:
 
 
 def test_render_report_fail_lists_findings() -> None:
-    """A failing result renders the findings list with counts."""
     result = compare_recorded_vs_collected(_JUNIT_3, "tests/test_foo.py: 10\n")
     report = render_gate_report(result)
-    assert "FAILED" not in report  # render_gate_report uses markdown headings
+    assert "FAILED" not in report
     assert "recorded_vs_collected" in report
     assert "Recorded" in report
     assert "Collected" in report
-
-
-# ---------------------------------------------------------------------------
-# compare_recorded_vs_collected_multi (DD-3: one junit per shard)
-# ---------------------------------------------------------------------------
 
 
 def _junit(*names: str, classname: str = "t") -> str:
@@ -327,7 +256,6 @@ def test_multi_sums_counts_across_shards() -> None:
 
 
 def test_multi_flags_duplicate_even_when_counts_balance() -> None:
-    # Shard 1 ran a+b, shard 2 ran b again and omitted c: 3 recorded == 3 collected.
     result = compare_recorded_vs_collected_multi([_junit("a", "b"), _junit("b")], _COLLECT_3)
     assert result.ok is False
     kinds = [f.kind for f in result.findings]
@@ -351,11 +279,6 @@ def test_multi_with_no_files_is_empty_junit() -> None:
     assert "empty_junit" in {f.kind for f in result.findings}
 
 
-# ---------------------------------------------------------------------------
-# CLI command
-# ---------------------------------------------------------------------------
-
-
 def _make_cli_args(
     tmp_path: Path,
     *,
@@ -363,7 +286,6 @@ def _make_cli_args(
     collect: str = "collected.txt",
     output: str | None = None,
 ) -> argparse.Namespace:
-    """Build the argparse namespace for ``junit-recorded-check``."""
     return argparse.Namespace(
         command="junit-recorded-check",
         junit=junit,
@@ -377,7 +299,6 @@ def _make_cli_args(
 
 
 def _apply_cli_mocks(monkeypatch, tmp_path: Path) -> None:
-    """Mock ``cli.bootstrap_command`` to return a context rooted at *tmp_path*."""
     from charlie_work import cli as cli_module
 
     def mock_bootstrap(args):
@@ -396,7 +317,6 @@ def _apply_cli_mocks(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_cli_passes_when_recorded_equals_collected(monkeypatch, tmp_path: Path) -> None:
-    """The CLI command passes when junit testcase count == collected count."""
     _apply_cli_mocks(monkeypatch, tmp_path)
     (tmp_path / "pytest-junit.xml").write_text(_JUNIT_3, encoding="utf-8")
     (tmp_path / "collected.txt").write_text(_COLLECT_3, encoding="utf-8")
@@ -408,7 +328,6 @@ def test_cli_passes_when_recorded_equals_collected(monkeypatch, tmp_path: Path) 
 
 
 def test_cli_fails_on_truncation(monkeypatch, tmp_path: Path) -> None:
-    """The CLI command fails when recorded < collected (truncated tail)."""
     _apply_cli_mocks(monkeypatch, tmp_path)
     (tmp_path / "pytest-junit.xml").write_text(_JUNIT_3, encoding="utf-8")
     (tmp_path / "collected.txt").write_text("tests/test_foo.py: 10\n", encoding="utf-8")
@@ -419,7 +338,6 @@ def test_cli_fails_on_truncation(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_cli_fails_on_missing_junit_file(monkeypatch, tmp_path: Path) -> None:
-    """A missing junit file returns ok=False (fail-closed), not a crash."""
     _apply_cli_mocks(monkeypatch, tmp_path)
     (tmp_path / "collected.txt").write_text(_COLLECT_3, encoding="utf-8")
     result = run_junit_recorded_check_command(_make_cli_args(tmp_path))
@@ -428,7 +346,6 @@ def test_cli_fails_on_missing_junit_file(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_cli_fails_on_missing_collect_file(monkeypatch, tmp_path: Path) -> None:
-    """A missing collect file returns ok=False (fail-closed), not a crash."""
     _apply_cli_mocks(monkeypatch, tmp_path)
     (tmp_path / "pytest-junit.xml").write_text(_JUNIT_3, encoding="utf-8")
     result = run_junit_recorded_check_command(_make_cli_args(tmp_path))
@@ -437,7 +354,6 @@ def test_cli_fails_on_missing_collect_file(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_cli_writes_output_file(monkeypatch, tmp_path: Path) -> None:
-    """``--output`` writes the gate report to the named file."""
     _apply_cli_mocks(monkeypatch, tmp_path)
     (tmp_path / "pytest-junit.xml").write_text(_JUNIT_3, encoding="utf-8")
     (tmp_path / "collected.txt").write_text(_COLLECT_3, encoding="utf-8")
@@ -448,26 +364,10 @@ def test_cli_writes_output_file(monkeypatch, tmp_path: Path) -> None:
     assert "PASSED" in report
 
 
-# ---------------------------------------------------------------------------
-# Rule #9 compliance: no hardcoded test count in the gate source
-# ---------------------------------------------------------------------------
-
-
 def test_no_hardcoded_test_count_in_gate_source() -> None:
-    """The gate source contains no hardcoded expected test count (rule #9).
-
-    Both counts are derived from pytest's own output at runtime; a literal
-    like ``6245`` or ``5959`` in the gate logic would be a brittle hardcoded
-    list. The issue numbers and example counts appear only in docstrings and
-    comments (which ``ast.get_docstring`` / string literals would surface),
-    so we scan only call positions -- but a simpler guard is to assert no
-    integer literal > 1000 appears in a function body outside a docstring.
-    """
     import charlie_work.junit_recorded_gate as mod
 
     tree = ast.parse(ast.unparse(ast.parse(open(mod.__file__, encoding="utf-8").read())))
-    # Walk only function bodies (not module docstrings, not standalone string
-    # literals that are docstrings) for large integer literals.
     big_literals: list[int] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.FunctionDef):
@@ -481,22 +381,10 @@ def test_no_hardcoded_test_count_in_gate_source() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# CI workflow shell compatibility (issue #1621 / PR #1624 rework)
-# ---------------------------------------------------------------------------
-
 _CI_YML = Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yml"
 
 
 def test_ci_gate_steps_use_bash_shell() -> None:
-    """The recorded-vs-collected CI steps must declare ``shell: bash``.
-
-    DD-4 moved the suite run into the ``tests-shard`` matrix and the
-    recorded-vs-collected check into the ``Tests`` aggregate. Both bodies
-    use bash syntax (``\\`` continuations, ``$VAR`` expansion); the shard runs
-    on windows-latest whose default shell is pwsh, which cannot parse them
-    (the #1624 ParserError). Reverting either ``shell: bash`` fails here.
-    """
     assert _CI_YML.exists(), f"ci.yml not found at {_CI_YML}"
     workflow = yaml.safe_load(_CI_YML.read_text(encoding="utf-8"))
 
@@ -504,7 +392,6 @@ def test_ci_gate_steps_use_bash_shell() -> None:
     assert shard_steps["Run test shard"].get("shell") == "bash"
 
     tests_steps = {s["name"]: s for s in workflow["jobs"]["Tests"]["steps"] if "name" in s}
-    # YAML strips "#1621)" as a comment from the unquoted name; match by prefix.
     gate_step = next(
         s for n, s in tests_steps.items() if n.startswith("Recorded-vs-collected check")
     )

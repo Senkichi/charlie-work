@@ -1,13 +1,3 @@
-"""Shared fakes/helpers for the rework-dispatch test modules.
-
-Hoisted verbatim out of ``tests/test_charlie_work.py`` (issue #1547, Track-1
-wave 1/8) when the rework/dry-run dispatch and infra-blocked routing seams
-were split into seam-named siblings -- the ``tests/_*.py`` hoisted-fixture
-convention is the sanctioned import target for shared test helpers (see
-``tests/test_zero_cross_test_import_guard.py``). ``test_charlie_work.py``
-itself imports the four helpers its remaining tests still use.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -44,20 +34,11 @@ from charlie_work.workflow import OrchestratorApp
 from charlie_work.write_gate import WriteGate
 
 
-# Issue #1264 (W6 PR2): the WriteGate must carry THIS test's own state_file
-# as state_path -- WriteGate.save_state() writes to self.state_path, not to
-# whatever path the converted function was also given.
 def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
     return WriteGate(dry_run=dry_run, state_path=state_file, repo="charlie-work")
 
 
 class _FakeGitHubWithInfraBlockedJob(FakeGitHubWithChecksAndAnnotations):
-    """FakeGitHub whose ``actions_job`` returns a configurable per-job-id mapping.
-
-    Simulates the Actions API response for a budget-exhausted / runner-outage
-    job: zero steps, FAILURE conclusion, optionally a billing annotation.
-    """
-
     def __init__(
         self,
         checks: list[dict[str, Any]] | None = None,
@@ -86,26 +67,12 @@ def _dispatch_rework_config() -> OrchestratorConfig:
 
 
 def _normalize_ws(text: str) -> str:
-    """Collapse whitespace (including the template's hard line-wraps) so
-    substring assertions don't depend on exact word-wrap columns."""
     return " ".join(text.split())
 
 
 def _init_repo_with_remote_inline(tmp_path: Path) -> tuple[Path, Path]:
-    """Create a bare origin remote + local clone with one commit on main.
-
-    Inlined here (instead of importing from test_worktree.py) so this test
-    module stays self-contained for the salvage-push regression tests.
-    Returns ``(remote, repo_root)``.
-
-    Mirrors ``test_worktree._init_repo(bare=True)``: a bare repo cannot
-    receive commits directly, so a temporary non-bare repo is initialized
-    with ``--initial-branch=main``, seeded with one commit, then cloned
-    with ``--bare`` to produce the remote.
-    """
     import shutil
 
-    # Build a temp non-bare repo with one commit on main, then clone --bare.
     temp_repo = tmp_path / "remote-temp"
     temp_repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -184,7 +151,6 @@ def _api_worker_config_for_test(
     provider_name: str = "kimi-k3",
     api_key_env: str = "MOONSHOT_API_KEY",
 ) -> Any:
-    """Build an ApiWorkerConfig for rescue-tier combined-manifest tests."""
     from charlie_work.config import ApiBudgetConfig, ApiProviderConfig, ApiWorkerConfig
 
     provider = ApiProviderConfig(
@@ -209,10 +175,6 @@ def _api_worker_config_for_test(
 def _fake_dispatch_sessions_writing_manifests(
     manifest_writes: list[str], tmp_path: Path
 ) -> Callable[..., list[Any]]:
-    """Build a fake dispatch_sessions that writes manifest+results like the real
-    one, recording the adapter label each call used. This lets a rework test
-    verify the combined trailing write's label without launching workers."""
-
     def _fake(_repo_root, manifest_path, results_path, settings, requests):
         from charlie_work.adapters import (
             SessionDispatchResult,
@@ -242,8 +204,6 @@ def _fake_dispatch_sessions_writing_manifests(
 
 
 def _seed_two_rework_issues(paths, config: Any, *, rescue_issue_numbers: set[int]) -> None:
-    """Seed state with two rework_requested issues (123 normal, 124 rescue-marked)
-    and open PRs, plus rework prompts on disk."""
     paths.root.mkdir(parents=True, exist_ok=True)
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
@@ -263,8 +223,6 @@ def _seed_two_rework_issues(paths, config: Any, *, rescue_issue_numbers: set[int
 
 
 class _TwoReworkIssuesGitHub(FakeGitHub):
-    """FakeGitHub with two issues (123, 124) and two open PRs (456, 457)."""
-
     def __init__(self) -> None:
         super().__init__()
         self.issues.append(
@@ -295,7 +253,6 @@ class _TwoReworkIssuesGitHub(FakeGitHub):
 
 
 def _blocked_env_timestamps(n: int) -> list[str]:
-    """``n`` recent ISO timestamps for pre-seeding ``blocked_environment_at``."""
     return [
         (datetime.now(UTC) - timedelta(minutes=i)).isoformat().replace("+00:00", "Z")
         for i in range(n)
@@ -305,17 +262,6 @@ def _blocked_env_timestamps(n: int) -> list[str]:
 def _rework_launch_at_redispatch_cap_app(
     tmp_path: Path, fake_host: Callable[..., Any], *, pid: int, process_start_time: float
 ) -> tuple[OrchestratorApp, FakeWorkerLauncher]:
-    """A ``dispatch_rework`` fixture whose next launch succeeds and trips the cap.
-
-    Issue 123 is ``rework_requested`` with ``redispatch_at`` already at
-    ``max_auto_redispatch`` and no recorded ``reviewed_head_sha``, so the
-    pre-launch no-op check has nothing to compare and the launch goes ahead;
-    counting that launch puts the issue one over the cap. The record also
-    carries a previous dispatch epoch's Worker facts and prompt path, so a
-    test can tell this launch's values from leftovers. The scripted launcher
-    (installed as the ``worker_launch`` Host port) reports ``pid`` and
-    ``process_start_time`` for every request and logs the requests it saw.
-    """
     config = OrchestratorConfig(
         devin=DevinConfig(dispatch_command=(sys.executable, "-c", "print('ok')")),
         worker=WorkerRoleConfig(harness="command"),

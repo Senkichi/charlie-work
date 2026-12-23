@@ -1,5 +1,3 @@
-"""/history over real HTTP: served from the per-(tab, range) cache, never per request."""
-
 from __future__ import annotations
 
 import http.client
@@ -63,15 +61,15 @@ def test_history_is_served_from_the_cache(served) -> None:
     assert status == 200 and resp.getheader("Content-Security-Policy") == CSP
     assert '<button type="button" id="tab-quality" data-tab="quality" aria-pressed="true"' in body
     assert 'class="takeaway"' in body
-    assert served.httpd.app.history.misses == 4  # one range: every tab (for the tab dots)
+    assert served.httpd.app.history.misses == 4
     _get(served, "/history?range=7d&tab=quality")
     _get(served, "/history?tab=QUALITY&range=7d")
-    _get(served, "/history")  # defaults: flow, 7d -- the same four cache keys
+    _get(served, "/history")
     status, frag, _ = _get(served, "/history/fragment?range=7d")
     assert status == 200 and frag.startswith('<div id="hist"') and "<html" not in frag
-    assert served.httpd.app.history.misses == 4  # same range: no second query
+    assert served.httpd.app.history.misses == 4
     _get(served, "/history/fragment?range=30d")
-    assert served.httpd.app.history.misses == 8  # the range is part of the key
+    assert served.httpd.app.history.misses == 8
 
 
 def test_history_unknown_params_fall_back_and_subpaths_404(served) -> None:
@@ -79,11 +77,11 @@ def test_history_unknown_params_fall_back_and_subpaths_404(served) -> None:
     assert status == 200 and 'id="tab-flow" data-tab="flow" aria-pressed="true"' in body
     assert 'id="range-7d" data-range="7d" aria-pressed="true"' in body
     assert "<script>&" not in body
-    for path in ("/history/flow", "/nope/x"):  # house-style 404: nav, skip link, h1
+    for path in ("/history/flow", "/nope/x"):
         status, body, resp = _get(served, path)
         assert status == 404 and 'class="dmissing"' in body and "<h1" in body, path
         assert resp.getheader("Content-Type", "").startswith("text/html"), path
-    assert _get(served, "/api/nope")[0] == 404  # machine paths stay plain text
+    assert _get(served, "/api/nope")[0] == 404
 
 
 def test_history_without_a_rollup_db_says_so() -> None:

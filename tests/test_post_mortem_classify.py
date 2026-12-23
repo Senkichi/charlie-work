@@ -1,12 +1,3 @@
-"""``classify_and_record`` classification and extraction tests.
-
-Split out of ``tests/test_post_mortem.py`` (issue #1567, Track 1): the
-worker_blocked detection path (with mutation gate), chat_message extraction
-(tool_call_id join, non-JSON degradation), graceful degradation for missing /
-schema-drifted / unmatched sessions.db, the disabled no-op, and
-config-extensible ``signature_rules``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -30,22 +21,7 @@ from charlie_work.post_mortem import (
 )
 
 
-# ---------------------------------------------------------------------------
-# worker_blocked detection (with mutation gate)
-# ---------------------------------------------------------------------------
-
-
 def test_classify_and_record_detects_worker_blocked(tmp_path: Path) -> None:
-    """A role=tool node whose content is prefixed 'Tool blocked:' (the
-    documented push-gate hook block payload shape) must be classified as
-    failure_kind='worker_blocked', with the reason stripped of the prefix
-    and the terminal tool name recovered.
-
-    MUTATION GATE: this test's ability to fail is verified by mutating
-    post_mortem._BLOCK_CONTENT_PREFIX in _classify_nodes (see the module-
-    level docstring below for the verbatim transcript recorded during
-    development). Reverting the source restores a pass.
-    """
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -81,9 +57,6 @@ def test_classify_and_record_detects_worker_blocked(tmp_path: Path) -> None:
 
 
 def test_classify_and_record_no_block_signature_returns_none(tmp_path: Path) -> None:
-    """A session whose tool nodes contain no block signature must return
-    None (fall through to existing log-tail classification) and record a
-    post-mortem with failure_kind=None."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -106,11 +79,6 @@ def test_classify_and_record_no_block_signature_returns_none(tmp_path: Path) -> 
 
 
 def test_classify_and_record_writes_failure_kind_to_devin_sidecar(tmp_path: Path) -> None:
-    """When worker_blocked is detected, the devin-shell sidecar must be
-    updated with failure_kind='worker_blocked' directly (the mechanism that
-    makes sidecar_failure.record_sidecar_failure's existing "skip if already
-    classified" short-circuit take over when reached through
-    AdapterFateProfile.record_failure)."""
     from charlie_work.devin_shell import SessionRecord, _sidecar_path, _write_json
 
     db_path = tmp_path / "sessions.db"
@@ -144,11 +112,6 @@ def test_classify_and_record_writes_failure_kind_to_devin_sidecar(tmp_path: Path
 
 
 def test_extract_resolves_tool_name_via_tool_call_id_join(tmp_path: Path) -> None:
-    """The REAL chat_message shape puts the tool name in the assistant
-    node's ``tool_calls[].name``, not in the tool-result node's content —
-    the extractor must resolve ``MessageNode.tool_name`` by joining the
-    tool node's ``tool_call_id`` back to the assistant's tool_calls, and
-    classification must surface it as ``terminal_tool``."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -193,14 +156,10 @@ def test_extract_resolves_tool_name_via_tool_call_id_join(tmp_path: Path) -> Non
     tool_node = record.message_nodes[-1]
     assert tool_node.tool_name == "bash"
     assert tool_node.content.startswith("Tool blocked:")
-    # Epoch created_at is normalized to ISO-8601 in the sidecar.
     assert tool_node.created_at == "2026-07-11T11:58:00+00:00"
 
 
 def test_extract_non_json_chat_message_degrades_to_raw_content(tmp_path: Path) -> None:
-    """A chat_message blob that is not JSON (or not a dict) must degrade to
-    role="" with the raw text as content — never raise, and never abort the
-    rest of the extraction (the surrounding parseable nodes still classify)."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -231,14 +190,7 @@ def test_extract_non_json_chat_message_degrades_to_raw_content(tmp_path: Path) -
     assert raw_node.content == "this is not json at all"
 
 
-# ---------------------------------------------------------------------------
-# Degradation: locked / absent / schema-drifted DB never raises
-# ---------------------------------------------------------------------------
-
-
 def test_classify_and_record_missing_db_degrades_gracefully(tmp_path: Path) -> None:
-    """A sessions.db path that does not exist must record extraction_error
-    and return None — never raise."""
     db_path = tmp_path / "does-not-exist" / "sessions.db"
     config = _config_with_db(db_path)
     worker = _make_worker()
@@ -254,14 +206,9 @@ def test_classify_and_record_missing_db_degrades_gracefully(tmp_path: Path) -> N
 
 
 def test_classify_and_record_schema_drift_degrades_gracefully(tmp_path: Path) -> None:
-    """A sessions.db whose schema doesn't match what this module expects
-    (e.g. missing message_nodes table) must record extraction_error and
-    return None — never raise."""
     db_path = tmp_path / "sessions.db"
     conn = sqlite3.connect(db_path)
     try:
-        # Only a "sessions" table with a totally different schema - no
-        # working_directory/created_at columns at all.
         conn.execute("CREATE TABLE sessions (id TEXT PRIMARY KEY, unrelated_column TEXT)")
         conn.execute("INSERT INTO sessions (id, unrelated_column) VALUES ('sess-1', 'x')")
         conn.commit()
@@ -282,8 +229,6 @@ def test_classify_and_record_schema_drift_degrades_gracefully(tmp_path: Path) ->
 
 
 def test_classify_and_record_disabled_is_a_noop(tmp_path: Path) -> None:
-    """post_mortem.enabled=False must skip extraction entirely (no sidecar
-    written), per the config's opt-out contract."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -300,9 +245,6 @@ def test_classify_and_record_disabled_is_a_noop(tmp_path: Path) -> None:
 
 
 def test_classify_and_record_no_matching_session_degrades_gracefully(tmp_path: Path) -> None:
-    """A DB that opens fine but has no session matching this worker's
-    working_directory/time window must record matched=False with a reason,
-    not raise."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -322,14 +264,7 @@ def test_classify_and_record_no_matching_session_degrades_gracefully(tmp_path: P
     assert record.extraction_error is not None
 
 
-# ---------------------------------------------------------------------------
-# config-extensible signature_rules
-# ---------------------------------------------------------------------------
-
-
 def test_classify_and_record_uses_custom_signature_rules(tmp_path: Path) -> None:
-    """signature_rules is config-extensible: a custom pattern/kind not in
-    the default two rules must still classify correctly."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,

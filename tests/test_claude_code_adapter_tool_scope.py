@@ -1,14 +1,3 @@
-"""Issue #2836 launch-argv tool-scope and MCP-isolation coverage.
-
-Extracted here rather than appended to
-``tests/test_claude_code_adapter_launch_review.py`` because that module was
-already near the file-size cap (tests/test_file_size_ratchet.py): the full
-``launch_claude_worker`` argv assertions for both roles, the
-caller-supplied-template strip, both kill switches, the ``cli_pins`` argv
-invariance, and the quota probe's argv. The pure ``_apply_tool_scope``
-rewriter units live in ``tests/test_claude_code_adapter_command_template.py``.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -44,17 +33,6 @@ def _assert_isolated(argv: tuple[str, ...]) -> None:
 
 @pytest.fixture(autouse=True)
 def _no_real_spawn(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
-    """Keep every test in this module off real subprocess spawns (issue #2689).
-
-    These tests assert only on the rendered argv. A review launch with the
-    default template (or a template whose argv[0] is the literal ``claude``)
-    resolves to the real binary on a host that has the CLI installed and
-    spawns a live agent session -- and fails with WinError 2 on a CI runner
-    that does not. Faking the two seams -- ``popen_worker`` and
-    ``create_review_checkout`` -- makes the result independent of the host.
-    Returns the argv list of every (faked) spawn so a test can prove the
-    launch reached the spawn seam.
-    """
     spawned: list[tuple[str, ...]] = []
 
     def fake_popen_worker(command, *args, **kwargs):
@@ -125,8 +103,6 @@ def test_launch_claude_worker_review_argv_pins_reviewer_tool_scope(
 def test_launch_claude_worker_command_template_tool_override_stripped_for_both_roles(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A caller-supplied command_template carrying its own wider --tools /
-    --mcp-config comes out with only the configured scope, both roles."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "reviews"
@@ -183,8 +159,6 @@ def test_launch_claude_worker_command_template_tool_override_stripped_for_both_r
 def test_launch_claude_worker_tool_kill_switches(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """worker_tools: "" adds no --tools flag; isolate_mcp: false adds no MCP
-    flags — both restore today's (pre-#2836) argv shape."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -210,8 +184,6 @@ def test_launch_claude_worker_tool_kill_switches(
 def test_launch_claude_worker_cli_pins_path_argv_has_no_tool_scope_flags(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The cli_pins (non-Claude CLI) path's argv is unchanged: no --tools and
-    no MCP-isolation flags may leak into a foreign CLI's argv."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -241,8 +213,6 @@ def test_launch_claude_worker_cli_pins_path_argv_has_no_tool_scope_flags(
 def test_quota_probe_argv_carries_reviewer_tool_scope(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """run_quota_probe builds its argv from _REVIEW_COMMAND_TEMPLATE, so it
-    gets the reviewer tool scope + MCP isolation pins too (issue #2836)."""
     captured: list[tuple] = []
 
     def fake_run_captured(argv, **kwargs):

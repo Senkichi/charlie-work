@@ -1,50 +1,3 @@
-"""CLI command layer for the private-slug ratchet gate (issue #1502).
-
-This module is the command wrapper extracted from the ``cli.py`` monolith so
-that new code does not land in an over-cap file (the file-size high-water-mark
-ratchet, issue #1442, forbids growing ``cli.py`` past its recorded mark).  The
-pure scanning logic lives in :mod:`charlie_work.private_slug_gate`; this module
-owns the argparse subparser registration, the baseline-directory I/O, the
-``git diff``/``git ls-files`` subprocess calls, and the
-exit-code decision -- the same split ``cli.py``'s ``run_mojibake_check_command``
-uses with :mod:`charlie_work.mojibake_gate`.
-
-The baseline is the ``.private-slug-baseline/`` directory (issue #1802):
-
-* ``slugs/<slug>`` -- one empty marker file per gated slug (the config).
-* ``files/<repo-relative-path>.count`` -- recorded mention count per file;
-  first line is a non-negative integer, remaining lines are ``#`` comments.
-
-The check-mode baseline *increase* is derived from the diff itself
-(:func:`charlie_work.ratchet_baseline.count_delta_in_diff`), so no
-``git show <base>:...`` round-trip and no stored ``total`` that two
-concurrent PRs would conflict on.
-
-``cli`` is imported lazily *inside* the functions that need it
-(``cli.bootstrap_command``, ``cli.run_captured``), never at module top level.
-This is load-bearing for two reasons:
-
-1. It breaks what would otherwise be a circular import (``cli`` imports this
-   module to wire the subparser and dispatch; this module imports ``cli`` for
-   the shared bootstrap and subprocess runner).  A top-level ``from . import
-   cli`` would re-enter ``cli`` while it is still initialising.
-2. ``python -m charlie_work.cli`` runs ``cli.py`` as ``__main__``, a *separate*
-   module object from ``charlie_work.cli``.  A top-level ``from . import cli``
-   here would trigger a fresh import of ``charlie_work.cli`` (not yet in
-   ``sys.modules`` under that name), which would circularly try to import
-   ``register_private_slug_check_subparser`` from this still-partially-loaded
-   module and raise ``ImportError`` -- observed in
-   ``test_cli_module_entrypoint::test_module_form_actually_executes``.  Deferring
-   the import to call time means the module imports cleanly even under ``-m``;
-   ``register_private_slug_check_subparser`` (the only thing ``--help`` calls)
-   does not touch ``cli`` at all.
-
-Deferring also keeps the test surface intact: tests monkeypatch
-``cli.run_captured``, ``cli.find_repo_root`` and ``cli.load_layered_config`` on
-the ``cli`` module object, and this module reads them off that same object at
-call time.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -69,11 +22,6 @@ _FILES_DIRNAME = "files"
 
 
 def register_private_slug_check_subparser(subparsers: argparse._SubParsersAction) -> None:
-    """Register the ``private-slug-check`` subcommand on *subparsers*.
-
-    Kept here rather than inline in ``cli.build_parser`` so the monolith does
-    not absorb the subparser definition (file-size ratchet, issue #1442).
-    """
     private_slug_check = subparsers.add_parser(
         "private-slug-check",
         help=(
@@ -113,13 +61,6 @@ def register_private_slug_check_subparser(subparsers: argparse._SubParsersAction
 
 
 def _load_slugs(baseline_dir: Path) -> list[str]:
-    """Load the configured slug list from ``<baseline_dir>/slugs/``.
-
-    Raises ``ConfigError`` (caught by the CLI's top-level handler) when the
-    baseline directory or the slugs subdirectory is missing -- fail closed,
-    matching the heartbeat-suppressions.yaml philosophy: a bad config can
-    only ever add friction, never silently pass.
-    """
     slugs_dir = baseline_dir / _SLUGS_DIRNAME
     try:
         return sorted(load_set_baseline(slugs_dir))
@@ -128,12 +69,6 @@ def _load_slugs(baseline_dir: Path) -> list[str]:
 
 
 def _load_head_counts(baseline_dir: Path) -> dict[str, int]:
-    """Load per-file mention counts from ``<baseline_dir>/files/``.
-
-    A missing ``files/`` directory is a legitimate zero-mention baseline
-    (the ratchet's ideal end state); a present-but-malformed one fails
-    closed.
-    """
     files_dir = baseline_dir / _FILES_DIRNAME
     if not files_dir.is_dir():
         return {}
@@ -146,8 +81,7 @@ def _load_head_counts(baseline_dir: Path) -> dict[str, int]:
 def _regenerate_private_slug_baseline(
     repo_root: Path, slugs: list[str], baseline_dir: Path
 ) -> CommandResult:
-    """Scan tracked files and rewrite the baseline directory's entries."""
-    from . import cli  # deferred: see module docstring (circular-import / -m guard)
+    from . import cli
 
     ls_result = cli.run_captured(
         ["git", "ls-files"],
@@ -182,9 +116,6 @@ def _regenerate_private_slug_baseline(
             files[rel_path] = count
             total += count
 
-    # Per-entry writes (temp-file + replace inside write_count_baseline),
-    # per CLAUDE.md's atomic state-write invariant. Stale entries are
-    # removed so the directory tracks the live tree exactly.
     write_count_baseline(baseline_dir / _FILES_DIRNAME, files)
     write_set_baseline(baseline_dir / _SLUGS_DIRNAME, slugs)
 
@@ -197,56 +128,11 @@ def _regenerate_private_slug_baseline(
 
 
 def run_private_slug_check_command(args: argparse.Namespace) -> CommandResult:
-    """CI gate (issue #1502): fail if the diff adds net-new private-slug mentions.
+    from . import cli
 
-    Loads the slug list from ``.private-slug-baseline/slugs/`` and the
-    per-file mention counts from ``.private-slug-baseline/files/`` at the
-    repo root, runs ``git diff <base>..HEAD``, and scans every added
-    and removed line for mentions of the configured slugs.  The gate fails
-    when ``net_new = added - removed > 0`` AND the baseline entries' net
-    increase in the same diff is smaller than ``net_new`` -- i.e. a PR
-    that adds new mentions must also bump the baseline, and that bump is
-    tamper-evident in the diff.  The baseline increase is derived from the
-    diff's own ``.count`` entry changes
-    (:func:`charlie_work.ratchet_baseline.count_delta_in_diff`), so there is
-    no stored ``total`` for two PRs to conflict over and no second git
-    call.
-
-    Moves (remove from one location, add to another) produce zero net-new
-    and pass regardless of the baseline, which is why the gate counts
-    net-new rather than scanning added lines alone.  The baseline directory
-    itself is excluded from the scan because it *lists* slugs as config.
-
-    Uses a two-dot diff (``base..HEAD``) for the same shallow-clone reason
-    as the mojibake gate.  If the baseline directory does not exist at the
-    base ref (first PR introducing the gate), its entries show up as new
-    files in the diff, so the whole directory counts as the increase --
-    the same ``base_total = 0`` semantics the JSON baseline had.
-
-    With ``--regenerate``, the command instead scans the working tree and
-    rewrites the baseline directory with current per-file mention counts.
-    The slug list is read from the existing ``slugs/`` entries (or from
-    ``--slugs`` when the directory does not exist yet).
-
-    Errors as values (per CLAUDE.md): git failures come back as
-    ``CommandResult(ok=False)`` -- never raised -- so the CI step exits
-    non-zero without a Python traceback.
-    """
-    from . import cli  # deferred: see module docstring (circular-import / -m guard)
-
-    # Same opt-out as ast-equivalence-check (issue #1600): this command only
-    # ever inspects or regenerates against the checkout it was invoked from
-    # -- it mutates no orchestrator state.  bootstrap_command defaults to
-    # redirecting a linked-worktree cwd to the shared main worktree root
-    # (issue #648 state-safety), but that redirect makes check mode scan the
-    # main worktree's ``base..HEAD`` diff instead of the invoking
-    # worktree's -- in a linked worktree that diff is always empty, so the
-    # gate reports a false clean -- and makes --regenerate scan the wrong
-    # tree's files.
     ctx = cli.bootstrap_command(args, redirect_to_main_worktree=False)
     baseline_dir = ctx.repo_root / PRIVATE_SLUG_BASELINE_DIRNAME
 
-    # --- --regenerate mode: scan tree, rewrite baseline entries ---
     if getattr(args, "regenerate", False):
         if baseline_dir.is_dir():
             slugs = _load_slugs(baseline_dir)
@@ -262,7 +148,6 @@ def run_private_slug_check_command(args: argparse.Namespace) -> CommandResult:
             slugs = [s.strip() for s in raw.split(",") if s.strip()]
         return _regenerate_private_slug_baseline(ctx.repo_root, slugs, baseline_dir)
 
-    # --- check mode: diff-based ratchet gate ---
     if not baseline_dir.is_dir():
         raise ConfigError(
             f"private-slug-check: baseline directory not found: {baseline_dir}. "

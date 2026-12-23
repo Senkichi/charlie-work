@@ -1,6 +1,3 @@
-"""opencode fate/classification wiring: the provider-error digest, quota
-requires_model config rule, provider-qualified model family, orphan sweep."""
-
 from __future__ import annotations
 
 import json
@@ -39,7 +36,6 @@ PRINT_LOG_ERROR = (
     "timestamp=2026-10-06T12:00:00.000Z level=ERROR "
     'message="stream error" error.error="AI_APICallError: Usage limit reached"'
 )
-# "usage limit" appears only inside a tool_use event (the worker read throttle code).
 TOOL_OUTPUT_ONLY = (
     '{"type":"step_start"}\n'
     '{"type":"tool_use","part":{"tool":"read","state":{"output":'
@@ -51,9 +47,6 @@ def _log(tmp_path: Path, text: str) -> Path:
     path = tmp_path / "issue-1.claude.log"
     path.write_text(text, encoding="utf-8")
     return path
-
-
-# --- classification through the fate profile ---------------------------------
 
 
 def test_default_quota_markers_include_opencode_go_and_free_limits() -> None:
@@ -76,14 +69,10 @@ def test_classify_for_opencode_ignores_usage_limit_in_tool_output(tmp_path: Path
     log = _log(tmp_path, TOOL_OUTPUT_ONLY)
     markers = RuntimeConfig().quota_error_markers
     assert worker_fate.classify_for("opencode", log, quota_error_markers=markers) == (None, None)
-    # Issue #2814 rework: a tool event body merely quoting the limit likewise
-    # classifies as no failure for a stream-json-shaped raw tail (claude-code).
     assert worker_fate.classify_for("claude-code", log, quota_error_markers=markers) == (
         None,
         None,
     )
-    # Positive control: the signature as a non-event tail line (merged stderr)
-    # still classifies for a harness with no digest.
     stderr_log = _log(tmp_path, TOOL_OUTPUT_ONLY + "\nusage quota has been exhausted\n")
     kind, _ = worker_fate.classify_for("claude-code", stderr_log, quota_error_markers=markers)
     assert kind is not None
@@ -92,7 +81,7 @@ def test_classify_for_opencode_ignores_usage_limit_in_tool_output(tmp_path: Path
 def test_get_rate_limit_defer_until_applies_log_digest(tmp_path: Path) -> None:
     text = TOOL_OUTPUT_ONLY + "\nrate limit exceeded, resets in 5 minutes\n"
     log = _log(tmp_path, text)
-    assert get_rate_limit_defer_until(log, 5) is not None  # control: raw text matches
+    assert get_rate_limit_defer_until(log, 5) is not None
     assert get_rate_limit_defer_until(log, 5, log_digest=provider_error_digest) is None
 
 
@@ -112,8 +101,6 @@ GO_STREAM_ERROR = (
 def test_zen_free_rate_limit_stream_error_classifies_as_quota_exhausted(
     tmp_path: Path,
 ) -> None:
-    """Issue #2767: Zen free-tier "Rate limit exceeded" carries no reset and
-    is not the Go subscription -- classify quota_exhausted on a 1h cooldown."""
     log = _log(tmp_path, '{"type":"step_start"}\n' + ZEN_FREE_STREAM_ERROR + "\n")
     now = datetime(2026, 10, 20, 6, 30, tzinfo=UTC)
     kind, until = worker_fate.classify_for(
@@ -126,8 +113,6 @@ def test_zen_free_rate_limit_stream_error_classifies_as_quota_exhausted(
 def test_non_free_opencode_rate_limit_and_tool_output_do_not_classify_as_zen_quota(
     tmp_path: Path,
 ) -> None:
-    """A non-free providerID/modelID on the same error text is a plain
-    rate_limited death, and rate-limit text in tool output is nothing."""
     log = _log(tmp_path, '{"type":"step_start"}\n' + GO_STREAM_ERROR + "\n")
     kind, _ = worker_fate.classify_for(
         "opencode", log, quota_error_markers=RuntimeConfig().quota_error_markers
@@ -143,9 +128,6 @@ def test_non_free_opencode_rate_limit_and_tool_output_do_not_classify_as_zen_quo
     assert worker_fate.classify_for(
         "opencode", log, quota_error_markers=RuntimeConfig().quota_error_markers
     ) == (None, None)
-
-
-# --- classify_worker_health early kill ---------------------------------------
 
 
 def _view(log: Path) -> WorkerView:
@@ -183,9 +165,6 @@ def test_health_opencode_quota_text_in_tool_output_is_not_dead(tmp_path: Path) -
 def test_health_opencode_quiet_stream_error_is_dead_before_stall_minutes(
     tmp_path: Path,
 ) -> None:
-    """Issue #2767: an unrecovered non-quota stream error leaves opencode hung
-    silent -- DEAD once the log is quiet past the stream-error window, HEALTHY
-    before it (transient 429s stay with opencode's retry)."""
     stream_error = (
         "timestamp=2026-10-20T06:17:00.000Z level=ERROR "
         'message="stream error" providerID=opencode-go modelID=glm-5.3-flash '
@@ -200,9 +179,6 @@ def test_health_opencode_quiet_stream_error_is_dead_before_stall_minutes(
     fresh = datetime.now(UTC) - timedelta(minutes=1)
     os.utime(log, (fresh.timestamp(), fresh.timestamp()))
     assert _health(_view(log)) == WorkerHealth.HEALTHY
-
-
-# --- data dir lifecycle ------------------------------------------------------
 
 
 def test_reap_sidecar_removes_opencode_data_dir(tmp_path: Path) -> None:
@@ -229,9 +205,6 @@ def test_reap_sidecar_removes_opencode_data_dir(tmp_path: Path) -> None:
     data = opencode_data_dir(sessions, 5)
     (data / "sub").mkdir(parents=True)
     (data / "sub" / "opencode.db").write_text("x", encoding="utf-8")
-    # The seeded 2.x credential lives inside the data dir by design (see
-    # seed_auth_file's lifetime note): the reap must remove it with the
-    # session, never leave a provider key behind after the reviewer dies.
     (data / "opencode").mkdir(parents=True)
     (data / "opencode" / "auth.json").write_text('{"opencode-go": {}}', encoding="utf-8")
     other = opencode_data_dir(sessions, 6)
@@ -243,7 +216,7 @@ def test_reap_sidecar_removes_opencode_data_dir(tmp_path: Path) -> None:
     assert not sidecar.exists()
     assert not data.exists()
     assert not (data / "opencode" / "auth.json").exists()
-    assert other.exists()  # another worker's data dir is untouched
+    assert other.exists()
 
 
 def test_launch_wipes_stale_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -277,9 +250,6 @@ def test_launch_wipes_stale_data_dir(monkeypatch: pytest.MonkeyPatch, tmp_path: 
     )
     assert record.ok, record.error
     assert not stale.exists()
-
-
-# --- requires_model / model_family -------------------------------------------
 
 
 def test_requires_model_declared_for_opencode_only() -> None:
@@ -321,9 +291,6 @@ def test_opencode_with_model_and_claude_code_without_model_load() -> None:
 )
 def test_model_family_strips_provider_prefix(entry: RoleEntry, family: str | None) -> None:
     assert model_family(entry) == family
-
-
-# --- orphan sweep -------------------------------------------------------------
 
 
 @pytest.mark.skipif(os.name != "nt", reason="orphan sweep is Windows-only")

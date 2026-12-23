@@ -1,14 +1,3 @@
-"""Side-effect order of the live Merge path, pinned to the pre-extraction order.
-
-Two reads sit between effects that legacy ``merge_ready`` ordered deliberately:
-
-* the cross-PR revert rework request is persisted BEFORE ``pr_checks`` /
-  ``pr_diff`` (a refused read after the detection must not lose the route);
-* the human-merge label read (``issue_view``) happens only AFTER the stall and
-  infra exits (a stall pass costs no extra API call and a refused read cannot
-  suppress the stall rework).
-"""
-
 from __future__ import annotations
 
 import ast
@@ -50,8 +39,7 @@ from charlie_work.write_gate import WriteGate
 from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # noqa: F401
 
 
-class _ReadRefused(BaseException):
-    """Stands in for ``PassDeadlineExceeded``: a BaseException out of a gh read."""
+class _ReadRefused(BaseException): ...
 
 
 class _ChecksRefused(FakeGitHub):
@@ -80,8 +68,6 @@ def test_revert_rework_is_persisted_before_pr_checks_is_read(
 
 
 class _StalledCounting(FakeGitHubWithMissingRequired):
-    """No required check ever started, an ancient head, and a counted ``issue_view``."""
-
     def __init__(self) -> None:
         super().__init__()
         self.prs[0]["updatedAt"] = "2020-01-01T00:00:00Z"
@@ -124,8 +110,6 @@ def test_stall_exit_does_not_read_the_human_merge_labels(tmp_path: Path) -> None
 
 
 def test_human_merge_labels_are_still_read_when_the_pass_proceeds(tmp_path: Path) -> None:
-    """Positive control for the test above: the read exists and it is the one counted."""
-
     class _Counting(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
@@ -142,11 +126,6 @@ def test_human_merge_labels_are_still_read_when_the_pass_proceeds(tmp_path: Path
     out = _run(tmp_path / "live", config, _Counting, dry_run=False, pre=clear_setup_calls)
 
     assert out.gh.issue_view_calls.count(_ISSUE) >= 1
-
-
-# ---------------------------------------------------------------------------
-# Accounting events keep literal kinds (event-kind guards can see them)
-# ---------------------------------------------------------------------------
 
 
 def _module_tree(name: str) -> ast.Module:
@@ -200,11 +179,6 @@ def test_record_refuses_a_kind_it_has_no_literal_call_for(tmp_path: Path) -> Non
     gate = WriteGate(dry_run=False, state_path=tmp_path / "state.json", repo="r")
     with pytest.raises(ValueError, match="merge_handoff_reverted"):
         apply_accounting._record(gate, {"events": []}, EventSpec("merge_handoff_reverted", {}))
-
-
-# ---------------------------------------------------------------------------
-# Persisted counter coercion (legacy ``int(...)``)
-# ---------------------------------------------------------------------------
 
 
 def test_a_string_persisted_failed_attempt_counter_is_coerced_like_legacy() -> None:

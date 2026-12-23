@@ -1,5 +1,3 @@
-"""``GitHub.run(..., allow_failure=True)`` returns a value when the repo slug is unresolvable."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -22,8 +20,6 @@ def _unlinked_state(issue_number: int) -> dict[str, Any]:
 
 
 def _github_without_origin(repo_root: Path) -> GitHub:
-    # A real GitHub over scripted adapters, deliberately NOT seeding the slug:
-    # the repo has no ``origin`` remote, so owner/repo resolution fails.
     return GitHub(
         repo_root,
         dry_run=False,

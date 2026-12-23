@@ -1,10 +1,3 @@
-"""Tests for ``closing_reference.probe_closing_link`` (cw#1868).
-
-Split out of ``test_closing_reference.py`` (a frozen attachment point): the probe
-settles GitHub's asynchronous closing-keyword indexing before a caller may log
-``pr_closing_ref_unlinked``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -19,12 +12,6 @@ from charlie_work.instrumentation import query_events
 
 
 class _LaggingIndexGitHub:
-    """``pr_view`` fake whose link list appears only from the Nth read on.
-
-    Each entry of ``script`` is one read: a list of issue numbers, or an
-    Exception instance to raise.
-    """
-
     def __init__(self, script: list[list[int] | Exception]) -> None:
         self._script = script
         self.calls = 0
@@ -56,7 +43,6 @@ def test_probe_closing_link_matched_first_read_does_not_sleep(
 
 
 def test_probe_closing_link_recovers_when_index_catches_up(recorded_sleeps: list[float]) -> None:
-    """The #1868 race: empty on the first read, linked on a later one."""
     gh = _LaggingIndexGitHub([[], [], [42]])
     assert probe_closing_link(gh, 7, 42, fields="closingIssuesReferences") == {42}
     assert gh.calls == 3
@@ -77,7 +63,6 @@ def test_probe_closing_link_failed_final_probe_is_none(recorded_sleeps: list[flo
 
 
 def test_probe_closing_link_early_raise_then_late_success(recorded_sleeps: list[float]) -> None:
-    """A transient error on an early read does not poison a later linked read."""
     gh = _LaggingIndexGitHub([RuntimeError("boom"), [], [42]])
     assert probe_closing_link(gh, 7, 42, fields="closingIssuesReferences") == {42}
     assert gh.calls == 3
@@ -86,7 +71,6 @@ def test_probe_closing_link_early_raise_then_late_success(recorded_sleeps: list[
 def test_open_salvage_pr_no_unlinked_event_when_index_lags(
     tmp_path: Path, recorded_sleeps: list[float]
 ) -> None:
-    """End-to-end at the call site: a lagging read must not produce the warning."""
     from _salvage_fixtures import _SalvageTestGitHub, _salvage_labels
 
     from charlie_work.workflow import _open_salvage_pr

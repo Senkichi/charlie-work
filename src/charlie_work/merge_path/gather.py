@@ -1,19 +1,3 @@
-"""Gather steps of the **Merge path**: reads only, in the order the legacy body read.
-
-Each function observes one stage's facts and hands them to the matching
-``decide_*``. A read happens only when the stage below would consume it (the
-guards live in ``decide.py`` next to the decisions), so a PR that stops at the
-conflict gate never costs a ``pr_list`` or a base-currency probe. Nothing here
-writes: state is read through ``MergePathPorts.load_state_locked`` and every
-other read goes through the app's own read helpers, so ``setattr(app, ...)``
-patches keep working.
-
-``mode`` exists only for the two read-breadth differences the dry-run preview
-has always had (``"preview"``): it gates the base-currency check for
-front_of_train/broadcast only, and it reads the merge-hold whenever a merge
-could be attempted rather than only when a mergequeue label is set.
-"""
-
 from __future__ import annotations
 
 import importlib
@@ -79,13 +63,7 @@ _REVERT_STATUS = {
 }
 
 
-# --------------------------------------------------------------------------- #
-# Small value builders
-# --------------------------------------------------------------------------- #
-
-
 def config_slice(config: OrchestratorConfig) -> MergePathConfig:
-    """The config fields the decisions read, copied once per pass."""
     auto = config.auto_merge
     return MergePathConfig(
         auto_merge_enabled=auto.enabled,
@@ -107,7 +85,6 @@ def config_slice(config: OrchestratorConfig) -> MergePathConfig:
 
 
 def persisted_from(entry: dict[str, Any] | None) -> PersistedPr:
-    """View of ``state.prs[n]`` (``None`` / missing entry = a fresh PR)."""
     entry = entry or {}
     return PersistedPr(
         status=entry.get("status"),
@@ -119,11 +96,6 @@ def persisted_from(entry: dict[str, Any] | None) -> PersistedPr:
         mergequeue_checked_at=entry.get("mergequeue_checked_at"),
         mergequeue_requeues=entry.get("consecutive_mergequeue_requeues", 0),
         mergequeue_requeues_head_sha=entry.get("mergequeue_requeues_head_sha"),
-        # Issue #2900: the conflict lane's cap-escalation facts. The flag maps
-        # the PR record's escalation history; escalation_reason is ignored
-        # (issue #1461 keeps the list the reliable record across cross-lane
-        # clobbers -- the same guard ``_route_janitor_gate_failure_to_rework``
-        # re-reads). Unknown keys survive every spread-copy state write.
         conflict_cap_escalated=(
             CONFLICT_REWORK_CAP_EXCEEDED in frozenset(entry.get("escalation_reasons_seen") or ())
         ),
@@ -145,7 +117,6 @@ def verdict_fact(decision: dict[str, Any]) -> VerdictFact:
 def escalation_from(
     snapshot: dict[str, Any], pr_number: int, issue_number: int | None
 ) -> tuple[bool, bool]:
-    """``(pr_escalated, issue_escalated)`` from a state snapshot."""
     return _escalation_flags(
         snapshot.get("prs", {}).get(str(pr_number), {}),
         snapshot.get("issues", {}).get(str(issue_number), {})
@@ -154,30 +125,17 @@ def escalation_from(
     )
 
 
-# --------------------------------------------------------------------------- #
-# Stage 1: admission
-# --------------------------------------------------------------------------- #
-
-
 @dataclass(frozen=True)
 class Opening:
-    """Everything stage 1 observed, kept for the renderers and later stages."""
-
     facts: AdmissionFacts
     admission: Admission
     pr: dict[str, Any]
     decision: dict[str, Any]
     issue_number: int | None
-    # The carry-forward verdict, when it was read (live needs its tier/ids).
     carry_check: Any = None
 
 
 def gather_skip(pr_number: int, cfg: MergePathConfig, entry: dict[str, Any]) -> Opening | None:
-    """The SKIP opening for a PR already recorded as merged, else ``None``.
-
-    Reads nothing from GitHub, so the live driver can ask it inside its first
-    state lock before any network call.
-    """
     persisted = persisted_from(entry)
     if persisted.status != "merged":
         return None
@@ -205,11 +163,6 @@ def gather_opening(
     escalation: Callable[[int | None], tuple[bool, bool]] | None = None,
     preview: bool = False,
 ) -> Opening:
-    """Skip / not-found / carry-forward / re-review facts for one PR.
-
-    ``escalation`` is read lazily, only when the first verdict is a re-review
-    (the one place admission consumes the flags); the preview never passes it.
-    """
     skipped = gather_skip(pr_number, cfg, entry)
     if skipped is not None:
         return skipped
@@ -263,11 +216,6 @@ def gather_opening(
     return Opening(facts, admission, pr, decision, issue_number, check)
 
 
-# --------------------------------------------------------------------------- #
-# Stage 2: branch gate
-# --------------------------------------------------------------------------- #
-
-
 @dataclass(frozen=True)
 class BranchRead:
     facts: BranchFacts
@@ -282,11 +230,6 @@ def gather_branch(
     train_head_param: int | None,
     mode: Mode,
 ) -> BranchRead:
-    """Conflict, train head and base-currency facts, then the first ``decide_branch``.
-
-    The live call can answer ``request_sync``; the preview, which never
-    syncs, gets the verdict for ``SyncOutcome.NOT_ATTEMPTED`` directly.
-    """
     adm = opening.admission
     f0 = opening.facts
     cfg = f0.config
@@ -301,9 +244,6 @@ def gather_branch(
         merge_conflict=False,
         issue_status=None,
         train_head_param=train_head_param,
-        # Issue #2900: armed once, so both precheck calls (before and after a
-        # train-head pr_list) stop at the conflict cap, and the shared facts
-        # cannot drift between them.
         conflict_cap_stop=conflict_cap_stop(persisted, f0.live_head_sha),
     )
     if not adm.approved:
@@ -336,7 +276,6 @@ def gather_branch(
             app._is_base_currency_gated(pr.get("baseRefName") or app.config.runners.default_branch)
         )
         if mode == "preview":
-            # Legacy dry-run drift (D-b): only the sync strategies are gated.
             gated = gated and strategy in SYNC_STRATEGIES
         facts = replace(facts, base_currency_gated=gated)
         if gated:
@@ -360,11 +299,6 @@ def regather_after_sync(
     pr_after: dict[str, Any],
     outcome: SyncOutcome,
 ) -> BranchGate:
-    """Second ``decide_branch`` call, with the sync outcome and a fresh freshness read.
-
-    ``base_current`` is re-read only when the sync moved the head, exactly
-    as the legacy body re-read it.
-    """
     facts = read.facts
     if (
         outcome is not SyncOutcome.FAILED
@@ -373,11 +307,6 @@ def regather_after_sync(
     ):
         facts = replace(facts, base_current_read=True, base_current=app._is_base_current(pr_after))
     return decide_branch(facts, outcome)
-
-
-# --------------------------------------------------------------------------- #
-# Stage 3: readiness
-# --------------------------------------------------------------------------- #
 
 
 @dataclass(frozen=True)
@@ -389,7 +318,6 @@ class ChecksRead:
 
 
 def gather_checks(app: Any, pr_number: int) -> ChecksRead:
-    """``pr_checks`` + enrichment + the operator-containment scan of the diff."""
     required = app.config.auto_merge.required_checks
     checks = app.gh.pr_checks(pr_number)
     unavailable = checks is None
@@ -397,15 +325,9 @@ def gather_checks(app: Any, pr_number: int) -> ChecksRead:
         summary = summarize_checks(None, required)
         enriched: list[dict[str, Any]] = []
     else:
-        # Issue #1383: shared data-boundary enrichment.
         enriched = app._enrich_checks_infra_blocked(checks, required)
-        # Issue #2540: resolve run ids for .../runs/<id>-linked required
-        # checks so the merge lane's infra-rerun classification sees them.
         enriched = app._enrich_checks_run_ids(enriched, required)
         summary = summarize_checks(enriched, required)
-    # Issue #1807: pr_diff may now return None when the remote refused the
-    # fetch and the local-git fallback failed too; the containment scan takes
-    # a str, and an unavailable diff carries no outbound text to scan.
     diff = app.gh.pr_diff(pr_number) or ""
     warnings = check_operator_containment(app.repo_root, diff, pr_number)
     return ChecksRead(summary, unavailable, enriched, tuple(warnings))
@@ -420,7 +342,6 @@ class RevertRead:
 def gather_revert(
     app: Any, ports: MergePathPorts, opening: Opening, gate: BranchGate
 ) -> RevertRead:
-    """Cross-PR revert gate; only ever run for an approved PR whose sync has not failed."""
     if not (opening.admission.approved and not gate.sync_failed):
         return RevertRead(RevertStatus.CLEAN, None)
     verdict = ports.detect_cross_pr_revert(opening.pr, app.repo_root)
@@ -441,7 +362,6 @@ def readiness_facts(
     issue_reason_class: str | None = None,
     human_merge: tuple[bool, bool] = (False, False),
 ) -> ReadinessFacts:
-    """Assemble stage-3 facts. Escalation is left unread: infra remediation re-reads it itself."""
     pr = opening.pr
     return ReadinessFacts(
         pr_number=opening.facts.pr_number,
@@ -467,14 +387,6 @@ def readiness_facts(
 def decide_readiness_lazily(
     facts: ReadinessFacts, read_status: Callable[[], tuple[str | None, str | None]]
 ) -> tuple[Readiness, bool]:
-    """``decide_readiness`` with the issue status read only when it can matter.
-
-    The first call assumes no status; only a stall reads the persisted status
-    (legacy read it there). The cross-PR revert route reads its own status
-    earlier, ahead of ``pr_checks`` (``decide_revert``), and passes it in
-    ``facts``; a revert blocks the sync gate, so it never coincides with a
-    stall. Returns the readiness and whether the status was read.
-    """
     optimistic = decide_readiness(facts)
     if not optimistic.readiness_stall:
         return optimistic, False
@@ -484,17 +396,7 @@ def decide_readiness_lazily(
     ), True
 
 
-# --------------------------------------------------------------------------- #
-# Stage 4: holds
-# --------------------------------------------------------------------------- #
-
-
 def gather_merge_hold(app: Any, pr: dict[str, Any], issue_number: int | None) -> tuple[bool, bool]:
-    """``(merge_hold, unavailable)``: the PR's label, else the linked issue's.
-
-    The issue's labels come from the per-pass open-issue list when it shows the
-    issue, else a live ``issue_view``.
-    """
     labels = app.config.labels
     held = labels.merge_hold in label_names(pr)
     if held or issue_number is None:
@@ -512,13 +414,6 @@ def gather_merge_hold(app: Any, pr: dict[str, Any], issue_number: int | None) ->
 
 
 def _pr_issue_comments(gh: Any, pr_number: int) -> list[dict[str, Any]] | None:
-    """The PR's issue-level comments, oldest first; ``None`` when they cannot be read.
-
-    Unlike ``workflow._gh_api_list`` (which collapses a failure into ``[]`` --
-    right for findings ingestion, where silence loses nothing it can act on)
-    this keeps "unreadable" distinct from "no comments": the human block must
-    fail closed, and an empty list would read as "no block".
-    """
     try:
         result = gh.run(
             ["api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"],
@@ -535,13 +430,6 @@ def _pr_issue_comments(gh: Any, pr_number: int) -> list[dict[str, Any]] | None:
 
 
 def gather_human_block(app: Any, pr: dict[str, Any], pr_number: int) -> HumanBlockRead:
-    """Issue #2763: does a human's outstanding request-changes hold this PR?
-
-    ``reviewDecision`` on the payload in hand decides without a read; only
-    otherwise are the issue comments fetched (one paginated ``gh api`` call).
-    The orchestrator-comment and bot-comment tests are resolved at call time
-    because both live in ``charlie_work.workflow``, which imports this package.
-    """
     auto = app.config.auto_merge
     review_decision = pr.get("reviewDecision")
     if review_decision == CHANGES_REQUESTED:
@@ -568,13 +456,6 @@ def gather_human_block(app: Any, pr: dict[str, Any], pr_number: int) -> HumanBlo
 def with_human_block(
     app: Any, pr: dict[str, Any], pr_number: int, readiness: Readiness, holds: HoldFacts
 ) -> HoldFacts:
-    """``holds`` with the human block read in -- only when a merge or hand-off is imminent.
-
-    The single place the lazy read is decided, shared by the live shell and the
-    dry-run preview so the two cannot drift. A pass that cannot merge (not
-    ``can_merge``, ``should_merge`` off, escalated, human-merge hold) returns
-    ``holds`` untouched and makes no GitHub call.
-    """
     _, enter = merge_entry(readiness, holds)
     if not human_block_read_needed(enter, holds):
         return holds
@@ -596,7 +477,6 @@ def holds_from_snapshot(
     should_merge: bool,
     live_head_sha: str | None = None,
 ) -> HoldFacts:
-    """Escalation flags, counters and issue status from one state snapshot."""
     pr_esc, issue_esc = escalation_from(snapshot, pr_number, issue_number)
     issue_entry = (
         snapshot.get("issues", {}).get(str(issue_number), {}) if issue_number is not None else {}
@@ -613,5 +493,4 @@ def holds_from_snapshot(
 
 
 def proceed(readiness: Readiness) -> Readiness:
-    """Stall/infra outcomes either ended the pass or were declined: carry on."""
     return replace(readiness, kind=StageKind.PROCEED)

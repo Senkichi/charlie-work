@@ -1,9 +1,3 @@
-"""Dead rework-session immediate-escalation kinds: deterministic failure, unsafe worktree local commits, rework-branch conflict, and completed-worktree preservation.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
-wave 5/8).
-"""
-
 from __future__ import annotations
 
 import sys
@@ -34,20 +28,6 @@ from charlie_work.devin_shell import SessionRecord
 def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immediately(
     tmp_path: Path,
 ) -> None:
-    """Issue #315 review finding 2b: a dead rework worker whose failure_kind is
-    confirmed-deterministic (config.DETERMINISTIC_ESCALATION_FAILURE_KINDS,
-    e.g. worktree_unsafe) must escalate immediately, bypassing the redispatch
-    cap entirely -- identical to the no-open-PR lane's immediate-escalation
-    block (workflow.py ~line 936). That block is gated on
-    `w.issue_number not in open_prs_by_issue`, so a rework worker (which
-    always has an open PR) bypasses it entirely and would otherwise fall
-    through to the ordinary cap-based path in _reap_restore_rework_requested.
-
-    Mutation gate: dropping the `terminal_failure or` half of
-    _reap_restore_rework_requested's `should_escalate` check makes this test
-    fail (the issue would be restored to rework_requested since the
-    redispatch history is empty and well under the cap).
-    """
     import json
     from datetime import UTC, datetime
 
@@ -64,7 +44,6 @@ def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immed
 
     fake_gh = FakeGitHub()
     fake_gh.issues[0]["labels"] = [{"name": config.labels.in_progress}]
-    # fake_gh.prs[0]["headRefOid"] defaults to "sha-abc123".
 
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
@@ -74,11 +53,8 @@ def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immed
             "worker_pid": 99999,
             "worker_process_start_time": 1234567890.0,
             "branch_name": "agent/issue-123-fix-search",
-            "redispatch_at": [],  # nowhere near the cap
+            "redispatch_at": [],
         }
-        # Live request_changes decision matching the current head, so this
-        # test isolates the deterministic-kind guard rather than finding 1's
-        # gate.
         state["prs"]["456"] = {
             "number": 456,
             "issue_number": 123,
@@ -87,8 +63,6 @@ def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immed
         }
         save_state(paths.state_file, state)
 
-    # Issue #1362 Stage 1: the reader is now file-first, so the live
-    # request_changes decision must exist on disk, not only in state.json.
     pr_decision_dir = paths.prs / "pr-456"
     pr_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_decision_dir / "review-decision.json").write_text(
@@ -108,7 +82,7 @@ def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immed
         worktree_path=str(tmp_path / "worktrees" / "agent-123"),
         prompt_path=str(paths.prs / "pr-456" / "rework-prompt.md"),
         command=("devin", "--prompt-file", "rework-prompt.md"),
-        pid=None,  # Launch failure -- process never started
+        pid=None,
         started_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         log_path=str(log_path),
         error="worktree creation failed: worktree contains local work",
@@ -124,9 +98,6 @@ def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immed
     entry = state["issues"]["123"]
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "worktree_unsafe_shim_dirt"
-    # Issue #1266: a deterministic failure_kind escalation is mechanical
-    # (same _escalate_issue site as worker_death_loop/redispatch_cap_exceeded
-    # in _reap_restore_rework_requested), so this lands agent:operator-queue.
     assert (123, config.labels.operator_queue) in fake_gh.labels_added
     assert (123, config.labels.needs_rework) not in fake_gh.labels_added
 
@@ -138,28 +109,6 @@ def test_classify_dead_rework_session_deterministic_failure_kind_escalates_immed
 def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as_judgment(
     tmp_path: Path,
 ) -> None:
-    """Issue #807: a dead rework worker whose failure_kind is
-    ``worktree_unsafe_local_commits`` (genuine unpushed local commits on the
-    worktree branch) must escalate immediately on the first occurrence — like
-    the mechanical deterministic kinds — but with ``reason_class="judgment"`` so
-    the de-escalation sweep never auto-clears it and the label lands
-    ``agent:human-needed`` (not ``agent:operator-queue``).
-
-    Mirrors ``test_classify_dead_rework_session_deterministic_failure_kind_escalates_immediately``
-    (the mechanical sibling) and
-    ``test_dispatch_worktree_unsafe_local_commits_escalates_as_judgment`` (the
-    fresh-dispatch site), but covers the dead-rework-worker path in
-    ``_reap_restore_rework_requested`` — the call site most relevant to the
-    original #807 scenario.
-
-    Mutation gate: reverting ``_reap_restore_rework_requested``'s label edge at
-    the function tail from ``_escalation_edge("redispatch_escalated",
-    reason_class)`` back to the hardcoded ``"mechanical"`` makes this test fail
-    — the issue escalates with ``reason_class="judgment"`` in state but the
-    label transition still lands ``agent:operator-queue``. Dropping the
-    ``deterministic_judgment`` half of ``immediate_escalation`` also fails it
-    (the issue is restored to ``rework_requested`` instead of escalating).
-    """
     import json
     from datetime import UTC, datetime
 
@@ -176,7 +125,6 @@ def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as
 
     fake_gh = FakeGitHub()
     fake_gh.issues[0]["labels"] = [{"name": config.labels.in_progress}]
-    # fake_gh.prs[0]["headRefOid"] defaults to "sha-abc123".
 
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
@@ -186,10 +134,8 @@ def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as
             "worker_pid": 99999,
             "worker_process_start_time": 1234567890.0,
             "branch_name": "agent/issue-123-fix-search",
-            "redispatch_at": [],  # nowhere near the cap
+            "redispatch_at": [],
         }
-        # Live request_changes decision matching the current head, so this
-        # test isolates the judgment-kind guard rather than finding 1's gate.
         state["prs"]["456"] = {
             "number": 456,
             "issue_number": 123,
@@ -198,8 +144,6 @@ def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as
         }
         save_state(paths.state_file, state)
 
-    # Issue #1362 Stage 1: the reader is now file-first, so the live
-    # request_changes decision must exist on disk, not only in state.json.
     pr_decision_dir = paths.prs / "pr-456"
     pr_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_decision_dir / "review-decision.json").write_text(
@@ -219,7 +163,7 @@ def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as
         worktree_path=str(tmp_path / "worktrees" / "agent-123"),
         prompt_path=str(paths.prs / "pr-456" / "rework-prompt.md"),
         command=("devin", "--prompt-file", "rework-prompt.md"),
-        pid=None,  # Launch failure -- process never started
+        pid=None,
         started_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         log_path=str(log_path),
         error="worktree creation failed: worktree contains local commits",
@@ -235,8 +179,6 @@ def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as
     entry = state["issues"]["123"]
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "worktree_unsafe_local_commits"
-    # Issue #807: a deterministic judgment failure escalates as judgment, so
-    # the label lands agent:human-needed, not agent:operator-queue.
     assert entry["reason_class"] == "judgment"
     assert (123, config.labels.human_needed) in fake_gh.labels_added
     assert (123, config.labels.operator_queue) not in fake_gh.labels_added
@@ -250,8 +192,6 @@ def test_classify_dead_rework_session_worktree_unsafe_local_commits_escalates_as
 def test_classify_dead_rework_session_rework_branch_conflict_escalates_immediately(
     tmp_path: Path,
 ) -> None:
-    """Issue #473: a dead rework worker whose failure_kind is rework_branch_conflict
-    escalates immediately with that reason, bypassing the redispatch cap."""
     import json
     from datetime import UTC, datetime
 
@@ -287,8 +227,6 @@ def test_classify_dead_rework_session_rework_branch_conflict_escalates_immediate
         }
         save_state(paths.state_file, state)
 
-    # Issue #1362 Stage 1: the reader is now file-first, so the live
-    # request_changes decision must exist on disk, not only in state.json.
     pr_decision_dir = paths.prs / "pr-456"
     pr_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_decision_dir / "review-decision.json").write_text(
@@ -328,8 +266,6 @@ def test_classify_dead_rework_session_rework_branch_conflict_escalates_immediate
     entry = state["issues"]["123"]
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "rework_branch_conflict"
-    # Issue #1266: same mechanical _escalate_issue site as the
-    # worktree_unsafe/worker_death_loop cases above -> operator_queue.
     assert (123, config.labels.operator_queue) in fake_gh.labels_added
     assert (123, config.labels.needs_rework) not in fake_gh.labels_added
 
@@ -339,8 +275,6 @@ def test_classify_dead_rework_session_rework_branch_conflict_escalates_immediate
 
 
 class _CompletedReworkScenario(NamedTuple):
-    """Everything the completed-worktree test needs except the call under test."""
-
     sessions_dir: Path
     state_file: Path
     gh: FakeGitHub
@@ -349,38 +283,11 @@ class _CompletedReworkScenario(NamedTuple):
 
 @pytest.fixture
 def _completed_rework_scenario(tmp_path: Path) -> _CompletedReworkScenario:
-    """Resource acquisition for the completed-worktree reap test.
-
-    Issue #2601 (ledger-regress: the test slowed 2.2x on the shared CI host):
-    the bare-remote/clone pair, the completed worktree, the dead-session
-    sidecar, the state.json seed and the fake GitHub world are *acquisition*,
-    not the property under test -- the measured ``call`` phase was paying for
-    ~15 git subprocess spawns whose cost is set by the runner, not by this
-    repo's code (no code at the attributed SHA touched this path). Charging
-    the drive to setup follows the #2515/#2584/#2587 precedent; the test body
-    keeps the real ``_classify_dead_sessions_and_update_throttle_state`` call
-    and every assertion verbatim.
-
-    The fixture also repairs a coverage gap found while moving it: issue
-    #1362 made ``review_decision`` file-first for control flow, and this
-    test never wrote ``prs/pr-900/review-decision.json`` -- the decision it
-    planted only in ``state.json`` was invisible, so ``has_request_changes``
-    was False and the ``is_completed`` guard it exists to pin was never
-    reached (the test passed with the guard deleted). The flat file below
-    makes the stale-snapshot verdict live, restoring the mutation gate.
-    """
     import json
 
     from charlie_work.state import load_state, save_state, state_lock
 
     remote, repo_root = _init_bare_remote_and_clone(tmp_path)
-    # A real ``git clone`` writes refs/remotes/origin/HEAD; this fixture's
-    # init+remote-add clone never got one, so the call-phase
-    # ``inspect_worktree_state`` would pay the set-head --auto heal (two
-    # extra spawns) to auto-resolve the "" base_ref. Stamp the symref once
-    # here so the clone carries the shape a real clone has; the heal path
-    # itself stays covered by tests/test_base_branch.py and
-    # tests/test_worktree_base_ref.py.
     _git(
         repo_root,
         "symbolic-ref",
@@ -403,9 +310,6 @@ def _completed_rework_scenario(tmp_path: Path) -> _CompletedReworkScenario:
             "state": "OPEN",
         }
     ]
-    # Open PR whose PR-list snapshot still shows the STALE pre-rework head --
-    # simulating the race where the worker's fresh push hasn't been reflected
-    # in the PR-list fetched at the top of this reap pass yet.
     gh.prs = [
         {
             "number": 900,
@@ -428,9 +332,6 @@ def _completed_rework_scenario(tmp_path: Path) -> _CompletedReworkScenario:
             "worker_pid": 12345,
             "worker_process_start_time": 1111111111.0,
         }
-        # This decision is still "live" against the STALE snapshot head --
-        # exactly what would make has_request_changes incorrectly True if
-        # is_completed weren't consulted.
         state["prs"]["900"] = {
             "number": 900,
             "issue_number": 315,
@@ -439,10 +340,6 @@ def _completed_rework_scenario(tmp_path: Path) -> _CompletedReworkScenario:
         }
         save_state(state_file, state)
 
-    # Issue #1362 Stage 1: the reader is file-first for control flow, so the
-    # live request_changes decision must exist on disk, not only in
-    # state.json (``_reap_restore_rework_requested`` resolves it from
-    # ``state_file.parent / "prs"``).
     pr_decision_dir = tmp_path / "prs" / "pr-900"
     pr_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_decision_dir / "review-decision.json").write_text(
@@ -461,22 +358,6 @@ def _completed_rework_scenario(tmp_path: Path) -> _CompletedReworkScenario:
 def test_classify_dead_rework_session_completed_worktree_not_rolled_back(
     _completed_rework_scenario: _CompletedReworkScenario,
 ) -> None:
-    """LOW (issue #315 review): a rework worker that actually finished its
-    work (worktree ahead of base and clean -- is_completed=True) must never be
-    rolled back to rework_requested, even if this reap pass's PR-list
-    snapshot (fetched once, at the top of
-    _classify_dead_sessions_and_update_throttle_state) hasn't caught up to a
-    fresh push yet and still shows the pre-rework head that matches a live
-    request_changes decision. has_request_changes alone cannot catch this --
-    it would look identical to a genuine, never-pushed rework -- so the
-    open-PR branch must ALSO consult is_completed (issue #315 finding 1's
-    second half).
-
-    Mutation gate: removing the `if not is_completed:` guard around the
-    _reap_restore_rework_requested call in the open-PR dead-session branch
-    makes this test fail (the stale PR-list snapshot would incorrectly
-    trigger a rollback to rework_requested).
-    """
     from charlie_work.state import load_state
     from charlie_work.workflow import _classify_dead_sessions_and_update_throttle_state
 

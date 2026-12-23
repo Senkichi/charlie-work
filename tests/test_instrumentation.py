@@ -1,5 +1,3 @@
-"""Tests for the instrumentation module: SQLite event log, correlation IDs, dual-write."""
-
 from __future__ import annotations
 
 import json
@@ -25,11 +23,8 @@ from charlie_work.state import append_event, empty_state
 
 @pytest.fixture(autouse=True)
 def _close_db_after_test(tmp_path: Path) -> None:
-    """Ensure DB connections are closed between tests to avoid cross-test contamination."""
     yield
-    # Close any connections that were opened during this test
     close_db(tmp_path / "state.json")
-    # Also try the variant paths used in some tests
     close_db(tmp_path / "subdir" / "state.json")
     close_db(tmp_path / "nonexistent_dir" / "state.json")
 
@@ -47,20 +42,8 @@ def test_log_event_writes_sqlite(tmp_path: Path) -> None:
 
 
 def test_db_key_memo_resolution_across_event_writes(tmp_path: Path, monkeypatch) -> None:
-    """Issue #2566: the resolved ``events.db`` key resolves once per ``state_path``.
-
-    Every event write used to pay two ``Path.resolve()`` calls (once in
-    ``_get_db``, once for the write-lock key), and on filesystems holding
-    ``tmp_path`` those syscalls are expensive enough that a test burst of
-    ~500 events doubled its call time. ``_db_key`` memoizes per input path
-    string, so a second ``log_event``/``record_loop_pass`` call on the same
-    ``state_path`` must not resolve again. This is a syscall-count contract,
-    not a timing assertion.
-    """
     state_path = tmp_path / "state.json"
     expected_key = str((tmp_path / "events.db").resolve())
-    # A unique tmp_path starts clean, but pop explicitly so the test stays
-    # true even if a shared spelling ever leaks in.
     _instrumentation._resolved_db_keys.pop(str(state_path), None)
 
     real_resolve = Path.resolve
@@ -77,8 +60,6 @@ def test_db_key_memo_resolution_across_event_writes(tmp_path: Path, monkeypatch)
     assert resolve_calls["count"] == 1
 
     _instrumentation.close_db(state_path)
-    # close_db invalidates the memo alongside the connection, so the next
-    # lookup must re-resolve rather than return a stale key.
     assert _db_key(state_path) == expected_key
     assert resolve_calls["count"] == 2
 
@@ -164,11 +145,9 @@ def test_append_event_dual_write(tmp_path: Path) -> None:
         repo="my-repo",
     )
 
-    # state.json events array should have the event
     assert len(state["events"]) == 1
     assert state["events"][0]["kind"] == "test_kind"
 
-    # events.db should also have the event
     db_events = read_event_log(state_path)
     assert len(db_events) == 1
     assert db_events[0]["kind"] == "test_kind"
@@ -182,7 +161,6 @@ def test_append_event_without_state_path_no_db(tmp_path: Path) -> None:
     state = append_event(state, "test_kind", {"data": 123})
 
     assert len(state["events"]) == 1
-    # No events.db should be created
     assert not (state_path.parent / "events.db").exists()
 
 
@@ -193,26 +171,18 @@ def test_append_event_200_cap_preserved(tmp_path: Path) -> None:
     for i in range(250):
         state = append_event(state, f"event_{i}", {}, max_size=200, state_path=state_path)
 
-    # state.json events array capped at 200
     assert len(state["events"]) == 200
 
-    # events.db has all 250
     db_events = read_event_log(state_path)
     assert len(db_events) == 250
 
 
 def test_log_event_best_effort_no_crash(tmp_path: Path) -> None:
     state_path = tmp_path / "nonexistent_dir" / "state.json"
-    # Should not raise even if directory creation fails
     log_event(state_path, "test", {})
 
 
 def test_log_event_swallows_mkdir_oserror(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """#746: _get_db's mkdir() failure must be caught like sqlite errors.
-
-    If Path.mkdir raises an OSError (permissions, race, virtualized path),
-    log_event must remain best-effort and return without escaping.
-    """
     state_path = tmp_path / "blocked_dir" / "state.json"
 
     def _raising_mkdir(self, *args, **kwargs):
@@ -220,7 +190,6 @@ def test_log_event_swallows_mkdir_oserror(tmp_path: Path, monkeypatch: pytest.Mo
 
     monkeypatch.setattr("pathlib.Path.mkdir", _raising_mkdir)
 
-    # Must not raise; best-effort logging should swallow the OSError.
     log_event(state_path, "test_mkdir_blocked", {})
 
 
@@ -240,28 +209,15 @@ def test_pr_number_extraction(tmp_path: Path) -> None:
 
 
 def test_plural_payload_key_extraction(tmp_path: Path) -> None:
-    """Issue #553: list-valued payload keys must populate pr_number/issue_number.
-
-    dispatch/dispatch_rework carry ``issue_numbers`` (list), review_dispatch_claim
-    carries ``pr_numbers`` (list), and review_dispatch carries ``launched``/``failed``
-    (lists of PR ints). Without unwrapping, ~13% of events land with NULL indexed
-    columns and are invisible to query_events/events_by_correlation_id filtering.
-    The single-valued column is backfilled from the first numeric element.
-    """
     state_path = tmp_path / "state.json"
-    # dispatch: issue_numbers list
     log_event(state_path, "dispatch", {"issue_numbers": [101, 102, 103]})
-    # dispatch_rework: issue_numbers list
     log_event(state_path, "dispatch_rework", {"issue_numbers": [200], "failed_issue_numbers": []})
-    # review_dispatch_claim: pr_numbers list
     log_event(state_path, "review_dispatch_claim", {"pr_numbers": [55, 56], "count": 2})
-    # review_dispatch: launched list (preferred over failed)
     log_event(
         state_path,
         "review_dispatch",
         {"launched": [77, 78], "failed": [79], "quota_hit": False},
     )
-    # review_dispatch with only failures
     log_event(
         state_path,
         "review_dispatch",
@@ -282,12 +238,6 @@ def test_plural_payload_key_extraction(tmp_path: Path) -> None:
 
 
 def test_plural_extraction_skips_non_numeric_lists(tmp_path: Path) -> None:
-    """Plural keys whose elements are dicts/objects must not produce false refs.
-
-    Some payloads use ``issues``/``prs``/``failed`` as lists of summary dicts
-    (e.g. CommandResult data). Only numeric elements are indexed; dict-shaped
-    lists leave the column NULL rather than guessing.
-    """
     state_path = tmp_path / "state.json"
     log_event(
         state_path,
@@ -304,7 +254,6 @@ def test_plural_extraction_skips_non_numeric_lists(tmp_path: Path) -> None:
 
 
 def test_singular_key_preferred_over_plural(tmp_path: Path) -> None:
-    """An explicit singular ref must win over a plural list."""
     state_path = tmp_path / "state.json"
     log_event(
         state_path,
@@ -318,12 +267,6 @@ def test_singular_key_preferred_over_plural(tmp_path: Path) -> None:
 
 
 def test_dispatch_rework_payload_pr_number_indexes(tmp_path: Path) -> None:
-    """Issue #770: a ``pr_number`` key in a ``dispatch_rework`` payload must populate the indexed column.
-
-    This is the schema-level guard: the caller supplies ``pr_number`` and the
-    instrumentation layer copies it to the ``pr_number`` SQLite column. Without
-    this, ``query_events(pr_number=...)`` silently returns empty for the kind.
-    """
     state_path = tmp_path / "state.json"
     log_event(
         state_path,
@@ -341,7 +284,6 @@ def test_dispatch_rework_payload_pr_number_indexes(tmp_path: Path) -> None:
 
 
 def test_plural_extraction_query_events_filter(tmp_path: Path) -> None:
-    """Issue #553 core symptom: events with plural refs must be findable by PR/issue."""
     state_path = tmp_path / "state.json"
     log_event(state_path, "dispatch", {"issue_numbers": [101, 102]})
 
@@ -366,9 +308,6 @@ def test_level_classification(tmp_path: Path) -> None:
 
 
 def test_fleet_pass_config_error_classified_and_queryable_by_level(tmp_path: Path) -> None:
-    """#6-G: a lane-startup failure is classified as an error and reachable
-    through query_events(level="error") without any new query infrastructure
-    (the plan's explicit constraint for the events.db side of the fix)."""
     state_path = tmp_path / "state.json"
     log_event(
         state_path,
@@ -393,13 +332,6 @@ def test_fleet_pass_config_error_classified_and_queryable_by_level(tmp_path: Pat
 def test_dispatch_blocked_chain_dead_classified_and_queryable_by_level(
     tmp_path: Path,
 ) -> None:
-    """#829: a permanently dead blocker chain must not sit at info level.
-
-    The event is emitted from ``Orchestrator.dispatch()`` when every open
-    blocker of a blocked issue is itself dead (escalated, or its tracked PR
-    is escalated/janitor_blocked). It makes no GitHub label change, so the
-    ``level`` column is its only consumer surface.
-    """
     state_path = tmp_path / "state.json"
     log_event(
         state_path,
@@ -453,18 +385,6 @@ def test_query_events_by_level(tmp_path: Path) -> None:
 
 
 def test_session_exited_is_warning_while_session_stalled_stays_error(tmp_path: Path) -> None:
-    """Issue #873: the two worker-reap outcomes must not share a level.
-
-    ``session_stalled`` (WorkerHealth.STALLED — a live process that stopped
-    making progress) is a genuine fault and stays error-level.
-    ``session_exited`` (WorkerHealth.DEAD — the process is already gone) is
-    also the normal terminal state of every worker that finished and exited,
-    so it must not land in the error stream that #864/#866 consume.
-
-    Warning, not info, is deliberate: liveness alone does not distinguish a
-    clean exit from a crash, so the reap stays surfaced — it just stops being
-    reported as a fault.
-    """
     state_path = tmp_path / "state.json"
     log_event(state_path, "session_stalled", {"worker_health": "STALLED"})
     log_event(state_path, "session_exited", {"worker_health": "DEAD"})
@@ -517,7 +437,6 @@ def test_query_events_multiple_filters(tmp_path: Path) -> None:
 
 def test_query_events_since_until(tmp_path: Path) -> None:
     state_path = tmp_path / "state.json"
-    # Insert an event with a known past timestamp
     from charlie_work.instrumentation import _get_db
 
     conn = _get_db(state_path)
@@ -527,7 +446,6 @@ def test_query_events_since_until(tmp_path: Path) -> None:
            VALUES (?, ?, ?, NULL, NULL, NULL, NULL, 'info')""",
         ("2025-06-01T12:00:00Z", "mid_event", json.dumps({"x": 1})),
     )
-    # Insert an event with a known future timestamp
     conn.execute(
         """INSERT INTO events (ts, kind, payload, repo, correlation_id, pr_number, issue_number, level)
            VALUES (?, ?, ?, NULL, NULL, NULL, NULL, 'info')""",
@@ -535,14 +453,12 @@ def test_query_events_since_until(tmp_path: Path) -> None:
     )
     log_event(state_path, "current_event", {})
 
-    # since filter: should include mid and current but not future (current is ~2026)
     results = query_events(state_path, since="2025-01-01T00:00:00Z", until="2099-01-01T00:00:00Z")
     kinds = [e["kind"] for e in results]
     assert "mid_event" in kinds
     assert "current_event" in kinds
     assert "future_event" not in kinds
 
-    # until filter: should include only mid_event
     results_until = query_events(state_path, until="2025-06-01T23:59:59Z")
     kinds_until = [e["kind"] for e in results_until]
     assert "mid_event" in kinds_until
@@ -591,25 +507,17 @@ def test_record_loop_pass(tmp_path: Path) -> None:
     assert row[0] == "cid-1"
     assert row[1] == "2025-01-01T00:00:00Z"
     assert row[2] == "2025-01-01T00:05:00Z"
-    assert row[3] == 1  # ok
+    assert row[3] == 1
     assert row[4] == 300.0
-    assert row[5] == 0  # error_count
-    assert row[6] == 2  # merge_count
-    assert row[7] == 3  # review_count
-    # Issue #1083: sink-metric columns appended at the end.
-    assert row[8] == 23  # sink_population
-    assert row[9] == 5  # sink_arrivals
-    assert row[10] == 2  # sink_clears
+    assert row[5] == 0
+    assert row[6] == 2
+    assert row[7] == 3
+    assert row[8] == 23
+    assert row[9] == 5
+    assert row[10] == 2
 
 
 def test_loop_passes_sink_columns_migrated_on_old_db(tmp_path: Path) -> None:
-    """Issue #1083: a pre-existing events.db gains the sink-metric columns.
-
-    A database created before #1083 has the 8-column ``loop_passes`` schema
-    and ``user_version = 1``. Opening it through ``_get_db`` must ALTER it
-    forward to the 11-column schema and bump ``user_version`` to 2, without
-    losing the pre-existing row. Re-opening must not re-run the migration.
-    """
     import sqlite3
 
     from charlie_work.instrumentation import _get_db, close_db
@@ -618,8 +526,6 @@ def test_loop_passes_sink_columns_migrated_on_old_db(tmp_path: Path) -> None:
     db_path = state_path.parent / "events.db"
     db_path.parent.mkdir(parents=True, exist_ok=True)
 
-    # Build a pre-#1083 database: old loop_passes schema, user_version=1,
-    # with one already-recorded pass.
     pre = sqlite3.connect(str(db_path))
     pre.executescript(
         """
@@ -650,14 +556,12 @@ def test_loop_passes_sink_columns_migrated_on_old_db(tmp_path: Path) -> None:
     pre.commit()
     pre.close()
 
-    # First access triggers the v2 migration.
     conn = _get_db(state_path)
     assert conn is not None
     cols = {row[1] for row in conn.execute("PRAGMA table_info(loop_passes)")}
     assert "sink_population" in cols
     assert "sink_arrivals" in cols
     assert "sink_clears" in cols
-    # The pre-existing row is preserved and the new columns default to 0.
     row = conn.execute(
         "SELECT * FROM loop_passes WHERE correlation_id = ?", ("cid-old",)
     ).fetchone()
@@ -669,7 +573,6 @@ def test_loop_passes_sink_columns_migrated_on_old_db(tmp_path: Path) -> None:
     version = conn.execute("PRAGMA user_version").fetchone()[0]
     assert version == 2
 
-    # Re-opening must not re-run the migration (user_version guard).
     close_db(state_path)
     conn2 = _get_db(state_path)
     assert conn2 is not None

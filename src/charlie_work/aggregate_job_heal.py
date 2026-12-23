@@ -1,53 +1,3 @@
-"""Self-heal a required aggregate job that a wedged runner timed out (issue #2666).
-
-On 2026-10-09 two runners each wedged a trivial required aggregate job (``Tests``,
-``Gradle Tests``) of a PR sitting in the merge queue. GitHub killed each at its
-``timeout-minutes`` and finalized it ``cancelled``. Aviator will not admit a PR whose
-required check is cancelled, and nothing in the fleet looks at one: a
-``mergequeue``-labelled PR skips ``merge_ready`` for up to
-``queue_skip.RECHECK_INTERVAL``, and an ``mq-bot-*`` draft is excluded from every lane
-by ``queue_bot.is_queue_bot_pr``. The PR sat until a human ran ``gh run rerun --failed``,
-which passed in under a minute.
-
-This lane closes that gap: for every open PR that carries ``auto_merge.mergequeue_label``
-or is authored by ``auto_merge.queue_bot_login``, find a required check
-(``auto_merge.required_checks``) whose *latest* check run on the PR head concluded
-``cancelled`` *because the job timed out*, and re-run that workflow run's failed jobs once.
-
-The timeout signature is the job's own check-run annotation, not the run's conclusion.
-The issue proposed "job cancelled while the run is not cancelled", but live payloads show
-a timed-out job leaves the **run** ``cancelled`` too, so that rule could never match a
-real timeout. What differs between the cases is the annotation GitHub attaches to the job
-(captured from the public API 2026-11-02; ``tests/fixtures/gh_check_run_annotations_*``):
-
-* job-level ``timeout-minutes`` kill: ``"The job has exceeded the maximum execution time
-  of 15m0s"``;
-* cancelled by a newer run's concurrency group: ``"Canceling since a higher priority
-  waiting request for CI-refs/pull/2911/merge-ci"`` -- a superseded run, never rerun here.
-
-A run superseded on the *same* head is also excluded structurally: the newer run's check
-run has the same name and a higher id, and only the latest per name is judged.
-
-Bounded: one rerun per workflow run id, persisted under ``state["aggregate_job_heal"]``
-(``reruns``), so a job that wedges again on the rerun surfaces to a human instead of
-looping. A rerun *call* that GitHub refuses is retried on later ticks, at most
-``MAX_RERUN_CALLS`` times per run id. The one exception is the "already running" refusal
-(``infra_rerun_refusal.is_rerun_already_running``): it means another job of the timed-out
-run is still in progress, so the rerun cannot be requested *yet*. That is a deferral, not a
-failure -- it spends no ``calls``, writes no state, emits no ``aggregate_job_rerun_failed``
-event, and is retried on the next tick for as long as the run stays in progress (a run is
-finite, so the retry is self-limiting). Charging it to ``MAX_RERUN_CALLS`` would abandon a
-healable PR after ``MAX_RERUN_CALLS`` ticks while its run was merely still draining.
-Nothing is written to ``state["prs"]``: an ``mq-bot-*`` draft is not fleet-owned and must
-not gain an entry there.
-
-Cost: REST only (never GraphQL, so it is not a budget-governor lane). One open-PR list per
-tick plus one check-run read per candidate, gated by
-``auto_merge.aggregate_heal_interval_minutes`` (``0`` is the kill switch); the annotation
-read happens only for a required check that is actually cancelled. The lane is dormant
-(no API call, no state write) on a repo with no merge queue or no required checks.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -72,14 +22,9 @@ STATE_KEY = "aggregate_job_heal"
 SOURCE_MERGEQUEUE = "mergequeue"
 SOURCE_QUEUE_BOT_DRAFT = "queue_bot_draft"
 
-# Lower-cased substring of the annotation GitHub attaches to a job it killed at
-# ``timeout-minutes`` ("The job has exceeded the maximum execution time of 15m0s").
 TIMEOUT_MESSAGE = "exceeded the maximum execution time"
 
-# Refused rerun calls (not reruns) tolerated per run id before the lane gives up on it.
-# An "already running" refusal is a deferral and is never counted here.
 MAX_RERUN_CALLS = 3
-# Run ids remembered in state; run ids grow monotonically, so the newest are kept.
 _KEEP_RUNS = 200
 _PAGE_SIZE = 100
 _MAX_PAGES = 10
@@ -89,28 +34,17 @@ _MAX_PAGES = 10
 class QueuePr:
     number: int
     head_sha: str
-    source: str  # SOURCE_MERGEQUEUE | SOURCE_QUEUE_BOT_DRAFT
+    source: str
 
 
 @dataclass(frozen=True)
 class CancelledCheck:
-    """A required check whose latest run on the head is a completed, cancelled Actions job."""
-
     check_name: str
     check_run_id: int
-    run_id: int  # the containing workflow run, parsed from the job's details URL
-
-
-# ---------------------------------------------------------------- pure decisions
+    run_id: int
 
 
 def queue_prs(prs: Iterable[Mapping[str, Any]], config: OrchestratorConfig) -> tuple[QueuePr, ...]:
-    """Open PRs the merge queue owns: queue-bot drafts and ``mergequeue``-labelled PRs.
-
-    ``prs`` carry the normalized ``gh pr list --json`` shape (``_normalize_reconcile_pr``).
-    A queue-bot draft is identified by the single bot predicate; it is checked first so a
-    bot PR that also carries the label is reported as the draft it is.
-    """
     label = config.auto_merge.mergequeue_label
     found: list[QueuePr] = []
     for pr in prs:
@@ -132,13 +66,6 @@ def queue_prs(prs: Iterable[Mapping[str, Any]], config: OrchestratorConfig) -> t
 def cancelled_required_checks(
     check_runs: Iterable[Mapping[str, Any]], required: Iterable[str]
 ) -> tuple[CancelledCheck, ...]:
-    """Required checks whose latest run is a completed ``cancelled`` Actions job.
-
-    Only the highest-id check run per name is judged (``_latest_check_runs_by_name``,
-    the helper every mergequeue detector shares), so a run superseded on the same head by
-    a newer run of the same job is never reported. A check whose details URL is not an
-    Actions job link has no workflow run to re-run and is skipped.
-    """
     latest = _latest_check_runs_by_name([dict(run) for run in check_runs])
     found: list[CancelledCheck] = []
     for name in dict.fromkeys(required):
@@ -154,7 +81,6 @@ def cancelled_required_checks(
 
 
 def is_timeout_cancel(annotations: Iterable[Any]) -> bool:
-    """True when a job's annotations say GitHub killed it at ``timeout-minutes``."""
     return any(
         TIMEOUT_MESSAGE in str(annotation.get("message") or "").lower()
         for annotation in annotations
@@ -170,15 +96,11 @@ def _as_int(value: Any) -> int:
 
 
 def rerun_allowed(entry: Any) -> bool:
-    """False once a rerun was triggered for the run, or its refused-call budget is spent."""
     if not isinstance(entry, Mapping):
         return True
     if entry.get("triggered"):
         return False
     return _as_int(entry.get("calls")) < MAX_RERUN_CALLS
-
-
-# ------------------------------------------------------------------ state sections
 
 
 def _section(state: Mapping[str, Any]) -> dict[str, Any]:
@@ -191,7 +113,6 @@ def _stamp(moment: datetime) -> str:
 
 
 def is_due(state: Mapping[str, Any], now: datetime) -> bool:
-    """True when the next tick is due. Absent or malformed means due (never wedge off)."""
     raw = _section(state).get("next_due_at")
     if not raw:
         return True
@@ -203,14 +124,12 @@ def is_due(state: Mapping[str, Any], now: datetime) -> bool:
 
 
 def armed(state: Mapping[str, Any], next_due_at: datetime) -> dict[str, Any]:
-    """New state with the next tick scheduled."""
     return {**state, STATE_KEY: {**_section(state), "next_due_at": _stamp(next_due_at)}}
 
 
 def with_attempt(
     state: Mapping[str, Any], run_id: int, *, pr_number: int, triggered: bool, at: datetime
 ) -> dict[str, Any]:
-    """New state recording one rerun call for ``run_id`` (pruned to the newest runs)."""
     section = _section(state)
     reruns = dict(section["reruns"]) if isinstance(section.get("reruns"), dict) else {}
     previous = reruns.get(str(run_id))
@@ -227,11 +146,7 @@ def with_attempt(
     return {**state, STATE_KEY: {**section, "reruns": reruns}}
 
 
-# ----------------------------------------------------------------------- I/O shell
-
-
 def _open_prs(gh: Any) -> list[dict[str, Any]]:
-    """Every open PR via the paged REST ``pulls`` endpoint (one call for < 100 open PRs)."""
     prs: list[dict[str, Any]] = []
     for page in range(1, _MAX_PAGES + 1):
         result = gh.run(
@@ -253,7 +168,6 @@ def _open_prs(gh: Any) -> list[dict[str, Any]]:
 
 
 def _rerun_failed_jobs(gh: Any, run_id: int) -> tuple[bool, str | None]:
-    """``gh run rerun <id> --failed`` (REST ``rerun-failed-jobs``): (accepted, error)."""
     result = gh.workflow_run_command(run_id, "rerun_failed")
     if result.ok:
         return True, None
@@ -269,7 +183,6 @@ def _record_attempt(
     error: str | None,
     now: datetime,
 ) -> None:
-    """Persist the attempt and emit its one event, under the state lock."""
     payload: dict[str, Any] = {
         "pr_number": pr.number,
         "head_sha": pr.head_sha,
@@ -285,24 +198,19 @@ def _record_attempt(
         if error is None:
             state = app.write_gate.record_event(
                 state,
-                "aggregate_job_rerun_triggered",  # event-consumer: audit-only -- the rerun IS the remedy; a wedge that repeats stays visible through mergequeue_stalled
+                "aggregate_job_rerun_triggered",
                 payload,
             )
         else:
             state = app.write_gate.record_event(
                 state,
-                "aggregate_job_rerun_failed",  # event-consumer: audit-only -- bounded by MAX_RERUN_CALLS; the stuck PR still surfaces through mergequeue_stalled
+                "aggregate_job_rerun_failed",
                 {**payload, "stage": "rerun", "error": error},
             )
         app.write_gate.save_state(state)
 
 
 def heal_wedged_aggregates(app: Any, *, now: datetime | None = None) -> int:
-    """Re-run the failed jobs of each timed-out required check once; return the count.
-
-    Raises ``GitHubError`` on an unreadable open-PR list; ``heal_best_effort`` is the
-    containment for the loop.
-    """
     cfg = app.config.auto_merge
     required = tuple(cfg.required_checks)
     interval = cfg.aggregate_heal_interval_minutes
@@ -317,7 +225,6 @@ def heal_wedged_aggregates(app: Any, *, now: datetime | None = None) -> int:
         state = load_state(state_file)
         if not is_due(state, moment):
             return 0
-        # Armed before the work: a failing tick degrades to one error per interval.
         app.write_gate.save_state(armed(state, moment + timedelta(minutes=interval)))
 
     triggered = 0
@@ -340,8 +247,6 @@ def heal_wedged_aggregates(app: Any, *, now: datetime | None = None) -> int:
                 continue
             accepted, error = _rerun_failed_jobs(app.gh, run_id)
             if error is not None and is_rerun_already_running(error):
-                # Retry-later race: another job of the run is still in progress. Not an
-                # attempt -- nothing is charged, persisted or emitted; the next tick re-judges.
                 logger.info(
                     "aggregate job heal: rerun of run %s deferred, still in progress (PR #%s)",
                     run_id,
@@ -361,19 +266,12 @@ def heal_wedged_aggregates(app: Any, *, now: datetime | None = None) -> int:
 
 
 def heal_best_effort(app: Any, *, now: datetime | None = None) -> int:
-    """``heal_wedged_aggregates`` that can never abort the pass.
-
-    The lane is advisory and runs inside ``loop()``, where one uncaught exception ends
-    the whole daemon (``supervise.py``'s handler sits outside its ``while True``). A
-    failure is logged and recorded as a lock-free event; the cadence was already armed,
-    so the next attempt is one interval away.
-    """
     try:
         return heal_wedged_aggregates(app, now=now)
     except Exception as exc:  # noqa: BLE001 - advisory path: nothing may escape
         logger.warning("aggregate job heal failed: %s", exc)
         app.write_gate.log_event(
-            kind="aggregate_job_rerun_failed",  # event-consumer: audit-only -- pass-level failure; the cadence re-arms and the stuck PR surfaces through mergequeue_stalled
+            kind="aggregate_job_rerun_failed",
             payload={"stage": "pass", "error": f"{type(exc).__name__}: {exc}"},
         )
         return 0

@@ -1,25 +1,8 @@
-"""Targeting-surface tests for scripts/worker_stop_gate.py.
-
-Split verbatim out of ``tests/test_worker_stop_gate.py`` (issue #1573,
-Track 1 shoulder). Shared helpers and the ``gate``/``repo`` fixtures live
-in ``tests/_worker_stop_gate_fixtures.py`` -- the ``tests/_*.py``
-hoisted-fixture convention is the sanctioned import target for shared
-test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
-
-Covers the W4/#1262 emit-site targeting rule and the
-``git status --porcelain`` changed-file surface that feeds it.
-"""
-
 from __future__ import annotations
 
 import pytest
 
 from _worker_stop_gate_fixtures import _run_git, gate as gate, repo as repo
-
-
-# ---------------------------------------------------------------------------
-# W4/#1262 targeting rule.
-# ---------------------------------------------------------------------------
 
 
 def test_w4_targeting_rule_positive_emit_site_pulls_instrumentation_test(gate, repo):
@@ -97,11 +80,6 @@ def test_touches_emit_site_fails_closed_when_file_unreadable(gate, repo):
     assert gate._touches_emit_site(repo, changed) is True
 
 
-# ---------------------------------------------------------------------------
-# git status --porcelain parsing.
-# ---------------------------------------------------------------------------
-
-
 def test_changed_files_parses_deleted_and_untracked_entries(gate, repo):
     tracked = repo / "keep.py"
     tracked.write_text("x = 1\n", encoding="utf-8")
@@ -115,16 +93,12 @@ def test_changed_files_parses_deleted_and_untracked_entries(gate, repo):
     by_path = {cf.path: cf for cf in changed}
 
     assert by_path["keep.py"].deleted is True
-    assert by_path["keep.py"].untracked is False  # tracked file, now deleted
+    assert by_path["keep.py"].untracked is False
     assert by_path["new_untracked.py"].deleted is False
-    assert by_path["new_untracked.py"].untracked is True  # ?? entry
+    assert by_path["new_untracked.py"].untracked is True
 
 
 def test_changed_files_reports_non_ascii_filename_unquoted(gate, repo):
-    # Review round, #1259 follow-up 2: without -c core.quotePath=false, git
-    # C-quotes a non-ASCII byte into an octal-escaped, double-quoted string
-    # (e.g. "caf\303\251.py"), which does not .endswith(".py") and silently
-    # drops the file from every rule downstream.
     (repo / "café.py").write_text("x = 1\n", encoding="utf-8")
 
     changed = gate._changed_files(repo)

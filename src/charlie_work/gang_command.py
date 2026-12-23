@@ -1,19 +1,3 @@
-"""``charlie gang`` subcommands (issue #3117, ADR-0010): create and inspect foremen.
-
-``gang`` is the operator's front door to the foreman layer: ``new`` scaffolds
-``foremen/<name>/``, ``list`` shows every foreman with its state and bounds
-usage, and ``show`` prints one foreman's charter, cached state, and open
-items. Issue #3121 adds the talk-and-answer commands: ``say`` and ``signal``
-write the append-only logs, ``interventions``/``intervene``/``snooze``/
-``dismiss`` work the item lifecycle, ``pepe-silvia`` and ``dayman`` read the
-newest briefing and report, and ``pause``/``resume`` set the foreman state.
-
-This module is the *only* seam into ``charlie_work.foreman``: every import of
-that package happens inside the handlers below, so importing the CLI never
-pulls the foreman layer in and nothing else can reach it. The import-graph
-guard lives in ``tests/test_foreman_import_direction.py``.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -33,7 +17,6 @@ _LOCAL_TIME_RE = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 
 
 def register_gang_subparsers(subparsers: Any) -> None:
-    """Add every ``gang`` subcommand to the top-level subparsers."""
     gang = subparsers.add_parser(
         GANG_COMMAND, help="Manage foremen — chartered outcome managers (ADR-0010)"
     )
@@ -102,7 +85,6 @@ def register_gang_subparsers(subparsers: Any) -> None:
 
 
 def _plain(value: Any) -> Any:
-    """Dataclass tree -> JSON-ready dict."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, dict):
@@ -216,11 +198,6 @@ def _fail(verb: str, error: str | None) -> CommandResult:
 
 
 def _foreman_targets(store: Any, fleet: Path, name: str | None) -> tuple[Any, str | None]:
-    """The ``(name, dir)`` pairs a command walks: one foreman, or all of them.
-
-    Returns ``(targets, error)`` — exactly one is meaningful: a non-empty
-    target list, or an error string when ``name`` failed to resolve.
-    """
     if name is not None:
         resolved = store.resolve_foreman(fleet, name)
         if not resolved.ok:
@@ -230,7 +207,6 @@ def _foreman_targets(store: Any, fleet: Path, name: str | None) -> tuple[Any, st
 
 
 def _parse_utc(ts: str) -> datetime | None:
-    """Aware ISO-8601 -> UTC ``datetime``; ``None`` on anything else."""
     text = ts.strip() if ts else ""
     if not text:
         return None
@@ -249,7 +225,6 @@ def _parse_utc(ts: str) -> datetime | None:
 
 
 def _age(seconds: float | None) -> str:
-    """A compact age: ``40s``, ``12m``, ``3h20m``, ``2d4h``; ``?`` when unknown."""
     if seconds is None:
         return "?"
     s = max(0, int(seconds))
@@ -263,7 +238,6 @@ def _age(seconds: float | None) -> str:
 
 
 def _local_stamp(ts: str | None) -> str:
-    """A stored UTC timestamp rendered in local time — times are shown local."""
     moment = _parse_utc(ts or "")
     if moment is None:
         return ts or ""
@@ -271,12 +245,6 @@ def _local_stamp(ts: str | None) -> str:
 
 
 def _local_until(text: str) -> str | None:
-    """A local time entry -> the UTC ``Z`` form the item store keeps.
-
-    Accepts ISO-8601 with or without an offset (a naive value reads as local
-    time) and a bare ``HH:MM`` meaning the next occurrence of that local time.
-    ``None`` on anything else — the caller turns that into the refusal.
-    """
     t = text.strip()
     if _LOCAL_TIME_RE.fullmatch(t):
         now = datetime.now().astimezone()
@@ -341,7 +309,6 @@ def _gang_signal(
         parsed = json.loads(content)
     except ValueError:
         parsed = None
-    # A JSON object carries its own fields; anything else is payload text.
     data = parsed if isinstance(parsed, dict) else {"text": content}
     appended = fjournal.append_signal(resolved.value, source, data)
     if not appended.ok:
@@ -412,7 +379,7 @@ def _gang_intervene(
     try:
         choice = int(args.choose)
     except (TypeError, ValueError):
-        pass  # an option's exact text is also a valid choice
+        pass
     answered = fitems.answer_item(resolved.value, args.item, choice=choice, note=args.note)
     if not answered.ok:
         return _fail("intervene", answered.error)
@@ -481,7 +448,7 @@ def _gang_pepe_silvia(store: Any, fpaths: Any, fleet: Path, name: str) -> Comman
         try:
             return path.stat().st_mtime
         except OSError:
-            return -1.0  # a briefing racing a delete sorts last, never raises
+            return -1.0
 
     newest = max(briefings, key=lambda p: (_mtime(p), p.parent.name))
     try:
@@ -531,11 +498,7 @@ def _gang_set_state(
     state = fstate.read_state_snapshot(fdir)
     updates: dict[str, Any] = {"state": "active" if resume else "paused"}
     if resume:
-        # Resuming also clears ``faulted`` (which becomes active here) and the
-        # consecutive-Turn-failure count that put it there (design §9).
         updates["consecutive_failures"] = 0
-    # The foreman-state store is not the orchestrator's gated mutator layer —
-    # write-gate-exempt(issue=3121): name-matched only, no write_gate receiver here.
     saved = fstate.save_state(fdir, fstate.with_updates(state, **updates))
     if not saved.ok:
         return _fail(verb, saved.error)
@@ -547,9 +510,6 @@ def _gang_set_state(
 
 
 def run_gang_command(args: argparse.Namespace) -> CommandResult:
-    """Dispatch ``charlie gang <sub>``; all failures come back as values."""
-    # The one sanctioned edge into charlie_work.foreman: a function-local
-    # import so `import charlie_work.cli` never loads the foreman package.
     from .foreman import charter as fcharter
     from .foreman import display_state
     from .foreman import items as fitems

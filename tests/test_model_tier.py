@@ -1,5 +1,3 @@
-"""TIS-CW-6: ``model:<tier>`` label parsing, model families and tier selection (pure)."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -48,9 +46,7 @@ def test_model_tiers(labels: list[str], prefix: str, expected: tuple[str, ...]) 
         ("claude-sonnet-5-5", "opus", False),
         ("opus", "opus", True),
         ("swe-2", "swe", True),
-        # A family is a whole token, never a substring.
         ("gpt-5-codex", "code", False),
-        # An empty id is the harness default: it belongs to no family.
         ("", "opus", False),
         ("claude-opus-5-5", "", False),
     ],

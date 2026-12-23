@@ -1,22 +1,3 @@
-"""Issue #3025: every lane that ends a dead rework session applies the throttle exemption.
-
-Two approved PRs in a served repo were operator-queued because their merge-conflict
-rework sessions died on a Devin free-model rate limit. The dead-session lane's
-pre-review route (``_route_dead_worker_to_pre_review_rework``) resolved the death as
-``rate_limited`` and used that only to skip adding a stamp. It never called
-``exempt_provider_throttle_rework_death``, so the dead session's own dispatch stamp
-stayed in ``redispatch_at``. The route's cap check read that stamp as one attempt too
-many and escalated through the ``redispatch_escalated`` edge. That edge emits no
-``session_failed_escalated`` event, which is why the death left no trace.
-
-Every test runs the real lanes: ``OrchestratorApp.dispatch_rework`` stamps
-``redispatch_at`` and ``classify_dead_sessions`` / the orphan sweep recover the dead
-session from a sidecar plus the verbatim log from the issue. Only the process launch
-and the provider window expiring between waves are faked. The static counterpart
-that stops a new lane from skipping the exemption is
-``tests/test_dead_rework_exemption_guard.py``.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -53,9 +34,6 @@ from charlie_work.workflow import OrchestratorApp
 CAP = 2
 ISSUE, PR, HEAD = 123, 456, "sha-abc123"
 BRANCH = "agent/issue-123-fix-search"
-# Verbatim from the two escalated PRs' rework logs (issue #3025). The structured
-# trailer says ``unavailable``, not ``resource_exhausted``, so this is a rate-limit
-# death by the prose marker only.
 DEVIN_FREE_MODEL_RATE_LIMIT_LOG = (
     "Error: Agent error: Reached free model rate limit. Upgrade to Max for higher "
     "limits, or switch to a different model. Your limit will reset in 5 minutes "
@@ -64,8 +42,6 @@ DEVIN_FREE_MODEL_RATE_LIMIT_LOG = (
     '  "cognition.ai/retryable": true\n'
     "}\n"
 )
-# What a lane escalating a dead rework session writes: the label edge and the
-# ``lifecycle_transition`` cause it records.
 ESCALATION_CAUSES = frozenset({"redispatch_escalated", "redispatch_operator_queued"})
 
 
@@ -91,8 +67,6 @@ def _pr_row(*, conflicting: bool) -> dict[str, Any]:
 
 
 class _Bed:
-    """Issue #123 in rework, its PR #456 either conflicting (approved) or ``request_changes``."""
-
     def __init__(self, tmp_path: Path, *, conflicting: bool) -> None:
         self.tmp_path = tmp_path
         self.config = OrchestratorConfig(
@@ -110,7 +84,6 @@ class _Bed:
                 update_open_prs="next",
                 failed_attempt_alarm=1,
             ),
-            # Keep the dead-session lane's post-mortem off the host's real devin store.
             post_mortem=PostMortemConfig(db_path=str(tmp_path / "missing-sessions.db")),
         )
         self.paths = runtime_paths(tmp_path, self.config.runtime.state_dir)
@@ -153,12 +126,10 @@ class _Bed:
         return [e for e in self.state()["events"] if e.get("kind") == kind]
 
     def escalation_transitions(self) -> list[dict[str, Any]]:
-        """Recorded ``lifecycle_transition`` rows that came from an escalation edge."""
         rows = query_events(self.paths.state_file, kind="lifecycle_transition", issue_number=ISSUE)
         return [r for r in rows if r["payload"].get("cause") in ESCALATION_CAUSES]
 
     def dispatch(self) -> Any:
-        """One real ``dispatch_rework`` pass; only the process launch is faked."""
         import charlie_work.host as host_pkg
         from charlie_work.adapters import SessionDispatchResult
         from charlie_work.host.fakes import FakeWorkerLauncher
@@ -188,21 +159,17 @@ class _Bed:
             return self.app.dispatch_rework()
 
     def _window_expires(self) -> None:
-        """The provider window the death armed expires before the next wave."""
         with state_lock(self.paths.state_file):
             state = load_state(self.paths.state_file)
             state.pop("throttled_until", None)
             save_state(self.paths.state_file, state)
 
     def die_in_dead_session_lane(self, log_text: str) -> list[dict[str, Any]]:
-        """End the dispatched session and run the real dead-session lane over its sidecar."""
         log_path = self.sessions_dir / f"issue-{ISSUE}.log"
         log_path.write_text(f"applying rework\n{log_text}", encoding="utf-8")
         record = devin_shell.SessionRecord(
             issue_number=ISSUE,
             branch=BRANCH,
-            # Absent on purpose: the inspection reads ``UNKNOWN`` without spawning git,
-            # so the lane falls through to the log-tail classification under test.
             worktree_path=str(self.tmp_path / "wt" / f"issue-{ISSUE}"),
             prompt_path=str(self.tmp_path / "prompt.md"),
             command=("devin", "--prompt-file", "prompt.md"),
@@ -222,7 +189,6 @@ class _Bed:
         return reaped
 
     def die_in_orphan_sweep(self, log_text: str, monkeypatch) -> None:
-        """End the dispatched session and run the real state.json-keyed orphan sweep."""
         for stale in self.sessions_dir.glob(f"issue-{ISSUE}*"):
             stale.unlink()
         log_path = self.sessions_dir / f"issue-{ISSUE}-rework.log"
@@ -251,13 +217,6 @@ class _Bed:
 
 
 def test_conflict_rework_throttle_deaths_replay_never_escalate(tmp_path: Path) -> None:
-    """Replay of #3025: an approved PR with a merge conflict, a rework session that dies
-    on the free-model rate limit, three waves.
-
-    Each death emits the exemption event and refunds the dead session's own dispatch
-    stamp, the PR flag keeps the janitor's conflict counter still, and neither
-    ``no_op_rework_cap_exceeded`` nor ``conflict_rework_attempts_cap_exceeded`` fires.
-    """
     bed = _Bed(tmp_path, conflicting=True)
     for wave in range(1, 4):
         result = bed.dispatch()
@@ -277,7 +236,6 @@ def test_conflict_rework_throttle_deaths_replay_never_escalate(tmp_path: Path) -
         assert pr_state["last_rework_was_startup_death"] is True, wave
         assert pr_state["last_rework_exemption"] == "provider_throttle", wave
 
-        # The janitor re-detects the conflict every pass; it must not count this attempt.
         bed.app.merge_ready(PR, merge=False)
         pr_state = bed.state()["prs"][str(PR)]
         assert pr_state.get("conflict_rework_attempts", 0) == 0, wave
@@ -296,8 +254,6 @@ def test_conflict_rework_throttle_deaths_replay_never_escalate(tmp_path: Path) -
 
 
 def test_conflict_rework_ordinary_deaths_still_escalate_at_the_cap(tmp_path: Path) -> None:
-    """Positive control for the replay: the same bed with an ordinary crash is counted and
-    escalates at the cap, so the replay's silence is the exemption and not a dead harness."""
     bed = _Bed(tmp_path, conflicting=True)
     escalated_at: int | None = None
     for wave in range(1, CAP + 3):
@@ -314,15 +270,6 @@ def test_conflict_rework_ordinary_deaths_still_escalate_at_the_cap(tmp_path: Pat
     assert bed.events(EXEMPTION_EVENT_KIND) == []
 
 
-# lane -> (the PR is approved + conflicting, ``source`` of the exemption event it must emit).
-# The ``source`` names the code that applied the exemption, so each row also records WHICH
-# phase of the lane did it:
-#   * ``orphan_sweep`` is a live ``request_changes`` PR. ``_pre_review_flow`` skips it, and the
-#     LOCK phase's ``classify_and_credit_dead_worker`` exempts it (``orphan_sweep_credit``).
-#   * ``orphan_sweep_pre_review`` is an approved + conflicting PR. ``_pre_review_flow`` routes
-#     it in the PRE phase (``RoutePreReviewRework`` -> ``apply_commits._route_pre_review_rework``
-#     -> ``_route_dead_worker_to_pre_review_rework``), which must resolve the kind itself
-#     because no earlier step has stamped it: the same route as ``dead_session_pre_review``.
 _LANES: dict[str, tuple[bool, str]] = {
     "dead_session_restore": (False, "dead_rework_session_restore"),
     "dead_session_pre_review": (True, "dead_pre_review_rework_route"),
@@ -335,20 +282,8 @@ _LANES: dict[str, tuple[bool, str]] = {
 def test_throttle_death_takes_no_escalation_edge_in_any_lane(
     tmp_path: Path, lane: str, monkeypatch
 ) -> None:
-    """The same rate-limit death, ended by each lane that can end a dead rework session,
-    leaves the issue in rework with no ``redispatch_escalated`` /
-    ``redispatch_operator_queued`` edge, even when the history is one stamp short of the
-    cap (so a death that kept its dispatch stamp would cross it).
-
-    ``dead_session_restore`` is the ``request_changes`` PR route,
-    ``dead_session_pre_review`` the conflicting-PR route, ``orphan_sweep`` the
-    state.json-keyed sweep that runs after the sidecar is reaped, and
-    ``orphan_sweep_pre_review`` that sweep's route for an approved + conflicting PR (the
-    sweep's second caller of ``_route_dead_worker_to_pre_review_rework``).
-    """
     conflicting, expected_source = _LANES[lane]
     bed = _Bed(tmp_path, conflicting=conflicting)
-    # One earlier counted attempt: the cap is CAP, so this dispatch makes CAP.
     with state_lock(bed.paths.state_file):
         state = load_state(bed.paths.state_file)
         state["issues"][str(ISSUE)]["redispatch_at"] = [_now()] * (CAP - 1)
@@ -376,12 +311,6 @@ def test_throttle_death_takes_no_escalation_edge_in_any_lane(
 
 
 def _seed_dispatched(bed: _Bed, *, prior_counted: int) -> None:
-    """A dispatched rework session whose own stamp is the newest of ``prior_counted + 1``.
-
-    ``dispatched_at`` precedes the session's stamp, which precedes now; the earlier
-    stamps are older attempts inside the redispatch window. This is the shape a real
-    dispatch leaves behind (``dispatched_at`` written first, then the stamp).
-    """
     now = datetime.now(UTC)
     older = [(now - timedelta(minutes=30 + i)).isoformat() for i in range(prior_counted)]
     dispatched_at = (now - timedelta(minutes=5)).isoformat()
@@ -397,11 +326,6 @@ def _seed_dispatched(bed: _Bed, *, prior_counted: int) -> None:
 
 
 def test_pre_review_route_refunds_the_stamp_that_would_cross_the_cap(tmp_path: Path) -> None:
-    """The incident's boundary: the dead session's own dispatch stamp is the one that takes
-    the history to ``cap + 1``. Before #3025 the route skipped adding a stamp but still
-    counted that one and escalated through ``redispatch_operator_queued``, leaving no
-    ``session_failed_escalated`` event. With the refund it is back to ``cap`` and the
-    issue is restored to rework."""
     bed = _Bed(tmp_path, conflicting=True)
     _seed_dispatched(bed, prior_counted=CAP)
     assert len(bed.entry()["redispatch_at"]) == CAP + 1
@@ -418,15 +342,6 @@ def test_pre_review_route_refunds_the_stamp_that_would_cross_the_cap(tmp_path: P
 
 
 def test_pre_review_route_throttle_death_is_never_the_one_that_escalates(tmp_path: Path) -> None:
-    """The route's cap gate is ``immediate_escalation or (not throttle_exempt and over_cap)``.
-    The refund alone cannot satisfy this: with ``CAP + 1`` genuinely counted attempts already
-    in the window, refunding the dead session's own stamp still leaves the history over the
-    cap. A throttle death must not be the one that escalates (the rule the restore lane
-    applies, #1993); the next ordinary death re-evaluates the cap against that history.
-
-    Removing the ``not throttle_exempt`` clause makes this escalate through
-    ``redispatch_operator_queued``; the refund-boundary test above cannot see that, since its
-    refunded history lands exactly on the cap."""
     bed = _Bed(tmp_path, conflicting=True)
     _seed_dispatched(bed, prior_counted=CAP + 1)
     assert len(bed.entry()["redispatch_at"]) == CAP + 2
@@ -437,15 +352,12 @@ def test_pre_review_route_throttle_death_is_never_the_one_that_escalates(tmp_pat
     entry = bed.entry()
     assert entry["status"] == "rework_requested"
     assert entry.get("escalation_reason") is None
-    # Only the dead session's own stamp is refunded; the history is still over the cap.
     assert len(entry["redispatch_at"]) == CAP + 1
     (exempted,) = bed.events(EXEMPTION_EVENT_KIND)
     assert exempted["payload"]["source"] == "dead_pre_review_rework_route"
 
 
 def test_pre_review_route_genuine_no_op_still_counts_toward_the_cap(tmp_path: Path) -> None:
-    """Positive control for the boundary test, same bed and same history: a non-throttle death
-    keeps its stamp (nothing is refunded, no exemption event) and escalates on the cap."""
     bed = _Bed(tmp_path, conflicting=True)
     _seed_dispatched(bed, prior_counted=CAP)
 

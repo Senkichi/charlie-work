@@ -1,9 +1,3 @@
-"""Scripted answers for named GitHub operations on the shared fake.
-
-Scoped to the operations this series adds, and the seed for any later general
-FakeGitHub scripting.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable

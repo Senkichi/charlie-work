@@ -1,5 +1,3 @@
-"""One-snapshot-per-round drift detection tests (issue #3528)."""
-
 from __future__ import annotations
 
 import dataclasses

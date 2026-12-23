@@ -1,5 +1,3 @@
-"""Tests for the cloud-session footer matcher, scan, lane and config switch (#3609)."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,8 +18,6 @@ def with_footer(text: str, *, newline: str = "\n") -> str:
 
 
 class FooterGitHub:
-    """In-memory gh double with per-surface edit recording and failure switches."""
-
     def __init__(self) -> None:
         self.publishes_pull_requests = True
         self.issue_rows: list[dict[str, Any]] = []
@@ -101,11 +97,6 @@ def events(app: SimpleNamespace) -> list[dict[str, Any]]:
     return load_state(app.paths.state_file).get("events", [])
 
 
-# ---------------------------------------------------------------------------
-# Matcher acceptance cases
-# ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
@@ -135,11 +126,6 @@ def test_footer_matcher_matching_shapes(body: str, expected: str | None) -> None
 )
 def test_footer_matcher_non_matching_shapes(body: str) -> None:
     assert strip_cloud_session_footer(body) is None
-
-
-# ---------------------------------------------------------------------------
-# Scan behavior
-# ---------------------------------------------------------------------------
 
 
 def seed_all_surfaces(gh: FooterGitHub) -> None:
@@ -289,11 +275,6 @@ def test_config_switch_off_makes_no_scan_reads_and_no_edits(tmp_path: Path) -> N
     assert gh.pr_body_edits == []
     assert gh.comment_edits == []
     assert events(app) == []
-
-
-# ---------------------------------------------------------------------------
-# GraphQL shape the scan relies on
-# ---------------------------------------------------------------------------
 
 
 def test_issue_and_pr_views_request_viewer_authorship_and_pr_comments() -> None:

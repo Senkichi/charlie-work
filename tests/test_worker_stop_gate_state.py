@@ -1,15 +1,3 @@
-"""On-disk session-state tests for scripts/worker_stop_gate.py.
-
-Split verbatim out of ``tests/test_worker_stop_gate.py`` (issue #1573,
-Track 1 shoulder). Shared helpers and the ``gate``/``repo`` fixtures live
-in ``tests/_worker_stop_gate_fixtures.py`` -- the ``tests/_*.py``
-hoisted-fixture convention is the sanctioned import target for shared
-test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
-
-Covers the state dir, bounded-retry/exhaustion counters, session-id
-sanitization, atomic counter persistence, and stale-file pruning.
-"""
-
 from __future__ import annotations
 
 import json
@@ -22,9 +10,6 @@ from _worker_stop_gate_fixtures import _load_module, gate as gate
 
 
 def test_state_dir_creates_and_returns_directory_under_temp(tmp_path, monkeypatch):
-    # Deliberately does not use the ``gate`` fixture: that fixture patches
-    # ``_state_dir`` itself, which would defeat the point of exercising its
-    # real body (tempfile.gettempdir()-based) here.
     module = _load_module()
     monkeypatch.setattr(module.tempfile, "gettempdir", lambda: str(tmp_path))
 
@@ -34,20 +19,7 @@ def test_state_dir_creates_and_returns_directory_under_temp(tmp_path, monkeypatc
     assert result.is_dir()
 
 
-# ---------------------------------------------------------------------------
-# Bounded-retry / exhaustion contract.
-# ---------------------------------------------------------------------------
-
-
 def test_decide_and_report_blocks_up_to_cap_then_exhausts(gate, capsys):
-    # Anti-vacuity guard (review round, #1259 follow-up 1): both the loop
-    # count and the expected codes below are hardcoded literals, not derived
-    # from MAX_BLOCKS_PER_SESSION -- with both bounds coming from the same
-    # constant under test, this assertion previously passed even with
-    # MAX_BLOCKS_PER_SESSION == 0 (a gate that never actually blocks). The
-    # explicit assert is a tripwire on that one specific value; the literal
-    # codes list is what actually makes the rest of the test fail if the cap
-    # changes out from under it.
     assert gate.MAX_BLOCKS_PER_SESSION == 3
     session_id = "sess-cap"
     failing = gate.GateResult(block=True, reason="boom")
@@ -56,8 +28,6 @@ def test_decide_and_report_blocks_up_to_cap_then_exhausts(gate, capsys):
 
     assert codes == [2, 2, 2, 0]
     assert gate.EXHAUSTED_MARKER in capsys.readouterr().err
-    # Exhaustion ends the streak -- it must not spend a lifetime session
-    # budget, or one early stumble silently disarms the gate for good.
     assert gate._read_block_count(gate._counter_path(session_id)) == 0
 
 
@@ -67,7 +37,7 @@ def test_decide_and_report_exhaustion_starts_a_fresh_streak(gate, capsys):
 
     for _ in range(gate.MAX_BLOCKS_PER_SESSION + 1):
         gate._decide_and_report(session_id, failing)
-    capsys.readouterr()  # discard exhaustion output from the setup loop
+    capsys.readouterr()
 
     rc = gate._decide_and_report(session_id, failing)
 
@@ -100,15 +70,9 @@ def test_decide_and_report_pass_resets_an_in_progress_streak(gate):
     assert rc == 0
     assert gate._read_block_count(gate._counter_path(session_id)) == 0
 
-    # And the next failure starts a fresh streak at count=1, not count=3.
     rc = gate._decide_and_report(session_id, failing)
     assert rc == gate.BLOCK_EXIT_CODE
     assert gate._read_block_count(gate._counter_path(session_id)) == 1
-
-
-# ---------------------------------------------------------------------------
-# Session-id sanitization.
-# ---------------------------------------------------------------------------
 
 
 def test_safe_session_id_falls_back_on_missing_or_non_string(gate):
@@ -122,11 +86,6 @@ def test_safe_session_id_strips_path_unsafe_characters(gate):
 
     assert "/" not in result
     assert re.fullmatch(r"[A-Za-z0-9_-]+", result)
-
-
-# ---------------------------------------------------------------------------
-# Counter persistence (atomic tmp+replace, per the repo's JSON-write invariant).
-# ---------------------------------------------------------------------------
 
 
 def test_write_block_count_is_atomic_tmp_replace(gate, tmp_path):
@@ -157,12 +116,7 @@ def test_append_invocation_log_is_best_effort_on_io_error(gate, monkeypatch, tmp
     bad_dir.mkdir()
     monkeypatch.setattr(gate, "_log_path", lambda _session_id: bad_dir)
 
-    gate._append_invocation_log("sess", "message")  # must not raise
-
-
-# ---------------------------------------------------------------------------
-# State-dir pruning (review round, #1259 follow-up 3).
-# ---------------------------------------------------------------------------
+    gate._append_invocation_log("sess", "message")
 
 
 def test_prune_stale_state_files_deletes_old_keeps_fresh_and_other_suffixes(gate, tmp_path):
@@ -185,13 +139,13 @@ def test_prune_stale_state_files_deletes_old_keeps_fresh_and_other_suffixes(gate
     assert not old_count.exists()
     assert not old_log.exists()
     assert fresh_count.exists()
-    assert other_suffix.exists()  # not a .count/.log suffix -- never touched
+    assert other_suffix.exists()
 
 
 def test_prune_stale_state_files_swallows_missing_directory(gate, tmp_path):
     missing = tmp_path / "does-not-exist"
 
-    gate._prune_stale_state_files(missing)  # must not raise
+    gate._prune_stale_state_files(missing)
 
 
 def test_prune_stale_state_files_swallows_per_file_unlink_error(gate, tmp_path, monkeypatch):
@@ -207,4 +161,4 @@ def test_prune_stale_state_files_swallows_per_file_unlink_error(gate, tmp_path, 
 
     monkeypatch.setattr(Path, "unlink", _boom)
 
-    gate._prune_stale_state_files(state_dir)  # must not raise; failure is swallowed
+    gate._prune_stale_state_files(state_dir)

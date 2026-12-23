@@ -1,19 +1,3 @@
-"""Issue #1439: structure-aware reviewer turn cap.
-
-The flat ``review_max_turns`` budget ignores the size of the files a diff
-touches, so a PR threading a monolith (e.g. workflow.py at ~25k lines) burns
-the whole turn budget on grep -> Read-window navigation without ever reaching
-a verdict, then retries the identical flat budget on the next dispatch.
-
-These tests cover the three acceptance criteria:
-1. A packet for a diff touching a >5k-line file gets the raised cap; a
-   small-file diff gets the base cap.
-2. The second dispatch after a turn-limit miss carries a higher cap than the
-   first (the miss streak escalates the cap one step).
-3. The Nth consecutive turn-limit miss escalates to ``agent:human-needed``
-   instead of redispatching.
-"""
-
 from __future__ import annotations
 
 import json
@@ -60,17 +44,9 @@ def _write_lines(path: Path, n: int) -> None:
     path.write_text("\n".join(f"line {i}" for i in range(n)) + "\n", encoding="utf-8")
 
 
-# --------------------------------------------------------------------------
-# Pure helpers
-# --------------------------------------------------------------------------
-
-
 def test_structure_multiplier_large_file_vs_small_file() -> None:
-    """A touched file exceeding the threshold yields the raised multiplier;
-    a small file yields 1 (the base cap)."""
     config = ReviewDispatchConfig()
     assert structure_turn_cap_multiplier(6000, config) == 2
-    # "exceeds" the threshold is strict (>), so threshold+1 triggers.
     assert structure_turn_cap_multiplier(config.turn_cap_large_file_threshold + 1, config) == 2
     assert structure_turn_cap_multiplier(config.turn_cap_large_file_threshold, config) == 1
     assert structure_turn_cap_multiplier(100, config) == 1
@@ -78,7 +54,6 @@ def test_structure_multiplier_large_file_vs_small_file() -> None:
 
 
 def test_structure_multiplier_clamped_to_max() -> None:
-    """The structure multiplier never exceeds ``turn_cap_max_multiplier``."""
     config = ReviewDispatchConfig(
         turn_cap_large_file_multiplier=5,
         turn_cap_max_multiplier=3,
@@ -92,28 +67,18 @@ def test_structure_multiplier_threshold_zero_disables() -> None:
 
 
 def test_resolve_review_turn_cap_structure_and_miss_escalation() -> None:
-    """``effective_multiplier = min(structure + streak, max_multiplier)``."""
-    config = ReviewDispatchConfig()  # base 40, large-file x2, max x3
+    config = ReviewDispatchConfig()
     base = config.review_max_turns
-    # Large file, no misses -> x2.
     assert resolve_review_turn_cap(base, 2, 0, config) == base * 2
-    # Large file, one miss -> x3.
     assert resolve_review_turn_cap(base, 2, 1, config) == base * 3
-    # Large file, two misses -> clamped at x3.
     assert resolve_review_turn_cap(base, 2, 2, config) == base * 3
-    # Small file, no misses -> x1 (base cap).
     assert resolve_review_turn_cap(base, 1, 0, config) == base
-    # Small file, one miss -> x2 (one escalation step).
     assert resolve_review_turn_cap(base, 1, 1, config) == base * 2
-    # Small file, many misses -> clamped at x3.
     assert resolve_review_turn_cap(base, 1, 5, config) == base * 3
-    # Base 0 (unlimited) stays 0.
     assert resolve_review_turn_cap(0, 2, 3, config) == 0
 
 
 def test_max_touched_file_line_count_reads_repo_root(tmp_path: Path) -> None:
-    """File sizes are read from ``repo_root``; a new file falls back to its
-    added-line count."""
     _write_lines(tmp_path / "big.py", 6000)
     (tmp_path / "small.py").write_text("x = 1\n", encoding="utf-8")
     big_diff = (
@@ -126,7 +91,6 @@ def test_max_touched_file_line_count_reads_repo_root(tmp_path: Path) -> None:
         "@@ -1,1 +1,2 @@\n x = 1\n+y = 2\n"
     )
     assert _max_touched_file_line_count(small_diff, tmp_path) == 1
-    # New file (not present at repo_root): size is the added-line count.
     new_diff = (
         "diff --git a/new.py b/new.py\n--- /dev/null\n+++ b/new.py\n"
         "@@ -0,0 +1,42 @@\n" + "".join("+line\n" for _ in range(42))
@@ -134,13 +98,7 @@ def test_max_touched_file_line_count_reads_repo_root(tmp_path: Path) -> None:
     assert _max_touched_file_line_count(new_diff, tmp_path) == 42
 
 
-# --------------------------------------------------------------------------
-# Acceptance criterion 1: packet build stamps the structure-aware multiplier
-# --------------------------------------------------------------------------
-
-
 def test_packet_large_file_gets_raised_multiplier(tmp_path: Path) -> None:
-    """A packet for a diff touching a >5k-line file stamps multiplier 2."""
     _write_lines(tmp_path / "big.py", 6000)
     diff = (
         "diff --git a/big.py b/big.py\n--- a/big.py\n+++ b/big.py\n"
@@ -154,7 +112,6 @@ def test_packet_large_file_gets_raised_multiplier(tmp_path: Path) -> None:
 
 
 def test_packet_small_file_gets_base_multiplier(tmp_path: Path) -> None:
-    """A packet for a small-file diff stamps multiplier 1 (base cap)."""
     (tmp_path / "small.py").write_text("x = 1\n", encoding="utf-8")
     diff = (
         "diff --git a/small.py b/small.py\n--- a/small.py\n+++ b/small.py\n"
@@ -166,16 +123,7 @@ def test_packet_small_file_gets_base_multiplier(tmp_path: Path) -> None:
     assert pr_json["review_turn_cap_structure_multiplier"] == 1
 
 
-# --------------------------------------------------------------------------
-# Acceptance criterion 2: second dispatch after a turn-limit miss carries a
-# higher cap than the first.
-# --------------------------------------------------------------------------
-
-
 def _seed_dispatchable_claim(app: OrchestratorApp, *, streak: int) -> None:
-    """Seed state so ``dispatch_reviews`` sees PR #456 as a fresh dispatchable
-    candidate with the given turn-limit miss streak and a completed (non-live)
-    prior claim."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"][str(_PR)] = {
@@ -190,8 +138,6 @@ def _seed_dispatchable_claim(app: OrchestratorApp, *, streak: int) -> None:
 
 
 def test_dispatch_cap_escalates_after_turn_limit_miss(monkeypatch, tmp_path: Path) -> None:
-    """The second dispatch after a turn-limit miss carries a higher cap than
-    the first (small-file packet, base cap 40 -> 80 after one miss)."""
     prs = [
         {
             "number": _PR,
@@ -208,7 +154,6 @@ def test_dispatch_cap_escalates_after_turn_limit_miss(monkeypatch, tmp_path: Pat
         }
     ]
     app = _dispatch_reviews_app(tmp_path, prs=prs)
-    # Build a small-file packet (multiplier 1) so the base cap is the floor.
     _write_review_packet(tmp_path, _PR, "sha-456")
 
     captured: list[dict[str, Any]] = []
@@ -224,25 +169,20 @@ def test_dispatch_cap_escalates_after_turn_limit_miss(monkeypatch, tmp_path: Pat
 
     base = app.config.review_dispatch.review_max_turns
 
-    # First dispatch: streak 0 -> base cap.
     _seed_dispatchable_claim(app, streak=0)
     app.dispatch_reviews()
     assert len(captured) == 1
     assert captured[0]["max_turns_override"] == base
 
-    # Reset the completed claim so the PR is dispatchable again.
     captured.clear()
     _seed_dispatchable_claim(app, streak=1)
     app.dispatch_reviews()
     assert len(captured) == 1
-    # Second dispatch after one turn-limit miss: one escalation step (x2).
     assert captured[0]["max_turns_override"] == base * 2
     assert captured[0]["max_turns_override"] > base
 
 
 def test_dispatch_cap_escalates_with_large_file_packet(monkeypatch, tmp_path: Path) -> None:
-    """A large-file packet (structure multiplier 2) starts at x2 and escalates
-    to x3 after one turn-limit miss."""
     prs = [
         {
             "number": _PR,
@@ -259,7 +199,6 @@ def test_dispatch_cap_escalates_with_large_file_packet(monkeypatch, tmp_path: Pa
         }
     ]
     app = _dispatch_reviews_app(tmp_path, prs=prs)
-    # Build a packet, then overwrite pr.json with a large-file multiplier.
     _write_review_packet(tmp_path, _PR, "sha-456")
     pr_json_path = app.paths.prs / f"pr-{_PR}" / "pr.json"
     pr_json = json.loads(pr_json_path.read_text(encoding="utf-8"))
@@ -288,16 +227,7 @@ def test_dispatch_cap_escalates_with_large_file_packet(monkeypatch, tmp_path: Pa
     assert captured[0]["max_turns_override"] == base * 3
 
 
-# --------------------------------------------------------------------------
-# Acceptance criterion 3: Nth consecutive miss escalates instead of
-# redispatching.
-# --------------------------------------------------------------------------
-
-
 def test_nth_turn_limit_miss_escalates(monkeypatch, tmp_path: Path) -> None:
-    """After ``max_consecutive_turn_limit_misses`` (default 3) consecutive
-    turn-limit misses, the PR escalates to agent:human-needed instead of being
-    redispatched."""
     prs = [
         {
             "number": _PR,
@@ -322,8 +252,6 @@ def test_nth_turn_limit_miss_escalates(monkeypatch, tmp_path: Path) -> None:
     monkeypatch.setattr("charlie_work.workflow.launch_claude_worker", fake_launch)
 
     cap = app.config.review_dispatch.max_consecutive_turn_limit_misses
-    # Seed the PR at the backstop: streak == cap, attempt_count below the
-    # attempt cap so the turn-limit backstop is the escalation driver.
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"][str(_PR)] = {
@@ -338,9 +266,7 @@ def test_nth_turn_limit_miss_escalates(monkeypatch, tmp_path: Path) -> None:
 
     result = app.dispatch_reviews()
 
-    # Not launched.
     assert result.data["launched_count"] == 0
-    # Escalated with the turn-limit-miss reason.
     escalated = query_events(app.paths.state_file, kind="review_dispatch_escalated")
     assert any(
         e["payload"].get("reason") == "max_consecutive_turn_limit_misses_exceeded"
@@ -352,8 +278,6 @@ def test_nth_turn_limit_miss_escalates(monkeypatch, tmp_path: Path) -> None:
 
 
 def test_below_backstop_does_not_escalate(monkeypatch, tmp_path: Path) -> None:
-    """A streak below the backstop cap does NOT escalate -- the PR is still
-    dispatchable (with a raised cap)."""
     prs = [
         {
             "number": _PR,
@@ -392,14 +316,7 @@ def test_below_backstop_does_not_escalate(monkeypatch, tmp_path: Path) -> None:
     assert escalated == []
 
 
-# --------------------------------------------------------------------------
-# Turn-limit miss increments the streak (the wiring that drives criterion 2).
-# --------------------------------------------------------------------------
-
-
 def _seed_dead_reviewer(app: OrchestratorApp, *, turns: int) -> None:
-    """Seed a dead reviewer sidecar + events.jsonl padded to ``turns`` so the
-    reap path classifies the death as a turn-limit miss."""
     reviews_dir = app._layout.reviews_dir
     reviews_dir.mkdir(parents=True, exist_ok=True)
     log_path = reviews_dir / f"issue-{_PR}-review.claude.log"
@@ -432,8 +349,6 @@ def _seed_dead_reviewer(app: OrchestratorApp, *, turns: int) -> None:
 
 
 def test_turn_limit_miss_increments_streak(tmp_path: Path) -> None:
-    """A turn-limit death increments ``review_turn_limit_miss_streak`` and
-    mirrors the post-increment streak into the review_verdict_missed event."""
     prs = [
         {
             "number": _PR,
@@ -453,7 +368,6 @@ def test_turn_limit_miss_increments_streak(tmp_path: Path) -> None:
     _write_review_packet(tmp_path, _PR, "sha-456")
 
     max_turns = app.config.review_dispatch.review_max_turns
-    # Seed a prior streak of 1 so the post-increment value is unambiguous.
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"][str(_PR)] = {
@@ -473,7 +387,6 @@ def test_turn_limit_miss_increments_streak(tmp_path: Path) -> None:
 
     _seed_dead_reviewer(app, turns=max_turns)
 
-    # Suppress the PR comment (network) -- the reap path tolerates failure.
     app.gh = FakeGitHub()
 
     app.dispatch_reviews()

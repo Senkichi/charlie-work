@@ -1,25 +1,3 @@
-"""Tests for the local-file issue source's review-ready hand-off.
-
-Covers the "no-PR backend" salvage path end to end:
-
-- ``LabelConfig.review_ready``'s membership in the workflow-label sets
-  (``labels.py`` reads every label string from a ``LabelConfig`` instance,
-  never a hardcoded literal).
-- ``labels.transition`` applying the ``"local_work_ready"`` edge against a
-  real ``LocalFileGitHub``.
-- ``OrchestratorApp._is_dispatchable`` holding a review-ready issue out of
-  dispatch, with a positive control.
-- ``local_work_park.park_unpublishable_work`` directly: the capability-probe
-  short-circuit (``publishes_pull_requests`` absent/True), the real park
-  (labels + comment + event), the dry-run no-op, and the label-write-failure
-  path.
-- ``dead_worker_reap._attempt_salvage`` end to end against a real git repo
-  with no origin remote and a real linked worktree, proving the local-file
-  backend parks instead of pushing (``push_branch`` is monkeypatched to
-  raise if reached), plus the flip side: a backend that DOES publish PRs
-  must still reach ``push_branch``.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -39,21 +17,8 @@ from charlie_work.state import load_state, save_state
 from charlie_work.workflow import OrchestratorApp
 from charlie_work.write_gate import WriteGate
 
-# ---------------------------------------------------------------------------
-# Inlined helpers -- self-contained per this repo's test-file convention
-# (see test_salvage_dry_run_1418.py), not shared with the other two new
-# files or with tests/test_local_issues.py (owned by another agent).
-# ---------------------------------------------------------------------------
-
 
 def _init_repo(repo_root: Path) -> None:
-    """A fresh git repo with one commit and NO origin remote.
-
-    ``core.longpaths`` is set because pytest's basetemp under this repo's
-    ``.var/worker-tmp`` pushes ``.git/objects/<sha>`` paths past the Windows
-    MAX_PATH limit (``error: unable to write file ... Filename too long``,
-    commit exit 1); the knob is a no-op elsewhere.
-    """
     repo_root.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["git", "init", "--initial-branch=main"],
@@ -118,11 +83,7 @@ def _wg(state_file: Path, *, dry_run: bool = False, repo: str = "test-repo") -> 
     return WriteGate(dry_run=dry_run, state_path=state_file, repo=repo)
 
 
-class _NoAttrGitHubDouble:
-    """A GitHubLike double with NO ``publishes_pull_requests`` attribute at
-    all -- the capability probe (``getattr(gh, "publishes_pull_requests",
-    True)``) must default to True for this shape, exactly like every
-    pre-local-issues test double in this repo."""
+class _NoAttrGitHubDouble: ...
 
 
 class _ExplicitPublishingGitHubDouble:
@@ -130,20 +91,11 @@ class _ExplicitPublishingGitHubDouble:
 
 
 class _PublishingGitHubDouble:
-    """No ``publishes_pull_requests`` attribute (defaults True), but with
-    the two GitHubLike members ``_salvage_already_landed`` calls before
-    ``_attempt_salvage`` would reach the push-branch step."""
-
     def issue_view(self, number: int) -> dict:
         return {"number": number, "state": "OPEN"}
 
     def merged_prs_for_issue(self, issue_number: int, branch_prefix: str) -> MergedPRSearchResult:
         return MergedPRSearchResult([], ok=True)
-
-
-# ---------------------------------------------------------------------------
-# LabelConfig membership
-# ---------------------------------------------------------------------------
 
 
 def test_review_ready_label_membership() -> None:
@@ -152,11 +104,6 @@ def test_review_ready_label_membership() -> None:
     assert labels.review_ready in labels.all
     assert labels.review_ready in labels.workflow_labels
     assert labels.review_ready not in labels.active
-
-
-# ---------------------------------------------------------------------------
-# labels.transition against a real LocalFileGitHub
-# ---------------------------------------------------------------------------
 
 
 def test_transition_local_work_ready_adds_review_ready_keeps_ready(tmp_path: Path) -> None:
@@ -172,11 +119,6 @@ def test_transition_local_work_ready_adds_review_ready_keeps_ready(tmp_path: Pat
     assert labels_cfg.review_ready in current_labels
     assert labels_cfg.ready in current_labels, "ready must survive -- it is not a workflow_label"
     assert labels_cfg.in_progress not in current_labels, "the active label must be removed"
-
-
-# ---------------------------------------------------------------------------
-# _is_dispatchable, with a positive control
-# ---------------------------------------------------------------------------
 
 
 def test_is_dispatchable_excludes_review_ready_with_control(tmp_path: Path) -> None:
@@ -201,11 +143,6 @@ def test_is_dispatchable_excludes_review_ready_with_control(tmp_path: Path) -> N
         "control: the identical issue minus review_ready must be dispatchable -- "
         "otherwise the first assertion could be passing for an unrelated reason"
     )
-
-
-# ---------------------------------------------------------------------------
-# local_work_park.park_unpublishable_work, direct
-# ---------------------------------------------------------------------------
 
 
 def test_park_unpublishable_work_none_when_gh_has_no_attribute(tmp_path: Path) -> None:
@@ -307,9 +244,6 @@ def test_park_unpublishable_work_dry_run_no_writes(tmp_path: Path) -> None:
 
 
 def test_park_unpublishable_work_label_write_failure(tmp_path: Path) -> None:
-    """No issue file exists for the number being parked, so both the add and
-    every remove in the ``local_work_ready`` edge fail against a real
-    ``LocalFileGitHub`` -- no mocking needed to force the failure branch."""
     config = OrchestratorConfig()
     issues_dir = tmp_path / "docs" / "issues"
     issues_dir.mkdir(parents=True)
@@ -331,20 +265,9 @@ def test_park_unpublishable_work_label_write_failure(tmp_path: Path) -> None:
     assert events[0]["payload"]["label_write_ok"] is False
 
 
-# ---------------------------------------------------------------------------
-# dead_worker_reap._attempt_salvage, end to end
-# ---------------------------------------------------------------------------
-
-
 def test_attempt_salvage_parks_local_backend_without_pushing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """MUTATION CHECK target: if ``_attempt_salvage``'s
-    ``park_unpublishable_work`` call (or its early-return-when-parked branch)
-    were removed, this local-file-backend salvage would fall through to
-    ``push_branch`` -- which is monkeypatched here to raise, so that
-    regression fails this test loudly instead of silently attempting a push
-    against a repo with no remote."""
     labels_cfg = LabelConfig()
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
@@ -428,13 +351,6 @@ def test_attempt_salvage_parks_local_backend_without_pushing(
 def test_attempt_salvage_calls_push_branch_when_gh_publishes_prs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Flip side of the control above: a gh double with no
-    ``publishes_pull_requests`` attribute defaults to True (per
-    ``local_work_park.publishes_pull_requests``'s documented default), so
-    ``park_unpublishable_work`` must return ``None`` and ``_attempt_salvage``
-    must fall through to ``push_branch`` -- proving the local-file
-    short-circuit above is conditional on the capability flag, not
-    unconditional."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     config = OrchestratorConfig()

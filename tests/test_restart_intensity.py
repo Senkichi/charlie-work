@@ -1,5 +1,3 @@
-"""Decision-table tests for the Restart-intensity cap owner."""
-
 from __future__ import annotations
 
 import ast

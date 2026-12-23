@@ -1,23 +1,3 @@
-"""Concurrent per-repo lanes and the out-of-band reap scheduler (issue #1934).
-
-``fleet_loop`` used to run each repo's whole lane inline in one ``for``
-loop, so a fleet-wide pass cost the SUM of every repo's lane (~35-42 min
-observed across 6 repos against a configured 5-minute cadence) and every
-lane-embedded sweep -- including the dead-review-claim reap -- starved
-behind sibling lanes. These tests pin the replacement semantics:
-
-* lane bodies run on a bounded ``ThreadPoolExecutor`` while repo prep
-  (deadline check, config load, lock acquisition, app construction) stays
-  deterministic on the submitting thread;
-* result ordering, error isolation, and lock hold/release are unchanged;
-* the fleet supervisor runs ``_run_fleet_reap_sweeps`` once per repo on its
-  own interval from a dedicated thread, independent of -- and concurrent
-  with -- any in-flight pass, and never takes the supervisor lock.
-
-Shared helpers and the autouse hermeticity fixtures live in
-``tests/_fleet_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import threading
@@ -77,13 +57,9 @@ def _gated_app(
     guard: threading.Lock,
     trip_at: int,
 ) -> MagicMock:
-    """An OrchestratorApp mock whose ``loop()`` blocks until ``trip_at``
-    lanes are concurrently in flight. Under the pre-#1934 serial loop the
-    gate can never trip, so these tests spend the timeout once and fail."""
     app = MagicMock()
 
     def _loop(limit: int | None, merge: bool | None = None, **_kwargs: Any) -> CommandResult:
-        # **_kwargs absorbs the lane's deadline_exceeded predicate (#1948).
         with guard:
             live["n"] += 1
             peak["n"] = max(peak["n"], live["n"])
@@ -102,11 +78,6 @@ def test_fleet_loop_runs_repo_lanes_concurrently(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """Three lanes must be simultaneously in flight inside one pass.
-
-    Each scripted ``loop()`` blocks until all three lanes have entered it; a
-    serial pass would sit at the gate until the timeout and report peak==1.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -147,8 +118,6 @@ def test_fleet_loop_lane_concurrency_is_bounded(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """``fleet_supervisor.fleet_lane_concurrency`` caps live lanes; a cap of 2
-    across 4 repos peaks at exactly 2 live lanes."""
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -163,8 +132,6 @@ def test_fleet_loop_lane_concurrency_is_bounded(
     peak: dict[str, int] = {"n": 0}
     gate = threading.Event()
     guard = threading.Lock()
-    # trip_at=2: the gate releases once the cap is reached, so the remaining
-    # lanes can be admitted as pool slots free up.
     apps = {
         f"owner/{name}": _gated_app(name, live, peak, gate, guard, trip_at=2) for name in names
     }
@@ -194,20 +161,6 @@ def test_fleet_loop_deadline_defers_lanes_waiting_on_a_full_pool(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """#1832 under #1934: a lane whose turn arrives past the deadline is
-    deferred before its prep runs -- it is never queued on a full pool.
-
-    ``fleet_lane_concurrency=2`` across 4 selected repos. The budget flips on
-    a named happens-before edge: repo2's dispatch marks it spent, and repo1's
-    dispatch blocks until that mark -- so repo1's collection (the throttle's
-    slot-wait) cannot complete before the flag is set, and repo3's post-wait
-    re-check observes it deterministically. repo3 and repo4 must land in
-    ``deferred`` without reaching the Lane opener, while the two in-flight
-    lanes finish cooperatively. On the unthrottled submit-all-upfront shape
-    this replaces, every repo's prep ran before the first deadline check
-    could trip, so all four lanes executed to completion past
-    ``max_pass_runtime_seconds``.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -218,17 +171,12 @@ def test_fleet_loop_deadline_defers_lanes_waiting_on_a_full_pool(
     for name in names:
         (tmp_path / name).mkdir()
 
-    # Issue #1948: the deadline predicate is also invoked from lane threads,
-    # so a call-order step clock would be consumed in a nondeterministic
-    # interleaving between the submitting thread and the lanes.
     budget_spent = threading.Event()
     clock = lambda: 10000.0 if budget_spent.is_set() else 0.0  # noqa: E731
 
     app1 = MagicMock()
 
     def _dispatch_after_spend(*args: object, **kwargs: object) -> CommandResult:
-        # Blocks until repo2's lane marks the budget spent -- a real call
-        # site for the ordering edge, not a sleep.
         budget_spent.wait(timeout=_LANE_GATE_TIMEOUT)
         return CommandResult(True, "repo1 dispatch complete", {})
 
@@ -280,12 +228,6 @@ def test_fleet_loop_results_follow_selection_order_not_completion_order(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """repo1 finishes last but stays first in ``result.data["repos"]``.
-
-    repo2's scripted lock-held skip is recorded during submission -- before
-    either sibling lane finishes. Selection order, not record order, must
-    win.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -304,9 +246,7 @@ def test_fleet_loop_results_follow_selection_order_not_completion_order(
         app = MagicMock()
 
         def _loop(limit: int | None, merge: bool | None = None, **_kwargs: Any) -> CommandResult:
-            # **_kwargs absorbs the lane's deadline_exceeded predicate (#1948).
             if name == "repo1":
-                # Deliberately the last lane to finish.
                 other_lane_done.wait(timeout=_LANE_GATE_TIMEOUT)
             with guard:
                 finished.append(name)
@@ -337,7 +277,7 @@ def test_fleet_loop_results_follow_selection_order_not_completion_order(
         lane_opener=opener,
     )
 
-    assert finished == ["repo3", "repo1"]  # repo1 really did finish last
+    assert finished == ["repo3", "repo1"]
     assert result.data["repos"]["owner/repo2"]["reason"] == "supervisor_lock_held"
     assert list(result.data["repos"]) == [
         "owner/repo1",
@@ -350,9 +290,6 @@ def test_fleet_loop_lane_exception_isolated_and_lock_released(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """A lane body raising mid-pool produces the same per-repo error result
-    the serial loop produced, does not poison sibling lanes, and still
-    releases the supervisor lock its Lane owns."""
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -418,9 +355,6 @@ def test_fleet_loop_lane_exception_isolated_and_lock_released(
 
 
 def test_resolve_fleet_lane_concurrency_defaults_and_overrides() -> None:
-    """The lane cap reads ``fleet_supervisor.fleet_lane_concurrency`` when a
-    global config supplies one; otherwise (or when misconfigured) the
-    built-in default applies."""
     assert _resolve_fleet_lane_concurrency(None) == 8
     assert _resolve_fleet_lane_concurrency(OrchestratorConfig()) == 8
     assert (
@@ -429,8 +363,6 @@ def test_resolve_fleet_lane_concurrency_defaults_and_overrides() -> None:
         )
         == 2
     )
-    # <=0 and non-int spellings fall back to the built-in default at the
-    # call site rather than failing the pass.
     assert (
         _resolve_fleet_lane_concurrency(
             OrchestratorConfig(fleet_supervisor=FleetSupervisorConfig(fleet_lane_concurrency=0))
@@ -439,13 +371,7 @@ def test_resolve_fleet_lane_concurrency_defaults_and_overrides() -> None:
     )
 
 
-# ---------------------------------------------------------------------------
-# Out-of-band fleet reap sweep
-# ---------------------------------------------------------------------------
-
-
 def _sweep_summary() -> dict[str, Any]:
-    """The shape ``OrchestratorApp._run_review_reap_sweeps`` returns."""
     return {
         "verdict_result": {"recorded": [1], "missed": []},
         "reconciled_verdicts": [],
@@ -600,14 +526,7 @@ def test_fleet_reap_sweep_never_takes_supervisor_lock(
     tmp_path: Path,
 ) -> None:
     """AC: the sweep frees dead claims even while the repo's lane holds its
-    supervisor lock.
-
-    Hold repo1's real supervisor lock, and make the fleet_dispatch
-    ``try_acquire_supervisor_lock`` seam blow up if the sweep ever probes
-    it: the sweep must still run to completion. The sweep set is
-    state_lock-serialized / merge-on-write safe against a concurrent lane
-    (issue #1874), so it needs -- and takes -- no supervisor lock.
-    """
+    supervisor lock."""
     fleet_dir = tmp_path / "fleet"
     _make_fleet_json(tmp_path, fleet_dir, _registry("repo1", root=tmp_path)["repos"])
     (tmp_path / "repo1").mkdir()
@@ -673,8 +592,6 @@ def test_fleet_reap_sweep_skips_stale_registry_entries(
 
 
 def test_fleet_reap_sweep_loop_interval_and_stop() -> None:
-    """The scheduler loop fires on the interval and exits promptly when the
-    stop event is set mid-wait."""
     calls: list[int] = []
     stop = threading.Event()
 
@@ -696,7 +613,6 @@ def test_fleet_reap_sweep_loop_interval_and_stop() -> None:
 
 
 def test_fleet_reap_sweep_loop_survives_a_failing_round() -> None:
-    """A raising round is logged and the scheduler keeps running."""
     stop = threading.Event()
     calls: list[int] = []
 

@@ -1,20 +1,3 @@
-"""Shared local-park scaffold for the issue-#1971 dead-dispatched backstop tests.
-
-Hoisted out of ``test_orphan_sweep_backstop_local_park.py`` when
-``test_local_park_deferral_bounds.py`` needed the same repo + state
-builders: the no-cross-test-import guard
-(``tests/test_zero_cross_test_import_guard.py``, issue #1284) requires
-shared helpers to live in a ``tests/_*.py`` module, never a
-``test_*.py -> test_*.py`` import.
-
-The helpers build the pieces every test in both files needs: a fresh git
-repo with no origin, a ``local_issues`` config whose worktrees root sits
-outside ``tmp_path``'s deep nesting, a dead ``dispatched`` state entry
-whose drift marker is already past the ``dead_dispatched_reap_minutes``
-backstop, and thin wrappers to run the orphan sweep and read back state
-events / label names.
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -47,7 +30,6 @@ def _git(repo_root: Path, *args: str, cwd: Path | None = None) -> None:
 
 
 def _init_repo(repo_root: Path) -> None:
-    """A fresh git repo with one commit and NO origin remote."""
     repo_root.mkdir(parents=True, exist_ok=True)
     _git(repo_root, "init", "--initial-branch=main")
     _git(repo_root, "config", "core.longpaths", "true")
@@ -94,14 +76,8 @@ def _wg(state_file: Path, *, dry_run: bool = False, repo: str = "test-repo") -> 
     return WriteGate(dry_run=dry_run, state_path=state_file, repo=repo)
 
 
-# Explicit fixture name: importing modules bring the (private) symbol into
-# their namespace so pytest registers ``shallow_wts`` there — a public
-# function name would collide with the fixture parameter in test
-# signatures (ruff F811).
 @pytest.fixture(name="shallow_wts")
 def _shallow_wts(tmp_path: Path) -> Iterator[Path]:
-    """A worktrees root OUTSIDE ``tmp_path``'s deep nesting (see
-    test_orphan_sweep_local_park.py for why)."""
     root = Path(tempfile.mkdtemp(prefix="cwwt1971-"))
     yield root
     shutil.rmtree(root, ignore_errors=True)
@@ -147,9 +123,6 @@ def _seed_dead_dispatched(
     *,
     armed_drift_minutes_ago: int = 120,
 ) -> None:
-    """A dead dispatched entry whose drift armed long enough ago that the
-    ``dead_dispatched_reap_minutes`` backstop (default 60 min) is due to
-    escalate it on this very pass."""
     state = load_state(state_file)
     old = (
         (datetime.now(UTC) - timedelta(minutes=armed_drift_minutes_ago))

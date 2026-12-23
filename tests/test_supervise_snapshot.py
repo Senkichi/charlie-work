@@ -1,9 +1,3 @@
-"""``take_snapshot``/``has_delta`` sidecar-and-verdict delta detection tests.
-
-Split out of ``tests/test_supervise.py`` (issue #1562, Track 1) --
-bodies are verbatim relocations.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,7 +35,6 @@ def test_has_delta_sidecar_mtime_change_returns_true(tmp_path: Path) -> None:
     sidecar = sessions / "issue-1.json"
     sidecar.write_text("{}", encoding="utf-8")
     snap1 = take_snapshot(sessions, prs)
-    # Touch with a different mtime
     import os
 
     os.utime(sidecar, (sidecar.stat().st_atime + 1, sidecar.stat().st_mtime + 1))
@@ -50,14 +43,6 @@ def test_has_delta_sidecar_mtime_change_returns_true(tmp_path: Path) -> None:
 
 
 def test_take_snapshot_verdict_mtimes_keys_on_pr_parent_not_filename(tmp_path: Path) -> None:
-    """Regression for finding #1: verdict_mtimes must key on the PR-unique
-    parent directory name ("pr-N"), not path.name (always the constant
-    "review-decision.json"). Two PRs whose verdict files happen to share an
-    identical mtime must still produce two distinct snapshot entries --
-    keying on path.name alone would collapse them into a single set element
-    (sets dedup identical tuples), silently erasing one PR's presence from
-    the delta signal and letting a later rewrite go unnoticed.
-    """
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     prs = tmp_path / "prs"
@@ -83,7 +68,6 @@ def test_take_snapshot_verdict_mtimes_keys_on_pr_parent_not_filename(tmp_path: P
         "verdict_mtimes is keyed on path.name instead of the PR parent dir"
     )
 
-    # Rewrite PR-1's verdict only; PR-2 is left untouched.
     os.utime(verdict1, (shared_mtime + 5, shared_mtime + 5))
     snap2 = take_snapshot(sessions, prs)
     assert has_delta(snap1, snap2) is True
@@ -103,7 +87,6 @@ def test_has_delta_new_verdict_file_returns_true(tmp_path: Path) -> None:
 
 
 def test_take_snapshot_excludes_launch_failure_sidecar(tmp_path: Path) -> None:
-    """Issue #266: a launch-failure sidecar (pid=None, error set) is not counted as live."""
     import json
     from charlie_work.devin_shell import SessionRecord
 
@@ -138,8 +121,6 @@ def test_take_snapshot_excludes_launch_failure_sidecar(tmp_path: Path) -> None:
 def test_take_snapshot_outcome_mtimes_default_empty_without_worktrees_dir(
     tmp_path: Path,
 ) -> None:
-    """``worktrees_dir`` is optional -- omitting it must not raise, and must
-    produce an empty ``outcome_mtimes`` rather than tracking anything."""
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     prs = tmp_path / "prs"
@@ -149,13 +130,6 @@ def test_take_snapshot_outcome_mtimes_default_empty_without_worktrees_dir(
 
 
 def test_has_delta_new_outcome_file_returns_true(tmp_path: Path) -> None:
-    """cw#1771 steps 4-6: a worker's ``.worker-outcome.json`` (written in the
-    WORKTREE, not sessions_dir/prs_dir) must be visible to delta detection on
-    its own -- without this, a clean handoff is invisible until live_count
-    also drops (the process actually exits), which can lag the outcome-file
-    write and force the sweep to wait on the full_pass_interval fallback
-    instead of the very next poll.
-    """
     sessions = tmp_path / "sessions"
     sessions.mkdir()
     prs = tmp_path / "prs"
@@ -179,11 +153,6 @@ def test_has_delta_new_outcome_file_returns_true(tmp_path: Path) -> None:
 def test_take_snapshot_outcome_mtimes_keys_on_worktree_parent_not_filename(
     tmp_path: Path,
 ) -> None:
-    """Two worktrees whose outcome files happen to share an identical mtime
-    must still produce two distinct snapshot entries -- keying on path.name
-    alone (always the constant ".worker-outcome.json") would collapse them,
-    mirroring the existing verdict_mtimes regression guard above.
-    """
     import os
 
     sessions = tmp_path / "sessions"
@@ -213,7 +182,6 @@ def test_take_snapshot_outcome_mtimes_keys_on_worktree_parent_not_filename(
 def test_take_snapshot_counts_alive_workers_not_sidecar_files(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Issue #266: live_count reflects actual live workers, not raw file count."""
     import json
     from charlie_work.devin_shell import SessionRecord
 

@@ -1,20 +1,3 @@
-"""The ``session_unpublished_work_salvaged`` drift-fix lane for ``reconcile.apply_fixes``.
-
-Extracted from ``reconcile.py`` during the issue #2226 rework: the branch's
-push -> supersession-check -> PR-create -> label-swap body (~225 lines)
-pushed ``reconcile.py`` past its file-size ratchet mark, so the lane lives
-here as its own module. ``reconcile.apply_fixes`` delegates to
-:func:`apply_unpublished_work_salvage` and keeps ownership of the reconcile
-event emission; this module owns everything up to producing the updated
-``DriftItem``.
-
-Import direction: ``reconcile`` -> ``reconcile_salvage`` only. Names this
-module needs back from ``reconcile`` (``DriftItem``, ``_repo_slug``) are
-imported lazily inside the function body, mirroring ``reconcile.py``'s own
-lazy-import convention for cycle-breaking (e.g. its ``from .worker import
-_alive_review_worker_issue_numbers``).
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -41,17 +24,6 @@ def apply_unpublished_work_salvage(
     *,
     state_path: Path | None,
 ) -> DriftItem:
-    """Apply the ``session_unpublished_work_salvaged`` drift fix.
-
-    Issue #252: push the completed branch, create a PR, and move labels to
-    ``pr_open``; if any step fails, fall back to the normal relabel-to-ready
-    path. Returns the (possibly rebuilt) ``DriftItem`` -- ``apply_fixes``
-    folds it into the reconcile event unchanged.
-
-    ``repo`` on the emitted ``lifecycle_transition`` events binds to
-    ``gh.repo_root`` -- the repo this lane actually pushes to and labels in
-    (issue #2226).
-    """
     from charlie_work.reconcile import DriftItem, _repo_slug
 
     if item.issue_number is not None and item.branch and item.base_branch:
@@ -61,20 +33,6 @@ def apply_unpublished_work_salvage(
         salvage_error = "repo_root not available"
         pr_number = None
         if repo_root is not None:
-            # Issue #1241: before pushing/opening a PR, re-check LIVE
-            # terminal state through the shared single enforcement
-            # point (``check_salvage_superseded``). This salvage lane
-            # is the second of the two salvage paths (the workflow
-            # lane is the other) and previously had NO supersession
-            # check -- it opened a vestigial duplicate PR whenever the
-            # work had already landed through a sibling merge while
-            # the dead session's snapshot still looked stranded. On a
-            # skip, do NOT push, do NOT open a PR, and do NOT relabel
-            # to ready (the work already landed -- redispatching would
-            # loop). Label convergence is left to the closed-issue /
-            # merged-PR drift kinds that fire alongside this one. The
-            # skip is recorded as an observable event plus a
-            # fix_action on the reconcile event.
             superseded, skip_reason = check_salvage_superseded(
                 gh=gh,
                 config=config,
@@ -87,9 +45,7 @@ def apply_unpublished_work_salvage(
                 if state_path is not None:
                     log_event(
                         state_path,
-                        salvage_skip_event_kind(
-                            skip_reason
-                        ),  # event-consumer: audit-only -- kind resolves to one of two registered literals (salvage_skipped_already_landed / salvage_skipped_superseded), both in _LEVEL_BY_KIND; the actionable label convergence happens in the sibling closed-issue / merged-PR drift kinds, this event is the observable skip record (issue #1241)
+                        salvage_skip_event_kind(skip_reason),
                         {
                             "issue_number": item.issue_number,
                             "reason": skip_reason,
@@ -107,30 +63,15 @@ def apply_unpublished_work_salvage(
                     branch=item.branch,
                     base_branch=item.base_branch,
                 )
-                # Skip the push/PR/relabel block: mark salvage_ok True
-                # with no PR so the ``if salvage_ok`` label-swap block
-                # below runs against empty remove/add label sets (a
-                # no-op) rather than falling through to the
-                # relabel-to-ready fallback. The work already landed;
-                # redispatch is wrong.
                 salvage_ok = True
                 salvage_error = None
             else:
                 push_ok, push_error = push_branch(repo_root, item.branch)
                 if push_ok:
-                    # ``publishes_pull_requests`` is the salvage seam's
-                    # capability probe (issue #2262): a no-PR backend's
-                    # null-object ``pr_create`` exists but can never publish,
-                    # so skip the PR block rather than retrying a write that
-                    # structurally cannot land.
                     can_publish_pr = publishes_pull_requests(gh) and (
                         getattr(gh, "pr_create", None) is not None
                     )
                     if can_publish_pr:
-                        # Same janitor body gate as a worker-authored PR --
-                        # boilerplate alone can never satisfy it. Derive the
-                        # rationale from the worker's own commit log rather
-                        # than injecting the gate's keywords.
                         salvage_body = (
                             f"Closes #{item.issue_number}\n\n"
                             "Salvaged by the orchestrator from a completed-but-unpublished "
@@ -144,15 +85,6 @@ def apply_unpublished_work_salvage(
                         )
                         if branch_summary:
                             salvage_body = f"{salvage_body}\n\n{branch_summary}"
-                        # cw#1263: canonicalize/validate the closing-reference
-                        # line the same way workflow.py's `_open_salvage_pr`
-                        # does, via the shared `closing_reference` module.
-                        # `workflow.py` imports `reconcile.py` (for
-                        # `apply_fixes`/`detect_drift`), so importing
-                        # `workflow._open_salvage_pr` back into this module
-                        # would cycle -- the standalone third module is what
-                        # lets both salvage-body builders share one
-                        # implementation without either importing the other.
                         closing_ref = validate_closing_reference(
                             salvage_body, item.issue_number, repo=_repo_slug(gh), gh=gh
                         )
@@ -167,24 +99,6 @@ def apply_unpublished_work_salvage(
                                     "source": "session_unpublished_work_salvaged",
                                 },
                             )
-                        # cw#1273: route through the bounded outer retry
-                        # + duplicate-PR guard instead of calling
-                        # gh.pr_create directly, matching workflow.py's
-                        # _open_salvage_pr (the other pr_create call site).
-                        #
-                        # cw#1771: unlike workflow.py's _open_salvage_pr,
-                        # this lane deliberately does NOT read
-                        # worker_outcome for a drafted title/body. This
-                        # branch fires for unpushed work -- the worker
-                        # died (or was reaped) before ever running
-                        # `git push` -- so any pr_title/pr_body the
-                        # worker drafted would describe a push that
-                        # never happened and may reference state (a PR
-                        # number, a verified head sha) that is false at
-                        # the head this code just pushed on the
-                        # worker's behalf. Synthesis-only is correct
-                        # here; do not "fix" this to match the
-                        # clean-handoff lane.
                         retry_result = create_pr_with_retry(
                             gh,
                             head=item.branch,
@@ -197,13 +111,7 @@ def apply_unpublished_work_salvage(
                         pr_number = retry_result.pr_number
                     if pr_number is not None:
                         salvage_ok = True
-                        # `pr_number` is falsy (0) under `dry_run`, where no
-                        # real PR was opened -- only probe a real, truthy PR
-                        # number (mirrors workflow.py::_open_salvage_pr).
                         if pr_number and state_path is not None:
-                            # cw#1868: settled across GitHub's indexing
-                            # race; None = failed query, never a miss (see
-                            # dead_worker_reap._open_salvage_pr).
                             linked_numbers = probe_closing_link(
                                 gh,
                                 pr_number,
@@ -233,7 +141,6 @@ def apply_unpublished_work_salvage(
                     salvage_error = push_error or "git push failed"
 
         if salvage_ok:
-            # write-gate-exempt(issue=2226): salvage lane is out-of-wave raw territory (no write_gate param; reachable only when fix and not dry_run — the gh client owns dry-run).
             label_result = apply_issue_labels(
                 gh,
                 config.labels,
@@ -261,8 +168,6 @@ def apply_unpublished_work_salvage(
                 base_branch=item.base_branch,
             )
         else:
-            # Fallback: treat as session_failed_relabeled and add ready label
-            # write-gate-exempt(issue=2226): salvage lane is out-of-wave raw territory (no write_gate param; reachable only when `fix and not dry_run`).
             label_result = apply_issue_labels(
                 gh,
                 config.labels,

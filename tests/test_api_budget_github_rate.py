@@ -1,5 +1,3 @@
-"""GitHub rate-limit budget: pure values fed by response headers (ADR-0006)."""
-
 from __future__ import annotations
 
 import dataclasses
@@ -33,7 +31,7 @@ def test_the_window_for_a_resource_is_replaced_not_appended() -> None:
         ("X-RateLimit-Remaining", "3999"),
         ("X-RateLimit-Reset", "2000"),
     )
-    second = observe_github_rate(first, newer, 101.0)  # names are matched case-insensitively
+    second = observe_github_rate(first, newer, 101.0)
     assert [w.remaining for w in second.windows] == [3999]
 
 
@@ -62,7 +60,7 @@ def test_headroom_is_none_for_an_unseen_or_expired_window() -> None:
     assert github_headroom(budget, "search", 100.0) is None
     live = github_headroom(budget, "core", 1999.0)
     assert live is not None and live.remaining == 4000
-    assert github_headroom(budget, "core", 2000.0) is None  # reset passed: says nothing about now
+    assert github_headroom(budget, "core", 2000.0) is None
 
 
 def test_the_values_are_frozen() -> None:
@@ -88,15 +86,14 @@ def _hdr(remaining: int, reset: int) -> tuple[tuple[str, str], ...]:
 @pytest.mark.parametrize(
     ("kept", "late", "winner"),
     [
-        ((3000, 2000), (3500, 2000), 3000),  # same window: remaining only falls
-        ((3000, 2000), (4900, 1000), 3000),  # an older window (earlier reset) is stale
-        ((3000, 2000), (2999, 2000), 2999),  # same window, lower remaining is newer
-        ((3000, 2000), (4999, 5600), 4999),  # a later reset is a new window
-        ((3000, 2000), (3000, 2000), 3000),  # identical: harmless
+        ((3000, 2000), (3500, 2000), 3000),
+        ((3000, 2000), (4900, 1000), 3000),
+        ((3000, 2000), (2999, 2000), 2999),
+        ((3000, 2000), (4999, 5600), 4999),
+        ((3000, 2000), (3000, 2000), 3000),
     ],
 )
 def test_an_out_of_order_observation_does_not_replace_a_newer_one(kept, late, winner) -> None:
-    """r5 N5-2: concurrent responses can arrive out of order; the server's numbers decide."""
     budget = observe_github_rate(GitHubRateBudget(), _hdr(*kept), 100.0)
     budget = observe_github_rate(budget, _hdr(*late), 101.0)
     assert [w.remaining for w in budget.windows] == [winner]

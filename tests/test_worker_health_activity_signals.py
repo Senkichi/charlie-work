@@ -1,11 +1,3 @@
-"""Stale-log activity-signal tests for ``classify_worker_health``.
-
-Split out of ``tests/test_worker_health.py`` (issue #1568, Track-1):
-log-mtime stalling and the fresh-activity overrides that rescue a
-stale sidecar -- worktree-file mtimes (including checkout noise) and
-claude events.jsonl recency.
-"""
-
 from __future__ import annotations
 
 import os
@@ -29,18 +21,15 @@ from charlie_work.worker import (
 
 
 def test_classify_worker_health_stalled_by_mtime(tmp_path: Path) -> None:
-    """classify_worker_health returns STALLED for a live worker with stale log mtime."""
     log_file = tmp_path / "test.log"
     log_file.write_text("Working on task...\nLast line", encoding="utf-8")
 
-    # Set log mtime to 30 minutes ago
     old_time = datetime.now(UTC) - timedelta(minutes=30)
     import os
     import time
 
     os.utime(log_file, (time.time(), old_time.timestamp()))
 
-    # Use a recent started_at to avoid triggering the wall-clock tripwire
     recent_start = datetime.now(UTC) - timedelta(minutes=10)
 
     view = WorkerView(
@@ -57,7 +46,6 @@ def test_classify_worker_health_stalled_by_mtime(tmp_path: Path) -> None:
         reclaimed=None,
     )
 
-    # Mock the underlying adapter liveness function that is_alive() calls
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         config = OrchestratorConfig()
         now = datetime.now(UTC)
@@ -68,7 +56,6 @@ def test_classify_worker_health_stalled_by_mtime(tmp_path: Path) -> None:
 def test_classify_worker_health_stalled_by_mtime_overridden_by_real_activity(
     tmp_path: Path,
 ) -> None:
-    """Issue #280: stale sidecar mtime is not a kill if real activity is fresh."""
     log_file = tmp_path / "test.log"
     log_file.write_text("Working on task...\nLast line", encoding="utf-8")
 
@@ -116,7 +103,6 @@ def test_classify_worker_health_stalled_by_mtime_overridden_by_real_activity(
 def test_classify_worker_health_worktree_files_mtime_overrides_stale_log(
     tmp_path: Path,
 ) -> None:
-    """Issue #353: a live worker with a stale sidecar log but recent worktree writes is healthy."""
     log_file = tmp_path / "test.log"
     log_file.write_text("Working on task...\nLast line", encoding="utf-8")
 
@@ -158,7 +144,6 @@ def test_classify_worker_health_worktree_files_mtime_overrides_stale_log(
 def test_classify_worker_health_worktree_files_mtime_checkout_noise_stalls(
     tmp_path: Path,
 ) -> None:
-    """Issue #353: checkout-time mtimes do not hide a stalled live worker."""
     log_file = tmp_path / "test.log"
     log_file.write_text("Working on task...\nLast line", encoding="utf-8")
 
@@ -198,17 +183,14 @@ def test_classify_worker_health_worktree_files_mtime_checkout_noise_stalls(
 
 
 def test_classify_worker_health_claude_events_override_stale_log(tmp_path: Path) -> None:
-    """Issue #301: a claude-code worker with frozen sidecar log but fresh events.jsonl is not stalled."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     log_file = sessions_dir / "issue-1.claude.log"
     log_file.write_text("Working on task...\nLast line", encoding="utf-8")
 
-    # Freeze sidecar log mtime
     old_time = datetime.now(UTC) - timedelta(minutes=30)
     os.utime(log_file, (time.time(), old_time.timestamp()))
 
-    # Fresh events.jsonl sibling
     events_file = sessions_dir / "issue-1.events.jsonl"
     fresh_time = datetime.now(UTC) - timedelta(minutes=1)
     events_file.write_text(
@@ -243,7 +225,6 @@ def test_classify_worker_health_claude_events_override_stale_log(tmp_path: Path)
 
 
 def test_classify_worker_health_claude_events_both_quiet_stalled(tmp_path: Path) -> None:
-    """Issue #301: a claude-code worker with both stale sidecar log and stale events.jsonl is stalled."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     log_file = sessions_dir / "issue-1.claude.log"

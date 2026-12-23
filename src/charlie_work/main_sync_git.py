@@ -1,10 +1,3 @@
-"""Git reads and effects for main-sync (docs/specs/main-sync.md).
-
-Every function returns a value and never raises: failures come back as ``None``, a
-skip-reason string, ``False`` or a ``RunResult`` -- the project's external-process
-invariant.
-"""
-
 from __future__ import annotations
 
 import os
@@ -30,7 +23,7 @@ _OPERATIONS = (
 
 
 def _run_captured_late(command: list[str], **kwargs: Any) -> RunResult:
-    return run_captured(command, **kwargs)  # looked up in this module at call time
+    return run_captured(command, **kwargs)
 
 
 _GIT = git_probes.GitExec(run=_run_captured_late, local_seconds=GIT_TIMEOUT_SECONDS)
@@ -46,7 +39,6 @@ def _line(repo_root: Path, *args: str) -> str | None:
 
 
 def _names(repo_root: Path, *args: str) -> tuple[str, ...] | None:
-    """A ``-z`` path list as a tuple; None when git failed."""
     result = _git(repo_root, *args)
     if not result.ok:
         return None
@@ -68,8 +60,6 @@ def has_origin(repo_root: Path) -> bool:
 
 
 def is_primary_checkout(repo_root: Path) -> bool:
-    """True for a repo's main working tree; False for a linked worktree (its git dir is
-    ``<common>/worktrees/<name>``) or when git cannot answer."""
     dirs = _git_dirs(repo_root)
     return dirs is not None and _same_path(*dirs)
 
@@ -80,8 +70,6 @@ def git_common_dir(repo_root: Path) -> Path | None:
 
 
 def resolve_default_branch(repo_root: Path, *, dry_run: bool) -> str | None:
-    """``main`` from ``refs/remotes/origin/HEAD``. Outside dry run a missing symref is
-    healed once with ``git remote set-head origin --auto`` (a network call)."""
     ref = _line(repo_root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD")
     if ref is None and not dry_run:
         healed = _git(
@@ -101,12 +89,6 @@ def is_shallow(repo_root: Path) -> bool:
 
 
 def fetch_default(repo_root: Path, branch: str) -> RunResult:
-    """``git fetch origin <branch>``: moves only ``refs/remotes/origin/<branch>``.
-
-    A shallow repo is unshallowed on the way: its grafts make merge-base, ahead/behind
-    and the incoming-commit list wrong, and a stray ``fetch --depth 1`` in a full clone
-    is enough to graft origin's tip and hide the merge base with local main. In a
-    mostly-full clone that fetches only the missing ancestry, once."""
     unshallow = is_shallow(repo_root)
     return run_git_with_retry(
         ["git", "fetch", "--quiet", *(["--unshallow"] if unshallow else []), "origin", branch],
@@ -116,7 +98,6 @@ def fetch_default(repo_root: Path, branch: str) -> RunResult:
 
 
 def read_checkout_state(repo_root: Path, branch: str) -> CheckoutState | str:
-    """Snapshot for ``classify``, or a skip reason when git cannot provide one."""
     local = _line(repo_root, "rev-parse", "--verify", "--quiet", f"refs/heads/{branch}")
     if local is None:
         return "no_local_branch"
@@ -134,7 +115,7 @@ def read_checkout_state(repo_root: Path, branch: str) -> CheckoutState | str:
     git_dir = dirs[0]
     merge_base = local if local == origin else _line(repo_root, "merge-base", local, origin)
     if merge_base is None and is_shallow(repo_root):
-        return "shallow_history"  # a graft, not a re-root: never the unrelated_history alarm
+        return "shallow_history"
     state = CheckoutState(
         default_branch=branch,
         current_branch=_line(repo_root, "symbolic-ref", "--quiet", "--short", "HEAD"),
@@ -160,8 +141,6 @@ def read_checkout_state(repo_root: Path, branch: str) -> CheckoutState | str:
 
 
 def _checked_out_elsewhere(repo_root: Path, branch: str) -> bool:
-    """True when a linked worktree has ``branch`` checked out, or when git cannot say:
-    moving a ref under someone's working tree must fail closed."""
     result = _git(repo_root, "worktree", "list", "--porcelain")
     if not result.ok:
         return True
@@ -171,8 +150,6 @@ def _checked_out_elsewhere(repo_root: Path, branch: str) -> bool:
 def list_incoming_commits(
     repo_root: Path, start: str, end: str
 ) -> tuple[IncomingCommit, ...] | None:
-    """First-parent commits in ``start..end``, oldest first, each with the paths it
-    changes against its first parent (merge commits included)."""
     result = _git(
         repo_root,
         "-c",
@@ -201,13 +178,11 @@ def fast_forward(repo_root: Path, sha: str) -> RunResult:
 
 
 def update_ref(repo_root: Path, branch: str, new: str, old: str) -> RunResult:
-    """Compare-and-swap ``refs/heads/<branch>`` from ``old`` to ``new``; no working tree."""
     ref = f"refs/heads/{branch}"
     return _git(repo_root, "update-ref", "-m", "main-sync: fast-forward", ref, new, old)
 
 
 def reset_keep(repo_root: Path, sha: str) -> RunResult:
-    """Move the checked-out branch back to ``sha``; fails rather than discard local edits."""
     return _git(repo_root, "reset", "--keep", "--quiet", sha)
 
 

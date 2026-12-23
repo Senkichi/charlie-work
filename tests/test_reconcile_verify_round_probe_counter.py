@@ -1,6 +1,3 @@
-"""One ``mop-up --fix`` is one sighting of a not-alive Worker: the verify
-round must not advance its inconclusive-probe deferral counter again."""
-
 from __future__ import annotations
 
 import json
@@ -21,8 +18,6 @@ def test_mop_up_fix_advances_inconclusive_probe_counter_at_most_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     config = OrchestratorConfig(watchdog=WatchdogConfig(max_inconclusive_probe_deferrals=5))
-    # Unrelated drift (a MERGED PR whose issue is still in-progress) so the
-    # fixing pass runs its verify round.
     gh = FakeGitHub(
         prs=[_pr(456, "MERGED", head_ref="agent/issue-123-x")],
         issues=[_issue(123, [config.labels.in_progress])],
@@ -69,6 +64,4 @@ def test_mop_up_fix_advances_inconclusive_probe_counter_at_most_once(
     count = json.loads(sidecar_path.read_text(encoding="utf-8")).get(
         "inconclusive_probe_deferred_count"
     )
-    # One command is one sighting: max_inconclusive_probe_deferrals counts
-    # deferrals, so a second scan in the same command halves the grace.
     assert count == 1, count

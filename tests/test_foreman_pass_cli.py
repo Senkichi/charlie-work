@@ -1,15 +1,3 @@
-"""Driving the foreman pass: dry-run modes, locks, pass gates, CLI (issue #3122).
-
-Split out of the original ``test_foreman_pass.py`` under the file-size
-ratchet (issue #1442): this module covers the pass from the operator's
-side — ``--dry-run``/``--no-decide`` Turn modes, pass.lock/turn.lock
-contention, the enabled/--only/no-foremen gates, and the ``charlie
-scheme`` CLI seam itself. Wake-predicate and deferral coverage lives in
-``test_foreman_pass.py``; Turn bookkeeping and resume in
-``test_foreman_pass_turn.py``; shared builders in
-``tests/_foreman_pass_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -45,11 +33,6 @@ def _stamp(now: datetime) -> str:
     return now.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-# ---------------------------------------------------------------------------
-# Dry run
-# ---------------------------------------------------------------------------
-
-
 def test_dry_run_prints_plan_and_changes_nothing(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
@@ -73,10 +56,8 @@ def test_dry_run_prints_plan_and_changes_nothing(
     assert outcome.outcome == "dry_run"
     plan = json.loads(outcome.detail or "{}")
     assert plan["plan"][0]["type"] == "file_issue"
-    # The dry Turn uses the dry- prefix so it is never a resume candidate.
     assert outcome.turn_id is not None
     assert outcome.turn_id.startswith(f_paths.DRY_TURN_DIR_PREFIX)
-    # State is untouched and no issue was filed.
     state = read_state_snapshot(world.foreman_root)
     assert state.turns_total == 3
     assert state.last_turn_id is None
@@ -87,9 +68,6 @@ def test_dry_run_prints_plan_and_changes_nothing(
 def test_dry_run_only_probes_a_paused_foreman(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """``--dry-run --only <name>`` previews a paused foreman's Turn — the
-    probation workflow of design §16. A live ``--only`` pass and a
-    fleet-wide ``--dry-run`` still skip it (issue #3124)."""
     world = _world(tmp_path, wt_scratch, monkeypatch)
     _patch_state(world, state="paused")
     launcher = _succeeding_decide(
@@ -112,22 +90,17 @@ def test_dry_run_only_probes_a_paused_foreman(
     assert outcome.turn_id is not None
     assert outcome.turn_id.startswith(f_paths.DRY_TURN_DIR_PREFIX)
     plan = json.loads(outcome.detail or "{}")
-    # The preview shows what Apply would do when resumed — "applied"
-    # (would file), never all-skipped on the pause gate.
     assert plan["plan"][0]["type"] == "file_issue"
     assert plan["plan"][0]["outcome"] == "applied"
     assert len(launcher.calls) == 1
-    # The preview changed nothing: still paused, bookkeeping untouched.
     state = read_state_snapshot(world.foreman_root)
     assert state.state == "paused"
     assert state.turns_total == 3
 
-    # The same foreman under a live --only pass is a skip, and under a
-    # fleet-wide dry run it skips exactly the way the live pass does.
     assert _run(world, only=FOREMAN_NAME).outcomes[0].outcome == "skipped"
     assert _run(world, only=FOREMAN_NAME).outcomes[0].reason == "state:paused"
     assert _run(world, dry_run=True).outcomes[0].outcome == "skipped"
-    assert len(launcher.calls) == 1  # no further Decide launches
+    assert len(launcher.calls) == 1
 
 
 def test_dry_run_no_decide_stops_after_briefing(
@@ -154,13 +127,7 @@ def test_no_decide_requires_dry_run(
     assert "--no-decide" in (result.error or "")
 
 
-# ---------------------------------------------------------------------------
-# A blinded Decide: permission_denials (issue #3245)
-# ---------------------------------------------------------------------------
-
-
 def _denial_envelope() -> str:
-    """A successful Decide envelope carrying two ``permission_denials``."""
     envelope = json.loads(_envelope())
     envelope["permission_denials"] = [
         {"tool_name": "Read", "tool_use_id": "tu_1", "tool_input": {"file_path": "x"}},
@@ -170,9 +137,6 @@ def _denial_envelope() -> str:
 
 
 def _scheme_dry_run(world: _World, capsys: pytest.CaptureFixture) -> str:
-    """``charlie scheme --dry-run --only <name>`` through the CLI; its stdout."""
-    # cli.main runs the pass at real wall time — refresh the seeded snapshot
-    # (stamped at the suite's fixed NOW) past the staleness bound.
     world.write_snapshot([], written_at=_stamp(datetime.now(UTC)))
     from charlie_work import cli
 
@@ -191,7 +155,6 @@ def _scheme_dry_run(world: _World, capsys: pytest.CaptureFixture) -> str:
 
 
 def _newest_dry_turn_meta(world: _World) -> dict[str, Any]:
-    """The ``turn.json`` of the newest ``dry-*`` Turn directory."""
     turns = world.foreman_root / "turns"
     dry_dirs = sorted(
         entry.name
@@ -212,11 +175,6 @@ def test_dry_run_reports_denied_tool_calls_in_the_plan_and_turn_json(
     fake_host,
     capsys: pytest.CaptureFixture,
 ) -> None:
-    """A Decide whose tool calls the permission layer denied still returns
-    a schema-valid document — the only trace is the envelope's
-    ``permission_denials``. The Turn records the count in ``turn.json``
-    under ``decide`` and the dry-run plan output names the count and the
-    first denied tool (issue #3245)."""
     world = _world(tmp_path, wt_scratch, monkeypatch)
     _patch_state(world, state="paused")
     fake_host(
@@ -228,7 +186,7 @@ def test_dry_run_reports_denied_tool_calls_in_the_plan_and_turn_json(
     out = _scheme_dry_run(world, capsys)
 
     assert "permission_denials: 2" in out
-    assert "Read" in out  # the first denied tool name
+    assert "Read" in out
     assert _newest_dry_turn_meta(world)["decide"]["permission_denials"] == 2
 
 
@@ -247,11 +205,6 @@ def test_dry_run_without_denials_keeps_the_plan_unchanged(
 
     assert "permission_denials" not in out
     assert _newest_dry_turn_meta(world)["decide"]["permission_denials"] == 0
-
-
-# ---------------------------------------------------------------------------
-# Locking and pass-level gates
-# ---------------------------------------------------------------------------
 
 
 def test_pass_lock_contention_short_circuits(
@@ -323,7 +276,6 @@ def test_only_restricts_the_pass(
         .replace("name: g1", "name: g2"),
         encoding="utf-8",
     )
-    # scaffold_foreman seeds state.json paused — g2 is a skip, not a Turn.
 
     passed = _run(world)
     assert {outcome.name for outcome in passed.outcomes} == {"g1", "g2"}
@@ -341,11 +293,6 @@ def test_only_unknown_foreman_is_an_error(
     assert "nope" in (result.error or "")
 
 
-# ---------------------------------------------------------------------------
-# The CLI seam
-# ---------------------------------------------------------------------------
-
-
 def test_scheme_command_via_cli(
     tmp_path: Path,
     wt_scratch: Path,
@@ -355,8 +302,6 @@ def test_scheme_command_via_cli(
 ) -> None:
     world = _world(tmp_path, wt_scratch, monkeypatch)
     launcher = _succeeding_decide(fake_host)
-    # cli.main runs the pass at real wall time — refresh the seeded snapshot
-    # (stamped at the suite's fixed NOW) past the staleness bound.
     world.write_snapshot([], written_at=_stamp(datetime.now(UTC)))
 
     from charlie_work import cli

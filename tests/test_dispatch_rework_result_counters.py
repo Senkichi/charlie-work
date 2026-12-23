@@ -1,5 +1,3 @@
-"""Issue #3088: every dispatch_rework return path carries the same counter keys."""
-
 from __future__ import annotations
 
 import sys
@@ -19,8 +17,6 @@ OPERATOR_CLAIMED_ISSUE = 124
 
 
 class _ReworkGitHub(FakeGitHub):
-    """Fake whose issue fetch can simulate a concurrent dispatch claim."""
-
     on_issue_view = None
 
     def issue_view(self, number):
@@ -47,7 +43,6 @@ def _app(
     paths.root.mkdir(parents=True, exist_ok=True)
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
-        # An operator-claimed rework issue is skipped on every pass that scans state.
         state["issues"][str(OPERATOR_CLAIMED_ISSUE)] = {
             "number": OPERATOR_CLAIMED_ISSUE,
             "status": "rework_requested",

@@ -1,37 +1,3 @@
-"""Regrowth guard: no new direct clock/liveness reads in host-port consumers.
-
-``workflow.py``, ``orchestration/``, ``merge_path/`` and ``dead_worker_sweep/``
-read time and pid liveness through the host port (``host.current()`` /
-``app.host``).  This AST scan counts the remaining direct ``datetime.now(``,
-``time.monotonic(``, ``time.time(`` and ``is_pid_alive(`` calls per file and
-compares against ``tests/baselines/host_ports/<path>.count``.  The baseline is
-a ratchet: growth fails, and so does shrinkage until the baseline is lowered
-(regenerate with ``HOST_PORTS_GUARD_WRITE=1``), so it can only ever move down.
-
-The scan resolves the file's own imports, so aliased spellings of the same
-call still count: ``import datetime as _dt; _dt.datetime.now()``,
-``from time import monotonic; monotonic()`` and
-``from ... import is_pid_alive as alive; alive()`` all match (issue #2237).
-
-Liveness additionally has a repo-wide hard floor (issue #2228): after the host
-probe migration, ``is_pid_alive(`` may be called directly only inside
-``process_utils.py`` (the primitive) and ``host/liveness.py`` (the late-binding
-adapter).  ``test_no_direct_is_pid_alive`` scans every file under
-``src/charlie_work`` outside that two-file allowlist at baseline 0, so a
-reintroduced direct call fails here rather than regrowing silently.
-
-Both file scans stay parametrized per scanned path so their leaf names persist
-for the collect-only gate: deleting or renaming a scanned module drops a
-parametrize id, which the gate reads as a removed test leaf (issue #1538).
-The escape hatch is a skipped leaf with the retired id — see
-``_RETIRED_HOST_READ_MODULES`` and ``_RETIRED_LIVENESS_MODULES`` below and
-``_RETIRED_MODULES`` in test_sink_statuses_no_literal_pair.py; a deleted
-module's path goes into all three lists — never an aggregate test, which would
-drop every per-path leaf at once.  A baseline file whose module left the scan
-is reported by ``test_no_orphaned_host_ports_baselines`` instead of silently
-rotting (issue #2237).
-"""
-
 from __future__ import annotations
 
 import ast
@@ -47,18 +13,8 @@ SRC = ROOT / "src" / "charlie_work"
 BASELINES = Path(__file__).resolve().parent / "baselines" / "host_ports"
 SCAN_TARGETS = ("workflow.py", "orchestration", "merge_path", "dead_worker_sweep", "local_gate")
 
-# Files allowed to call ``is_pid_alive`` directly: the primitive's own module
-# and the late-binding host adapter.  Every other consumer reads liveness
-# through ``host.current().probe`` / ``app.host.probe``.
 DIRECT_LIVENESS_ALLOWLIST = ("host/liveness.py", "process_utils.py")
 
-# Source modules deleted by issue #2479 (the History-redesign chart cleanup),
-# plus ``devin_terminal_record.py`` (deleted by issue #3463 when its watcher
-# gate moved into ``adapter_launch.spawned``). Their parametrize ids are kept
-# as skipped leaves so the collect-only gate sees no removed leaf. A deleted
-# module's path goes into all three retired lists:
-# ``_RETIRED_HOST_READ_MODULES`` and ``_RETIRED_LIVENESS_MODULES`` here, and
-# ``_RETIRED_MODULES`` in test_sink_statuses_no_literal_pair.py.
 _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/bullet.py",
     "dashboard/charts/line.py",
@@ -69,16 +25,12 @@ _RETIRED_LIVENESS_MODULES = (
     "orchestration/local_gate_infra_relaunch.py",
 )
 
-# POSIX paths relative to ``src/charlie_work``, one per deleted module, kept
-# as skipped leaves so the collect-only gate sees no removed leaf.
 _RETIRED_HOST_READ_MODULES: tuple[str, ...] = ("orchestration/local_gate_infra_relaunch.py",)
 
-# Dotted call names that bypass the host ports. ``is_pid_alive`` also matches
-# any ``*.is_pid_alive`` attribute call — either form bypasses the probe.
 _DIRECT_HOST_READS = frozenset(
     {
-        "datetime.now",  # from datetime import datetime; datetime.now()
-        "datetime.datetime.now",  # import datetime; datetime.datetime.now()
+        "datetime.now",
+        "datetime.datetime.now",
         "time.monotonic",
         "time.time",
         "is_pid_alive",
@@ -87,13 +39,6 @@ _DIRECT_HOST_READS = frozenset(
 
 
 def _import_bindings(tree: ast.AST) -> dict[str, str]:
-    """Map the file's imported names to their dotted source paths.
-
-    ``import datetime as _dt`` binds ``_dt -> datetime``; ``from time import
-    monotonic as m`` binds ``m -> time.monotonic``; ``import a.b`` binds
-    ``a -> a`` (the top package).  Names no import binds resolve to
-    themselves, so the conventional spellings still match unbound.
-    """
     bindings: dict[str, str] = {}
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
@@ -109,7 +54,6 @@ def _import_bindings(tree: ast.AST) -> dict[str, str]:
 
 
 def _dotted(node: ast.expr) -> str | None:
-    """The dotted path of a Name/Attribute chain, else None."""
     if isinstance(node, ast.Name):
         return node.id
     if isinstance(node, ast.Attribute):
@@ -130,8 +74,6 @@ def _call_name(node: ast.Call, bindings: dict[str, str]) -> str | None:
     literal = _dotted(node.func)
     head, _, tail = (literal or "").partition(".")
     resolved = (bindings[head] + ("." + tail if tail else "")) if head in bindings else None
-    # Check both spellings: a file may bind an unrelated name onto a target
-    # (``from m import helper as is_pid_alive``) and either shape is suspect.
     return _matches(literal) or _matches(resolved)
 
 
@@ -145,7 +87,6 @@ def _count_calls(tree: ast.AST, match) -> int:
 
 
 def count_direct_host_reads(source: str) -> int:
-    """Count direct clock / pid-liveness call sites in ``source``."""
     return _count_calls(ast.parse(source), lambda name: name is not None)
 
 
@@ -154,12 +95,6 @@ def _count_is_pid_alive_calls(tree: ast.AST) -> int:
 
 
 def count_direct_is_pid_alive(source: str) -> int:
-    """Count direct ``is_pid_alive(`` call sites in ``source``.
-
-    Both the bare name and the ``module.is_pid_alive`` attribute form count —
-    either one bypasses the host probe port.  Import aliases resolve, so
-    ``from ... import is_pid_alive as alive; alive(pid)`` counts too.
-    """
     return _count_is_pid_alive_calls(ast.parse(source))
 
 
@@ -192,7 +127,6 @@ def test_counter_positive_control() -> None:
     assert count_direct_host_reads("x = datetime.now(UTC)\n") == 1
     assert count_direct_host_reads("x = time.monotonic()\nis_pid_alive(1)\n") == 2
     assert count_direct_host_reads("x = host.clock.now()\n") == 0
-    # Aliased spellings of the same reads all count (#2237).
     assert count_direct_host_reads("import datetime\nx = datetime.datetime.now()\n") == 1
     assert count_direct_host_reads("import datetime as _dt\nx = _dt.datetime.now()\n") == 1
     assert count_direct_host_reads("from datetime import datetime as dt\nx = dt.now()\n") == 1
@@ -246,13 +180,6 @@ def test_retired_host_read_id_is_a_skipped_leaf(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_no_orphaned_host_ports_baselines() -> None:
-    """Report baseline files whose module left the scan (issue #2237).
-
-    Aggregate in its own leaf — the per-file ratchet above stays parametrized
-    so its ids persist for the collect-only gate, while this sweep keeps a
-    deleted module's ``.count`` file from silently rotting.
-    ``HOST_PORTS_GUARD_WRITE=1`` deletes the orphans.
-    """
     write = os.environ.get("HOST_PORTS_GUARD_WRITE") == "1"
     scanned = {_rel(path) for path in _scan_files()}
     orphans = [
@@ -288,10 +215,6 @@ def test_is_pid_alive_counter_positive_control() -> None:
 
 @pytest.mark.parametrize("rel", DIRECT_LIVENESS_ALLOWLIST)
 def test_liveness_allowlist_still_calls_primitive(rel: str) -> None:
-    """Non-vacuity check: the two allowlisted files really do contain direct
-    ``is_pid_alive(`` calls, so a rename of the primitive — which would empty
-    the scan's target — fails here instead of passing the repo-wide guard on
-    zero real call sites."""
     count = _count_is_pid_alive_calls(parsed(SRC / rel))
     assert count >= 1, (
         f"{rel} no longer calls is_pid_alive directly; if the primitive was "
@@ -301,8 +224,6 @@ def test_liveness_allowlist_still_calls_primitive(rel: str) -> None:
 
 @pytest.mark.parametrize("path", _liveness_scan_files(), ids=_rel)
 def test_no_direct_is_pid_alive(path: Path) -> None:
-    """Hard floor at baseline 0 for every non-allowlisted file under
-    ``src/charlie_work`` — including modules added after this guard."""
     if not path.exists():
         pytest.skip(f"{path.name} was deleted; id kept for the collect-only gate")
     rel = _rel(path)

@@ -1,13 +1,3 @@
-"""Shared fixtures for the #502 unauthorized-merge tripwire tests.
-
-Hoisted out of ``test_charlie_work.py`` (issue #1284): arming/acking helpers
-for the tripwire's baseline and acknowledgement state, a merged
-worker-branch PR shape, a minimal merge-check app builder, and a
-review-decision.json writer, all imported by the dedicated
-``test_tripwire_*``/``test_merge_authorize.py``/
-``test_verdict_provenance_enforcement.py`` modules.
-"""
-
 from __future__ import annotations
 
 import json
@@ -21,16 +11,6 @@ from charlie_work.workflow import OrchestratorApp
 
 
 def _arm_unauthorized_merge_tripwire(paths, pre_existing: tuple[int, ...] = ()) -> None:
-    """Declare the #502 tripwire already armed, so a test sees its steady state.
-
-    The tripwire's first pass over a fresh state records a baseline of the merges
-    that predate it and reports nothing (see
-    ``OrchestratorApp._apply_unauthorized_merge_baseline``). Any test asserting on
-    findings must therefore say whether it is exercising the arming pass or the
-    steady state. Calling this with no arguments means "armed, and there was no
-    pre-existing backlog", which is the condition every pre-baseline tripwire test
-    was implicitly written against.
-    """
     from charlie_work.state import load_state, save_state
     from charlie_work.workflow import UNAUTHORIZED_MERGE_BASELINE_KEY
 
@@ -43,7 +23,6 @@ def _arm_unauthorized_merge_tripwire(paths, pre_existing: tuple[int, ...] = ()) 
 
 
 def _merged_worker_pr(number: int, issue: int, sha: str) -> dict[str, Any]:
-    """A merged worker-branch PR shaped like merged_pr_list() output."""
     return {
         "number": number,
         "title": f"fix: work for #{issue}",
@@ -59,13 +38,6 @@ def _merged_worker_pr(number: int, issue: int, sha: str) -> dict[str, Any]:
 
 
 def _ack_unauthorized_merge(paths, pr_number: int, reason: str = "triaged") -> None:
-    """Mark a post-arming unauthorized-merge finding as acknowledged in state.json.
-
-    Mirrors ``_arm_unauthorized_merge_tripwire`` for the ack half of the
-    tripwire: tests asserting on post-arming findings use this to declare the
-    steady state where a finding has already been triaged and must no longer
-    pin ``ok=False`` (issue #673).
-    """
     from charlie_work.state import load_state, save_state
     from charlie_work.workflow import UNAUTHORIZED_MERGE_ACK_KEY
 

@@ -1,6 +1,3 @@
-"""wf-r4 fixes: one #2010 permission-denial gate for every blocked escalation,
-and rule 1's stale-evidence event for a dropped stale terminal record."""
-
 from __future__ import annotations
 
 import json
@@ -66,8 +63,6 @@ def _assert_escalation(
         assert entry["escalation_reason"] == "worker_declared_blocked"
         assert declared
     else:
-        # The ordinary dead-worker reset path, positively: the bed's post-state
-        # on origin/main, not merely "not escalated".
         assert entry["status"] == "rework_requested"
         assert entry["dispatched_at"] is None
         assert entry.get("escalation_reason") != "worker_declared_blocked"
@@ -82,9 +77,6 @@ def _assert_escalation(
 def test_with_pr_permission_denial_blocked_outcome_is_not_operator_escalated(
     tmp_path: Path, decision: str, pr_state_status: str | None, monkeypatch
 ) -> None:
-    """Issue #2010, with-PR lane (both sweep sites): the headless
-    permission-denial signature is a worker-config defect, not a blocked task,
-    so it takes the ordinary reset path exactly as on origin/main."""
     bed = _dead_worker_rework_bed(tmp_path, decision=decision, pr_state_status=pr_state_status)
     _assert_escalation(tmp_path, bed, detail=DENIAL, escalated=False, monkeypatch=monkeypatch)
 
@@ -96,7 +88,6 @@ def test_with_pr_permission_denial_blocked_outcome_is_not_operator_escalated(
 def test_with_pr_genuine_blocked_outcome_still_escalates(
     tmp_path: Path, decision: str, pr_state_status: str | None, monkeypatch
 ) -> None:
-    """Positive control for the test above: same bed, non-denial detail."""
     bed = _dead_worker_rework_bed(tmp_path, decision=decision, pr_state_status=pr_state_status)
     _assert_escalation(
         tmp_path,
@@ -147,7 +138,6 @@ def test_dead_dispatched_reap_reports_dropped_stale_terminal_record(
     )
     now = datetime.now(UTC)
     _write_stale_terminal(tmp_path)
-    # Drift was first surfaced two hours ago: past the 60-minute #654 grace.
     state = load_state(paths.state_file)
     state["issues"]["207"]["orphan_drift_at"] = _iso(now - timedelta(hours=2))
     save_state(paths.state_file, state)
@@ -182,13 +172,7 @@ def test_fresh_terminal_record_reports_only_what_it_drops() -> None:
     assert evidence.written_at == parse_iso_timestamp("2026-09-29T09:00:00Z")
 
 
-# -- B1: the #2010 exemption decides the fate once, not only the escalation --
-
-
 def _no_pr_pushed_bed(tmp_path: Path, *, detail: str) -> tuple[Any, Any, Path, Any]:
-    """A dead-PID, no-PR issue 2010 whose fresh worktree outcome is a pushed
-    ``blocked`` declaration with ``detail`` (remote ahead count is patched by
-    the caller)."""
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -265,10 +249,6 @@ def _sweep_no_pr_pushed(
 def test_no_pr_permission_denial_blocked_with_pushed_commits_still_opens_the_pr(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #2010: the exemption must not also suppress the pushed-branch
-    PR-open path. On origin/main a permission-denial worker whose branch is
-    ahead got its PR opened; the exempt Blocked fate used to shadow
-    PushedWithoutPr and send the issue to reclaim/redispatch instead."""
     entry, opened = _sweep_no_pr_pushed(DENIAL, tmp_path, monkeypatch=monkeypatch)
 
     assert opened == ["agent/issue-2010-test"]
@@ -279,7 +259,6 @@ def test_no_pr_permission_denial_blocked_with_pushed_commits_still_opens_the_pr(
 def test_no_pr_genuine_blocked_with_pushed_commits_escalates_without_a_pr(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Positive control: same bed, non-denial detail -> escalated, no PR."""
     entry, opened = _sweep_no_pr_pushed(
         "needs a human to disambiguate", tmp_path, monkeypatch=monkeypatch
     )
@@ -320,5 +299,4 @@ def test_live_handoff_routes_a_permission_denial_blocked_push_as_on_main(tmp_pat
 
 
 def test_live_handoff_still_skips_a_genuine_blocked_declaration(tmp_path: Path) -> None:
-    """Positive control for the test above."""
     assert _live_handoff_candidates(tmp_path, "needs a human to disambiguate") == {}

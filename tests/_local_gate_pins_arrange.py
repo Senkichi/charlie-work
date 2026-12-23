@@ -1,5 +1,3 @@
-"""Shared arrangement helpers for the local-merge-gate pin modules."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -31,8 +29,6 @@ from charlie_work.orchestration.local_merge_gate import (
 
 
 class JournalProbe(FakeProcessProbe):
-    """Liveness for the fake gate pid derived from the journal's launch/termination edges."""
-
     def __init__(self, alive: dict[int, float | None] | None = None) -> None:
         super().__init__(alive)
         self.journal: GateJournal | None = None
@@ -180,7 +176,6 @@ def _assert_crash_window_recovery(
     expected_counters: tuple[int, int, int],
     adopted: bool,
 ) -> None:
-    """Run the post-crash recovery pass and assert its outcome and counter bounds."""
     spawns_before_recovery = len(journal.launch.calls)
     results = app._local_merge_approved()
     spawns_after_recovery = len(journal.launch.calls)

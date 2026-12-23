@@ -1,11 +1,3 @@
-"""The ``gh --json`` dialect over GraphQL (ADR-0006, G4; flagged changes B1, B7, B12).
-
-Contract: for every recorded object, normalizing the GraphQL response gives
-exactly the JSON ``gh`` printed (``tests/fixtures/gh_json/``, recorded by
-``scripts/record_gh_json_fixtures.py``). Executor cases drive a real
-``GuardedTransport`` over scripted adapters; nothing touches the network.
-"""
-
 from __future__ import annotations
 
 import json
@@ -63,8 +55,6 @@ def test_fixtures_hold_a_pass_a_fail_and_a_pending_check() -> None:
 
     assert {"pass", "fail", "pending"} <= buckets
 
-
-# -- field registry ---------------------------------------------------------
 
 _ISSUE_CONSTANTS = [
     issues.ISSUE_LIST_FIELDS,
@@ -187,7 +177,6 @@ def _run(name: str, workflow: str, event: str, conclusion: str, started: str) ->
 
 
 def test_same_named_runs_of_different_workflows_both_survive() -> None:
-    """A newer passing run must not hide an older failing run of another workflow."""
     contexts = [
         _run("test", "CI", "pull_request", "FAILURE", "2026-09-30T10:00:00Z"),
         _run("test", "CI", "push", "SUCCESS", "2026-09-30T10:00:05Z"),
@@ -234,8 +223,6 @@ def test_status_context_is_a_check_named_by_its_context() -> None:
 
 
 def test_status_context_selection_asks_for_description() -> None:
-    """gh selects ``description`` on StatusContext; without it ``pr checks
-    --json description`` normalizes every status context to ""."""
     fragment = "... on StatusContext{context state targetUrl createdAt description}"
 
     assert fragment in g.checks_document()
@@ -258,8 +245,6 @@ def test_status_context_description_is_emitted() -> None:
 
 
 def test_checks_next_cursor_raises_on_a_next_page_without_an_end_cursor() -> None:
-    """``hasNextPage`` without ``endCursor`` is a contract violation, not the
-    end of the walk."""
     node = {
         "statusCheckRollup": {
             "contexts": {"nodes": [], "pageInfo": {"hasNextPage": True, "endCursor": None}}
@@ -278,9 +263,6 @@ def test_checks_next_cursor_returns_none_on_the_last_page() -> None:
     assert g.checks_next_cursor(node) is None
 
 
-# -- executor ---------------------------------------------------------------
-
-
 def _gql(data: object) -> Any:
     return ok({"data": data})
 
@@ -297,7 +279,6 @@ def _body(outcome: Any) -> Any:
 
 def test_view_returns_gh_shaped_json() -> None:
     case = _load(FIXTURES / "issue_view_closed.json")
-    # ``issue view`` reads ``issueOrPullRequest`` (gh accepts a PR number too).
     data = {"repository": {"issueOrPullRequest": case["graphql_data"]["repository"]["issue"]}}
     guard, http = _guard(_gql(data))
 

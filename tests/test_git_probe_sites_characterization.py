@@ -1,5 +1,3 @@
-"""Characterize today's readings at the git probe sites the probe migration touches."""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -65,15 +63,6 @@ _ANCESTRY_ARRANGEMENTS = [
 def _warm_bare_clone_git_templates(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> _git_templates.EnvKey | None:
-    """Build the bare/clone template pair at module setup, not in a test row.
-
-    The clone-backed probe arrangements materialize a bare remote and its clone.
-    The first materialization in an xdist worker otherwise runs the multi-spawn
-    template build inside that row's call phase. Module fixtures run before the
-    function-scoped git isolation fixture, so apply its ``GIT_CONFIG_*`` values
-    here; otherwise the template is keyed under an environment the call phase
-    never looks up.
-    """
     if not _git_templates.reuse_enabled():
         return None
     with pytest.MonkeyPatch.context() as mp:
@@ -97,7 +86,6 @@ def _warm_bare_clone_git_templates(
 def test_bare_clone_templates_stay_warm_in_probe_arrangement(
     _warm_bare_clone_git_templates: _git_templates.EnvKey | None, tmp_path: Path
 ) -> None:
-    """The probe arrangement copies the bare and clone templates instead of rebuilding them."""
     warmed_env = _warm_bare_clone_git_templates
     assert warmed_env is not None, (
         "module setup did not leave the bare/clone templates registered "

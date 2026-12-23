@@ -1,12 +1,9 @@
-"""Tests for is_infrastructure_failure, carved out of test_charlie_work.py (#1284)."""
-
 from __future__ import annotations
 
 from charlie_work.github import is_infrastructure_failure
 
 
 def test_is_infrastructure_failure_zero_step_job() -> None:
-    """Jobs with zero non-setup steps should be classified as infrastructure failure."""
     job = {
         "conclusion": "FAILURE",
         "steps": [
@@ -20,7 +17,6 @@ def test_is_infrastructure_failure_zero_step_job() -> None:
 
 
 def test_is_infrastructure_failure_with_test_steps() -> None:
-    """Jobs with actual test steps should not be classified as infrastructure failure."""
     job = {
         "conclusion": "FAILURE",
         "steps": [
@@ -35,7 +31,6 @@ def test_is_infrastructure_failure_with_test_steps() -> None:
 
 
 def test_is_infrastructure_failure_billing_annotation() -> None:
-    """Jobs with billing annotation should be classified as infrastructure failure."""
     job = {
         "conclusion": "FAILURE",
         "steps": [{"name": "Run tests"}],
@@ -50,7 +45,6 @@ def test_is_infrastructure_failure_billing_annotation() -> None:
 
 
 def test_is_infrastructure_failure_mixed_billing_annotation_text() -> None:
-    """Billing annotation detection should be case-insensitive and match partial text."""
     job = {
         "conclusion": "FAILURE",
         "steps": [{"name": "Run tests"}],
@@ -61,7 +55,6 @@ def test_is_infrastructure_failure_mixed_billing_annotation_text() -> None:
 
 
 def test_is_infrastructure_failure_no_infrastructure_signals() -> None:
-    """Jobs without infrastructure failure signals should not be classified as such."""
     job = {
         "conclusion": "FAILURE",
         "steps": [
@@ -76,7 +69,6 @@ def test_is_infrastructure_failure_no_infrastructure_signals() -> None:
 
 
 def test_is_infrastructure_failure_empty_steps() -> None:
-    """Job with no steps at all should be classified as infrastructure failure (primary signal)."""
     job = {
         "conclusion": "FAILURE",
         "steps": [],
@@ -87,7 +79,6 @@ def test_is_infrastructure_failure_empty_steps() -> None:
 
 
 def test_is_infrastructure_failure_non_failed_job() -> None:
-    """Jobs that didn't fail should not trigger infrastructure failure detection."""
     job = {
         "conclusion": "SUCCESS",
         "steps": [],

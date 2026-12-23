@@ -1,10 +1,3 @@
-"""History metrics registry (spec section 4): every metric of the four History tabs.
-
-``all_series`` computes the whole catalogue for one ``MetricQuery``; each metric function
-is also usable on its own. Scalar metrics return one ``Series``; category metrics return a
-tuple (total first, then ``<name>.<category>``). ``tab_series`` flattens either to tuples.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -65,8 +58,6 @@ TABS: dict[str, dict[str, Metric]] = {
 
 
 UP_GOOD, DOWN_GOOD, NEUTRAL = 1, -1, 0
-# How a History card summarises a window, by series kind: a count is the window's total,
-# a duration the median of its samples, a ratio or a level the mean of its buckets.
 SUMMARY_BY_KIND: dict[str, str] = {
     "count": "sum",
     "duration": "median",
@@ -77,14 +68,6 @@ SUMMARY_BY_KIND: dict[str, str] = {
 
 @dataclass(frozen=True)
 class Presentation:
-    """The presentation-only facts about one metric that its series cannot carry.
-
-    ``polarity`` is which direction is good (``UP_GOOD``/``DOWN_GOOD``) or ``NEUTRAL`` when
-    neither is (a cap, a level the operator sets); only a non-neutral metric can be
-    flagged as moving the wrong way. ``summary`` overrides ``SUMMARY_BY_KIND`` for a level
-    whose latest value matters more than its average (``"last"``).
-    """
-
     name: str
     polarity: int
     summary: str | None = None
@@ -97,8 +80,6 @@ _STAGE_NAMES = {
     "needs_rework": "Time in rework",
 }
 
-# One row per metric id in ``TABS`` (tests/test_dashboard_history_model.py holds the two
-# in step): the plain name a card shows, which way is good, and any summary override.
 PRESENTATION: dict[str, Presentation] = {
     "merges_per_day": Presentation("PRs merged", UP_GOOD),
     "lead_time": Presentation("Lead time", DOWN_GOOD),
@@ -130,10 +111,6 @@ PRESENTATION: dict[str, Presentation] = {
 
 
 def presentation(metric_id: str, series: Series | None) -> Presentation:
-    """The metric's presentation with its summary resolved from the series kind.
-
-    A metric missing from ``PRESENTATION`` is shown under its series label, neutral (it is
-    never flagged on a guessed polarity)."""
     got = PRESENTATION.get(metric_id) or Presentation(
         (series.label or series.name) if series is not None else metric_id, NEUTRAL
     )
@@ -144,13 +121,6 @@ def presentation(metric_id: str, series: Series | None) -> Presentation:
 def tab_results(
     db: sqlite3.Connection, tab: str, q: MetricQuery
 ) -> dict[str, tuple[Series, ...] | Exception]:
-    """Every metric of one History tab, keyed by metric id.
-
-    A metric that raises — a malformed stored row (``ValueError``) or a fault in the
-    metric's own code — comes back as its exception, so that card alone degrades; a
-    database-level fault (``sqlite3.Error``) still raises — that is a whole-tab problem,
-    not one row's.
-    """
     out: dict[str, tuple[Series, ...] | Exception] = {}
     for metric_id, fn in TABS[tab].items():
         try:
@@ -166,7 +136,6 @@ def tab_results(
 
 
 def tab_series(db: sqlite3.Connection, tab: str, q: MetricQuery) -> dict[str, tuple[Series, ...]]:
-    """Every metric of one History tab, keyed by metric id — strict: bad rows raise."""
     out: dict[str, tuple[Series, ...]] = {}
     for metric_id, result in tab_results(db, tab, q).items():
         if isinstance(result, Exception):
@@ -176,5 +145,4 @@ def tab_series(db: sqlite3.Connection, tab: str, q: MetricQuery) -> dict[str, tu
 
 
 def all_series(db: sqlite3.Connection, q: MetricQuery) -> dict[str, dict[str, tuple[Series, ...]]]:
-    """The full History catalogue: ``{tab: {metric id: series}}``."""
     return {tab: tab_series(db, tab, q) for tab in TABS}

@@ -1,10 +1,3 @@
-"""First-class repo retirement tests (issue #2754).
-
-Covers the per-repo ``fleet.retired`` key, the derived registry field, the
-wind-down/skip behaviour in ``fleet_loop``, the fleet-wide enumeration
-contract, and the ``charlie fleet retire`` / ``unretire`` commands.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -144,7 +137,6 @@ def _write_review_sidecar(repo: Path, *, pr: int = 7) -> Path:
 def test_config_retired_defaults_false_and_global_layer_cannot_set_it(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A fleet-layer ``fleet.retired`` is stripped; the repo layer still wins."""
     from charlie_work.global_config import load_layered_config
 
     fleet_dir = tmp_path / "fleet"
@@ -170,7 +162,6 @@ def test_repo_retirement_state_reads_only_the_repo_file(tmp_path: Path) -> None:
 
 
 def test_touch_repo_keeps_retirement_and_bumps_last_seen(tmp_path: Path) -> None:
-    """``touch_repo`` never clears retirement; it refreshes it from config."""
     repo = tmp_path / "repo"
     repo.mkdir()
     config = _write_config(repo, retired=True)
@@ -190,7 +181,6 @@ def test_touch_repo_keeps_retirement_and_bumps_last_seen(tmp_path: Path) -> None
 
 
 def test_registry_contract_pins_existing_keys(tmp_path: Path) -> None:
-    """The additive ``retired`` field never removes an existing registry key."""
     repo = tmp_path / "repo"
     repo.mkdir()
     _write_config(repo, retired=False)
@@ -249,12 +239,7 @@ def test_flipping_the_key_takes_effect_on_the_next_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """No supervisor restart: the real layered loader sees the flipped key.
-
-    The config is written to the repo's own file and read through the real
-    ``load_layered_config`` both passes -- only the file is flipped, so the
-    test cannot pass by patching the loader's return value.
-    """
+    """No supervisor restart: the real layered loader sees the flipped key."""
     repo = tmp_path / "repo"
     repo.mkdir()
     config_path = _write_config(repo, retired=False)
@@ -345,15 +330,9 @@ def test_fleet_enumerations_ignore_retired_repos(
 @pytest.mark.parametrize(
     ("persisted", "config_retired", "counted"),
     [
-        # Positive control: nothing retired anywhere -> the repo is counted, so
-        # the three exclusions below are the retirement check, not an empty fixture.
         (False, False, True),
-        # The round-4 defect: a stale persisted ``retired: true`` must not
-        # override a readable ``fleet.retired: false`` config.
         (True, False, True),
-        # The config is the source of truth in the other direction too.
         (False, True, False),
-        # Unreadable config preserves the last recorded flag (never clears it).
         (True, None, False),
     ],
     ids=["active", "stale-persisted-true", "persisted-false-config-true", "unreadable-config"],
@@ -364,7 +343,7 @@ def test_take_fleet_snapshot_derives_retirement_from_config_not_the_persisted_fl
     repo = tmp_path / "repo"
     repo.mkdir()
     if config_retired is None:
-        config_path = repo / "orchestrator.config.yaml"  # never written: unreadable
+        config_path = repo / "orchestrator.config.yaml"
     else:
         config_path = _write_config(repo, retired=config_retired)
     entry = {**_repo_entry(repo, config_path), "retired": persisted}
@@ -420,7 +399,7 @@ def test_cli_retire_and_unretire_edit_only_the_repo_config(tmp_path: Path) -> No
     result = cli.run_fleet_unretire(dry_args)
     assert result.ok is True
     assert result.data["changed"] is True
-    assert repo_retirement_state(repo) is True  # dry-run wrote nothing
+    assert repo_retirement_state(repo) is True
 
     unretire_args = cli.build_parser().parse_args(["--repo", str(repo), "fleet", "unretire"])
     result = cli.run_fleet_unretire(unretire_args)
@@ -431,7 +410,6 @@ def test_cli_retire_and_unretire_edit_only_the_repo_config(tmp_path: Path) -> No
 def test_status_and_doctor_calls_leave_a_retired_repo_retired(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The auto-registration on every CLI call never clears retirement."""
     repo = tmp_path / "repo"
     repo.mkdir()
     (repo / ".git").mkdir()
@@ -484,7 +462,6 @@ def test_repo_retirement_state_is_total_for_garbage_config(tmp_path: Path) -> No
 def test_enumerations_keep_going_when_one_repo_config_is_garbage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A garbage config must not abort a read-only fleet walk (issue #2754)."""
     bad = tmp_path / "bad"
     good = tmp_path / "good"
     bad.mkdir()
@@ -545,7 +522,6 @@ def test_managed_repo_roots_skips_retired_repos(
 
 
 def test_live_counts_skip_retired_repos(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """The shared registry walk skips retired repos for every live counter."""
     active = tmp_path / "active"
     retired = tmp_path / "retired"
     entries: dict[str, dict[str, object]] = {}
@@ -572,16 +548,6 @@ def test_live_counts_skip_retired_repos(tmp_path: Path, monkeypatch: pytest.Monk
 def test_non_quiescent_retired_repo_is_excluded_from_fleet_caps(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Pin the intentional exclusion of winding-down live work (issue #2754).
-
-    A retired repo with a live worker and reviewer is still winding down, but
-    ``_iter_registered_repo_contexts`` skips it, so that work does not consume
-    the fleet-wide session/review budgets. The plan mandates *some* behaviour
-    here; this repository keeps the issue's exclusion and flags the
-    alternative (counting winding-down work) for the operator in the PR body.
-    The flipped-key half is the positive control: the same fixture counts when
-    it is not retired, so the zeroes above are the skip, not an empty fixture.
-    """
     from charlie_work.fleet_registry import _iter_registered_repo_contexts
 
     repo = tmp_path / "repo"
@@ -605,7 +571,6 @@ def test_non_quiescent_retired_repo_is_excluded_from_fleet_caps(
     assert count_fleet_live_sessions(None) == (0, [])
     assert count_fleet_live_reviews(None) == (0, [])
 
-    # Positive control: the same fixture is counted once it is not retired.
     _write_config(repo, retired=False)
     assert count_fleet_live_sessions(None) == (1, [])
     assert count_fleet_live_reviews(None) == (1, [])

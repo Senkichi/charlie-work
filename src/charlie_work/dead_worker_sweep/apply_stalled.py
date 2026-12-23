@@ -1,23 +1,3 @@
-"""The stalled-session lane's apply shell: ``run_stalled_sweep``.
-
-Same contract as the orphan sweep's shell (see ``apply.py``): per worker, ask
-``decide_stalled`` what to do given the results observed so far, apply the new
-commits, run the one request the plan still needs, and decide again. The plan
-is deterministic, so a commit prefix that changes between rounds, or a request
-that comes back unanswered, is a bug in the decision module: the shell logs an
-error-level event and leaves that worker untouched for the pass.
-
-Issue #1325: every process kill and every state/event write goes through
-``write_gate`` so a ``dry_run=True`` gate suppresses it. The sidecar-writing
-helpers take no gate; ``decide_stalled`` withholds their commits under dry-run.
-The ``write_gate`` parameter follows the Convention B explicit-threading
-pattern (``require_write_gate()``).
-
-Every collaborator is looked up on its defining module at call time (never
-bound at import), so suite patches on ``charlie_work.worker.*``,
-``charlie_work.post_mortem.*`` and friends stay live.
-"""
-
 from __future__ import annotations
 
 import json
@@ -61,7 +41,6 @@ from .stalled_model import (
 
 logger = logging.getLogger(__name__)
 
-# A worker needs a handful of requests; far above that means a loop that never converges.
 MAX_ROUNDS_PER_WORKER = 64
 
 PLAN_VIOLATION_KIND = "stalled_sweep_plan_violation"
@@ -70,12 +49,6 @@ PLAN_VIOLATION_KIND = "stalled_sweep_plan_violation"
 def _completed_handoff(
     w: worker.WorkerView, *, state_file: Path, sessions_dir: Path, now: datetime
 ) -> bool:
-    """True when ``worker_fate`` finds a fresh, non-blocked completed outcome.
-
-    Same freshness rules as the orphan sweep (``resolve_no_pr_orphan_fate``): a
-    terminal record from an earlier dispatch, or a stale worktree outcome, does
-    not count. Completed means a declared push or a clean (exit 0) terminal.
-    """
     entry = (load_state_locked(state_file).get("issues") or {}).get(str(w.issue_number), {})
     worktree = Path(w.worktree_path) if w.worktree_path else None
     fate = no_pr_orphan_fate.resolve_no_pr_orphan_fate(
@@ -97,7 +70,6 @@ def _completed_handoff(
 def _launch_stalled(
     w: worker.WorkerView, config: OrchestratorConfig, now: datetime, probe: Any
 ) -> bool:
-    """True only inside the launch window: alive, error-free, shim-frozen, not yet STALLED."""
     if w.error is not None or not w.is_alive():
         return False
     log_path = Path(w.log_path)
@@ -126,7 +98,6 @@ def _serve(
     now: datetime,
     write_gate: WriteGate,
 ) -> Any:
-    """Run one request's effect and return its result."""
     if isinstance(request, ReadAdapterProfile):
         profile = worker_fate.profile_for(w.adapter_kind)
         return AdapterFacts(
@@ -139,8 +110,6 @@ def _serve(
             can_release_blocked_tool=profile is not None and profile.releases_blocked_tool,
         )
     if isinstance(request, ProbeHealth):
-        # Issues #280/#301: corroborate sidecar mtime against real-session
-        # activity before deciding whether to kill the worker.
         probe = worker.real_activity_probe_for(w, config, now)
         health = worker.classify_worker_health(w, config, now, probe)
         return HealthProbe(
@@ -161,26 +130,19 @@ def _serve(
             log_digest=getattr(worker_fate.profile_for(w.adapter_kind), "log_digest", None),
         )
     if isinstance(request, KillTree):
-        # Start-time verification (inside the primitive) prevents PID recycling kills.
         return tuple(write_gate.kill_process_tree(w.pid, w.process_start_time))
     if isinstance(request, ReleaseBlockedTool):
-        # Issue #2794: the worker is spared; only the orphans holding its tool
-        # call's pipe die (identity-anchored inside the primitive). ``decide_stalled``
-        # never asks for a release under dry-run; this guard is the effect
-        # boundary's own backstop, honoured here rather than by a ``WriteGate``
-        # method (that class is attachment-saturated, and this is the only caller).
         if write_gate.dry_run:
             return ()
         return release_pipe_holders(Path(w.worktree_path), w.pid, w.process_start_time)
     if isinstance(request, KillOrphans):
-        # Catches detached/daemonized processes that survived the tree kill.
         orphans = effects_sessions.sweep_orphan_processes(w.worktree_path)
         for orphan in orphans or []:
             write_gate.kill_process(orphan["pid"])
         return tuple(o["pid"] for o in orphans or [])
     if isinstance(request, RecordFailure):
         profile = worker_fate.profile_for(w.adapter_kind)
-        assert profile is not None and profile.record_failure is not None  # decided upstream
+        assert profile is not None and profile.record_failure is not None
         return profile.record_failure(
             sessions_dir,
             w.issue_number,
@@ -207,8 +169,6 @@ def _serve(
 
 
 def _mark_budget_exceeded(sessions_dir: Path, w: worker.WorkerView) -> None:
-    """Stamp ``budget_exceeded`` directly (not via the classifier) so a coincidental
-    throttle/auth log-tail match cannot override the verdict."""
     from ..claude_code import _sidecar_path as _api_sidecar_path
     from ..claude_code import _write_json_atomic as _api_write_json_atomic
 
@@ -231,13 +191,6 @@ def _arm_throttle(
     sessions_dir: Path,
     write_gate: WriteGate,
 ) -> dict[str, Any]:
-    """``set_throttled_until`` with its ``source`` spelled as a literal at each site
-    (the audit trail's grep contract): one branch per source the decision may name.
-
-    The window is stamped with the session's own role-chain ``(harness,
-    model)`` (issue #2279) -- the sidecar is never reaped in this lane, so
-    the stamp is always still readable here.
-    """
     harness, model = role_quota_ledger.role_key_for_view(sessions_dir, w)
     if arm.source == REAP_SOURCE:
         return set_throttled_until(
@@ -273,7 +226,6 @@ def _state_txn(
     now: datetime,
     write_gate: WriteGate,
 ) -> None:
-    """One ``state_lock`` window: throttle, failure stamp and event, saved once."""
     with state_lock(state_file):
         state = load_state(state_file)
         if commit.throttle is not None:
@@ -281,10 +233,6 @@ def _state_txn(
                 state, commit.throttle, w, sessions_dir=sessions_dir, write_gate=write_gate
             )
         if commit.stamp is not None:
-            # #1917: persist the classification on the issue entry so the
-            # state.json-keyed orphan sweep can exempt provider-throttle deaths.
-            # ``throttled_until=None``: the cooldown (if any) was armed by the
-            # throttle txn, which deliberately never stamps a kind.
             state = worker_fate.persist_failure(
                 state,
                 commit.stamp.issue,
@@ -299,8 +247,6 @@ def _state_txn(
         if commit.event_kind is not None:
             state = write_gate.append_event(
                 state,
-                # event-consumer: audit-only -- forwards ``commit.event_kind`` unchanged; the consumer
-                # or audit-only justification lives at the ``event_kind=`` literal in ``decide_stalled``
                 commit.event_kind,
                 dict(commit.event_payload),
             )
@@ -348,8 +294,6 @@ def _apply(
 def _violation(write_gate: WriteGate, w: worker.WorkerView, detail: str) -> None:
     logger.error("stalled sweep plan violation for issue %s: %s", w.issue_number, detail)
     write_gate.log_event(
-        # event-consumer: audit-only -- a plan violation is a bug in ``decide_stalled``; the
-        # error-level row is the audit record and the ``logger.error`` above is the alert
         kind=PLAN_VIOLATION_KIND,
         payload={"issue_number": w.issue_number, "detail": detail[:500]},
         level="error",
@@ -411,15 +355,6 @@ def run_stalled_sweep(
     write_gate: WriteGate,
     now: datetime | None = None,
 ) -> list[dict[str, int]]:
-    """Detect stalled sessions (live PID but dead agent) and handle them.
-
-    Returns ``[{"issue", "pid"}, ...]`` for the sessions handled, so the caller
-    can exclude them from dispatch in the same pass. ``now`` (issue #828) is the
-    injectable clock, sampled once so a single pass never straddles two samples.
-    Runs before the dead-session lane, so it applies the same classify-then-
-    fallback treatment itself (issue #246); see ``decide_stalled`` for the
-    decision table and the module docstring for the write-gate discipline.
-    """
     write_gate = require_write_gate(write_gate)
     if not config.watchdog.enabled:
         return []

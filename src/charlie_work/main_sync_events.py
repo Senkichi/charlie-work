@@ -1,9 +1,3 @@
-"""main-sync's write side: the marker file and the ``main_sync_*`` events.
-
-Split out of ``main_sync`` for size. Every emitter passes a literal kind to
-``WriteGate.log_event`` so the event-kind scanner can read it.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -28,7 +22,6 @@ def iso_utc(epoch: float) -> str:
 
 
 def write_marker(ctx: SyncContext, start: str, end: str) -> None:
-    """``<git-common-dir>/charlie-main-sync.json`` -- the hook contract (RUNBOOK)."""
     common = git.git_common_dir(ctx.repo_root)
     if common is None:
         logger.warning("main-sync: no git common dir for %s; marker not written", ctx.repo)
@@ -57,7 +50,6 @@ def _payload(result: RepoSyncResult) -> dict[str, object]:
     }
 
 
-# Each emitter passes a literal kind: tests/_instrumentation_kind_scanner.py reads them.
 def emit_advanced(ctx: SyncContext, result: RepoSyncResult, *, commits: int) -> None:
     payload = {**_payload(result), "ref_only": result.ref_only, "commits": commits}
     ctx.write_gate.log_event(kind="main_sync_advanced", payload=payload)
@@ -89,7 +81,6 @@ def emit_rollback_refused(ctx: SyncContext, start: str, target: str, tail: str) 
 
 
 def raise_alarm(ctx: SyncContext, reason: str, detail: str) -> str | None:
-    """Log the alarm event; return its name, or None under dry run (no notification)."""
     if ctx.dry_run:
         return None
     payload = {"repo": ctx.repo, "reason": reason, "detail": detail}

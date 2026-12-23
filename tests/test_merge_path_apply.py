@@ -1,10 +1,3 @@
-"""Host-independent tests for the live Merge path shell's small pure seams.
-
-The end-to-end behaviour is pinned by ``test_merge_path_characterization*.py``;
-these cover the predicates the live driver and the decision module share, the
-skip fast path, and the Convention-B write-gate guard on every apply entry point.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -96,7 +89,6 @@ def test_label_error_of_reports_only_failed_transitions() -> None:
     ids=["run_merge_ready", "settle_accounting", "apply_merge_plan"],
 )
 def test_apply_entry_points_refuse_a_non_write_gate(entry_point) -> None:
-    """Convention B: the gate is validated before anything else happens."""
     kwargs = {"write_gate": object()}
     if entry_point is run_merge_ready:
         args = (SimpleNamespace(), 1)
@@ -124,7 +116,6 @@ def test_apply_entry_points_refuse_a_non_write_gate(entry_point) -> None:
 
 
 def test_dry_run_write_gate_is_a_no_op_for_a_settled_accounting(tmp_path: Path) -> None:
-    """Under a dry-run gate ``settle_accounting`` decides but must not touch state.json."""
     state_file = tmp_path / "state.json"
     app = SimpleNamespace(paths=SimpleNamespace(state_file=state_file), gh=SimpleNamespace())
     gate = WriteGate(dry_run=True, state_path=state_file, repo="r")
@@ -143,5 +134,5 @@ def test_dry_run_write_gate_is_a_no_op_for_a_settled_accounting(tmp_path: Path) 
         pr={"headRefOid": "abc"},
     )
 
-    assert accounting.failed_attempts == 1  # the settle really ran and counted
+    assert accounting.failed_attempts == 1
     assert not state_file.exists()

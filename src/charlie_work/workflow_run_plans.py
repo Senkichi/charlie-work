@@ -1,5 +1,3 @@
-"""Pure workflow-run planning decisions."""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
