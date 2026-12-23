@@ -37,8 +37,8 @@ _MOVED_NAMES = (
     "_issues_with_live_workers",
 )
 
-_CAP_BAND_MIN = 1598
-_CAP_BAND_MAX = 1898
+_CAP_BAND_MIN = 927
+_CAP_BAND_MAX = 1227
 _PER_MODULE_LINE_CAP = 800
 
 

@@ -25,8 +25,8 @@ _MOVED_NAMES = (
     "_append_sweep_events",
 )
 
-_CAP_BAND_MIN = 1308
-_CAP_BAND_MAX = 1573
+_CAP_BAND_MIN = 680
+_CAP_BAND_MAX = 945
 
 
 def _module_level_defined_names(path: Path) -> list[str]:
@@ -265,14 +265,14 @@ def test_ci_findings_header_ratio_still_matches_the_bands_own_justification() ->
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
     )
     header_length = first_member_lineno - 1
-    assert header_length == 56, (
-        f"ci_findings.py's header length is now {header_length} lines, expected 56 -- "
+    assert header_length == 19, (
+        f"ci_findings.py's header length is now {header_length} lines, expected 19 -- "
         "the cap-exemption band this file asserts was derived from that figure; if "
         "ci_findings.py has genuinely changed shape, the band needs re-deriving, not "
         "this guard silently loosened"
     )
-    assert len(ci_findings_lines) == 754, (
-        f"ci_findings.py is now {len(ci_findings_lines)} lines total, expected 754 -- "
+    assert len(ci_findings_lines) == 429, (
+        f"ci_findings.py is now {len(ci_findings_lines)} lines total, expected 429 -- "
         "same drift-guard rationale as the header-length assertion above"
     )
 

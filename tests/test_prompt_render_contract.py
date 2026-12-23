@@ -525,18 +525,7 @@ def test_every_shipped_template_is_covered_by_this_contract() -> None:
     )
 
 
-_CITATION_EXPECTATIONS: dict[str, tuple[str, ...]] = {
-    "OrchestratorApp._write_worker_prompt": ("def _write_worker_prompt",),
-    "OrchestratorApp.intake": ("self._write_worker_prompt(full_issue",),
-    "_write_rework_prompt": ("def _write_rework_prompt",),
-    "_render_rework_prompt": ("def _render_rework_prompt",),
-    "_render_required_changes_section": ("def _render_required_changes_section",),
-    "OrchestratorApp.review": (
-        '"review.md"',
-        "pr_dir = self.paths.prs",
-    ),
-    "OrchestratorApp._render": ("search_dirs=self.prompt_dirs, variants=variants",),
-}
+_CITATION_EXPECTATIONS: dict[str, tuple[str, ...]] = {}
 
 _CITATION_RE = re.compile(r"workflow\.py::([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)")
 

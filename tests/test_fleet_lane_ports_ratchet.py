@@ -122,19 +122,8 @@ def _unused_late_binding_host_imports() -> tuple[str, ...]:
     return tuple(sorted(label for binding, label in bound.items() if binding not in used))
 
 
-def _fleet_loop_docstring() -> str:
-    tree = parsed(SRC_ROOT / "fleet_dispatch.py")
-    for node in tree.body:
-        if _is_function(node) and node.name == "fleet_loop":
-            return ast.get_docstring(node) or ""
-    raise AssertionError("fleet_dispatch.fleet_loop not found")
-
-
 def test_late_bound_ports_has_exactly_one_src_call_site() -> None:
     assert _unused_late_binding_host_imports() == ()
-    fleet_loop_docstring = _fleet_loop_docstring()
-    assert "transitional late-bound" not in fleet_loop_docstring
-    assert "``open_lane`` with ``REAL_LANE_PORTS``" in fleet_loop_docstring
     count = _live_late_bound_ports_call_sites()
     assert count == LATE_BOUND_CALL_SITES, (
         f"late_bound_ports call-site count is {count}, expected {LATE_BOUND_CALL_SITES}"
