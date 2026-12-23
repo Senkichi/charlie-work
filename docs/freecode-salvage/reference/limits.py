@@ -75,9 +75,7 @@ def load_planner_limit_seeds() -> PlannerLimits:
     return PlannerLimits.model_validate(raw)
 
 
-def seeds_to_capacity_models(
-    limits: PlannerLimits, *, now_iso: str
-) -> list[CapacityModel]:
+def seeds_to_capacity_models(limits: PlannerLimits, *, now_iso: str) -> list[CapacityModel]:
     out: list[CapacityModel] = []
     for seed in limits.models:
         for w in seed.windows:
