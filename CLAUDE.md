@@ -154,6 +154,19 @@ wrapper misread a restart request as a normal exit and skip the relaunch — the
 #862 outage, reintroduced on the very deploy that changed it. Treat it like a
 label string: read from the constant, never re-declare, and never renumber.
 
+### Code carries no prose
+Write no comments and no docstrings; use names, types, small functions and tests, and put
+the reason for a change in the commit message. Four kinds stay: help text a tool prints,
+directives a tool reads (`noqa`, `type: ignore`, pragmas, license headers), a config value's
+provenance tag, and a one-line `why:` reason that no code can state.
+
+- When a change makes a comment or docstring outside those kinds false, delete it. Do not
+  reword or restore it, and do not test docstring text.
+- This wins over issue text: issues written before 2026-12-23 may ask for a comment or
+  docstring to be added or reworded. Skip that part, say so in the PR description, and do
+  not request it in review. An ADR or other document an issue asks for is still required.
+- Leave prose you do not otherwise touch; removing it from the whole tree is separate work.
+
 ### Adapters must not block on worker completion
 `devin_shell.launch_devin_session` and `claude_code.launch_claude_worker` both use
 `subprocess.Popen` and return immediately — they never call `process.wait()` or
