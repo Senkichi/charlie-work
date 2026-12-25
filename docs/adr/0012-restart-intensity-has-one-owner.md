@@ -10,6 +10,8 @@ A verdict carries the cap that tripped, its reason class, the count as the calle
 
 The two stall-tally precedence orders are kept rather than unified. Before the next attempt the no-op tally is tested first, matching the Rework dispatch pre-checks. After this attempt the paired death count is tested first, matching the dead-worker sweep restore. The orders are observable when both tallies are over the cap.
 
+Amended 2026-12-25 by issue #3595: the two stall tallies now use one precedence order at both moments. The paired death count is tested first, then the no-op tally; the single order is observable when both tallies are over the cap.
+
 The throttle re-arm budget in `dead_worker_sweep/decide_reap.py` reuses the `max_auto_redispatch` configuration knob, but it is not Restart intensity and does not route through this module.
 
 ## Considered Options

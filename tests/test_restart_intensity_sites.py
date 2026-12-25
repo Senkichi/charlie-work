@@ -385,11 +385,71 @@ def test_dispatch_precheck_reports_no_op_first_when_both_tallies_are_over_the_ca
 
     result = _dispatch_rework_dead_pid(rig.app)
 
-    assert result.data["no_op_rework_escalated"] == [ISSUE]
-    assert result.data["worker_death_escalated"] == []
+    assert result.data["worker_death_escalated"] == [ISSUE]
+    assert result.data["no_op_rework_escalated"] == []
     assert not launcher.calls
     if not dry_run:
-        assert issue_entry(rig.paths)["escalation_reason"] == "redispatch_cap_exceeded"
+        assert issue_entry(rig.paths)["escalation_reason"] == "worker_death_loop"
+
+
+def test_both_stall_caps_over_at_dispatch_try_salvage_then_escalate_as_worker_death_loop(
+    tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rework_rig(
+        tmp_path,
+        cap=3,
+        redispatch=8,
+        deaths=4,
+        reviewed_head=True,
+        branch=True,
+    )
+    install_successful_worker_launch(fake_host)
+    salvage_calls = []
+
+    def salvage_push(*args, **kwargs):
+        salvage_calls.append((args, kwargs))
+        return SalvagePushResult(pushed=False, skip_reason="no_commits")
+
+    monkeypatch.setattr("charlie_work.workflow.salvage_push_stranded_commits", salvage_push)
+
+    result = _dispatch_rework_dead_pid(rig.app)
+
+    assert len(salvage_calls) == 1
+    assert result.data["worker_death_escalated"] == [ISSUE]
+    assert result.data["no_op_rework_escalated"] == []
+    assert issue_entry(rig.paths)["escalation_reason"] == "worker_death_loop"
+
+
+def test_both_stall_caps_over_at_dispatch_salvage_success_routes_to_review(
+    tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rework_rig(
+        tmp_path,
+        cap=3,
+        redispatch=8,
+        deaths=4,
+        reviewed_head=True,
+        branch=True,
+    )
+    install_successful_worker_launch(fake_host)
+    monkeypatch.setattr(
+        "charlie_work.workflow.salvage_push_stranded_commits",
+        lambda *args, **kwargs: SalvagePushResult(
+            pushed=True,
+            old_remote_sha="sha-old-remote",
+            new_remote_sha="sha-new-remote",
+            commit_count=1,
+        ),
+    )
+
+    result = _dispatch_rework_dead_pid(rig.app)
+
+    assert result.data["salvaged_to_review"] == [ISSUE]
+    assert result.data["worker_death_escalated"] == []
+    assert result.data["no_op_rework_escalated"] == []
+    entry = issue_entry(rig.paths)
+    assert entry["status"] != "escalated"
+    assert "escalation_reason" not in entry
 
 
 def test_sweep_restore_reports_death_loop_first_when_both_tallies_are_over_the_cap(
