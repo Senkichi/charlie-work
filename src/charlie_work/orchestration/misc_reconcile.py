@@ -172,7 +172,7 @@ def _reconcile_locked(
                     repo_root=self.repo_root,
                     state_path=self.paths.state_file,
                     now=now,
-                    host_effects=fix and not dry_run,
+                    host_effects=False,
                     skip_dead_session_sweep=skip_dead_session_sweep,
                 )
                 fixed = False
@@ -199,6 +199,7 @@ def _reconcile_locked(
                         repo_root=self.repo_root,
                         state_path=self.paths.state_file,
                         now=now,
+                        host_effects=False,
                         # The dead-Worker sweep persists the probe counter; do not re-run it.
                         skip_dead_session_sweep=True,
                     )

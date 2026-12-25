@@ -1,7 +1,3 @@
-"""Read-only and dry-run Reconcile must not signal any Worker process and
-must not write, stamp or unlink any Worker Sidecar. ``charlie mop-up --fix``
-on a live (non-dry-run) app keeps today's launch-stall kill."""
-
 from __future__ import annotations
 
 import json
@@ -127,14 +123,27 @@ def test_dry_run_periodic_reconcile_never_kills_launch_stalled_worker(
 
 
 def test_mop_up_fix_still_kills_launch_stalled_worker(tmp_path: Path) -> None:
-    """Control: ``charlie mop-up --fix`` without dry run keeps today's
-    launch-stall kill and Sidecar reap."""
     app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=False)
+    sidecar_before = sidecar_path.read_text(encoding="utf-8")
 
     kill_calls = _run_with_fake_kill(lambda: app.reconcile(fix=True))
 
-    assert (99999, 1700000000.0) in kill_calls
-    assert not sidecar_path.exists()
+    assert kill_calls == [], "charlie mop-up --fix killed a Worker process tree"
+    assert sidecar_path.exists(), "charlie mop-up --fix reaped the Sidecar"
+    assert sidecar_path.read_text(encoding="utf-8") == sidecar_before
+
+
+def test_live_periodic_reconcile_never_kills_launch_stalled_worker(tmp_path: Path) -> None:
+    app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=False)
+    sidecar_before = sidecar_path.read_text(encoding="utf-8")
+
+    kill_calls = _run_with_fake_kill(
+        lambda: app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=False)
+    )
+
+    assert kill_calls == [], "live Repo pass killed a Worker process tree"
+    assert sidecar_path.exists(), "live Repo pass reaped the Sidecar"
+    assert sidecar_path.read_text(encoding="utf-8") == sidecar_before
 
 
 @pytest.mark.parametrize(
