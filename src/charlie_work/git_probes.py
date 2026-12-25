@@ -17,6 +17,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from pathlib import Path
+from typing import NoReturn
 
 from . import git_retry, safe_ref, subprocess_runner
 from .subprocess_runner import RunResult
@@ -144,6 +145,23 @@ class CommitCount:
 
     def __bool__(self) -> bool:
         raise TypeError("CommitCount cannot be a boolean; read .positive, .zero, or .inconclusive")
+
+
+@dataclass(frozen=True)
+class DirtyPaths:
+    paths: tuple[str, ...] = ()
+    failure: ProbeFailure | None = None
+
+    def __post_init__(self) -> None:
+        if self.paths and self.failure is not None:
+            raise ValueError("DirtyPaths paths and failure cannot both be set")
+
+    @property
+    def inconclusive(self) -> bool:
+        return self.failure is not None
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("DirtyPaths cannot be a boolean; read .paths or .inconclusive")
 
 
 def _validation_failure(exc: ValueError) -> ProbeFailure:
@@ -305,6 +323,67 @@ def count_commits(
         ["git", "rev-list", "--count", f"{start}..{end}"],
         cwd,
         via,
+    )
+
+
+def _parse_status_v2_paths(stdout: str) -> list[str]:
+    paths: list[str] = []
+    fields = stdout.split("\0")
+    i = 0
+    n = len(fields)
+    while i < n:
+        record = fields[i]
+        if not record:
+            i += 1
+            continue
+        tag = record[0]
+        if tag == "1":
+            parts = record.split(" ", 8)
+            if len(parts) == 9:
+                paths.append(parts[8])
+            i += 1
+        elif tag == "2":
+            parts = record.split(" ", 9)
+            if len(parts) == 10:
+                paths.append(parts[9])
+            i += 2
+        elif tag == "u":
+            parts = record.split(" ", 10)
+            if len(parts) == 11:
+                paths.append(parts[10])
+            i += 1
+        elif tag == "?":
+            paths.append(record[2:])
+            i += 1
+        else:
+            i += 1
+    return paths
+
+
+def dirty_paths(
+    cwd: Path,
+    *,
+    ignore: Callable[[str], bool] | None = None,
+    via: GitExec = DEFAULT_EXEC,
+) -> DirtyPaths:
+    argv = [
+        "git",
+        "-c",
+        "core.quotePath=off",
+        "status",
+        "--porcelain=v2",
+        "-z",
+        "--untracked-files=all",
+    ]
+    result = _run(argv, cwd, via)
+    if not result.ok:
+        return DirtyPaths(failure=_run_failure("status", argv, result))
+    return DirtyPaths(
+        paths=tuple(
+            path
+            for path in _parse_status_v2_paths(result.stdout)
+            if ignore is None or not ignore(path)
+        )
     )
 
 

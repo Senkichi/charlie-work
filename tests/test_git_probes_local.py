@@ -12,7 +12,7 @@ import charlie_work.subprocess_runner as subprocess_runner
 from _git_probe_faults import EXIT_128, SPAWN_ERROR, TIMEOUT, matches
 from _worktree_fixtures import _git, _init_repo, _seed_diverged_branch
 from charlie_work import git_probes
-from charlie_work.git_probes import Answer, CommitCount, ProbeFailure, RefTip, Tri
+from charlie_work.git_probes import Answer, CommitCount, DirtyPaths, ProbeFailure, RefTip, Tri
 from charlie_work.subprocess_runner import RunResult, run_captured
 
 
@@ -258,6 +258,124 @@ def test_count_commits_reading(tmp_path: Path) -> None:
     assert failed.inconclusive is True
     assert failed.failure is not None
     assert failed.failure.stage == "rev_list"
+
+
+def test_dirty_paths_tracked_edit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README.md").write_text("edited\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("README.md",)
+
+
+def test_dirty_paths_rename_reports_the_current_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "mv", "README.md", "renamed.md")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("renamed.md",)
+
+
+def test_dirty_paths_nested_untracked_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    nested = repo / "a" / "b"
+    nested.mkdir(parents=True)
+    (nested / "c.txt").write_text("nested\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("a/b/c.txt",)
+
+
+def test_dirty_paths_dot_prefixed_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    hidden = repo / ".hidden"
+    hidden.write_text("original\n", encoding="utf-8")
+    _git(repo, "add", ".hidden")
+    _git(repo, "commit", "-m", "track hidden")
+    hidden.write_text("edited\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == (".hidden",)
+
+
+def test_dirty_paths_ignore_drops_matched_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    scaffold = repo / "scaffold"
+    scaffold.mkdir()
+    (scaffold / "injected.txt").write_text("scaffold\n", encoding="utf-8")
+    (repo / "worker.txt").write_text("worker\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo, ignore=lambda path: path.startswith("scaffold/"))
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("worker.txt",)
+
+
+def test_dirty_paths_runner_failure_is_inconclusive_never_clean(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+
+    reading = git_probes.dirty_paths(
+        repo,
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: EXIT_128),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.paths == ()
+    assert reading.failure is not None
+    assert reading.failure.stage == "status"
+
+
+def test_dirty_paths_argv_and_timeout(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake(command: list[str], **kwargs: object) -> RunResult:
+        calls.append((list(command), dict(kwargs)))
+        return RunResult(returncode=0, stdout="", stderr="")
+
+    via = git_probes.GitExec(run=fake, local_seconds=17)
+    reading = git_probes.dirty_paths(repo, via=via)
+
+    assert reading.inconclusive is False
+    assert calls == [
+        (
+            [
+                "git",
+                "-c",
+                "core.quotePath=off",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+            ],
+            {"cwd": repo, "timeout_seconds": 17},
+        )
+    ]
+
+
+def test_dirty_paths_result_refuses_bool() -> None:
+    with pytest.raises(TypeError):
+        bool(DirtyPaths())
+
+
+def test_dirty_paths_rejects_paths_with_a_failure() -> None:
+    with pytest.raises(ValueError):
+        DirtyPaths(paths=("worker.txt",), failure=_failure("status"))
 
 
 def test_results_refuse_bool() -> None:

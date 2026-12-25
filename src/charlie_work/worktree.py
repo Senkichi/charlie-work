@@ -1651,67 +1651,6 @@ def _rework_reset_reason(repo_root: Path, branch: str, base_ref: str) -> str:
     return "reset-origin:indeterminate-patch-id"
 
 
-def _parse_status_v2_paths(stdout: str) -> list[str]:
-    """Parse ``git status --porcelain=v2 -z`` output into a flat list of
-    worktree-relative paths representing real changes: ordinary tracked
-    changes, renames/copies (current path only), unmerged conflicts, and
-    untracked files. Ignored-file records (``!``, never emitted unless
-    ``--ignored`` is passed) and any unrecognized record type are skipped
-    defensively rather than mis-parsed.
-
-    ``-z`` NUL-terminates every record AND every path field, which is what
-    makes this unambiguous: paths can never contain NUL, so ``-z`` never
-    quotes or escapes them, and there is no line-based whitespace to
-    ``.strip()`` (the v1 fixed-column bug: stripping a leading status-column
-    space before slicing shifted the path left by one character and dropped
-    its first character, e.g. on tracked-but-unstaged-modified files whose
-    path begins with a dot). Each v2 record type has a fixed, documented
-    number of space-separated header fields before the path (see
-    ``git-status(1)`` "Porcelain Format Version 2"); a rename/copy record
-    additionally consumes one extra NUL-delimited field for ``origPath``,
-    which is discarded here since dirty-checking only cares about the
-    current path.
-    """
-    paths: list[str] = []
-    fields = stdout.split("\0")
-    i = 0
-    n = len(fields)
-    while i < n:
-        record = fields[i]
-        if not record:
-            i += 1
-            continue
-        tag = record[0]
-        if tag == "1":
-            # Ordinary changed entry: "1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>"
-            parts = record.split(" ", 8)
-            if len(parts) == 9:
-                paths.append(parts[8])
-            i += 1
-        elif tag == "2":
-            # Renamed/copied entry: "2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <path>"
-            # followed by a separate NUL-terminated <origPath> field.
-            parts = record.split(" ", 9)
-            if len(parts) == 10:
-                paths.append(parts[9])
-            i += 2  # this record's path field + the trailing origPath field
-        elif tag == "u":
-            # Unmerged entry: "u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>"
-            parts = record.split(" ", 10)
-            if len(parts) == 11:
-                paths.append(parts[10])
-            i += 1
-        elif tag == "?":
-            # Untracked entry: "? <path>"
-            paths.append(record[2:])
-            i += 1
-        else:
-            # "!" ignored entries (not requested here) or any unrecognized
-            # record type: skip rather than guess at a layout we don't know.
-            i += 1
-    return paths
-
-
 def _worktree_git_runner(worktree_path: Path) -> git_pull_blockers.GitRunner:
     """Bind :mod:`git_pull_blockers`' runner seam to this worktree."""
 
@@ -1936,33 +1875,15 @@ def _worker_authored_dirty_paths(
         WorktreeProbeFailedError: if the ``git status`` probe itself fails
             (index lock, corruption, permissions).
     """
-    status_result = run_captured(
-        [
-            "git",
-            "-c",
-            "core.quotePath=off",
-            "status",
-            "--porcelain=v2",
-            "-z",
-            "--untracked-files=all",
-        ],
-        cwd=worktree_path,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not status_result.ok:
-        detail = status_result.error or status_result.stderr.strip() or "unknown error"
-        raise WorktreeProbeFailedError(
-            f"worktree status probe failed; treating as dirty: {detail}"
-        )
-
     is_non_worker_product = _non_worker_product_matcher(
         injected_paths, materialize_dirs, include_launcher_dirs=True
     )
-    return [
-        raw_path
-        for raw_path in _parse_status_v2_paths(status_result.stdout)
-        if not is_non_worker_product(raw_path)
-    ]
+    result = git_probes.dirty_paths(worktree_path, ignore=is_non_worker_product, via=_GIT)
+    if result.inconclusive:
+        raise WorktreeProbeFailedError(
+            f"worktree status probe failed; treating as dirty: {result.failure.error_text or 'unknown error'}"
+        )
+    return list(result.paths)
 
 
 def _capture_worktree_work_to_rescue_ref(
