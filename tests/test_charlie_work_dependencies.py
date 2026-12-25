@@ -469,7 +469,7 @@ def test_github_dependencies_transient_error_fail_open(tmp_path: Path) -> None:
         assert result == []
         # Should have logged a warning about the transient error
         assert any(
-            "returned None" in str(call.args[0]) for call in mock_logger.warning.call_args_list
+            "API failed" in str(call.args[0]) for call in mock_logger.warning.call_args_list
         )
 
 

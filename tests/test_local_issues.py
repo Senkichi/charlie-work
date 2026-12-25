@@ -418,6 +418,10 @@ class _SpyLocalFileGitHub(LocalFileGitHub):
         self.calls.append(list(args))
         return super().run(args, json_output=json_output, allow_failure=allow_failure)
 
+    def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
+        self.calls.append(["issue_blocked_by", str(issue_number)])
+        return super().issue_blocked_by(issue_number)
+
 
 def test_issue_dependencies_warms_cache_and_skips_the_api_call(
     tmp_path: Path, issues_dir: Path, caplog: pytest.LogCaptureFixture

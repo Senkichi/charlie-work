@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from _fakes_github import FakeGitHub
+from _fakes_github_ops import op_failed
 
 from charlie_work import cli
 from charlie_work.config import (
@@ -146,10 +147,8 @@ class _FakeGh:
     def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
         return set()
 
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> Any:
-        return None
+    def issue_blocked_by(self, issue_number: int):
+        return op_failed("dependencies unavailable")
 
 
 def test_backlog_bins_a_foreign_ready_issue_as_other_host() -> None:
