@@ -307,9 +307,6 @@ def _dispatch_rework_impl(
                         window_minutes=self.config.watchdog.redispatch_window_minutes,
                     )
                     no_op_count = max(0, len(prior_redispatch) - len(prior_deaths))
-                    if no_op_count >= self.config.watchdog.max_auto_redispatch:
-                        dry_no_op_rework_escalated.append(issue_number)
-                        continue
                     # Issue #1784 finding 3: paired against redispatch_at --
                     # see ``_paired_death_count``'s docstring.
                     if (
@@ -319,6 +316,9 @@ def _dispatch_rework_impl(
                         >= self.config.watchdog.max_auto_redispatch
                     ):
                         dry_worker_death_escalated.append(issue_number)
+                        continue
+                    if no_op_count >= self.config.watchdog.max_auto_redispatch:
+                        dry_no_op_rework_escalated.append(issue_number)
                         continue
                 dry_filtered_candidates.append(issue)
                 continue
@@ -626,9 +626,6 @@ def _dispatch_rework_impl(
                     window_minutes=self.config.watchdog.redispatch_window_minutes,
                 )
                 no_op_count = max(0, len(prior_redispatch) - len(prior_deaths))
-                if no_op_count >= self.config.watchdog.max_auto_redispatch:
-                    no_op_rework_escalated.append(issue_number)
-                    continue
                 # Issue #1784 finding 3: paired against redispatch_at -- see
                 # ``_paired_death_count``'s docstring.
                 if (
@@ -655,6 +652,9 @@ def _dispatch_rework_impl(
                         salvaged_to_review.append(issue_number)
                         continue
                     worker_death_escalated.append(issue_number)
+                    continue
+                if no_op_count >= self.config.watchdog.max_auto_redispatch:
+                    no_op_rework_escalated.append(issue_number)
                     continue
             filtered_candidates.append(issue)
             continue

@@ -1,22 +1,3 @@
-"""The one owner of every Restart-intensity cap comparison.
-
-No caller picks ``>`` or ``>=`` for itself. A caller names the moment it is
-at, and this module owns the comparison, the no-op and paired-death
-arithmetic, the throttle and deterministic-kind rules, which tally wins when
-both are over the cap, and which remedy goes with which cap:
-
-* ``Moment.BEFORE_NEXT_ATTEMPT`` -- the attempt being judged is not in the
-  tally, so ``over_cap`` compares ``count + 1 > cap`` (equivalently,
-  ``count >= cap``). At this moment ``judge_stall`` tests the no-op tally
-  before the paired death count.
-* ``Moment.AFTER_THIS_ATTEMPT`` -- the caller already added its stamp, so
-  ``over_cap`` compares ``count > cap``. At this moment ``judge_stall``
-  tests the paired death count before the no-op tally.
-
-The two precedence orders are deliberately different: they are the orders the
-dispatch pre-checks and the dead-worker sweep restore already enforce.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -386,7 +367,6 @@ def judge_stall(
     moment: Moment,
     death_kind: str | None = None,
 ) -> Exhausted | None:
-    """Judge the no-op and worker-death-loop tallies in the moment's order."""
     cls = escalation_class(death_kind)
     if cls.immediate:
         return Exhausted(Cap.DETERMINISTIC, cls.reason_class, len(history.redispatch_at))
@@ -415,8 +395,6 @@ def judge_stall(
             )
         return None
 
-    if moment is Moment.BEFORE_NEXT_ATTEMPT:
-        return no_op_verdict() or death_loop_verdict()
     return death_loop_verdict() or no_op_verdict()
 
 
