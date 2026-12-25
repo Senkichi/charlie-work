@@ -89,6 +89,71 @@ def test_shared_repo_config_guard_fails_on_mutation_and_writes_nothing(
     assert watched.read_bytes() == leaked
 
 
+_USER = b"[user]\n\temail = operator@example.test\n"
+_MAIN = b'[branch "main"]\n\tremote = origin\n\tmerge = refs/heads/main\n'
+_AGENT = (
+    b'[branch "agent/issue-1-x"]\n\tremote = origin\n\tmerge = refs/heads/agent/issue-1-x\n'
+    b"\tvscode-merge-base = origin/main\n\tgh-merge-base = main\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        (_USER + _MAIN, _USER + _MAIN + _AGENT),
+        (_USER + _AGENT + _MAIN, _USER + _MAIN),
+        (_USER + b'[branch "main"]\n', _USER + _MAIN),
+    ],
+    ids=["section-added", "section-removed", "keys-added-to-section"],
+)
+def test_shared_repo_config_guard_only_warns_on_branch_tracking_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, before: bytes, after: bytes
+) -> None:
+    watched = tmp_path / "config"
+    watched.write_bytes(before)
+    nodeid = "tests/test_bystander.py::test_overlapped"
+    gen = _config_guard_gen(monkeypatch, watched, nodeid)
+    next(gen)
+    watched.write_bytes(after)
+
+    with pytest.warns(UserWarning, match=nodeid), pytest.raises(StopIteration):
+        next(gen)
+
+    assert watched.read_bytes() == after
+
+
+@pytest.mark.parametrize(
+    ("after", "evidence"),
+    [
+        (_USER + _MAIN + _AGENT + b"[user]\n\temail = test@example.test\n", "test@example.test"),
+        (_USER + _MAIN + b"\trebase = true\n", "rebase = true"),
+        (_USER + b"\tremote = origin\n" + _MAIN, "remote = origin"),
+        (_MAIN, "operator@example.test"),
+        (b"", "operator@example.test"),
+    ],
+    ids=[
+        "leak-beside-tracking",
+        "other-branch-key",
+        "tracking-key-outside-branch",
+        "user-removed",
+        "emptied",
+    ],
+)
+def test_shared_repo_config_guard_still_fails_on_any_other_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, after: bytes, evidence: str
+) -> None:
+    watched = tmp_path / "config"
+    watched.write_bytes(_USER + _MAIN)
+    gen = _config_guard_gen(monkeypatch, watched, "tests/test_leaky.py::test_leaks")
+    next(gen)
+    watched.write_bytes(after)
+
+    with pytest.raises(pytest.fail.Exception, match=evidence):
+        next(gen)
+
+    assert watched.read_bytes() == after
+
+
 def test_shared_repo_config_guard_fails_on_file_created_during_test(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

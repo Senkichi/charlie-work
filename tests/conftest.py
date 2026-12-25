@@ -739,30 +739,6 @@ def _no_real_ci_fleet(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _shared_repo_config_guard(request: pytest.FixtureRequest) -> Iterator[None]:
-    """Issue #2060: fail a test during which the enclosing repo's shared git config mutates.
-
-    A ``git config`` (implicit ``--local``) run with ``cwd`` inside a
-    directory that is not itself a repository ascends into the enclosing
-    checkout; under a linked worktree that write lands on the *shared*
-    ``<git-common-dir>/config`` of the main repo — the 2026-09-30 leak that
-    stalled the fleet's ``git_identity`` preflight. This fixture
-    byte-compares that file before and after every test: a difference fails
-    the owning test with its nodeid and a unified diff of the change.
-
-    The guard is deliberately detect-only — it never writes the file.
-    Restoring the earlier bytes (the first cut of this fixture) cannot tell
-    the test's write apart from a legitimate concurrent write landing in
-    the same window — worktree-add tracking config, ``gh pr checkout``,
-    ``git push -u``, a sibling worker's repo setup — so a blind restore can
-    silently discard one, and a raw ``write_bytes`` bypasses the
-    ``config.lock`` protocol real git writers hold. A false attribution
-    under ``pytest -n auto`` is surfaced, not hidden: the diff shows whether
-    the named test leaked a ``user.email`` or merely overlapped an
-    unrelated write. See ``fail_on_shared_config_mutation``.
-
-    Defined last among the autouse fixtures so its teardown runs first: the
-    "after" snapshot brackets the test body as tightly as possible.
-    """
     from _git_leak_guard import fail_on_shared_config_mutation
 
     config_path = _ENCLOSING_REPO_CONFIG_PATH
