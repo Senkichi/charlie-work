@@ -576,7 +576,7 @@ def test_doctor_auth_status_row(
         ("issue_comments", "rest.issues"),
         ("review_bodies", "rest.pulls"),
         ("inline_comments", "rest.pulls"),
-        ("blocked_by", "rest.issues"),
+        ("blocked_by", "lookups"),
         ("head_branch", "gh.pr_list"),
         ("pr_view", "gh.pr_view"),
         ("issue_state", "gh.issue_view"),

@@ -71,3 +71,8 @@ class NoRemoteWorkflowRuns:
 class NoRemoteTimeline:
     def issue_timeline_events(self, number: int) -> list[dict[str, Any]] | None:
         return None
+
+
+class NoRemoteLookups:
+    def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
+        return no_remote_result()

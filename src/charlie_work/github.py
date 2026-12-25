@@ -51,6 +51,7 @@ from .github_capabilities import (
     IssuesLike,
     LABEL_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
     LabelsLike,
+    LookupsLike,
     MERGED_PR_LIST_FIELDS,  # noqa: F401  (deliberate re-export; test_github.py et al.)
     MergeBranchLike,
     MergedPRSearchResult,
@@ -380,6 +381,7 @@ class GitHubLike(
     MergeBranchLike,
     TimelineLike,
     WorkflowRunsLike,
+    LookupsLike,
     Protocol,
 ):
     """Structural interface for the GitHub surface the orchestrator calls.

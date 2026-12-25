@@ -76,6 +76,28 @@ class NamedOpsFake:
             return cls.__dict__["run"].__get__(self, type(self))
         return None
 
+    def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
+        def default() -> GitHubRunResult:
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+                answer = legacy_run(
+                    [
+                        "api",
+                        f"repos/{{owner}}/{{repo}}/issues/{issue_number}/dependencies/blocked_by",
+                    ],
+                    json_output=True,
+                    allow_failure=True,
+                )
+            else:
+                answer = getattr(self, "dependencies_response", [])
+            if isinstance(answer, GitHubRunResult):
+                return answer
+            if answer is None:
+                return op_failed("no dependencies response")
+            return op_ok(answer)
+
+        return self.ops.resolve("issue_blocked_by", (issue_number,), {}, default=default)
+
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         def default() -> GitHubRunResult:
             legacy_run = self._legacy_run()

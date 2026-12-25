@@ -454,14 +454,6 @@ class FakeGitHub(NamedOpsFake):
         return {n: github_module.get_github_issue_dependencies(self, n) for n in issue_numbers}
 
     def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):
-        """Fake run method for GitHub API calls. Returns empty list for dependencies by default."""
-        # Handle dependency API calls
-        if "dependencies" in " ".join(args):
-            # Default: return empty list (feature not available)
-            # Tests can override this by setting dependencies_response
-            if hasattr(self, "dependencies_response"):
-                return self.dependencies_response
-            return [] if json_output else ""
         # Handle external findings API calls (issue #950).
         joined = " ".join(args)
         m = re.search(r"/issues/(\d+)/comments", joined)
