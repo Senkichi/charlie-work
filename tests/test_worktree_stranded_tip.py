@@ -22,6 +22,8 @@ from typing import Any
 
 import pytest
 
+import charlie_work.git_retry as git_retry_module
+import charlie_work.worktree as worktree
 from _worktree_fixtures import (
     REJECTED_PUSH_MESSAGE,
     _clone_repo,
@@ -30,24 +32,21 @@ from _worktree_fixtures import (
     _reject_pushes,
 )
 from _worktree_fixtures import _wt_scratch as _register_wt_scratch  # noqa: F401 -- registers the wt_scratch fixture: worker sandboxes redirect TEMP/TMPDIR deep inside the checkout, where tmp_path-derived repo roots overrun git's internal worktree-path buffer (``git worktree add`` exits 128)
+from charlie_work import git_probes
 from charlie_work.config import OrchestratorConfig
 from charlie_work.instrumentation import query_events
 from charlie_work.paths import runtime_paths
 from charlie_work.subprocess_runner import RunResult, run_captured
 from charlie_work.worktree import (
+    _DEFAULT_TIMEOUT_SECONDS,
     _REMOTE_TIMEOUT_SECONDS,
     RESCUE_REF_PREFIX,
     RescueCapture,
     WORKTREE_UNSAFE_KIND_LOCAL_COMMITS,
     WorktreeUnsafeError,
-    _run_remote_captured,
     create_worktree,
 )
-from charlie_work.worktree_stranded_tip import (
-    _DEFAULT_TIMEOUT_SECONDS,
-    preserve_stranded_branch_tip,
-    salvage_ref_for_branch,
-)
+from charlie_work.worktree_stranded_tip import preserve_stranded_branch_tip, salvage_ref_for_branch
 
 ISSUE = 2904
 # Substrings of the failure this issue removes. Neither may appear anywhere in
@@ -95,46 +94,45 @@ def _is_readback(command: list[str], salvage_ref: str) -> bool:
     return command[:3] == ["git", "ls-remote", "origin"] and command[-1] == salvage_ref
 
 
-class _RecordingRemote:
-    """A ``run_remote`` that records every command it is given.
-
-    Delegates to the production ``_run_remote_captured`` unless ``override``
-    substitutes a result for that command.
-    """
-
-    def __init__(self, override: Override | None = None) -> None:
-        self.commands: list[list[str]] = []
-        self._override = override
-
-    def __call__(self, command: list[str], cwd: Path) -> RunResult:
-        self.commands.append(list(command))
-        if self._override is not None:
-            replaced = self._override(list(command))
-            if replaced is not None:
-                return replaced
-        return _run_remote_captured(command, cwd)
+@pytest.fixture(autouse=True)
+def _no_git_retry_wait(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(git_retry_module.time, "sleep", lambda _seconds: None)
 
 
-def _spy_run_captured(
-    monkeypatch: pytest.MonkeyPatch, override: Override | None = None
-) -> list[tuple[list[str], dict[str, Any]]]:
-    """Record every ``run_captured`` call the helper makes; optionally fake some.
+def _recording_git_exec(
+    override: Override | None = None,
+) -> tuple[git_probes.GitExec, list[tuple[list[str], Path, int]]]:
+    calls: list[tuple[list[str], Path, int]] = []
 
-    Patches the name the module under test looks up, so the helper's own local
-    git calls (``rev-parse``, ``for-each-ref``) and its salvage push are seen.
-    """
-    calls: list[tuple[list[str], dict[str, Any]]] = []
-
-    def spy(command: list[str], **kwargs: Any) -> RunResult:
-        calls.append((list(command), dict(kwargs)))
+    def recording(command: list[str], *, cwd: Path, timeout_seconds: int) -> RunResult:
+        calls.append((list(command), cwd, timeout_seconds))
         if override is not None:
             replaced = override(list(command))
             if replaced is not None:
                 return replaced
-        return run_captured(command, **kwargs)
+        return run_captured(command, cwd=cwd, timeout_seconds=timeout_seconds)
 
-    monkeypatch.setattr("charlie_work.worktree_stranded_tip.run_captured", spy)
-    return calls
+    return (
+        git_probes.GitExec(
+            run=recording,
+            local_seconds=_DEFAULT_TIMEOUT_SECONDS,
+            remote_read_seconds=_REMOTE_TIMEOUT_SECONDS,
+            push_seconds=_DEFAULT_TIMEOUT_SECONDS,
+        ),
+        calls,
+    )
+
+
+def _record_remote_reads(monkeypatch: pytest.MonkeyPatch) -> list[list[str]]:
+    seen: list[list[str]] = []
+    real_run_remote_read = git_retry_module.run_remote_read
+
+    def recording(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
+        seen.append(list(command))
+        return real_run_remote_read(command, *args, **kwargs)
+
+    monkeypatch.setattr(git_retry_module, "run_remote_read", recording)
+    return seen
 
 
 def _commit_in(worktree_path: Path, name: str = "work.txt") -> str:
@@ -176,7 +174,7 @@ def _events(repo: Path, config: OrchestratorConfig) -> list[dict]:
 
 
 def _direct(repo: Path, branch: str):
-    return preserve_stranded_branch_tip(repo, branch, _run_remote_captured)
+    return preserve_stranded_branch_tip(repo, branch, worktree._GIT)
 
 
 # --- acceptance: the dispatch-level behaviour -------------------------------
@@ -438,23 +436,18 @@ def test_unresolvable_branch_returns_an_error_value(wt_scratch: Path) -> None:
 
 
 def test_invalid_branch_name_is_rejected_before_any_git_command_runs(
-    wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+    wt_scratch: Path,
 ) -> None:
-    """The name is validated before it is interpolated into any ref or argv:
-    neither the local runner (``rev-parse``/``for-each-ref``/``push``) nor the
-    remote runner is invoked at all."""
     repo = wt_scratch / "repo"
     _init_repo(repo)
-    local_calls = _spy_run_captured(monkeypatch)
-    remote = _RecordingRemote()
+    git_exec, calls = _recording_git_exec()
 
-    outcome = preserve_stranded_branch_tip(repo, "bad branch;rm -rf", remote)
+    outcome = preserve_stranded_branch_tip(repo, "bad branch;rm -rf", git_exec)
 
     assert (outcome.ref_name, outcome.commit_sha, outcome.pushed) == (None, None, False)
     assert outcome.error is not None
     assert "stranded-tip branch" in outcome.error
-    assert local_calls == []
-    assert remote.commands == []
+    assert calls == []
 
 
 def test_salvage_ref_spelling_is_the_one_the_refusal_message_names() -> None:
@@ -466,38 +459,35 @@ def test_salvage_ref_spelling_is_the_one_the_refusal_message_names() -> None:
 # --- the salvage push is a remote mutation: never behind the retry runner -----
 
 
-def test_no_push_is_ever_routed_through_run_remote(wt_scratch: Path) -> None:
-    """``run_remote`` is ``_run_remote_captured``: a transient-error retry loop
-    sized (20s) for read-only ``ls-remote``/``fetch``. A command that mutates
-    the remote must not be handed to it, even though the push still lands."""
+def test_no_push_is_ever_routed_through_run_remote(
+    wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     remote, repo, branch, tip = _stranded_branch(wt_scratch)
-    spy = _RecordingRemote()
+    remote_reads = _record_remote_reads(monkeypatch)
+    git_exec, calls = _recording_git_exec()
 
-    outcome = preserve_stranded_branch_tip(repo, branch, spy)
+    outcome = preserve_stranded_branch_tip(repo, branch, git_exec)
 
-    # The push really happened -- through the helper's own non-retrying runner.
     assert (outcome.ref_name, outcome.pushed, outcome.error) == (_salvage_ref(branch), True, None)
     assert _remote_ref_sha(remote, _salvage_ref(branch)) == tip
-    # And ``run_remote`` only ever saw read-only probes. The non-empty check
-    # keeps the "no push" assertion below from passing against an unused spy.
-    assert spy.commands, "run_remote was never used, so this test proves nothing"
-    assert all(cmd[:2] == ["git", "ls-remote"] for cmd in spy.commands), spy.commands
-    assert not any("push" in cmd for cmd in spy.commands), spy.commands
+    assert remote_reads, "run_remote_read was never used, so this test proves nothing"
+    assert all(cmd[:2] == ["git", "ls-remote"] for cmd in remote_reads), remote_reads
+    assert not any("push" in cmd for cmd in remote_reads), remote_reads
+    pushes = [(cmd, timeout) for cmd, _cwd, timeout in calls if cmd[:2] == ["git", "push"]]
+    assert len(pushes) == 1, pushes
+    assert pushes[0][1] == _DEFAULT_TIMEOUT_SECONDS
 
 
 def test_dispatch_never_pushes_through_the_production_remote_chokepoint(
     wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The same property at the wiring, checked at ``worktree.run_captured`` --
-    the runner behind ``worktree._run_remote_captured``. The push is made
-    through ``worktree_stranded_tip``'s own runner binding, so it is still
-    proven not to go through the retrying remote runner."""
     remote, repo, branch, tip = _stranded_branch(wt_scratch)
-    seen: list[list[str]] = []
+    remote_reads = _record_remote_reads(monkeypatch)
+    seen: list[tuple[list[str], int]] = []
     real_run_captured = run_captured
 
     def recording_chokepoint(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
-        seen.append(list(command))
+        seen.append((list(command), kwargs["timeout_seconds"]))
         return real_run_captured(command, *args, **kwargs)
 
     monkeypatch.setattr("charlie_work.worktree.run_captured", recording_chokepoint)
@@ -506,29 +496,29 @@ def test_dispatch_never_pushes_through_the_production_remote_chokepoint(
 
     assert _remote_ref_sha(remote, _salvage_ref(branch)) == tip
     assert info.rescue_capture == RescueCapture(ref_name=_salvage_ref(branch), commit_sha=tip)
-    assert any(cmd[:2] == ["git", "ls-remote"] for cmd in seen), "chokepoint saw no probe"
-    assert not any("push" in cmd for cmd in seen), seen
+    assert any(cmd[:2] == ["git", "ls-remote"] for cmd in remote_reads), (
+        "run_remote_read saw no probe"
+    )
+    assert not any("push" in cmd for cmd in remote_reads), remote_reads
+    pushes = [(cmd, timeout) for cmd, timeout in seen if cmd[:2] == ["git", "push"]]
+    assert len(pushes) == 1, pushes
+    assert pushes[0][1] == _DEFAULT_TIMEOUT_SECONDS
 
 
 def test_push_runs_once_with_the_default_timeout_even_if_the_failure_looks_transient(
-    wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+    wt_scratch: Path,
 ) -> None:
-    """One attempt, not a retry loop, and the module's 60s budget rather than
-    the 20s read timeout -- even when stderr is what the transient-network
-    classifier retries. Whether the push landed is settled by the next call's
-    probe (see the idempotence test), not by repeating it here."""
     _remote, repo, branch, _tip = _stranded_branch(wt_scratch)
-    calls = _spy_run_captured(
-        monkeypatch,
+    git_exec, calls = _recording_git_exec(
         lambda cmd: TRANSIENT_PUSH_FAILURE if cmd[:2] == ["git", "push"] else None,
     )
 
-    outcome = _direct(repo, branch)
+    outcome = preserve_stranded_branch_tip(repo, branch, git_exec)
 
-    pushes = [(cmd, kwargs) for cmd, kwargs in calls if cmd[:2] == ["git", "push"]]
+    pushes = [(cmd, timeout) for cmd, _cwd, timeout in calls if cmd[:2] == ["git", "push"]]
     assert len(pushes) == 1, pushes
-    assert pushes[0][1]["timeout_seconds"] == _DEFAULT_TIMEOUT_SECONDS
-    assert pushes[0][1]["timeout_seconds"] > _REMOTE_TIMEOUT_SECONDS
+    assert pushes[0][1] == _DEFAULT_TIMEOUT_SECONDS
+    assert pushes[0][1] > _REMOTE_TIMEOUT_SECONDS
     # A failed push stays a value the caller turns into the refusal.
     assert outcome.ref_name is None
     assert outcome.error is not None
@@ -564,11 +554,11 @@ def test_push_ok_but_readback_does_not_show_the_tip_is_not_durable(
     error with no ref, so the caller keeps its refusal."""
     remote, repo, branch, tip = _stranded_branch(wt_scratch)
     salvage_ref = _salvage_ref(branch)
-    spy = _RecordingRemote(
+    git_exec, calls = _recording_git_exec(
         lambda cmd: make_readback(salvage_ref) if _is_readback(cmd, salvage_ref) else None
     )
 
-    outcome = preserve_stranded_branch_tip(repo, branch, spy)
+    outcome = preserve_stranded_branch_tip(repo, branch, git_exec)
 
     assert outcome.error is not None
     assert "reported success" in outcome.error
@@ -578,7 +568,7 @@ def test_push_ok_but_readback_does_not_show_the_tip_is_not_durable(
     # The push did land and the read-back was really requested: what failed is
     # the verification, which is exactly the case being pinned.
     assert _remote_ref_sha(remote, salvage_ref) == tip
-    assert any(_is_readback(cmd, salvage_ref) for cmd in spy.commands)
+    assert any(_is_readback(cmd, salvage_ref) for cmd, _cwd, _timeout in calls)
 
 
 def test_unverifiable_readback_keeps_dispatch_refusing_and_the_branch_intact(
@@ -619,14 +609,16 @@ def test_failed_already_on_remote_probe_forfeits_the_shortcut_and_still_pushes(
     _git(repo, "push", "origin", f"{tip}:refs/pull/7/head")
     # Positive control: with a working probe the shortcut IS taken here, so a
     # different outcome below is attributable to the failed probe alone.
-    control = preserve_stranded_branch_tip(repo, branch, _RecordingRemote())
+    control = _direct(repo, branch)
     assert (control.ref_name, control.pushed) == ("refs/pull/7/head", False)
     assert _remote_ref_sha(remote, salvage_ref) is None
-    spy = _RecordingRemote(lambda cmd: FAILED_REMOTE_READ if _is_remote_probe(cmd) else None)
+    git_exec, calls = _recording_git_exec(
+        lambda cmd: FAILED_REMOTE_READ if _is_remote_probe(cmd) else None
+    )
 
-    outcome = preserve_stranded_branch_tip(repo, branch, spy)
+    outcome = preserve_stranded_branch_tip(repo, branch, git_exec)
 
-    assert any(_is_remote_probe(cmd) for cmd in spy.commands), "the probe was never run"
+    assert any(_is_remote_probe(cmd) for cmd, _cwd, _timeout in calls), "the probe was never run"
     assert outcome.error is None
     assert (outcome.ref_name, outcome.commit_sha, outcome.pushed) == (salvage_ref, tip, True)
     assert _remote_ref_sha(remote, salvage_ref) == tip
@@ -639,9 +631,11 @@ def test_failed_already_on_remote_probe_and_rejected_push_is_not_durable(
     it is rejected the outcome is an error, never a ref the tip is not on."""
     remote, repo, branch, tip = _stranded_branch(wt_scratch)
     _reject_pushes(remote)
-    spy = _RecordingRemote(lambda cmd: FAILED_REMOTE_READ if _is_remote_probe(cmd) else None)
+    git_exec, _calls = _recording_git_exec(
+        lambda cmd: FAILED_REMOTE_READ if _is_remote_probe(cmd) else None
+    )
 
-    outcome = preserve_stranded_branch_tip(repo, branch, spy)
+    outcome = preserve_stranded_branch_tip(repo, branch, git_exec)
 
     assert outcome.ref_name is None
     assert outcome.pushed is False
@@ -653,7 +647,7 @@ def test_failed_already_on_remote_probe_and_rejected_push_is_not_durable(
 
 
 def test_failed_containing_ref_probe_forfeits_the_shortcut_and_still_pushes(
-    wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
+    wt_scratch: Path,
 ) -> None:
     """``git for-each-ref --contains`` failing leaves the containment proof
     unavailable. The tip IS inside ``origin/other``, so the same probe that
@@ -665,14 +659,13 @@ def test_failed_containing_ref_probe_forfeits_the_shortcut_and_still_pushes(
     control = _direct(repo, branch)
     assert (control.ref_name, control.pushed) == ("refs/heads/other", False)
     assert _remote_ref_sha(remote, salvage_ref) is None
-    calls = _spy_run_captured(
-        monkeypatch,
+    git_exec, calls = _recording_git_exec(
         lambda cmd: FAILED_REMOTE_READ if cmd[:2] == ["git", "for-each-ref"] else None,
     )
 
-    outcome = _direct(repo, branch)
+    outcome = preserve_stranded_branch_tip(repo, branch, git_exec)
 
-    assert any(cmd[:2] == ["git", "for-each-ref"] for cmd, _kwargs in calls), (
+    assert any(cmd[:2] == ["git", "for-each-ref"] for cmd, _cwd, _timeout in calls), (
         "the containing-ref probe was never run"
     )
     assert outcome.error is None

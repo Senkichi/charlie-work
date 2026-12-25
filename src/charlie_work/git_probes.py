@@ -164,6 +164,38 @@ class DirtyPaths:
         raise TypeError("DirtyPaths cannot be a boolean; read .paths or .inconclusive")
 
 
+class PushStatus(Enum):
+    ADVERTISED = "advertised"
+    REJECTED = "rejected"
+    PUSH_TIMED_OUT = "push_timed_out"
+    READBACK_FAILED = "readback_failed"
+    NOT_ADVERTISED = "not_advertised"
+
+
+@dataclass(frozen=True)
+class PushOutcome:
+    status: PushStatus
+    remote_sha: str | None = None
+    failure: ProbeFailure | None = None
+
+    def __post_init__(self) -> None:
+        if (self.status is PushStatus.ADVERTISED) != (self.remote_sha is not None):
+            raise ValueError("PushOutcome remote_sha is set exactly when the status is advertised")
+        failed = self.status in {
+            PushStatus.REJECTED,
+            PushStatus.PUSH_TIMED_OUT,
+            PushStatus.READBACK_FAILED,
+        }
+        if failed != (self.failure is not None):
+            raise ValueError("PushOutcome failure is set exactly for a failed push or read-back")
+
+    def landed(self, sha: str) -> bool:
+        return self.status is PushStatus.ADVERTISED and self.remote_sha == sha
+
+    def __bool__(self) -> NoReturn:
+        raise TypeError("PushOutcome cannot be a boolean; read .status or call .landed()")
+
+
 def _validation_failure(exc: ValueError) -> ProbeFailure:
     return ProbeFailure(
         stage="validation",
@@ -180,12 +212,13 @@ def _run_failure(
     *,
     error_text: str | None = None,
     unparsed_output: str | None = None,
+    fallback: str = "probe failed",
 ) -> ProbeFailure:
     return ProbeFailure(
         stage=stage,
         timed_out=result.timed_out,
-        error_text=error_text or result.error or result.stderr.strip() or "probe failed",
-        message=subprocess_runner.command_failure_message(argv, result, "probe failed"),
+        error_text=error_text or result.error or result.stderr.strip() or fallback,
+        message=subprocess_runner.command_failure_message(argv, result, fallback),
         unparsed_output=unparsed_output,
     )
 
@@ -407,6 +440,55 @@ def remote_branch_tip(cwd: Path, branch: str, *, via: GitExec = DEFAULT_EXEC) ->
     if stdout:
         return RefTip(Tri.YES, sha=stdout.split()[0])
     return RefTip(Tri.NO)
+
+
+def push_to_origin(
+    cwd: Path,
+    refspec: str,
+    remote_ref: str,
+    *,
+    via: GitExec = DEFAULT_EXEC,
+) -> PushOutcome:
+    if refspec.startswith("+"):
+        return PushOutcome(
+            PushStatus.REJECTED,
+            failure=_validation_failure(
+                ValueError("push_to_origin: force-push refspecs are refused")
+            ),
+        )
+
+    push_argv = ["git", "push", "origin", refspec]
+    run = via.run if via.run is not None else subprocess_runner.run_captured
+    push_result = run(push_argv, cwd=cwd, timeout_seconds=via.push_seconds)
+    if push_result.timed_out:
+        return PushOutcome(
+            PushStatus.PUSH_TIMED_OUT,
+            failure=_run_failure("push", push_argv, push_result, fallback="git push failed"),
+        )
+    if not push_result.ok:
+        return PushOutcome(
+            PushStatus.REJECTED,
+            failure=_run_failure("push", push_argv, push_result, fallback="git push failed"),
+        )
+
+    readback_argv = ["git", "ls-remote", "origin", remote_ref]
+    readback = git_retry.run_remote_read(
+        readback_argv,
+        cwd=cwd,
+        timeout_seconds=via.remote_read_seconds,
+        run_command=via.run,
+    )
+    if not readback.ok:
+        return PushOutcome(
+            PushStatus.READBACK_FAILED,
+            failure=_run_failure(
+                "ls_remote", readback_argv, readback, fallback="git ls-remote failed"
+            ),
+        )
+    stdout = readback.stdout.strip()
+    if not stdout:
+        return PushOutcome(PushStatus.NOT_ADVERTISED)
+    return PushOutcome(PushStatus.ADVERTISED, remote_sha=stdout.split()[0])
 
 
 def fetch_origin(
