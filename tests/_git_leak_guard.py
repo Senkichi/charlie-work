@@ -55,8 +55,10 @@ from __future__ import annotations
 
 import difflib
 import os
+import re
 import subprocess
 import tempfile
+import warnings
 from collections.abc import Iterable, Sequence
 from pathlib import Path
 
@@ -415,36 +417,51 @@ def _render_config_diff(before: bytes | None, after: bytes | None) -> str:
     )
 
 
+_SECTION_HEADER = re.compile(rb"\s*\[")
+_BRANCH_HEADER = re.compile(rb'\s*\[branch "(?:[^"\\]|\\.)*"\]\s*')
+_TRACKING_KEY = re.compile(rb"\s*(?:remote|merge|vscode-merge-base|gh-merge-base)\s*=")
+
+
+def _without_branch_tracking(config: bytes) -> list[bytes]:
+    kept: list[bytes] = []
+    branch_header: bytes | None = None
+    for line in config.splitlines():
+        if _SECTION_HEADER.match(line):
+            branch_header = line if _BRANCH_HEADER.fullmatch(line) else None
+            if branch_header is None:
+                kept.append(line)
+        elif branch_header is None:
+            kept.append(line)
+        elif not _TRACKING_KEY.match(line):
+            kept.extend((branch_header, line))
+    return kept
+
+
+def _only_branch_tracking_changed(before: bytes | None, after: bytes | None) -> bool:
+    if before is None or after is None:
+        return False
+    return _without_branch_tracking(before) == _without_branch_tracking(after)
+
+
 def fail_on_shared_config_mutation(config_path: Path, before: bytes | None, nodeid: str) -> None:
-    """Fail the test named *nodeid* when the watched shared config changed.
-
-    Detect-only by design — this function NEVER writes *config_path*:
-
-    * Restoring the earlier snapshot cannot tell the test's write apart from
-      a legitimate concurrent write landing in the same window (worktree-add
-      tracking config, ``gh pr checkout``, ``git push -u``, a sibling xdist
-      worker's repo setup); a blind ``write_bytes(before)`` silently
-      discards whichever of those lost the race.
-    * A raw write also bypasses the ``config.lock`` protocol every real git
-      writer holds, so even a "careful" restore can interleave with an
-      in-flight ``git config`` and leave a torn file.
-
-    Leaving the bytes exactly as the writer left them keeps every writer's
-    change intact, and the rendered diff in the failure message is the
-    evidence a human needs to repair the file by hand — and to tell a real
-    ``user.email`` leak apart from an innocent concurrent write that merely
-    overlapped the test's wall-clock window.
-    """
     after = config_path.read_bytes() if config_path.is_file() else None
     if after == before:
+        return
+    if _only_branch_tracking_changed(before, after):
+        warnings.warn(
+            f"{nodeid} overlapped a branch-tracking write to {config_path} by another "
+            "process (worktree add, git push -u, branch delete); ignored.\n"
+            + _render_config_diff(before, after),
+            stacklevel=2,
+        )
         return
     pytest.fail(
         f"{nodeid} coincided with a mutation of {config_path} — the enclosing "
         "repo's shared git config (issue #2060). The guard is detect-only: "
         "the file was left exactly as the writer left it, so the diff below "
         "is the live state — check whether it is a test-side leak or an "
-        "unrelated concurrent write (worktree add, gh pr checkout, "
-        "git push -u) before repairing by hand.\n" + _render_config_diff(before, after)
+        "unrelated concurrent write before repairing by hand.\n"
+        + _render_config_diff(before, after)
     )
 
 
