@@ -476,18 +476,7 @@ def test_every_pr_create_call_site_routes_through_the_validator(
         if not facts.uses_validator:
             offenders.append(rel.name)
 
-    # Positive control: this scan must actually find the two known call
-    # sites (dead_worker_sweep/effects_pr.py, reconcile_salvage.py) or the
-    # "zero offenders"
-    # result below would be indistinguishable from "the scan never matched
-    # anything". Issue #1317 moved the workflow.py call site (inside
-    # _open_salvage_pr / _open_pr_for_orphaned_branch) verbatim into
-    # dead_worker_reap.py, wave B (dead-worker sweep) moved it again into
-    # dead_worker_sweep/effects_pr.py, and #2226 moved the reconcile lane's
-    # call site into reconcile_salvage.py; the call site itself is
-    # unchanged, only its module.
     assert "effects_pr.py" in scanned_with_call_site
-    assert "reconcile_salvage.py" in scanned_with_call_site
 
     assert offenders == [], (
         f"Module(s) call create_pr_with_retry without routing through "
@@ -530,14 +519,7 @@ def test_every_pr_create_call_site_routes_through_the_retry_wrapper(
     )
     assert retry_facts is not None and retry_facts.has_raw_call
 
-    # Positive control: the scan must actually find real wrapper usage, or
-    # an empty `bypass_offenders` below would be indistinguishable from
-    # "the scan never matched anything". See the #1317 note above the other
-    # positive control in this file -- the call site moved from workflow.py
-    # to dead_worker_reap.py verbatim, then to dead_worker_sweep/effects_pr.py,
-    # and (for the reconcile lane) to reconcile_salvage.py under #2226.
     assert "effects_pr.py" in wrapper_consumers
-    assert "reconcile_salvage.py" in wrapper_consumers
 
     assert bypass_offenders == [], (
         f"Module(s) call gh.pr_create directly, bypassing the bounded outer "
@@ -749,190 +731,6 @@ def test_open_salvage_pr_logs_rewritten_event_when_validator_changes_body(
     events = query_events(state_file, kind="pr_closing_ref_rewritten", issue_number=42)
     assert len(events) == 1
     assert events[0]["payload"]["source"] == "worker branch"
-
-
-def test_apply_fixes_salvage_logs_unlinked_event_on_mismatch(tmp_path: Path) -> None:
-    """Reconcile's ``session_unpublished_work_salvaged`` inline block routes
-    through the same post-create probe as ``workflow.py``'s -- this exercises
-    that side, which the earlier version of this test file never reached at
-    all (every existing reconcile salvage test omits ``state_path``)."""
-    from _reconcile_fixtures import (
-        FakeGitHub,
-        _issue,
-        _setup_completed_worktree,
-    )
-    from _worktree_fixtures import _init_bare_remote_and_clone
-
-    from charlie_work.reconcile import DriftItem, apply_fixes
-    from charlie_work.state import empty_state
-
-    remote, repo_root = _init_bare_remote_and_clone(tmp_path)
-    worktree_path, branch = _setup_completed_worktree(repo_root, 4200)
-
-    config = OrchestratorConfig()
-
-    class _FakeGitHubWithPrView(FakeGitHub):
-        def name_with_owner(self) -> str:
-            return "owner/repo"
-
-        def pr_view(self, number: int, *, fields: str = "") -> dict[str, Any]:
-            # Simulate GitHub resolving the PR against a different issue.
-            return {"closingIssuesReferences": [{"number": 999}]}
-
-    gh = _FakeGitHubWithPrView(
-        prs=[],
-        issues=[_issue(4200, [config.labels.in_progress])],
-        repo_root=repo_root,
-        pr_create_return=4201,
-    )
-
-    drift = [
-        DriftItem(
-            kind="session_unpublished_work_salvaged",
-            issue_number=4200,
-            pr_number=None,
-            detail="salvage",
-            fix_actions=("push", "pr_create"),
-            remove_labels=(config.labels.in_progress,),
-            add_labels=(config.labels.pr_open,),
-            branch=branch,
-            base_branch="main",
-        )
-    ]
-
-    state_path = tmp_path / "state.json"
-    state_path.write_text(json.dumps(empty_state()), encoding="utf-8")
-
-    apply_fixes(gh, empty_state(), drift, config, state_path=state_path)
-
-    events = query_events(state_path, kind="pr_closing_ref_unlinked", issue_number=4200)
-    assert len(events) == 1
-    assert events[0]["payload"]["pr_number"] == 4201
-    assert events[0]["payload"]["linked_issue_numbers"] == [999]
-
-
-def test_apply_fixes_salvage_no_unlinked_event_when_matched(tmp_path: Path) -> None:
-    """Discriminating negative case for the reconcile-side probe."""
-    from _reconcile_fixtures import (
-        FakeGitHub,
-        _issue,
-        _setup_completed_worktree,
-    )
-    from _worktree_fixtures import _init_bare_remote_and_clone
-
-    from charlie_work.reconcile import DriftItem, apply_fixes
-    from charlie_work.state import empty_state
-
-    remote, repo_root = _init_bare_remote_and_clone(tmp_path)
-    worktree_path, branch = _setup_completed_worktree(repo_root, 4300)
-
-    config = OrchestratorConfig()
-
-    class _FakeGitHubWithPrView(FakeGitHub):
-        def name_with_owner(self) -> str:
-            return "owner/repo"
-
-        def pr_view(self, number: int, *, fields: str = "") -> dict[str, Any]:
-            return {"closingIssuesReferences": [{"number": 4300}]}
-
-    gh = _FakeGitHubWithPrView(
-        prs=[],
-        issues=[_issue(4300, [config.labels.in_progress])],
-        repo_root=repo_root,
-        pr_create_return=4301,
-    )
-
-    drift = [
-        DriftItem(
-            kind="session_unpublished_work_salvaged",
-            issue_number=4300,
-            pr_number=None,
-            detail="salvage",
-            fix_actions=("push", "pr_create"),
-            remove_labels=(config.labels.in_progress,),
-            add_labels=(config.labels.pr_open,),
-            branch=branch,
-            base_branch="main",
-        )
-    ]
-
-    state_path = tmp_path / "state.json"
-    state_path.write_text(json.dumps(empty_state()), encoding="utf-8")
-
-    apply_fixes(gh, empty_state(), drift, config, state_path=state_path)
-
-    events = query_events(state_path, kind="pr_closing_ref_unlinked", issue_number=4300)
-    assert events == []
-
-
-def test_apply_fixes_salvage_passes_corrected_body_to_pr_create(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Regression (AC3): the value ``validate_closing_reference`` returns
-    must be the exact body that reaches ``gh.pr_create`` on the reconcile.py
-    path, not merely computed and discarded. Forces the validator to return
-    a body distinct from reconcile.py's own hand-rolled one and asserts the
-    *created PR's* body -- as observed by ``FakeGitHub.prs_created`` -- is
-    the corrected value, not the pre-correction one. Silently dropping the
-    ``salvage_body = closing_ref.body`` reassignment in reconcile.py would
-    pass every other test in this suite (they only check for the presence
-    of the *correct* issue number, which reconcile.py's own body-builder
-    already writes in the untouched case) but fail this one."""
-    from _reconcile_fixtures import (
-        FakeGitHub,
-        _issue,
-        _setup_completed_worktree,
-    )
-    from _worktree_fixtures import _init_bare_remote_and_clone
-
-    from charlie_work.reconcile import DriftItem, apply_fixes
-    from charlie_work.state import empty_state
-
-    remote, repo_root = _init_bare_remote_and_clone(tmp_path)
-    worktree_path, branch = _setup_completed_worktree(repo_root, 4400)
-
-    config = OrchestratorConfig()
-    gh = FakeGitHub(
-        prs=[],
-        issues=[_issue(4400, [config.labels.in_progress])],
-        repo_root=repo_root,
-        pr_create_return=4401,
-    )
-
-    sentinel_body = "Closes #4400\n\nSENTINEL-BODY-FROM-VALIDATOR-4400"
-
-    def _fake_validate(
-        body: str, issue_number: int, repo: str, gh: Any = None
-    ) -> ValidationResult:
-        return ValidationResult(
-            body=sentinel_body,
-            changed=True,
-            findings=("closing reference rewritten",),
-            target_issue_open=None,
-        )
-
-    monkeypatch.setattr(
-        "charlie_work.reconcile_salvage.validate_closing_reference", _fake_validate
-    )
-
-    drift = [
-        DriftItem(
-            kind="session_unpublished_work_salvaged",
-            issue_number=4400,
-            pr_number=None,
-            detail="salvage",
-            fix_actions=("push", "pr_create"),
-            remove_labels=(config.labels.in_progress,),
-            add_labels=(config.labels.pr_open,),
-            branch=branch,
-            base_branch="main",
-        )
-    ]
-
-    apply_fixes(gh, empty_state(), drift, config)
-
-    assert len(gh.prs_created) == 1
-    assert gh.prs_created[0]["body"] == sentinel_body
 
 
 def test_real_pr_view_accepts_fields_keyword() -> None:

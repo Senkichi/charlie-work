@@ -378,38 +378,6 @@ def test_write_gate_apply_issue_labels_dry_run_is_noop(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 
 
-def test_reconcile_relabel_reclaim_binds_repo(tmp_path: Path) -> None:
-    """``session_failed_relabeled`` reclaim: ``apply_fixes`` is a non-gate
-    (write-gate-exempt) caller — the emitted row still carries ``repo`` so the
-    dashboard can correlate it to the owning repository."""
-    config = OrchestratorConfig()
-    labels = config.labels
-    sp = _state_path(tmp_path, config)
-    repo_root = tmp_path / "owner-repo"
-    repo_root.mkdir()
-    gh = ReconcileFakeGitHub(prs=[], issues=[])
-    drift = [
-        DriftItem(
-            kind="session_failed_relabeled",
-            issue_number=10,
-            pr_number=None,
-            detail="dead worker with no open PR",
-            fix_actions=("relabel",),
-            remove_labels=(labels.in_progress,),
-            add_labels=(labels.ready,),
-        )
-    ]
-
-    apply_fixes(gh, empty_state(), drift, config, repo_root=repo_root, state_path=sp)
-
-    events = query_events(sp, kind="lifecycle_transition", issue_number=10)
-    assert len(events) == 1
-    payload = events[0]["payload"]
-    assert payload["to_state"] == "ready"
-    assert payload["cause"] == "session_failed_relabeled"
-    assert events[0]["repo"] == "owner-repo"
-
-
 def test_salvage_pr_open_binds_repo_and_pr_number(tmp_path: Path) -> None:
     """``_open_salvage_pr`` (the sweep's salvage lane) is non-gate exempt —
     the ``pr_salvage`` event still records the repo name and the created

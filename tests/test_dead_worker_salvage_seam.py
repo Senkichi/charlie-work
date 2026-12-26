@@ -28,12 +28,6 @@ dead worker without consulting the seam fails this test — that is exactly
 the regression this issue fixes, so the pin must not be softened by
 hardcoding today's module set.
 
-Derived locus set at the time this test was added (for the reader only —
-the test does not use it):
-``orchestration/misc_worker_dispatch.py`` (phantom-live-worker route),
-``dead_worker_sweep/dead_sessions_reclaim.py`` (sidecar reaper),
-``dead_worker_sweep/decide_no_pr.py`` (state/PID orphan sweep), and
-``reconcile.py`` (operator mop-up lane).
 """
 
 from __future__ import annotations
@@ -58,15 +52,6 @@ _EMITTER_DEFS = frozenset(
     }
 )
 
-# The shared "dead worker with commits" seam family: the probe+publish
-# helper, the publish tail it calls, the local-park lane members, and the
-# sweep's ParkOrReclaim request that reaches them. A locus referencing ANY
-# of these consults the seam before requeueing. ``inspect_worktree_state``
-# is the committed-work probe the shared helper wraps; the reconcile lane
-# (reconcile_worker_sweep.py, extracted from reconcile.py for the file-size
-# ratchet) predates the seam and consults it directly -- its requeue branch
-# only runs when ``inspection.ahead_count == 0``, so committed work always
-# takes the ``session_unpublished_work_salvaged`` route first.
 _SALVAGE_SEAM_NAMES = frozenset(
     {
         "salvage_dead_worker_commits",
@@ -78,7 +63,6 @@ _SALVAGE_SEAM_NAMES = frozenset(
         "_attempt_salvage",
         "ParkOrReclaim",
         "publishes_pull_requests",
-        "inspect_worktree_state",
     }
 )
 

@@ -46,6 +46,8 @@ _ALLOWED_BASENAMES = frozenset({"state.py"})
 _RETIRED_MODULES: tuple[str, ...] = (
     "devin_terminal_record.py",
     "orchestration/local_gate_infra_relaunch.py",
+    "reconcile_salvage.py",
+    "reconcile_worker_sweep.py",
 )
 
 
