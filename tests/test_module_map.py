@@ -5,7 +5,7 @@ from pathlib import Path
 
 from charlie_work.config import OrchestratorConfig
 from charlie_work.instrumentation import _LEVEL_BY_KIND
-from charlie_work.module_map import build_module_map
+from charlie_work.module_map import MAX_SHOWN_NAMES, build_module_map
 from charlie_work.paths import runtime_paths
 from charlie_work.workflow import OrchestratorApp, WORKER_PROMPT_KEYS
 
@@ -43,12 +43,11 @@ def test_build_module_map_lists_modules_with_docstring_and_public_surface(
 
     assert section.startswith("## Module map")
     assert "`charlie_work.workflow`" in section
-    assert "The god file." in section
-    assert "| 3 |" in section
+    assert "The god file." not in section
+    assert "| `charlie_work.workflow` | `run`, `App`, `PUBLIC` | 3 |" in section
     assert "`charlie_work.config`" in section
-    assert "Config value objects." in section
-    assert "| 2 |" in section
-    assert "`charlie_work`" in section
+    assert "| `charlie_work.config` | `LabelConfig`, `DispatchConfig` | 2 |" in section
+    assert "| `charlie_work` | (none) | 0 |" in section
 
 
 def test_build_module_map_uses_all_length_when_defined(tmp_path: Path) -> None:
@@ -94,6 +93,20 @@ def test_build_module_map_counts_public_names_when_no_all(tmp_path: Path) -> Non
     assert "| 4 |" in section
 
 
+def test_build_module_map_marks_a_cut_name_list_and_keeps_the_full_count(tmp_path: Path) -> None:
+    src = tmp_path / "src"
+    pkg = src / "charlie_work"
+    pkg.mkdir(parents=True)
+    names = [f"name_{i}" for i in range(MAX_SHOWN_NAMES + 1)]
+    source = "FIRST = 1\n" + "".join(f"def {name}():\n    pass\n\n" for name in names)
+    (pkg / "wide.py").write_text(source, encoding="utf-8")
+
+    section = build_module_map(pkg, src)
+
+    shown = ", ".join(f"`{name}`" for name in names[:MAX_SHOWN_NAMES])
+    assert f"| `charlie_work.wide` | {shown}, ... | {len(names) + 1} |" in section
+
+
 def test_newly_added_module_appears_with_no_config_change(tmp_path: Path) -> None:
     src = tmp_path / "src"
     _make_tree(src)
@@ -108,7 +121,7 @@ def test_newly_added_module_appears_with_no_config_change(tmp_path: Path) -> Non
 
     second = build_module_map(src / "charlie_work", src)
     assert "`charlie_work.new_module`" in second
-    assert "A brand new module." in second
+    assert "| `charlie_work.new_module` | `thing` | 1 |" in second
 
 
 def test_build_module_map_empty_when_no_package_dir(tmp_path: Path) -> None:

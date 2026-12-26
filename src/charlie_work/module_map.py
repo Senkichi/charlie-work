@@ -3,6 +3,8 @@ from __future__ import annotations
 import ast
 from pathlib import Path
 
+MAX_SHOWN_NAMES = 4
+
 
 def _module_dotted_name(py_file: Path, src_root: Path) -> str:
     rel = py_file.relative_to(src_root)
@@ -12,38 +14,48 @@ def _module_dotted_name(py_file: Path, src_root: Path) -> str:
     return ".".join(parts)
 
 
-def _module_docstring_first_line(tree: ast.Module) -> str:
-    doc = ast.get_docstring(tree, clean=True)
-    if not doc:
-        return ""
-    for line in doc.splitlines():
-        stripped = line.strip()
-        if stripped:
-            return stripped
-    return ""
-
-
-def _public_surface_size(tree: ast.Module) -> int:
+def _declared_all(tree: ast.Module) -> tuple[str, ...] | None:
     for node in tree.body:
         if isinstance(node, ast.Assign):
             for target in node.targets:
                 if isinstance(target, ast.Name) and target.id == "__all__":
                     if isinstance(node.value, (ast.List, ast.Tuple)):
-                        return len(node.value.elts)
+                        return tuple(
+                            elt.value
+                            if isinstance(elt, ast.Constant) and isinstance(elt.value, str)
+                            else ast.unparse(elt)
+                            for elt in node.value.elts
+                        )
                     break
-    names: set[str] = set()
-    for node in tree.body:
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-            if not node.name.startswith("_"):
-                names.add(node.name)
-        elif isinstance(node, ast.Assign):
-            for target in node.targets:
-                if isinstance(target, ast.Name) and not target.id.startswith("_"):
-                    names.add(target.id)
-        elif isinstance(node, ast.AnnAssign):
-            if isinstance(node.target, ast.Name) and not node.target.id.startswith("_"):
-                names.add(node.target.id)
-    return len(names)
+    return None
+
+
+def _public_names(tree: ast.Module) -> tuple[str, ...]:
+    declared = _declared_all(tree)
+    if declared is not None:
+        return declared
+    definitions = [
+        node.name
+        for node in tree.body
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+    ]
+    targets = [
+        target
+        for node in tree.body
+        if isinstance(node, (ast.Assign, ast.AnnAssign))
+        for target in (node.targets if isinstance(node, ast.Assign) else [node.target])
+    ]
+    assigned = [target.id for target in targets if isinstance(target, ast.Name)]
+    return tuple(
+        dict.fromkeys(name for name in definitions + assigned if not name.startswith("_"))
+    )
+
+
+def _shown_names(names: tuple[str, ...]) -> str:
+    if not names:
+        return "(none)"
+    shown = ", ".join(f"`{name}`" for name in names[:MAX_SHOWN_NAMES])
+    return f"{shown}, ..." if len(names) > MAX_SHOWN_NAMES else shown
 
 
 def _iter_package_py_files(package_dir: Path) -> list[Path]:
@@ -57,14 +69,12 @@ def build_module_map(package_dir: Path, src_root: Path) -> str:
     if not py_files:
         return ""
 
-    rows: list[tuple[str, str, int]] = []
+    rows: list[tuple[str, tuple[str, ...]]] = []
     for py_file in py_files:
         dotted = _module_dotted_name(py_file, src_root)
         source = py_file.read_text(encoding="utf-8")
         tree = ast.parse(source, filename=str(py_file))
-        doc_line = _module_docstring_first_line(tree)
-        size = _public_surface_size(tree)
-        rows.append((dotted, doc_line, size))
+        rows.append((dotted, _public_names(tree)))
 
     rows.sort(key=lambda r: r[0])
 
@@ -74,10 +84,9 @@ def build_module_map(package_dir: Path, src_root: Path) -> str:
         "Derived from the live tree at packet build time. Place new code in the "
         "module whose purpose matches it -- not in the largest file by default.",
         "",
-        "| Module | Purpose (docstring first line) | Public surface |",
+        "| Module | Main public names | Public surface |",
         "|---|---|---|",
     ]
-    for dotted, doc_line, size in rows:
-        purpose = doc_line.replace("|", "\\|") or "(no docstring)"
-        lines.append(f"| `{dotted}` | {purpose} | {size} |")
+    for dotted, names in rows:
+        lines.append(f"| `{dotted}` | {_shown_names(names)} | {len(names)} |")
     return "\n".join(lines) + "\n"
