@@ -39,7 +39,6 @@ def reconcile(
     self,
     *,
     fix: bool = False,
-    skip_dead_session_sweep: bool = False,
     dry_run: bool | None = None,
 ) -> CommandResult:
     """Detect (and optionally repair) drift between GitHub reality and the
@@ -54,10 +53,6 @@ def reconcile(
     fleet/supervise. If either the supervisor lock or the state lock is
     held, the call returns a skipped value result rather than blocking or
     writing unlocked.
-
-    ``skip_dead_session_sweep`` is ignored on this entry point: the
-    dead-worker sweep owns dead Workers here. It remains in the signature
-    until a later unit removes it.
 
     This is the public entry point: acquire ``supervisor.lock`` (only
     when ``fix``, matching today's behavior), then delegate drift
@@ -97,7 +92,6 @@ def reconcile(
                 return _wf._state_lock_busy_result("reconcile deferred: state lock held")
         result = self._reconcile_locked(
             fix=fix,
-            skip_dead_session_sweep=True,
             dry_run=dry_run,
         )
         if reaped is None:
@@ -112,7 +106,6 @@ def _reconcile_locked(
     self,
     *,
     fix: bool = False,
-    skip_dead_session_sweep: bool = False,
     dry_run: bool = False,
 ) -> CommandResult:
     """Run drift detection (and optional repair) against GitHub/state.
@@ -172,8 +165,6 @@ def _reconcile_locked(
                     repo_root=self.repo_root,
                     state_path=self.paths.state_file,
                     now=now,
-                    host_effects=False,
-                    skip_dead_session_sweep=skip_dead_session_sweep,
                 )
                 fixed = False
                 post_fix_drift: list[DriftItem] = []
@@ -199,9 +190,6 @@ def _reconcile_locked(
                         repo_root=self.repo_root,
                         state_path=self.paths.state_file,
                         now=now,
-                        host_effects=False,
-                        # The dead-Worker sweep persists the probe counter; do not re-run it.
-                        skip_dead_session_sweep=True,
                     )
                     fixed = len(post_fix_drift) == 0
                 elif fix and dry_run and drift:

@@ -114,13 +114,9 @@ def test_read_only_reconcile_never_kills_or_reaps_launch_stalled_worker(
 def test_dry_run_periodic_reconcile_never_kills_launch_stalled_worker(
     tmp_path: Path,
 ) -> None:
-    """The periodic caller in a dry-run Repo pass passes fix=True,
-    skip_dead_session_sweep=True and dry_run=True to ``_reconcile_locked``."""
     app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=True)
 
-    kill_calls = _run_with_fake_kill(
-        lambda: app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=True)
-    )
+    kill_calls = _run_with_fake_kill(lambda: app._reconcile_locked(fix=True, dry_run=True))
 
     assert kill_calls == [], "dry-run Repo pass killed a Worker process tree"
     assert sidecar_path.exists(), "dry-run Repo pass reaped the Sidecar"
@@ -141,9 +137,7 @@ def test_live_periodic_reconcile_never_kills_launch_stalled_worker(tmp_path: Pat
     app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=False)
     sidecar_before = sidecar_path.read_text(encoding="utf-8")
 
-    kill_calls = _run_with_fake_kill(
-        lambda: app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=False)
-    )
+    kill_calls = _run_with_fake_kill(lambda: app._reconcile_locked(fix=True, dry_run=False))
 
     assert kill_calls == [], "live Repo pass killed a Worker process tree"
     assert sidecar_path.exists(), "live Repo pass reaped the Sidecar"
@@ -159,7 +153,7 @@ def test_live_fix_verify_round_never_kills_launch_stalled_worker(tmp_path: Path)
 
     def run() -> None:
         nonlocal result
-        result = app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=False)
+        result = app._reconcile_locked(fix=True, dry_run=False)
 
     kill_calls = _run_with_fake_kill(run)
 
