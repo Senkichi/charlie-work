@@ -12,6 +12,7 @@ from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from _fakes_github_ops import op_ok
 from _foreman_collect_helpers import (
     FOREMAN_NAME,
     NOW,
@@ -373,6 +374,9 @@ class _StatusFakeGitHub:
 
     def run(self, args, *, json_output=False, allow_failure=False):
         return [] if json_output else ""
+
+    def issue_blocked_by(self, issue_number: int):
+        return op_ok([])
 
 
 def test_status_snapshot_includes_foreman_labelled_issues(tmp_path: Path) -> None:

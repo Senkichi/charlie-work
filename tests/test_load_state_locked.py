@@ -7,6 +7,7 @@ import tokenize
 from pathlib import Path
 
 import pytest
+from _fakes_github_ops import op_ok
 
 from charlie_work import state as state_module
 from charlie_work.config import OrchestratorConfig
@@ -225,6 +226,9 @@ class FakeGitHub:
 
     def run(self, args, *, json_output=False, allow_failure=False):
         return [] if json_output else ""
+
+    def issue_blocked_by(self, issue_number: int):
+        return op_ok([])
 
 
 def test_load_state_locked_uses_state_lock(tmp_path: Path, monkeypatch) -> None:

@@ -17,6 +17,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from _fakes_github_ops import op_failed
+
 from charlie_work import cli
 from charlie_work.config import OrchestratorConfig
 from charlie_work.workflow import (
@@ -41,11 +43,6 @@ class FakeGh:
     ) -> None:
         self._issues = issues
         self.calls: list[dict[str, Any]] = []
-        # _list_cache is the pass-scoped cache the real GitHubClient uses;
-        # get_github_issue_dependencies checks it before calling gh.run, so
-        # pre-seeding it simulates GitHub-native dependencies without a network
-        # call. Issues not in ``dependencies`` fall through to gh.run -> None
-        # -> [] (fail-open, matching production).
         self._list_cache: dict[tuple[str, Any], Any] = {}
         for number, deps in (dependencies or {}).items():
             self._list_cache[("issue_dependencies", number)] = deps
@@ -58,14 +55,8 @@ class FakeGh:
     def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
         return {n for n in issue_numbers if n in self._open_blockers}
 
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> Any:
-        # Simulate "GitHub-native dependencies feature not available" —
-        # get_github_issue_dependencies treats None as a transient failure and
-        # returns [] (fail-open). Per-issue deps are injected via the cache
-        # instead, so this is only hit for issues without explicit deps.
-        return None
+    def issue_blocked_by(self, issue_number: int):
+        return op_failed("dependencies unavailable")
 
 
 def _issue(number: int, names: set[str], body: str = "") -> dict[str, Any]:

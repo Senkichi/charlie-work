@@ -18,6 +18,7 @@ from pathlib import Path
 from unittest.mock import MagicMock, patch
 
 import pytest
+from _fakes_github_ops import op_ok
 
 from charlie_work import status_snapshot
 from charlie_work.cli import build_parser, run_fleet_status
@@ -89,6 +90,9 @@ class _FakeGitHub:
 
     def run(self, args, *, json_output=False, allow_failure=False):
         return [] if json_output else ""
+
+    def issue_blocked_by(self, issue_number: int):
+        return op_ok([])
 
 
 def _make_app(tmp_path: Path, *, ttl: int = 900) -> tuple[OrchestratorApp, _FakeGitHub]:
