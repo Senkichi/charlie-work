@@ -33,6 +33,8 @@ OP_CONVENTIONS: dict[str, OpConvention] = {
     "pr_numbers_for_head": OpConvention("value", ("agent/issue-7-x",)),
     "pr_merge_state": OpConvention("value", (7,)),
     "issue_state": OpConvention("value", (7,)),
+    "all_pull_requests": OpConvention("rows"),
+    "all_issues": OpConvention("rows"),
 }
 
 

@@ -34,6 +34,7 @@ from .github_capabilities import (
     Comments,
     Issues,
     Labels,
+    Listings,
     Lookups,
     MergeBranch,
     PullRequests,
@@ -63,6 +64,7 @@ _COLLABORATORS: tuple[tuple[str, type], ...] = (
     ("_timeline", Timeline),
     ("_workflow_runs", WorkflowRuns),
     ("_lookups", Lookups),
+    ("_listings", Listings),
 )
 
 

@@ -56,8 +56,8 @@ def test_detect_drift_makes_zero_mutating_calls() -> None:
     assert gh.labels_added == []
     assert gh.labels_removed == []
     # PRs and issues are both fetched via paginated REST snapshots.
-    assert any(call[0] == "api" and "pulls?state=all" in call[1] for call in gh.run_calls)
-    assert any(call[0] == "api" and "issues?state=all" in call[1] for call in gh.run_calls)
+    assert ("all_pull_requests", "all") in gh.listing_calls
+    assert ("all_issues",) in gh.listing_calls
 
 
 def test_detect_drift_finds_merged_outside_orchestrator() -> None:

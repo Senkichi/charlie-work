@@ -58,12 +58,12 @@ from typing import Any
 
 from .checks import _run_id_from_link
 from .config import OrchestratorConfig
-from .github import GitHubError, label_names
+from .github import label_names
 from .host import current as _host_current
 from .infra_rerun_refusal import is_rerun_already_running
 from .local_work_park import publishes_pull_requests
 from .queue_bot import is_queue_bot_pr
-from .reconcile import _latest_check_runs_by_name, _normalize_reconcile_pr
+from .reconcile import _latest_check_runs_by_name
 from .state import load_state, load_state_locked, state_lock
 
 logger = logging.getLogger(__name__)
@@ -81,7 +81,6 @@ TIMEOUT_MESSAGE = "exceeded the maximum execution time"
 MAX_RERUN_CALLS = 3
 # Run ids remembered in state; run ids grow monotonically, so the newest are kept.
 _KEEP_RUNS = 200
-_PAGE_SIZE = 100
 _MAX_PAGES = 10
 
 
@@ -232,24 +231,7 @@ def with_attempt(
 
 def _open_prs(gh: Any) -> list[dict[str, Any]]:
     """Every open PR via the paged REST ``pulls`` endpoint (one call for < 100 open PRs)."""
-    prs: list[dict[str, Any]] = []
-    for page in range(1, _MAX_PAGES + 1):
-        result = gh.run(
-            [
-                "api",
-                f"repos/{{owner}}/{{repo}}/pulls?state=open&per_page={_PAGE_SIZE}&page={page}",
-            ],
-            json_output=True,
-        )
-        if not isinstance(result, list):
-            raise GitHubError(
-                f"aggregate heal: `gh api pulls?state=open` returned {type(result).__name__}, "
-                "not a list"
-            )
-        prs.extend(_normalize_reconcile_pr(pr) for pr in result)
-        if len(result) < _PAGE_SIZE:
-            break
-    return prs
+    return gh.all_pull_requests(state="open", max_pages=_MAX_PAGES)
 
 
 def _rerun_failed_jobs(gh: Any, run_id: int) -> tuple[bool, str | None]:
