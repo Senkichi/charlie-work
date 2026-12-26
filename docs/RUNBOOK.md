@@ -213,6 +213,9 @@ edges the normal pipeline uses and rewrites `state.json` from a fresh copy
 orchestrator, PR closed-unmerged with active labels still set, a `state.json`
 PR entry GitHub no longer knows about, an issue with active labels but no open
 PR, and contradictory label sets (a terminal label alongside active ones).
+With `--fix`, Reconcile itself also sends no signal to a Worker process: the
+launch-stall Tripwire belongs to the Supervisor in each Repo pass, and dead
+Workers are handled by the dead-worker sweep that `--fix` runs first.
 
 Live `--fix` first runs the dead-worker sweep (the same one each Repo pass
 runs) under `supervisor.lock`, so a dead Worker's issue is relabelled,
@@ -962,7 +965,7 @@ and Launch stall rows kill by default, the others are WARN-first until you opt i
 | Cost budget | `watchdog.cost_budget_usd` / `cost_budget_action` | `null` (off) / `warn` | only if action `kill` |
 | Token budget | `watchdog.token_budget` / `cost_budget_action` | `null` (off) / `warn` | only if action `kill` |
 
-The Supervisor kills a launch-stalled Worker and records `failure_kind` `launch_stalled`; the dead-worker sweep reaps it and returns the issue to Ready on a later pass, and Reconcile's older launch-stall kill logs `reconcile_launch_stall_kill` whenever it still fires.
+The Supervisor kills a launch-stalled Worker and records `failure_kind` `launch_stalled`; the dead-worker sweep reaps it and returns the issue to Ready on a later pass.
 
 The cost/token tripwires read cumulative usage from Claude Code's tee'd
 `events.jsonl` stream (session-status API); they are inert for adapters that
