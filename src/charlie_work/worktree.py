@@ -853,16 +853,15 @@ def _resolve_default_branch_ref(repo_root: Path) -> str:
             commit). The adapter boundary converts this raise into a
             SessionRecord error value, failing the one dispatch loudly.
     """
-    get_url_argv = ["git", "remote", "get-url", "origin"]
-    get_url = run_captured(get_url_argv, cwd=repo_root, timeout_seconds=_DEFAULT_TIMEOUT_SECONDS)
-    if get_url.returncode == 2:
+    origin = git_probes.has_origin(repo_root, via=_GIT)
+    if origin.no:
         # git exits 2 for "No such remote": a pure-local repo, where local HEAD
         # is the only meaningful base.
         return "HEAD"
-    if not get_url.ok:
+    if origin.inconclusive:
         raise RuntimeError(
             "Cannot tell whether origin is configured: "
-            f"{command_failure_message(get_url_argv, get_url, 'probe failed')}. "
+            f"{origin.failure.message}. "
             "Refusing to base a fresh worktree on local HEAD (issue 239)."
         )
 
@@ -921,12 +920,7 @@ def _has_origin_remote(repo_root: Path) -> bool:
     False otherwise. This is a deterministic check for remote existence
     before attempting fetch operations.
     """
-    result = run_captured(
-        ["git", "remote", "get-url", "origin"],
-        cwd=repo_root,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    return result.ok
+    return git_probes.has_origin(repo_root, via=_GIT).yes
 
 
 def _remote_branch_exists(repo_root: Path, branch: str) -> bool | None:
