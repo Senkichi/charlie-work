@@ -22,14 +22,15 @@ from _fake_transport import (
     graphql_ok,
     make_github,
     ok,
+    send_via_guard,
 )
 from charlie_work import github as github_module
 from charlie_work.config import RuntimeConfig
-from charlie_work.github_transport import FailureKind, GraphQLRequest
+from charlie_work.github_transport import FailureKind, GraphQLRequest, RestRequest
 from charlie_work.github_transport.gh_adapter import GhAdapter
 
 
-_READ = ["api", "repos/{owner}/{repo}/issues"]
+_READ = RestRequest.of("GET", "repos/{owner}/{repo}/issues")
 _TLS = 'Post "https://api.github.com/graphql": net/http: TLS handshake timeout'
 
 
@@ -102,7 +103,7 @@ def test_run_retries_transient_read_failure_then_succeeds(monkeypatch, tmp_path:
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     gh = _gh(tmp_path, spawn, gh_max_retries=3, gh_retry_base_seconds=1.0)
-    result = gh.run(_READ, json_output=True)
+    result = send_via_guard(gh, _READ, json_output=True)
 
     assert result == [{"number": 1}]
     assert len(spawn.calls) == 3
@@ -124,7 +125,7 @@ def test_run_terminal_error_fails_fast_no_retry(stderr: str, monkeypatch, tmp_pa
 
     gh = _gh(tmp_path, spawn)
     with pytest.raises(github_module.GitHubError):
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
     assert len(spawn.calls) == 1
 
@@ -177,7 +178,7 @@ def test_run_retry_backoff_is_bounded_and_grows(monkeypatch, tmp_path: Path) -> 
 
     gh = _gh(tmp_path, spawn, gh_max_retries=2, gh_retry_base_seconds=1.0)
     with pytest.raises(github_module.GitHubError):
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
     assert len(spawn.calls) == 3
     assert sleeps == [1.0, 2.0]
@@ -191,7 +192,7 @@ def test_run_allow_failure_retries_then_returns_error_result(monkeypatch, tmp_pa
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     gh = _gh(tmp_path, spawn, gh_max_retries=1, gh_retry_base_seconds=1.0)
-    result = gh.run(_READ, json_output=True, allow_failure=True)
+    result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
 
     assert isinstance(result, github_module.GitHubRunResult)
     assert result.ok is False
@@ -232,7 +233,7 @@ def test_run_read_command_timeout_retries_then_succeeds(monkeypatch, tmp_path: P
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     gh = _gh(tmp_path, spawn, gh_max_retries=3, gh_retry_base_seconds=1.0)
-    result = gh.run(_READ, json_output=True)
+    result = send_via_guard(gh, _READ, json_output=True)
 
     assert result == [{"number": 1}]
     assert len(spawn.calls) == 2
@@ -247,7 +248,7 @@ def test_run_read_command_timeout_exhausts_retries_raises(monkeypatch, tmp_path:
 
     gh = _gh(tmp_path, spawn, gh_max_retries=2, gh_retry_base_seconds=1.0)
     with pytest.raises(github_module.GitHubError, match="timed out"):
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
     assert len(spawn.calls) == 3
 
@@ -297,7 +298,7 @@ def test_run_read_command_timeout_allow_failure_terminal_returns_124(
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: None)
 
     gh = _gh(tmp_path, spawn, gh_max_retries=1, gh_retry_base_seconds=1.0)
-    result = gh.run(_READ, json_output=True, allow_failure=True)
+    result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
 
     assert isinstance(result, github_module.GitHubRunResult)
     assert result.ok is False
@@ -312,7 +313,7 @@ def test_run_file_not_found_raises_github_error(monkeypatch, tmp_path: Path) -> 
     binary raises GitHubError, not GitHubError-via-timeout-path."""
     gh = _gh(tmp_path, _Spawn(FileNotFoundError("gh not found")))
     with pytest.raises(github_module.GitHubError, match="not installed"):
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
 
 def test_run_file_not_found_allow_failure_returns_error_result(
@@ -322,7 +323,7 @@ def test_run_file_not_found_allow_failure_returns_error_result(
     binary returns a structured error result with returncode=0 (distinct from
     the timeout path's returncode=124)."""
     gh = _gh(tmp_path, _Spawn(FileNotFoundError("gh not found")))
-    result = gh.run(_READ, json_output=True, allow_failure=True)
+    result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
 
     assert isinstance(result, github_module.GitHubRunResult)
     assert result.ok is False
@@ -338,7 +339,7 @@ def test_run_passes_configured_gh_timeout_seconds_to_subprocess_run(
     spawn = _Spawn(lambda cmd: _proc(cmd, out="[]"))
 
     gh = _gh(tmp_path, spawn, gh_timeout_seconds=7.5)
-    gh.run(_READ, json_output=True)
+    send_via_guard(gh, _READ, json_output=True)
 
     assert [timeout for _argv, timeout in spawn.calls] == [7.5]
 
@@ -355,7 +356,7 @@ def test_run_raises_on_empty_stdout_success_not_none(monkeypatch, tmp_path: Path
     """
     gh = _gh(tmp_path, _Spawn(lambda cmd: _proc(cmd, out="")))
     with pytest.raises(github_module.GitHubError):
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
 
 def test_run_returns_empty_list_for_genuine_empty_json_array(monkeypatch, tmp_path: Path) -> None:
@@ -364,7 +365,7 @@ def test_run_returns_empty_list_for_genuine_empty_json_array(monkeypatch, tmp_pa
     must still parse cleanly and must NOT raise."""
     gh = _gh(tmp_path, _Spawn(lambda cmd: _proc(cmd, out="[]")))
 
-    assert gh.run(_READ, json_output=True) == []
+    assert send_via_guard(gh, _READ, json_output=True) == []
 
 
 @pytest.mark.parametrize(
@@ -454,7 +455,7 @@ def test_run_raises_not_found_error_for_graphql_could_not_resolve(
 
     gh = _gh(tmp_path, spawn)
     with pytest.raises(github_module.GitHubNotFoundError) as exc_info:
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
     assert isinstance(exc_info.value, github_module.GitHubError)
     assert len(spawn.calls) == 1
@@ -467,7 +468,7 @@ def test_run_raises_plain_github_error_for_unrelated_terminal_error(
     subclass -- callers that only special-case not-found must not misclassify it."""
     gh = _gh(tmp_path, _Spawn(_fail("some fatal thing")))
     with pytest.raises(github_module.GitHubError) as exc_info:
-        gh.run(_READ, json_output=True)
+        send_via_guard(gh, _READ, json_output=True)
 
     assert not isinstance(exc_info.value, github_module.GitHubNotFoundError)
 

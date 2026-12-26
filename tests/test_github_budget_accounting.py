@@ -29,7 +29,7 @@ from charlie_work.github_transport import (
 from charlie_work.github_transport.guarded import UsedCursor
 from charlie_work.instrumentation import close_db, query_events
 
-from _fake_transport import FakeAdapter, Runtime, Sleeps, graphql_ok, ok
+from _fake_transport import FakeAdapter, Runtime, Sleeps, graphql_ok, ok, send_via_guard
 from _fleet_dispatch_fixtures import registered_repo
 
 GET_PR = RestRequest.of("GET", "repos/{owner}/{repo}/pulls/7")
@@ -392,8 +392,8 @@ def test_a_fleet_lane_emits_one_budget_pass_event_even_when_the_lane_raises(
     gh._transport_v2.budget._cursor = UsedCursor()  # isolate from the process cursor
 
     def loop(*args, **kwargs):
-        gh.run(["api", "repos/{owner}/{repo}/issues"])
-        gh.run(["api", "repos/{owner}/{repo}/issues"])
+        send_via_guard(gh, LIST_ISSUES)
+        send_via_guard(gh, LIST_ISSUES)
         raise RuntimeError("lane blew up")
 
     app = MagicMock()
@@ -443,8 +443,8 @@ def _isolated_gh(tmp_path: Path):
 
 
 def _two_requests(gh) -> None:
-    gh.run(["api", "repos/{owner}/{repo}/issues"])
-    gh.run(["api", "repos/{owner}/{repo}/issues"])
+    send_via_guard(gh, LIST_ISSUES)
+    send_via_guard(gh, LIST_ISSUES)
 
 
 def _reap_once(tmp_path: Path, monkeypatch, sweep) -> Path:
@@ -601,6 +601,6 @@ def test_cli_requests_are_neither_spend_nor_rate_limit(tmp_path: Path) -> None:
 
 def test_legacy_gh_run_names_the_capability_from_the_argv(tmp_path: Path) -> None:
     gh = _isolated_gh(tmp_path)
-    gh.run(["api", "repos/{owner}/{repo}/issues"], allow_failure=True)
+    send_via_guard(gh, LIST_ISSUES, allow_failure=True)
     caps = {e.capability for e in gh._transport_v2.take_spend().entries}
     assert caps == {"rest.issues"}

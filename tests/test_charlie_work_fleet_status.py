@@ -244,9 +244,35 @@ def test_fleet_status_never_mutates(
 
     mutating_calls = []
 
-    def mock_run(self, args, json_output=False, allow_failure=False, long_call=False):
-        mutating_calls.append(args)
-        return ""
+    def record_mutation(name):
+        def record(*args, **kwargs):
+            mutating_calls.append((name, args, kwargs))
+
+        return record
+
+    mutation_methods = (
+        "add_issue_label",
+        "add_pr_label",
+        "close_issue",
+        "create_issue",
+        "delete_branch",
+        "edit_issue_body",
+        "edit_issue_comment",
+        "issue_comment",
+        "label_create",
+        "merge_pr",
+        "pr_close",
+        "pr_comment",
+        "pr_create",
+        "pr_edit",
+        "pr_ready",
+        "pr_reopen",
+        "pr_update_branch",
+        "push_empty_commit",
+        "remove_issue_label",
+        "remove_pr_label",
+        "workflow_run_command",
+    )
 
     def mock_issue_list(self, labels=None, state=None):
         # The unfiltered call must return a SUPERSET of the ready-filtered
@@ -256,7 +282,13 @@ def test_fleet_status_never_mutates(
             name = OrchestratorConfig().labels.ready
         return [{"number": 123, "title": "Test issue", "labels": [{"name": name}]}]
 
-    autospec(monkeypatch, GitHub, "run", side_effect=mock_run)
+    for method_name in mutation_methods:
+        autospec(
+            monkeypatch,
+            GitHub,
+            method_name,
+            side_effect=record_mutation(method_name),
+        )
     autospec(monkeypatch, GitHub, "issue_list", side_effect=mock_issue_list)
     autospec(monkeypatch, GitHub, "pr_list", return_value=[])
     autospec(
@@ -275,12 +307,7 @@ def test_fleet_status_never_mutates(
 
     # Verify no mutating calls were made
     assert result.ok is True
-    # GitHub.run should not be called with mutating commands
-    for call in mutating_calls:
-        assert not any(
-            mutating_cmd in call
-            for mutating_cmd in ["issue edit", "label add", "label remove", "pr edit"]
-        ), f"Mutating call detected: {call}"
+    assert mutating_calls == []
 
     # Verify state.json was not modified
     final_state = json.loads(state_file.read_text())

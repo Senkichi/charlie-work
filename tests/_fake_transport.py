@@ -11,8 +11,9 @@ from __future__ import annotations
 import json
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
+from charlie_work.github_capabilities._outcome import expect_json, expect_ok, to_run_result
 from charlie_work.github_transport import (
     Adapters,
     CliCommand,
@@ -24,7 +25,9 @@ from charlie_work.github_transport import (
     Outcome,
     Request,
     Response,
+    RestRequest,
     TransportFailure,
+    paginate_rest,
 )
 
 
@@ -100,6 +103,25 @@ def paged_connection(connection: str, total: int, page_size: int = 100):
 
 def failure(kind: FailureKind, detail: str = "boom", adapter: str = "http") -> TransportFailure:
     return TransportFailure(kind, detail, adapter)  # type: ignore[arg-type]
+
+
+def send_via_guard(
+    gh: Any,
+    request: RestRequest,
+    *,
+    json_output: bool = False,
+    allow_failure: bool = False,
+    paginate: bool = False,
+) -> Any:
+    outcome = (
+        paginate_rest(gh._transport_v2, request) if paginate else gh._transport_v2.send(request)
+    )
+    command = f"gh api {request.target()}"
+    if allow_failure:
+        return to_run_result(outcome, json_output=json_output, command=command)
+    if json_output:
+        return expect_json(outcome, command=command)
+    return expect_ok(outcome, command=command)
 
 
 @dataclass

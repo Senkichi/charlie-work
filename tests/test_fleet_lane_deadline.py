@@ -42,7 +42,7 @@ from _fleet_dispatch_fixtures import (
     registered_repo,
     scripted_lanes,
 )
-from _fake_transport import FakeAdapter, failure, make_github, ok
+from _fake_transport import FakeAdapter, failure, make_github, ok, send_via_guard
 from charlie_work import github as github_module
 from charlie_work import layout
 from charlie_work.config import (
@@ -59,7 +59,7 @@ from charlie_work.fleet_dispatch import fleet_loop
 from charlie_work.fleet_lanes import Lane, LanePolicy, _run_fleet_repo_lane
 from charlie_work.fleet_paths import fleet_dir
 from charlie_work.github import GitHub
-from charlie_work.github_transport import FailureKind
+from charlie_work.github_transport import FailureKind, RestRequest
 from charlie_work.instrumentation import query_events
 from charlie_work.pass_deadline import (
     PassDeadlineExceeded,
@@ -76,6 +76,9 @@ from charlie_work.workflow import OrchestratorApp
 # ---------------------------------------------------------------------------
 
 
+_RATE_LIMIT = RestRequest.of("GET", "rate_limit")
+
+
 def test_gh_run_refuses_call_when_pass_deadline_exceeded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -90,11 +93,11 @@ def test_gh_run_refuses_call_when_pass_deadline_exceeded(
     set_pass_deadline_exceeded(gh, lambda: True)
 
     with pytest.raises(PassDeadlineExceeded, match="in-pass deadline"):
-        gh.run(["api", "rate_limit"], allow_failure=True)
+        send_via_guard(gh, _RATE_LIMIT, allow_failure=True)
     assert http.calls == []
 
     with pytest.raises(PassDeadlineExceeded, match="in-pass deadline"):
-        gh.run(["api", "rate_limit"], allow_failure=False)
+        send_via_guard(gh, _RATE_LIMIT, allow_failure=False)
     assert http.calls == []
 
 
@@ -121,7 +124,7 @@ def test_gh_run_unarmed_deadline_is_inert(monkeypatch: pytest.MonkeyPatch, tmp_p
     """No armed hook (every non-fleet caller) means zero behavior change."""
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok("ok-out")]))
 
-    assert gh.run(["api", "rate_limit"]) == "ok-out"
+    assert send_via_guard(gh, _RATE_LIMIT) == "ok-out"
     assert len(http.calls) == 1
 
 
@@ -149,7 +152,7 @@ def test_gh_run_aborts_retry_chain_at_deadline(
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     with pytest.raises(PassDeadlineExceeded, match="in-pass deadline"):
-        gh.run(["api", "rate_limit"], allow_failure=True)
+        send_via_guard(gh, _RATE_LIMIT, allow_failure=True)
     assert len(http.calls) == 1, (
         "a retryable timeout followed by a tripped deadline must not send "
         "another request -- the refusal replaces the whole remaining retry chain"
@@ -182,7 +185,7 @@ def test_gh_run_checks_deadline_before_transient_retry_backoff(
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
     with pytest.raises(PassDeadlineExceeded, match="in-pass deadline"):
-        gh.run(["api", "rate_limit"], allow_failure=True)
+        send_via_guard(gh, _RATE_LIMIT, allow_failure=True)
     assert len(http.calls) == 1, (
         "a retryable transient failure followed by a tripped deadline must "
         "not send another request -- the refusal replaces the retry chain"
@@ -230,7 +233,7 @@ def test_fleet_repo_lane_arms_deadline_on_real_github(tmp_path: Path) -> None:
     # And the armed client actually refuses once the predicate trips.
     set_pass_deadline_exceeded(real_gh, lambda: True)
     with pytest.raises(PassDeadlineExceeded, match="in-pass deadline"):
-        real_gh.run(["api", "rate_limit"], allow_failure=True)
+        send_via_guard(real_gh, _RATE_LIMIT, allow_failure=True)
 
 
 def test_fleet_repo_lane_stops_between_dispatch_and_review_dispatch(tmp_path: Path) -> None:
