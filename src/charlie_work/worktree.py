@@ -133,6 +133,7 @@ _GIT = git_probes.GitExec(
     run=_run_captured_late,
     local_seconds=_DEFAULT_TIMEOUT_SECONDS,
     remote_read_seconds=_REMOTE_TIMEOUT_SECONDS,
+    push_seconds=_DEFAULT_TIMEOUT_SECONDS,
 )
 
 
@@ -3135,7 +3136,7 @@ def create_worktree(
         """
         nonlocal rescue_capture
         if not check_path.is_dir():
-            tip = preserve_stranded_branch_tip(repo_root, branch, _run_remote_captured)
+            tip = preserve_stranded_branch_tip(repo_root, branch, _GIT)
             if tip.error is not None or tip.ref_name is None:
                 raise WorktreeUnsafeError(f"{unsafe_reason}; rescue capture failed: {tip.error}")
             rescue_capture = RescueCapture(ref_name=tip.ref_name, commit_sha=tip.commit_sha)
@@ -4404,26 +4405,15 @@ def push_branch(
         return True, None
 
     cwd = worktree_path if worktree_path else repo_root
-    push_result = run_captured(
-        ["git", "push", "origin", branch],
-        cwd=cwd,
-        timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-    )
-    if not push_result.ok:
-        return False, push_result.error or push_result.stderr or "git push failed"
-
-    ls_remote_result = _run_remote_captured(
-        ["git", "ls-remote", "origin", f"refs/heads/{branch}"],
-        cwd=cwd,
-    )
-    if not ls_remote_result.ok:
-        return False, ls_remote_result.error or ls_remote_result.stderr or "git ls-remote failed"
-
-    remote_line = ls_remote_result.stdout.strip()
-    if not remote_line:
+    outcome = git_probes.push_to_origin(cwd, branch, f"refs/heads/{branch}", via=_GIT)
+    if outcome.status in {git_probes.PushStatus.REJECTED, git_probes.PushStatus.PUSH_TIMED_OUT}:
+        return False, outcome.failure.error_text or "git push failed"
+    if outcome.status is git_probes.PushStatus.READBACK_FAILED:
+        return False, outcome.failure.error_text or "git ls-remote failed"
+    if outcome.status is git_probes.PushStatus.NOT_ADVERTISED:
         return False, f"remote branch {branch} not found after push"
 
-    remote_sha = remote_line.split()[0]
+    remote_sha = outcome.remote_sha
     local_sha_result = run_captured(
         ["git", "rev-parse", "--verify", branch],
         cwd=cwd,
