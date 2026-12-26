@@ -41,6 +41,7 @@ from .github_capabilities.pull_requests import MergedPRSearchResult
 from .local_no_remote import (
     NO_REMOTE as _NO_REMOTE,
     NoRemoteCiFleet,
+    NoRemoteDiagnostics,
     NoRemoteListings,
     NoRemoteLookups,
     NoRemoteTimeline,
@@ -156,7 +157,12 @@ _UNLIMITED_REMAINING = 5000
 
 @dataclass(frozen=True)
 class LocalFileGitHub(
-    NoRemoteCiFleet, NoRemoteListings, NoRemoteLookups, NoRemoteTimeline, NoRemoteWorkflowRuns
+    NoRemoteCiFleet,
+    NoRemoteDiagnostics,
+    NoRemoteListings,
+    NoRemoteLookups,
+    NoRemoteTimeline,
+    NoRemoteWorkflowRuns,
 ):
     """``GitHubLike`` over a directory of markdown issue files."""
 

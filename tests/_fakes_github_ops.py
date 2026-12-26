@@ -9,6 +9,8 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import Any, Literal
 
+from ci_fleet.github import GitHubError
+
 from charlie_work.github_capabilities._base import GitHubRunResult
 from charlie_work.github_capabilities.listings import (
     _normalize_reconcile_issue,
@@ -83,6 +85,19 @@ class NamedOpsFake:
                 return None
             return cls.__dict__["run"].__get__(self, type(self))
         return None
+
+    def auth_status(self) -> GitHubRunResult:
+        def default() -> GitHubRunResult:
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+                try:
+                    answer = legacy_run(["auth", "status"])
+                except GitHubError as exc:
+                    return op_failed(str(exc))
+                return op_ok(answer)
+            return op_ok("")
+
+        return self.ops.resolve("auth_status", (), {}, default=default)
 
     def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
         def default() -> GitHubRunResult:
