@@ -11,7 +11,6 @@ change.
 from __future__ import annotations
 
 import logging
-import re
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,6 +18,7 @@ from typing import Any
 import pytest
 
 from _fakes_github import FakeGitHub
+from _fakes_github_ops import op_ok
 from charlie_work.blocker_cycles import (
     MAX_CYCLES_PER_COMPONENT,
     MAX_REPORTED_CYCLES,
@@ -448,12 +448,8 @@ def test_intake_batch_dependency_failure_falls_back_to_per_issue_rest(
         def issue_dependencies(self, issue_numbers: list[int]) -> dict[int, list[int]]:
             raise GitHubError("batched dependency query exploded")
 
-        def run(self, args, *, json_output: bool = False, allow_failure: bool = False):
-            match = re.search(r"issues/(\d+)/dependencies/blocked_by", " ".join(args))
-            if match:
-                number = int(match.group(1))
-                return [{"number": dep} for dep in self._native_deps.get(number, [])]
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+        def issue_blocked_by(self, issue_number: int):
+            return op_ok([{"number": dep} for dep in self._native_deps.get(issue_number, [])])
 
     gh = _BatchFailGitHub([_issue(71), _issue(72)], native_deps={71: [72], 72: [71]})
     result, events = _run_intake(tmp_path, gh)

@@ -85,11 +85,10 @@ def _patch_dead_worker_sweep(
 
 def test_reconcile_wiring_reports_clean_repo(tmp_path: Path) -> None:
     class QuietGitHub(FakeGitHub):
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            # Handle dependency API calls
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            return []
+        def __init__(self) -> None:
+            super().__init__()
+            self.issues = []
+            self.prs = []
 
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -106,37 +105,30 @@ def test_reconcile_exit_nonzero_when_drift_found_and_not_fixed(tmp_path: Path) -
     """mop-up without --fix must exit non-zero when drift is present (CI gateable)."""
 
     class DriftGitHub(FakeGitHub):
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            # Handle dependency API calls
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            # paginated PR list from reconcile._fetch_prs
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return [
-                    {
-                        "number": 456,
-                        "title": "fix",
-                        "url": "u",
-                        "headRefName": "agent/issue-123-x",
-                        "baseRefName": "main",
-                        "body": "",
-                        "state": "MERGED",
-                        "labels": [],
-                        "isCrossRepository": False,
-                    }
-                ]
-            # paginated issue list from reconcile._fetch_issues
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return [
-                    {
-                        "number": 123,
-                        "title": "t",
-                        "url": "u",
-                        "body": "",
-                        "labels": [{"name": "agent:in-progress"}],
-                    }
-                ]
-            return []
+        def __init__(self) -> None:
+            super().__init__()
+            self.prs = [
+                {
+                    "number": 456,
+                    "title": "fix",
+                    "url": "u",
+                    "headRefName": "agent/issue-123-x",
+                    "baseRefName": "main",
+                    "body": "",
+                    "state": "MERGED",
+                    "labels": [],
+                    "isCrossRepository": False,
+                }
+            ]
+            self.issues = [
+                {
+                    "number": 123,
+                    "title": "t",
+                    "url": "u",
+                    "body": "",
+                    "labels": [{"name": "agent:in-progress"}],
+                }
+            ]
 
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -176,16 +168,8 @@ def test_reconcile_exit_ok_when_drift_fixed(tmp_path: Path) -> None:
                 "body": "",
                 "labels": [{"name": "agent:in-progress"}],
             }
-
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            # Handle dependency API calls
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return [self._pr]
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return [self._issue]
-            return []
+            self.prs = [self._pr]
+            self.issues = [self._issue]
 
         def remove_issue_label(self, number: int, label: str) -> None:
             super().remove_issue_label(number, label)
@@ -262,15 +246,8 @@ def test_reconcile_removes_mergequeue_label_via_full_stack(tmp_path: Path) -> No
                 "baseRepositoryOwner": "owner",
             }
             self.pr_labels_removed: list[tuple[int, str]] = []
-
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return [self._pr]
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return []
-            return []
+            self.prs = [self._pr]
+            self.issues = []
 
         def remove_pr_label(self, number: int, label: str) -> bool:
             self.pr_labels_removed.append((number, label))
@@ -308,16 +285,8 @@ def test_reconcile_partial_fix_failure_reports_remaining_drift(tmp_path: Path) -
                 "body": "",
                 "labels": [{"name": "agent:in-progress"}],
             }
-
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            # Handle dependency API calls
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return []
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return [self._issue]
-            return []
+            self.prs = []
+            self.issues = [self._issue]
 
         def remove_issue_label(self, number: int, label: str) -> None:
             # Simulate allow_failure=True silently dropping the removal.

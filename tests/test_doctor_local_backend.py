@@ -32,7 +32,7 @@ import pytest
 import _git_templates
 from charlie_work.config import AutoMergeConfig, LocalIssuesConfig, OrchestratorConfig
 from charlie_work.doctor import run_doctor
-from charlie_work.github import GitHubError
+from charlie_work.github import GitHubRunResult
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.paths import runtime_paths
 from charlie_work.state import empty_state, save_state
@@ -203,8 +203,11 @@ def test_doctor_gh_auth_failure_still_fails_on_publishing_backend(
     _init_repo(tmp_path)
 
     class _AuthFailingGitHub(FakeDoctorGitHub):
-        def run(self, args, **kwargs):
-            raise GitHubError("gh auth status: not logged in")
+        def auth_status(self) -> GitHubRunResult:
+            error = "gh auth status: not logged in"
+            return GitHubRunResult(
+                ok=False, returncode=1, stdout="", stderr=error, value=None, error=error
+            )
 
     # `gh` must resolve on PATH for the auth probe to run at all; fake the
     # resolution so the test does not depend on the host having gh installed.

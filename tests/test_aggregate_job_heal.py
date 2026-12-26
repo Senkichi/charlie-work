@@ -126,28 +126,30 @@ class _Gh(FakeGitHub):
         self.annotation_reads: list[int] = []
         self.rerun_calls: list[list[str]] = []
 
-    def run(
-        self,
-        args: list[str],
-        *,
-        json_output: bool = False,
-        allow_failure: bool = False,
-        long_call: bool = False,  # accepted for GitHubLike parity; the base fake has no such knob
-    ):
-        joined = " ".join(args)
-        if args[:1] == ["api"] and "pulls?state=open" in joined:
+    def all_pull_requests(
+        self, *, state: str = "all", max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
+        if state == "open":
             self.pull_list_calls += 1
             if self.pulls_error is not None:
                 raise self.pulls_error
-            return list(self.open_pulls)
-        if args[:2] == ["run", "rerun"]:
-            self.rerun_calls.append(list(args))
+            if not isinstance(self.open_pulls, list):
+                raise GitHubError("pulls listing did not decode as a list")
+            return [_normalize_reconcile_pr(row) for row in self.open_pulls]
+        return super().all_pull_requests(state=state, max_pages=max_pages)
+
+    def workflow_run_command(self, run_id: int, command: str) -> GitHubRunResult:
+        if command in ("rerun", "rerun_failed"):
+            argv = ["run", "rerun", str(run_id)]
+            if command == "rerun_failed":
+                argv.append("--failed")
+            self.rerun_calls.append(argv)
             if self.rerun_error is not None:
                 return GitHubRunResult(
                     ok=False, returncode=1, stdout="", stderr="", error=self.rerun_error
                 )
             return GitHubRunResult(ok=True, returncode=0, stdout="", stderr="")
-        return super().run(args, json_output=json_output, allow_failure=allow_failure)
+        return super().workflow_run_command(run_id, command)
 
     def commit_check_runs(self, sha: str):
         self.check_run_reads.append(sha)
@@ -586,7 +588,7 @@ def test_an_unreadable_open_pr_list_never_escapes_the_loop(tmp_path: Path) -> No
 
 def test_a_non_list_open_pr_response_is_an_error_not_an_empty_queue(tmp_path: Path) -> None:
     app, gh = _app(tmp_path)
-    gh.run = lambda *_a, **_kw: {"message": "Bad credentials"}  # type: ignore[method-assign]
+    gh.open_pulls = {"message": "Bad credentials"}  # type: ignore[assignment]
 
     with pytest.raises(GitHubError):
         heal_wedged_aggregates(app, now=NOW)

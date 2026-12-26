@@ -23,7 +23,6 @@ the same bare name in one module, or made to subclass one another.
 from __future__ import annotations
 
 import json
-import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -40,7 +39,6 @@ from charlie_work.paths import runtime_paths
 from charlie_work.reconcile import (
     AVIATOR_BLOCKED_MESSAGE,
     AVIATOR_CHECK_NAME,
-    _LIST_LIMIT as reconcile_list_limit,
 )
 from charlie_work.worktree import create_worktree
 
@@ -84,34 +82,6 @@ class FakeGitHub:
         # sha -> list of check-run dicts, for detect_aviator_stale_blocked.
         self.check_runs_by_sha: dict[str, list[dict[str, Any]]] = {}
         self.commit_check_runs_calls: list[str] = []
-
-    def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):
-        self.run_calls.append(args)
-        if args[:2] == ["pr", "list"]:
-            return self._prs
-        if args[:2] == ["issue", "list"]:
-            # Model the real ``gh issue list --state all --limit 500`` cap for
-            # mutation tests that revert _fetch_issues to the pre-#762 path.
-            return self._issues[:reconcile_list_limit]
-        if args[0] == "api" and "pulls?state=all" in args[1]:
-            url = args[1]
-            page_match = re.search(r"[?&]page=(\d+)", url)
-            page = int(page_match.group(1)) if page_match else 1
-            per_page_match = re.search(r"[?&]per_page=(\d+)", url)
-            per_page = int(per_page_match.group(1)) if per_page_match else 100
-            start = (page - 1) * per_page
-            return self._prs[start : start + per_page]
-        if args[0] == "api" and "issues?state=all" in args[1]:
-            url = args[1]
-            page_match = re.search(r"[?&]page=(\d+)", url)
-            page = int(page_match.group(1)) if page_match else 1
-            per_page_match = re.search(r"[?&]per_page=(\d+)", url)
-            per_page = int(per_page_match.group(1)) if per_page_match else 100
-            start = (page - 1) * per_page
-            return self._issues[start : start + per_page]
-        if args[0] == "api":
-            return [] if json_output else ""
-        raise AssertionError(f"unexpected gh.run call: {args}")
 
     def all_pull_requests(
         self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None
@@ -349,15 +319,6 @@ class _EmptyStdoutGitHub:
     the success path) -- the exact value both reconcile fetchers used to
     coerce into ``[]``.
     """
-
-    def run(
-        self,
-        args: list[str],
-        *,
-        json_output: bool = False,
-        allow_failure: bool = False,
-    ) -> Any:
-        return None
 
     def all_pull_requests(
         self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None

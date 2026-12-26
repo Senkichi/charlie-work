@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from _fake_transport import (
     FakeAdapter,
@@ -80,28 +79,14 @@ def test_local_file_github_issue_blocked_by_is_no_remote(tmp_path: Path) -> None
 
 
 def test_fake_issue_blocked_by_replays_a_run_override() -> None:
-    replayed: list[tuple[list[str], bool, bool]] = []
+    fake = FakeGitHub()
+    answer = op_ok([{"number": 2}])
+    fake.ops.answer("issue_blocked_by", answer)
 
-    class ReplayFake(FakeGitHub):
-        def run(
-            self,
-            args: list[str],
-            *,
-            json_output: bool = False,
-            allow_failure: bool = False,
-        ) -> Any:
-            replayed.append((list(args), json_output, allow_failure))
-            if "dependencies" in " ".join(args):
-                return [{"number": 2}]
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+    result = fake.issue_blocked_by(9)
 
-    result = ReplayFake().issue_blocked_by(9)
-
-    assert result.ok is True
-    assert result.value == [{"number": 2}]
-    assert replayed == [
-        (["api", "repos/{owner}/{repo}/issues/9/dependencies/blocked_by"], True, True),
-    ]
+    assert result is answer
+    assert fake.ops.calls_to("issue_blocked_by") == [((9,), {})]
 
 
 def test_fake_issue_blocked_by_none_dependencies_response_is_failed() -> None:
@@ -249,27 +234,11 @@ def test_worktree_reads_on_local_and_fake_backends(tmp_path: Path) -> None:
 
 
 def test_fake_worktree_read_replays_a_run_override() -> None:
-    replayed: list[tuple[list[str], bool, bool]] = []
     answer = op_ok([{"number": 4}])
+    fake = FakeGitHub()
+    fake.ops.answer("pr_numbers_for_head", answer)
 
-    class ReplayFake(FakeGitHub):
-        def run(
-            self,
-            args: list[str],
-            *,
-            json_output: bool = False,
-            allow_failure: bool = False,
-        ) -> Any:
-            replayed.append((list(args), json_output, allow_failure))
-            return answer
-
-    result = ReplayFake().pr_numbers_for_head("agent/issue-7-x")
+    result = fake.pr_numbers_for_head("agent/issue-7-x")
 
     assert result is answer
-    assert replayed == [
-        (
-            ["pr", "list", "--head", "agent/issue-7-x", "--state", "all", "--json", "number"],
-            True,
-            True,
-        )
-    ]
+    assert fake.ops.calls_to("pr_numbers_for_head") == [(("agent/issue-7-x",), {})]
