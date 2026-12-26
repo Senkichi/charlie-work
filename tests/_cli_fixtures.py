@@ -51,6 +51,11 @@ class _FakeGitHub:
     def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):
         return [] if json_output else ""
 
+    def pr_discussion(
+        self, pr_number: int, surface: str = "issue_comments"
+    ) -> list[dict[str, Any]] | None:
+        return []
+
     def add_issue_label(self, number: int, label: str) -> bool:
         return True
 

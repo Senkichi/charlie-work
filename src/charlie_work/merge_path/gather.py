@@ -26,7 +26,7 @@ from typing import TYPE_CHECKING, Any, Callable, Literal
 from ..checks import CheckSummary, summarize_checks
 from ..cross_pr_revert import CrossPrRevertStatus
 from ..escalation import _escalation_flags
-from ..github import GitHubError, GitHubRunResult, label_names
+from ..github import GitHubError, label_names
 from ..host import current as _host_current
 from ..janitor import check_operator_containment
 from .decide import (
@@ -512,36 +512,13 @@ def gather_merge_hold(app: Any, pr: dict[str, Any], issue_number: int | None) ->
 
 
 def _pr_issue_comments(gh: Any, pr_number: int) -> list[dict[str, Any]] | None:
-    """The PR's issue-level comments, oldest first; ``None`` when they cannot be read.
-
-    Unlike ``workflow._gh_api_list`` (which collapses a failure into ``[]`` --
-    right for findings ingestion, where silence loses nothing it can act on)
-    this keeps "unreadable" distinct from "no comments": the human block must
-    fail closed, and an empty list would read as "no block".
-    """
     try:
-        result = gh.run(
-            ["api", "--paginate", f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments"],
-            json_output=True,
-            allow_failure=True,
-        )
+        return gh.pr_discussion(pr_number)
     except (GitHubError, ValueError):
         return None
-    if isinstance(result, GitHubRunResult):
-        result = result.value if result.ok else None
-    if not isinstance(result, list):
-        return None
-    return [item for item in result if isinstance(item, dict)]
 
 
 def gather_human_block(app: Any, pr: dict[str, Any], pr_number: int) -> HumanBlockRead:
-    """Issue #2763: does a human's outstanding request-changes hold this PR?
-
-    ``reviewDecision`` on the payload in hand decides without a read; only
-    otherwise are the issue comments fetched (one paginated ``gh api`` call).
-    The orchestrator-comment and bot-comment tests are resolved at call time
-    because both live in ``charlie_work.workflow``, which imports this package.
-    """
     auto = app.config.auto_merge
     review_decision = pr.get("reviewDecision")
     if review_decision == CHANGES_REQUESTED:
