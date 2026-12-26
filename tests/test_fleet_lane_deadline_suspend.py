@@ -355,7 +355,7 @@ def test_merge_ready_human_block_read_refusal_propagates_cleanly(tmp_path: Path)
     with pytest.raises(PassDeadlineExceeded):
         app.merge_ready(456, merge=True)
 
-    assert fake_gh.deadline_refusals == ["run"]
+    assert fake_gh.deadline_refusals == ["pr_discussion"]
     assert fake_gh.pr_labels_added == []
     assert fake_gh.merged == []
     state = load_state(paths.state_file)

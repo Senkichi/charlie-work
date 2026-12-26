@@ -83,10 +83,8 @@ class _CiGh(FakeGitHubWithChecksAndAnnotations):
             ],
         }
 
-    def run(self, args, *, json_output: bool = False, allow_failure: bool = False):
-        if any(str(a).endswith("/logs") for a in args):
-            return _LOG
-        return super().run(args, json_output=json_output, allow_failure=allow_failure)
+    def actions_job_log(self, job_id: int) -> str | None:
+        return _LOG
 
 
 def _bed(

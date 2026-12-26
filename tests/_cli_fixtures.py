@@ -48,9 +48,6 @@ class _FakeGitHub:
         # method -- mirrors _CapturingGitHub in test_review_pr_comment.py.
         self.pr_comment_calls.append((number, body_file.read_text(encoding="utf-8")))
 
-    def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):
-        return [] if json_output else ""
-
     def pr_discussion(
         self, pr_number: int, surface: str = "issue_comments"
     ) -> list[dict[str, Any]] | None:

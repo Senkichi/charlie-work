@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from _fakes_github import FakeGitHub
+from _fakes_github_ops import op_failed, op_ok
 
 
 def test_cancel_superseded_runs_no_workflow_name(tmp_path: Path) -> None:
@@ -91,12 +92,11 @@ def test_cancel_superseded_runs_multiple_queued_runs(tmp_path: Path) -> None:
             ]
             self.cancelled_runs = []
 
-        def run(self, args, *, json_output=False, allow_failure=False):
-            if "cancel" in args:
-                run_id = int(args[-1])
+        def workflow_run_command(self, run_id: int, command: str):
+            if command == "cancel":
                 self.cancelled_runs.append(run_id)
-                return "Cancelled"
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+                return op_ok("Cancelled")
+            return super().workflow_run_command(run_id, command)
 
     fake_gh = FakeGitHubWithMultipleRuns()
     result = cancel_superseded_runs(fake_gh, "main", "test-workflow")
@@ -164,14 +164,12 @@ def test_cancel_superseded_runs_handles_cancel_error(tmp_path: Path) -> None:
                 },
             ]
 
-        def run(self, args, *, json_output=False, allow_failure=False):
-            if "cancel" in args and args[-1] == "123":
-                # Simulate failure by returning None (allow_failure=True behavior)
-                return None
-            elif "cancel" in args:
-                # Other cancels succeed
-                return "Cancelled"
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+        def workflow_run_command(self, run_id: int, command: str):
+            if command == "cancel" and run_id == 123:
+                return op_failed("cancel failed")
+            if command == "cancel":
+                return op_ok("Cancelled")
+            return super().workflow_run_command(run_id, command)
 
     fake_gh = FakeGitHubWithCancelError()
     result = cancel_superseded_runs(fake_gh, "main", "test-workflow")
@@ -191,10 +189,8 @@ def test_cancel_superseded_runs_handles_list_error(tmp_path: Path) -> None:
         def __init__(self) -> None:
             super().__init__()
 
-        def run(self, args, *, json_output=False, allow_failure=False):
-            if "run" in args and "list" in args:
-                raise GitHubError("List failed")
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+        def workflow_runs_on_branch(self, *args, **kwargs):
+            raise GitHubError("List failed")
 
     fake_gh = FakeGitHubWithListError()
     result = cancel_superseded_runs(fake_gh, "main", "test-workflow")

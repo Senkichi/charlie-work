@@ -90,32 +90,21 @@ def test_auth_status_on_local_and_fake_backends(tmp_path: Path) -> None:
 
 
 def test_fake_auth_status_replays_a_run_override() -> None:
-    replayed: list[tuple[list[str], bool, bool]] = []
+    fake = FakeGitHub()
+    fake.ops.answer("auth_status", op_ok("replayed"))
 
-    class ReplayFake(FakeGitHub):
-        def run(
-            self,
-            args: list[str],
-            *,
-            json_output: bool = False,
-            allow_failure: bool = False,
-        ) -> Any:
-            replayed.append((list(args), json_output, allow_failure))
-            return "replayed"
-
-    result = ReplayFake().auth_status()
+    result = fake.auth_status()
 
     assert result.ok is True
     assert result.value == "replayed"
-    assert replayed == [(["auth", "status"], False, False)]
+    assert fake.ops.calls_to("auth_status") == [((), {})]
 
 
 def test_fake_auth_status_replays_a_run_failure_as_a_value() -> None:
-    class ReplayFake(FakeGitHub):
-        def run(self, args: list[str], **kwargs: Any) -> Any:
-            raise GitHubError("boom")
+    fake = FakeGitHub()
+    fake.ops.answer("auth_status", op_failed("boom"))
 
-    result = ReplayFake().auth_status()
+    result = fake.auth_status()
 
     assert result.ok is False
     assert result.error == "boom"

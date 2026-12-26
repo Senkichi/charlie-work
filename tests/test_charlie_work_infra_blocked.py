@@ -431,11 +431,13 @@ def test_infra_blocked_does_not_shadow_cancelled_auto_rerun_path(tmp_path: Path)
             super().__init__(*args, **kwargs)
             self.rerun_calls: list[list[str]] = []
 
-        def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):  # noqa: ANN202
-            if len(args) >= 2 and args[0] == "run" and args[1] == "rerun":
-                self.rerun_calls.append(list(args))
-                return "DRY-RUN: gh run rerun " + " ".join(args[2:])
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+        def workflow_run_command(self, run_id: int, command: str):  # noqa: ANN202
+            if command in ("rerun", "rerun_failed"):
+                argv = ["run", "rerun", str(run_id)]
+                if command == "rerun_failed":
+                    argv.append("--failed")
+                self.rerun_calls.append(argv)
+            return super().workflow_run_command(run_id, command)
 
     from charlie_work.workflow import _infra_blocked_window
 

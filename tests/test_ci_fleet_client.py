@@ -11,7 +11,7 @@ from _fakes_github import FakeGitHub
 from charlie_work.github import GitHubError, GitHubRunResult
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.github_transport import RestRequest
-from charlie_work.local_no_remote import no_remote_result
+from charlie_work.local_no_remote import NO_REMOTE, no_remote_result
 
 
 def test_edge_client_serves_a_rest_get_and_parses_json(tmp_path: Path) -> None:
@@ -159,12 +159,10 @@ def test_local_file_github_edge_client_reproduces_the_no_remote_failure(tmp_path
     argv = ["api", "repos/o/r"]
 
     assert local.ci_fleet_client().run(argv, allow_failure=True) == no_remote_result()
-    with pytest.raises(GitHubError) as local_excinfo:
-        local.run(argv)
     with pytest.raises(GitHubError) as edge_excinfo:
         local.ci_fleet_client().run(argv)
 
-    assert str(edge_excinfo.value) == str(local_excinfo.value)
+    assert str(edge_excinfo.value) == f"{NO_REMOTE} (gh api repos/o/r)"
 
 
 def test_fake_edge_client_answers_empty_and_can_be_scripted() -> None:

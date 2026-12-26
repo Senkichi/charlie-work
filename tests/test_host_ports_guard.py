@@ -66,6 +66,8 @@ _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/multiples.py",
     "dashboard/charts/strip.py",
     "devin_terminal_record.py",
+    "github_capabilities/legacy_run.py",
+    "github_transport/legacy_argv.py",
     "orchestration/local_gate_infra_relaunch.py",
     "reconcile_salvage.py",
     "reconcile_worker_sweep.py",
