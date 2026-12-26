@@ -32,6 +32,7 @@ from charlie_work.github_transport import (
 from charlie_work.instrumentation import query_events
 from charlie_work.transient_errors import is_transient_network_error
 
+
 def _state_path(tmp_path: Path) -> Path:
     return tmp_path / ".var" / "charlie-work" / "state.json"
 

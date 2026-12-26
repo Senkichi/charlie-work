@@ -167,8 +167,7 @@ def test_loop_skips_review_for_approved_unmerged_pr(tmp_path: Path) -> None:
     config = _required_checks_config()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    class FakeGitHubListingPRs(FakeGitHub):
-        ...
+    class FakeGitHubListingPRs(FakeGitHub): ...
 
     fake_gh = FakeGitHubListingPRs()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
@@ -199,8 +198,7 @@ def test_loop_pass_refreshes_pr_decision_cache_to_file_value(tmp_path: Path) -> 
     config = _required_checks_config()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    class FakeGitHubListingPRs(FakeGitHub):
-        ...
+    class FakeGitHubListingPRs(FakeGitHub): ...
 
     fake_gh = FakeGitHubListingPRs()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
@@ -275,8 +273,7 @@ def test_loop_skips_review_and_merges_when_head_unchanged_after_approval(
     config = _required_checks_config()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    class FakeGitHubListingPRs(FakeGitHub):
-        ...
+    class FakeGitHubListingPRs(FakeGitHub): ...
 
     fake_gh = FakeGitHubListingPRs()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)

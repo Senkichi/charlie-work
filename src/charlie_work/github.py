@@ -121,6 +121,7 @@ class GitHub:
     def ci_fleet_client(self) -> GitHubClient:
         return CiFleetClient(self._transport_v2)
 
+
 _install_delegates(GitHub)
 
 
