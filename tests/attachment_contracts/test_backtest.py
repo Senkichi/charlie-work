@@ -1,13 +1,3 @@
-"""Tests for backtest.py's pure logic (select_samples, evaluate, criteria).
-
-Round-1 review noted this module had zero unit test coverage, and that gap is
-named as the reason findings #1 and #3 shipped -- these tests close it for
-the pure (non-git) half. `run_backtest`, `load_commit_log`, and the worktree
-orchestration remain exercised only via the real `backtest` CLI command
-against an actual git checkout (see `docs/plans/attachment-contracts-
-backtest-report.md`), not here.
-"""
-
 from __future__ import annotations
 
 from charlie_work.attachment_contracts.backtest import (
@@ -21,10 +11,6 @@ from charlie_work.attachment_contracts.backtest import (
 )
 from charlie_work.attachment_contracts.excludes import Excludes
 from charlie_work.attachment_contracts.model import AttachmentPoint
-
-# ---------------------------------------------------------------------------
-# select_samples
-# ---------------------------------------------------------------------------
 
 
 def _ref(sha: str, date: str, changed_file_count: int = 1) -> CommitRef:
@@ -71,11 +57,6 @@ def test_select_samples_sorted_chronologically() -> None:
     assert [r.date for r in result] == ["2026-06-01", "2026-07-01"]
 
 
-# ---------------------------------------------------------------------------
-# select_samples + Excludes (G3 wiring, finding #5)
-# ---------------------------------------------------------------------------
-
-
 def test_select_samples_skips_codemod_commit_for_month_pick() -> None:
     codemod = _ref("codemod1", "2026-06-01", changed_file_count=50)
     normal = _ref("normal1", "2026-06-10", changed_file_count=2)
@@ -98,8 +79,6 @@ def test_select_samples_skips_blame_ignored_sha_for_month_pick() -> None:
 
 
 def test_select_samples_anchors_are_never_excluded() -> None:
-    # Anchors are explicit spec-named checkpoints -- must survive exclusion
-    # filtering even if they happen to be codemod-shaped.
     codemod_anchor = _ref("anchor1", "2026-06-01", changed_file_count=999)
     excludes = Excludes()
 
@@ -108,11 +87,6 @@ def test_select_samples_anchors_are_never_excluded() -> None:
     )
 
     assert [r.sha for r in result] == ["anchor1"]
-
-
-# ---------------------------------------------------------------------------
-# _criterion_counterexamples_clean: coverage floor (finding #3a)
-# ---------------------------------------------------------------------------
 
 
 def _point(kind, identity, file, count) -> AttachmentPoint:
@@ -131,8 +105,6 @@ def _sample(sha: str, points: tuple[AttachmentPoint, ...], saturated: frozenset)
 
 
 def test_counterexamples_clean_fails_when_coverage_below_floor() -> None:
-    # Only 1 of 13 counterexample modules ever appeared in the AP inventory
-    # -- below the coverage floor, so "zero hits" must NOT count as a pass.
     module = COUNTEREXAMPLE_MODULES[0]
     points = (_point("class", "X", f"src/{module}", 3),)
     sample = _sample("s1", points, frozenset())
@@ -144,7 +116,6 @@ def test_counterexamples_clean_fails_when_coverage_below_floor() -> None:
 
 
 def test_counterexamples_clean_passes_when_coverage_meets_floor_and_zero_hits() -> None:
-    # >= half of the 13 counterexamples queried, none saturated.
     points = tuple(_point("class", "X", f"src/{m}", 3) for m in COUNTEREXAMPLE_MODULES[:7])
     sample = _sample("s1", points, frozenset())
 
@@ -155,16 +126,10 @@ def test_counterexamples_clean_passes_when_coverage_meets_floor_and_zero_hits() 
 
 
 def test_counterexamples_clean_counts_bare_function_module_toward_coverage() -> None:
-    # Round-2 review finding #8: a bare-function module (no class/router
-    # archetype -> zero AttachmentPoints) that WAS actually walked by the
-    # scanner must count toward coverage. Previously coverage was measured by
-    # "produced an AP", which made this scenario permanently untestable for
-    # 10 of the 13 spec-named counterexamples regardless of how many samples
-    # covered them -- pinning the whole criterion at FAIL.
     bare_modules = COUNTEREXAMPLE_MODULES[:7]
     sample = SampleResult(
         ref=_ref("s1", "2026-06-01"),
-        points=(),  # no archetype matched any of these bare-function modules
+        points=(),
         saturated_keys=frozenset(),
         scanned_files=frozenset(f"src/{m}" for m in bare_modules),
     )
@@ -187,16 +152,10 @@ def test_counterexamples_clean_fails_on_any_actual_hit_regardless_of_coverage() 
     assert "false positives" in result.detail
 
 
-# ---------------------------------------------------------------------------
-# _cluster_b_informational: sees bare-function modules via scanned_files
-# (finding #3b -- previously structurally guaranteed to read 0)
-# ---------------------------------------------------------------------------
-
-
 def test_cluster_b_counts_files_scanned_with_no_archetype_match() -> None:
     sample = SampleResult(
         ref=_ref("s1", "2026-06-01"),
-        points=(),  # bare-function module: no class/typer/blueprint/ledger AP at all
+        points=(),
         saturated_keys=frozenset(),
         scanned_files=frozenset({"src/pkg/bare_util.py"}),
     )
@@ -221,16 +180,9 @@ def test_cluster_b_zero_when_every_scanned_file_has_an_archetype() -> None:
     assert hits == 0
 
 
-# ---------------------------------------------------------------------------
-# evaluate(): honest sample-window reporting (finding #3c)
-# ---------------------------------------------------------------------------
-
-
 def test_evaluate_reports_requested_vs_available_months() -> None:
     sample = _sample("s1", (), frozenset())
     verdict = evaluate((sample,), anchor_shas=(), requested_months=6)
 
     assert verdict.requested_months == 6
-    # sample built via _ref/_sample has label="anchor" excluded but "" is a
-    # (degenerate) non-anchor label here, so it counts as one "month" bucket.
     assert verdict.available_month_labels == ("",)

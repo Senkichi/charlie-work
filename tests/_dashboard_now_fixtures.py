@@ -1,10 +1,3 @@
-"""Fixtures for the dashboard Now-model tests (real writers; see test_dashboard_now_model).
-
-Fixtures go through the real writers: ``touch_repo`` (registry),
-``status_snapshot.write_status_snapshot`` (snapshot envelope; the clock stamp is
-pinned) and ``instrumentation.log_event`` (global ``runner_allocation`` event).
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -49,7 +42,6 @@ def _register(fleet_dir: Path, repo_root: Path, name: str) -> Path:
 
 
 def _write_snapshot(monkeypatch, state_dir: Path, written_at: str, data: dict) -> None:
-    """Write via the real ``write_status_snapshot`` with a stub app and a pinned stamp."""
     app = SimpleNamespace(
         paths=SimpleNamespace(root=state_dir),
         repo_root=state_dir,
@@ -99,8 +91,6 @@ ALPHA = {
         "observed": True,
         "dispatchable": 2,
         "missing_ready": 1,
-        # Issue #2314: parked_unready is not Ready either, so it must stay out
-        # of the "Ready but not dispatchable" breakdown alongside missing_ready.
         "parked_unready": 3,
         "terminal_label": 2,
         "active_label": 3,
@@ -120,7 +110,6 @@ BETA = {
     "prs": [{"number": 60, "issue_number": 11, "is_draft": False, "reviewDecision": ""}],
     "unlinked_prs": [],
     "workers": [_worker("owner/beta", 11)],
-    # observed false = unknown, so Dispatchable falls back to the per-issue flags.
     "backlog_reachability": {"observed": False, "dispatchable": 0, "terminal_label": 0},
 }
 ALLOCATION = {
@@ -156,7 +145,6 @@ def _read(fleet_dir: Path, now: datetime = NOW, **overrides: Any) -> SourcesRead
     event = sources.latest_event(conn, "runner_allocation")
     conn.close()
     assert event is not None
-    # The real writer stamps wall-clock; pin the stamp relative to ``now``.
     event = {**event, "ts": (now - timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")}
     since = {"owner/alpha": ((4, now - timedelta(hours=1)), (5, now - timedelta(hours=2)))}
     extra = {

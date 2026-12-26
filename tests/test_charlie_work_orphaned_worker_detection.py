@@ -1,9 +1,3 @@
-"""Orphaned-worker sweep detection: liveness probes, PID recycling, bulk-sweep batching, and watchdog-disabled sweep entry.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
-wave 5/8).
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -32,8 +26,6 @@ from charlie_work.state import (
 def test_orphaned_worker_detection_with_request_changes_and_unchanged_head(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Regression test for issue #207: dead worker with request_changes and unchanged head should reset to rework_requested."""
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -41,11 +33,10 @@ def test_orphaned_worker_detection_with_request_changes_and_unchanged_head(
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Create initial state with a dispatched issue and dead worker PID
     state = load_state(paths.state_file)
     state["issues"]["207"] = {
         "status": "dispatched",
-        "worker_pid": 99999,  # Dead PID
+        "worker_pid": 99999,
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
@@ -56,13 +47,12 @@ def test_orphaned_worker_detection_with_request_changes_and_unchanged_head(
     save_state(paths.state_file, state)
     _write_flat_review_decision(paths, 100, "request_changes", "abc123")
 
-    # Mock GitHub to return an open PR for the issue
     class FakeGitHubForOrphan(FakeGitHub):
         def pr_list(self):
             return [
                 {
                     "number": 100,
-                    "headRefOid": "abc123",  # Unchanged since request_changes
+                    "headRefOid": "abc123",
                     "isCrossRepository": False,
                     "headRepository": {"owner": {"login": "test"}, "name": "repo"},
                     "headRefName": "agent/issue-207",
@@ -81,7 +71,6 @@ def test_orphaned_worker_detection_with_request_changes_and_unchanged_head(
         }
     )
 
-    # Mock PID liveness check to return False (dead PID)
     with host_probe(monkeypatch, alive=False):
         from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
@@ -92,19 +81,15 @@ def test_orphaned_worker_detection_with_request_changes_and_unchanged_head(
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
         )
 
-    # Load state and verify the transition
     state = load_state(paths.state_file)
     entry = state["issues"]["207"]
 
-    # Status should be reset to rework_requested
     assert entry.get("status") == "rework_requested"
     assert entry.get("dispatched_at") is None
 
-    # Worker PID should be preserved for recovery-path verification (issue #282)
     assert entry["worker_pid"] == 99999
     assert entry["worker_process_start_time"] == 1234567890.0
 
-    # Verify the event was logged
     events = state.get("events", [])
     recovered_events = [e for e in events if e.get("kind") == "orphaned_worker_recovered"]
     assert len(recovered_events) == 1
@@ -112,17 +97,12 @@ def test_orphaned_worker_detection_with_request_changes_and_unchanged_head(
     assert recovered_events[0]["payload"]["pr_number"] == 100
     assert recovered_events[0]["payload"]["reason"] == "dead_worker_with_request_changes"
 
-    # Issue #773 measurement-first requirement: even the legacy no-terminal-
-    # record fallback path now reports pid/exit_code/duration_seconds on the
-    # event (exit_code/duration None since no terminal record exists).
     assert recovered_events[0]["payload"]["pid"] == 99999
     assert recovered_events[0]["payload"]["exit_code"] is None
     assert recovered_events[0]["payload"]["duration_seconds"] is None
 
 
 def test_orphaned_worker_detection_with_head_change(tmp_path: Path, monkeypatch) -> None:
-    """Regression test for issue #207: dead worker with head change should emit drift event, not auto-reset."""
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -130,28 +110,26 @@ def test_orphaned_worker_detection_with_head_change(tmp_path: Path, monkeypatch)
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Create initial state with a dispatched issue and dead worker PID
     state = load_state(paths.state_file)
     state["issues"]["207"] = {
         "status": "dispatched",
-        "worker_pid": 99999,  # Dead PID
+        "worker_pid": 99999,
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
     state["prs"]["100"] = {
         "decision": "request_changes",
-        "reviewed_head_sha": "abc123",  # Old head
+        "reviewed_head_sha": "abc123",
     }
     save_state(paths.state_file, state)
     _write_flat_review_decision(paths, 100, "request_changes", "abc123")
 
-    # Mock GitHub to return an open PR with changed head
     class FakeGitHubForOrphan(FakeGitHub):
         def pr_list(self):
             return [
                 {
                     "number": 100,
-                    "headRefOid": "def456",  # Changed since request_changes
+                    "headRefOid": "def456",
                     "isCrossRepository": False,
                     "headRepository": {"owner": {"login": "test"}, "name": "repo"},
                     "headRefName": "agent/issue-207",
@@ -170,7 +148,6 @@ def test_orphaned_worker_detection_with_head_change(tmp_path: Path, monkeypatch)
         }
     )
 
-    # Mock PID liveness check to return False (dead PID)
     with host_probe(monkeypatch, alive=False):
         from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
@@ -181,20 +158,15 @@ def test_orphaned_worker_detection_with_head_change(tmp_path: Path, monkeypatch)
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
         )
 
-    # Load state and verify NO auto-reset
     state = load_state(paths.state_file)
     entry = state["issues"]["207"]
 
-    # Not auto-reset to rework_requested; issue #2034: with no review callback
-    # the head change is escalated rather than left stranded in dispatched.
     assert entry.get("status") == "escalated"
     assert entry.get("escalation_reason") == "rework_no_op"
 
-    # Worker PID should be preserved for recovery-path verification (issue #282)
     assert entry["worker_pid"] == 99999
     assert entry["worker_process_start_time"] == 1234567890.0
 
-    # Verify drift event was logged
     events = state.get("events", [])
     drift_events = [e for e in events if e.get("kind") == "orphaned_worker_drift"]
     assert len(drift_events) == 1
@@ -203,8 +175,6 @@ def test_orphaned_worker_detection_with_head_change(tmp_path: Path, monkeypatch)
 
 
 def test_orphaned_worker_detection_with_live_pid(tmp_path: Path, monkeypatch) -> None:
-    """Regression test for issue #207: live worker with matching start time should be untouched."""
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -212,17 +182,15 @@ def test_orphaned_worker_detection_with_live_pid(tmp_path: Path, monkeypatch) ->
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Create initial state with a dispatched issue and live worker PID
     state = load_state(paths.state_file)
     state["issues"]["207"] = {
         "status": "dispatched",
-        "worker_pid": 99999,  # Live PID
+        "worker_pid": 99999,
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
     save_state(paths.state_file, state)
 
-    # Mock GitHub to return an open PR
     class FakeGitHubForOrphan(FakeGitHub):
         def pr_list(self):
             return [
@@ -237,7 +205,6 @@ def test_orphaned_worker_detection_with_live_pid(tmp_path: Path, monkeypatch) ->
 
     fake_gh = FakeGitHubForOrphan()
 
-    # Mock PID liveness check to return True (live PID) with matching start time
     with host_probe(monkeypatch, alive=True):
         from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
@@ -248,18 +215,14 @@ def test_orphaned_worker_detection_with_live_pid(tmp_path: Path, monkeypatch) ->
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
         )
 
-    # Load state and verify NO changes
     state = load_state(paths.state_file)
     entry = state["issues"]["207"]
 
-    # Status should remain dispatched
     assert entry.get("status") == "dispatched"
 
-    # Worker PID should still be present
     assert entry.get("worker_pid") == 99999
     assert entry.get("worker_process_start_time") == 1234567890.0
 
-    # Verify NO events were logged
     events = state.get("events", [])
     orphaned_events = [
         e
@@ -270,8 +233,6 @@ def test_orphaned_worker_detection_with_live_pid(tmp_path: Path, monkeypatch) ->
 
 
 def test_orphaned_worker_detection_with_pid_recycled(tmp_path: Path, fake_host) -> None:
-    """Regression test for issue #207: PID recycled (start-time mismatch) should be treated as dead."""
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -279,12 +240,11 @@ def test_orphaned_worker_detection_with_pid_recycled(tmp_path: Path, fake_host) 
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Create initial state with a dispatched issue and recycled PID
     state = load_state(paths.state_file)
     state["issues"]["207"] = {
         "status": "dispatched",
-        "worker_pid": 99999,  # Recycled PID
-        "worker_process_start_time": 1234567890.0,  # Old start time
+        "worker_pid": 99999,
+        "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
     state["prs"]["100"] = {
@@ -294,13 +254,12 @@ def test_orphaned_worker_detection_with_pid_recycled(tmp_path: Path, fake_host) 
     save_state(paths.state_file, state)
     _write_flat_review_decision(paths, 100, "request_changes", "abc123")
 
-    # Mock GitHub to return an open PR
     class FakeGitHubForOrphan(FakeGitHub):
         def pr_list(self):
             return [
                 {
                     "number": 100,
-                    "headRefOid": "abc123",  # Unchanged
+                    "headRefOid": "abc123",
                     "isCrossRepository": False,
                     "headRepository": {"owner": {"login": "test"}, "name": "repo"},
                     "headRefName": "agent/issue-207",
@@ -319,7 +278,6 @@ def test_orphaned_worker_detection_with_pid_recycled(tmp_path: Path, fake_host) 
         }
     )
 
-    # Fake the probe with a mismatched start time: PID recycled -> dead.
     fake_host(probe=FakeProcessProbe({99999: 999.0}))
 
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -331,26 +289,20 @@ def test_orphaned_worker_detection_with_pid_recycled(tmp_path: Path, fake_host) 
         sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
     )
 
-    # Load state and verify it was treated as dead
     state = load_state(paths.state_file)
     entry = state["issues"]["207"]
 
-    # Status should be reset to rework_requested
     assert entry.get("status") == "rework_requested"
 
-    # Worker PID should be preserved for recovery-path verification (issue #282)
     assert entry["worker_pid"] == 99999
     assert entry["worker_process_start_time"] == 1234567890.0
 
-    # Verify recovered event was logged
     events = state.get("events", [])
     recovered_events = [e for e in events if e.get("kind") == "orphaned_worker_recovered"]
     assert len(recovered_events) == 1
 
 
 def test_orphaned_worker_detection_no_open_pr(tmp_path: Path, monkeypatch) -> None:
-    """Regression test for issue #207: dead worker with no open PR should emit drift event (not auto-reset status)."""
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -358,24 +310,21 @@ def test_orphaned_worker_detection_no_open_pr(tmp_path: Path, monkeypatch) -> No
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Create initial state with a dispatched issue and dead worker PID
     state = load_state(paths.state_file)
     state["issues"]["207"] = {
         "status": "dispatched",
-        "worker_pid": 99999,  # Dead PID
+        "worker_pid": 99999,
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
     save_state(paths.state_file, state)
 
-    # Mock GitHub to return NO open PRs
     class FakeGitHubForOrphan(FakeGitHub):
         def pr_list(self):
             return []
 
     fake_gh = FakeGitHubForOrphan()
 
-    # Mock PID liveness check to return False (dead PID)
     with host_probe(monkeypatch, alive=False):
         from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
@@ -386,35 +335,27 @@ def test_orphaned_worker_detection_no_open_pr(tmp_path: Path, monkeypatch) -> No
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
         )
 
-    # Load state and verify NO status auto-reset
     state = load_state(paths.state_file)
     entry = state["issues"]["207"]
 
-    # Status should NOT be reset (still dispatched)
     assert entry.get("status") == "dispatched"
 
-    # Worker PID should be preserved for recovery-path verification (issue #282)
     assert entry["worker_pid"] == 99999
     assert entry["worker_process_start_time"] == 1234567890.0
 
-    # Verify drift event was logged (not recovered)
     events = state.get("events", [])
     drift_events = [e for e in events if e.get("kind") == "orphaned_worker_drift"]
     assert len(drift_events) == 1
     assert drift_events[0]["payload"]["issue_number"] == 207
     assert drift_events[0]["payload"]["reason"] == "dead_worker_no_open_pr"
 
-    # Verify NO recovered event
     recovered_events = [e for e in events if e.get("kind") == "orphaned_worker_recovered"]
     assert len(recovered_events) == 0
 
-    # Issue #259: the entry should be marked so it is not re-flagged every pass.
     assert "orphan_flagged_at" in entry
 
 
 def test_orphaned_worker_detection_no_open_pr_emits_once(tmp_path: Path, monkeypatch) -> None:
-    """Issue #259: sweep must emit only one drift event per zombie across N passes."""
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -464,13 +405,6 @@ def test_orphaned_worker_detection_no_open_pr_emits_once(tmp_path: Path, monkeyp
 def test_orphaned_worker_detection_bulk_sweep_excludes_pre_flagged(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #275 review: a sweep must aggregate only newly-flagged orphans.
-
-    Pre-flagged entries (from #290's orphan_flagged_at guard) are suppressed
-    before aggregation. A fresh bulk sweep of the remaining orphans is emitted
-    as a single aggregated event.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -528,12 +462,6 @@ def test_orphaned_worker_detection_bulk_sweep_excludes_pre_flagged(
 def test_orphaned_worker_detection_bulk_sweep_does_not_flood_event_buffer(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Regression test for issue #275: a single bulk reap sweep must not evict unrelated diagnostic events.
-
-    A 500-issue orphan sweep would previously emit 500 ``orphaned_worker_drift``
-    events and overrun the 200-entry event buffer. The sweep now aggregates
-    same-kind events into one summary event, so prior diagnostic events survive.
-    """
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -574,12 +502,10 @@ def test_orphaned_worker_detection_bulk_sweep_does_not_flood_event_buffer(
     state = load_state(paths.state_file)
     events = state["events"]
 
-    # The 200-entry cap must not be exceeded and the buffer must not be flooded
     assert len(events) <= 200
     diagnostic_events = [e for e in events if e.get("kind") == "diagnostic_event"]
     assert len(diagnostic_events) == diagnostic_count
 
-    # A single sweep summary should represent all 500 orphan drifts
     sweep_events = [e for e in events if e.get("kind") == "orphaned_worker_drift_sweep"]
     assert len(sweep_events) == 1
     assert sweep_events[0]["payload"]["count"] == 500
@@ -587,16 +513,8 @@ def test_orphaned_worker_detection_bulk_sweep_does_not_flood_event_buffer(
 
 
 def test_orphaned_worker_sweep_runs_with_watchdog_disabled(tmp_path: Path, monkeypatch) -> None:
-    """Issue #1122: ``_detect_and_handle_orphaned_workers`` must run even when
-    ``watchdog.enabled=False``. The watchdog flag controls log-mtime stall
-    detection, not the dead-pid state-keyed recovery (#935 pushed-branch
-    salvage, #417 label reclaim, orphan drift diagnostics). A deployment that
-    disables watchdog must not lose these backstops.
-    """
-
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
-    # Set up a real git repo with a pushed worker branch.
     remote_repo = tmp_path / "remote"
     remote_repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -667,7 +585,6 @@ def test_orphaned_worker_sweep_runs_with_watchdog_disabled(tmp_path: Path, monke
         ["git", "checkout", "main"], cwd=repo_root, check=True, capture_output=True, text=True
     )
 
-    # watchdog disabled — the sweep must still run.
     config = OrchestratorConfig(
         worker=WorkerRoleConfig(harness="devin-shell"),
         watchdog=WatchdogConfig(enabled=False, stall_minutes=20),
@@ -715,8 +632,6 @@ def test_orphaned_worker_sweep_runs_with_watchdog_disabled(tmp_path: Path, monke
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
         )
 
-    # The #935 salvage backstop fired despite watchdog being disabled: a PR was
-    # opened for the pushed branch and the issue moved to open_passive.
     state = load_state(paths.state_file)
     entry = state["issues"]["1122"]
     assert entry.get("status") == PASSIVE_OPEN_STATUS

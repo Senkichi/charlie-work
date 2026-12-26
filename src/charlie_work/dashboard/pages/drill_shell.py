@@ -1,11 +1,3 @@
-"""Shared frame for the drill-down pages: head, header (as of, freshness), breadcrumbs, 404.
-
-Every drill-down carries the same header as Now: the view nav, the model's "as of" time in
-local time, the theme toggle, and the per-repo last-pass chips. Breadcrumbs always start at
-Now. Pages carry no inline script or style (CSP); layout is in ``/static/drill.css``. Every
-dynamic value is escaped here or by the helpers it calls.
-"""
-
 from __future__ import annotations
 
 import re
@@ -21,14 +13,13 @@ from .now import freshness_strip
 from .now_fmt import esc, link, local_time
 from .now_keyhelp import key_help
 
-Crumb = tuple[str, str | None]  # (text, href); the last crumb is the current page
+Crumb = tuple[str, str | None]
 
 _STYLES = ("dashboard.css", "now.css", "charts.css", "drill.css")
 _STATUS = {"invalid": 404, "not_found": 404, "unavailable": 503}
 
 
 def ts_tag(ts: str | None, tz: tzinfo | None = None, fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
-    """A UTC event timestamp as local wall time; ISO UTC stays in ``datetime``."""
     if not ts:
         return '<span class="unk">—</span>'
     try:
@@ -65,7 +56,6 @@ def _header(state: ModelState, kind: str) -> str:
 
 
 def page(state: ModelState, kind: str, title: str, trail: Sequence[Crumb], body: str) -> str:
-    """A full drill-down page. ``kind`` names the view in the brand; ``title`` the tab."""
     links = "".join(f'<link rel="stylesheet" href="/static/{name}">' for name in _STYLES)
     return (
         '<!doctype html><html lang="en" data-theme="auto"><head>'
@@ -94,15 +84,12 @@ _CELL = re.compile(r"<t[dh]\b([^>]*)>")
 
 
 def _numeric_columns(row: str) -> frozenset[int]:
-    """Column indexes whose first-row cell is ``class="num"``: their header right-aligns
-    with the figures under it, derived from the cells so no caller lists them twice."""
     return frozenset(
         i for i, m in enumerate(_CELL.finditer(row)) if re.search(r'class="[^"]*\bnum\b', m[1])
     )
 
 
 def table(caption: str, head: Sequence[str], rows: Sequence[str], empty: str) -> str:
-    """A dense table; ``rows`` are pre-rendered ``<tr>`` strings (cells already escaped)."""
     if not rows:
         return f'<p class="calm-sm">{esc(empty)}</p>' if empty else ""
     nums = _numeric_columns(rows[0])
@@ -121,7 +108,6 @@ def status_for(err: DrillError) -> int:
 
 
 def error_page(state: ModelState, err: DrillError, trail: Sequence[Crumb] = ()) -> str:
-    """The house-style page for a drill-down that could not be produced (404 or 503)."""
     if status_for(err) == 404:
         heading, lead = "Not found", "Nothing in the fleet matches this address."
     else:

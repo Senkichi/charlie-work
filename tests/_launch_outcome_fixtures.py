@@ -1,9 +1,3 @@
-"""Shared scaffolding for the launch-outcome characterisation suites (issue #3098/#3099).
-
-Scripted ``FakeWorkerLauncher`` launches and lane-parametrized app builders for
-``tests/test_worker_launch_outcome.py`` and ``tests/test_worker_launch_failures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -39,8 +33,6 @@ _FOREIGN_WRITER_ERROR = "worktree has a live foreign writer"
 
 
 class _LabelFailGitHub(FakeGitHub):
-    """Every label add fails (error-as-value), so no transition is APPLIED."""
-
     def __init__(self, *, needs_rework: str | None = None) -> None:
         super().__init__()
         if needs_rework is not None:
@@ -89,7 +81,6 @@ def _fresh_app(
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     _seed_issue(paths, entry)
     gh: FakeGitHub = _LabelFailGitHub() if label_fail else FakeGitHub()
-    # The default fixture PR links issue 123 and would exclude it; close it.
     gh.prs[0]["state"] = "CLOSED"
     return OrchestratorApp(tmp_path, paths, config, gh)
 
@@ -140,8 +131,6 @@ def _launch(
     process_start_time: float | None = None,
     during: Callable[[], None] | None = None,
 ) -> None:
-    """Script the launch; ``during`` runs between the claim and the outcome lock."""
-
     def _fake(_repo_root, _manifest, _results, _settings, requests):
         if during is not None:
             during()
@@ -166,7 +155,6 @@ def _launch(
 
 
 def _assert_label_error(app: OrchestratorApp, result: Any, edge: str) -> None:
-    """The persisted ``label_error``, the result's ``label_errors`` and the reason."""
     assert result.data["label_errors"] == [123]
     reason = result.data["failures"][123]
     assert reason.startswith(f"label transition '{edge}' partial_failure; add failures: [")
@@ -185,7 +173,6 @@ def _events(app: OrchestratorApp, kind: str) -> list[dict[str, Any]]:
 
 
 def _marker(app: OrchestratorApp, tmp_path: Path) -> Path:
-    """Plant a writer marker at the worktree derived from the PR head ref."""
     branch = str(app.gh.prs[0]["headRefName"])
     wt_path = worktree_path_for_branch(tmp_path, branch, app._layout.worktrees)
     wt_path.mkdir(parents=True, exist_ok=True)
@@ -203,8 +190,6 @@ def _marker(app: OrchestratorApp, tmp_path: Path) -> Path:
 def _amend_state(
     app: OrchestratorApp, edit: Callable[[dict[str, Any]], None]
 ) -> Callable[[], None]:
-    """A ``during=`` callback that edits the stored state while the launch is in flight."""
-
     def _edit() -> None:
         with state_lock(app.paths.state_file):
             state = load_state(app.paths.state_file)

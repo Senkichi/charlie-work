@@ -1,5 +1,3 @@
-"""Shared value coercion and row helpers for the rollup derivation handlers."""
-
 from __future__ import annotations
 
 import re
@@ -35,12 +33,6 @@ def _dict(value: Any) -> dict[str, Any]:
 
 
 def reason_group(reason: Any) -> str | None:
-    """Group a ``review_verdict_missed`` reason: tokens stay, free text is prefix-grouped.
-
-    ``died_mid_session`` / ``launch_failed`` are enum-like and kept verbatim; anything
-    else is lowercased, cut at the first ``:`` and reduced to its first two words with
-    numbers masked, so ``"PR #2087 is MERGED"`` and ``"PR #2090 is MERGED"`` collapse.
-    """
     if not isinstance(reason, str) or not reason.strip():
         return None
     if re.fullmatch(r"[a-z0-9_]+", reason):

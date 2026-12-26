@@ -1,20 +1,3 @@
-"""The composed markdown guards are monotone: never weaker than origin/main.
-
-md-r4 replaced three rounds of point fixes to the verdict-fence and
-example-secret guards with a composition that is monotone by construction:
-
-* verdict extraction returns the MORE SEVERE of origin/main's exact extraction
-  (kept as a private ``_legacy_*`` function) and the ``markdown_fence.scan``
-  result (blocked > request_changes > no verdict > approved);
-* example-secret masking masks a character only if BOTH origin/main's exact
-  masking AND the scan-based masking mask it (intersection).
-
-These tests are property-style: they enumerate deterministic combinations of
-fence shapes (no ``hypothesis`` dependency) and assert the properties for every
-one, instead of pinning individual inputs. They also pin that
-``markdown_guard_disagreement`` is emitted on disagreement and only then.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -56,9 +39,6 @@ _FINAL_SHAPES = corpus.FINAL_SHAPES
 _SCAN_ONLY_AFTER_LEGACY = corpus.SCAN_ONLY_AFTER_LEGACY
 
 
-# --- verdict extractors under test ------------------------------------------------
-
-
 def _label(verdict: object) -> str:
     if verdict is None:
         return markdown_guard.NO_VERDICT
@@ -68,7 +48,6 @@ def _label(verdict: object) -> str:
 
 
 _Extractor = Callable[..., object]
-# (composed, legacy, scan-only) for the primary and the cross-family verdict guards.
 _GUARDS: dict[str, tuple[_Extractor, _Extractor, _Extractor]] = {
     "primary": (
         _extract_verdict_from_text,
@@ -82,11 +61,6 @@ _GUARD_IDS = sorted(_GUARDS)
 
 _VERDICT_CORPUS = corpus.verdict_corpus()
 
-# Per-(guard, side) labels for the whole frozen corpus. The extractors are
-# pure, so these label tuples can never change between call sites: both
-# property loops below used to recompute them per corpus text even though the
-# composed extractor they call has already run the same legacy and scan sides
-# internally on every text, doubling the loop's CPU (ledger #3034).
 _SIDE_LABELS: dict[tuple[str, int], tuple[str, ...]] = {}
 
 
@@ -100,13 +74,6 @@ def _cached_side_labels(guard: str, side: int) -> tuple[str, ...]:
 
 @pytest.fixture(scope="module")
 def _verdict_side_labels() -> None:
-    """Warm ``_SIDE_LABELS`` once per module, in the setup phase.
-
-    The per-side corpus sweeps are pure arrange work shared by both property
-    loops; a module-scope warm charges them to the first test's ``setup``
-    rather than its ``call`` (the phase the ledger's slow-test median reads),
-    leaving ``call`` to measure the composed extraction alone.
-    """
     for guard in _GUARD_IDS:
         for side in (1, 2):
             _cached_side_labels(guard, side)
@@ -120,10 +87,6 @@ def test_composed_verdict_is_never_less_severe_than_legacy(guard: str) -> None:
     for text, lg, sc in zip(
         _VERDICT_CORPUS, _cached_side_labels(guard, 1), _cached_side_labels(guard, 2), strict=True
     ):
-        # The disagreement sink itself is not under test here (the sibling
-        # property loop and the ``test_default_emitter_*`` tests cover it):
-        # pass a callback so ~19k ``logger.warning`` emissions per corpus do
-        # not run inside the measured call.
         c = _label(composed(text, on_disagreement=lambda _d: None))
         assert decision_severity(c) >= decision_severity(lg), (text, c, lg)
         assert decision_severity(c) >= decision_severity(sc), (text, c, sc)
@@ -131,8 +94,6 @@ def test_composed_verdict_is_never_less_severe_than_legacy(guard: str) -> None:
             assert lg == "approved" and sc == "approved", (text, lg, sc)
         seen_stricter |= decision_severity(c) > decision_severity(lg)
         seen_equal |= c == lg
-    # Controls: the corpus contains inputs where the new side tightens the
-    # result and inputs where both sides agree, so neither branch is vacuous.
     assert seen_stricter and seen_equal
 
 
@@ -161,7 +122,6 @@ def test_disagreement_event_fires_only_on_disagreement(guard: str) -> None:
 @pytest.mark.parametrize("guard", _GUARD_IDS)
 @pytest.mark.parametrize("shape", sorted(_FINAL_SHAPES))
 def test_legacy_only_final_shape_beats_earlier_approved_fence(guard: str, shape: str) -> None:
-    """md-r2-2 B1: the final legacy-only-shape request_changes must win."""
     composed = _GUARDS[guard][0]
     assert _label(composed(_FINAL_SHAPES[shape])) == "request_changes"
     assert _label(composed(_DRAFT + _FINAL_SHAPES[shape])) == "request_changes"
@@ -172,13 +132,11 @@ def test_legacy_only_final_shape_beats_earlier_approved_fence(guard: str, shape:
 def test_scan_only_approval_after_legacy_request_changes_does_not_win(
     guard: str, shape: str
 ) -> None:
-    """md-r3 B1 (the mirror image)."""
     assert _label(_GUARDS[guard][0](_SCAN_ONLY_AFTER_LEGACY[shape])) == "request_changes"
 
 
 @pytest.mark.parametrize("guard", _GUARD_IDS)
 def test_positive_controls_agreeing_pair_resolves_last_wins(guard: str) -> None:
-    """The harness can report either decision on a well-formed pair, silently."""
     composed = _GUARDS[guard][0]
     events: list[Disagreement] = []
     text = f"{_DRAFT}```json\n{_REQUEST}\n```\n"
@@ -196,7 +154,6 @@ def test_unclosed_approved_fence_is_clamped_to_no_verdict() -> None:
 
 
 def test_unclosed_blocked_fence_is_more_severe_than_legacy_and_wins() -> None:
-    """Positive control for the 'new side is more severe' direction."""
     events: list[Disagreement] = []
     verdict = _extract_verdict_from_text(f"```json\n{_BLOCKED}\n", on_disagreement=events.append)
     assert verdict is not None and verdict["decision"] == "blocked"
@@ -232,16 +189,12 @@ def test_mid_line_opener_final_request_changes_after_earlier_approved() -> None:
 
 
 def test_strip_fenced_blocks_pins_line_anchored_behaviour() -> None:
-    """`_strip_fenced_blocks` (plaintext-log summary fallback) is line-anchored;
-    cosmetic only, pinned so the delta vs origin/main is visible."""
     from charlie_work.verdict_parsing import _strip_fenced_blocks
 
     assert _strip_fenced_blocks("keep\n```json\ndrop\n```\nkeep2\n") == "keep\nkeep2\n"
     assert _strip_fenced_blocks("keep\n```json\ndrop to EOF\n") == "keep\n"
     assert _strip_fenced_blocks("say ```json\nkept\n").startswith("say ```json\nkept\n")
 
-
-# --- outbound example-secret mask ----------------------------------------------------
 
 _KEY = corpus.KEY
 _AWS = corpus.AWS
@@ -265,16 +218,6 @@ def _is_subsequence(needle: str, haystack: str) -> bool:
 
 @pytest.fixture(scope="module")
 def _masked_sides() -> list[tuple[str, str]]:
-    """Precompute the pure legacy/scan reference masks in the setup phase.
-
-    The mask-range functions are pure, so the per-corpus sweeps are arrange
-    work the property loop below used to recompute inside its measured
-    ``call`` even though the composed mask has already run both sides
-    internally on every text. A module-scope fixture charges them to the
-    first test's ``setup`` rather than its ``call`` (the phase the ledger's
-    slow-test median reads), leaving ``call`` to measure the composed mask
-    alone (ledger #3273).
-    """
     return [
         (_remove(text, _legacy_mask_ranges(text)), _remove(text, _scan_mask_ranges(text)))
         for text in _OUTBOUND_CORPUS
@@ -289,14 +232,12 @@ def test_composed_mask_never_masks_more_than_legacy_or_scan(
         composed = _mask_example_secret_fences(text, on_disagreement=lambda _d: None)
         assert _is_subsequence(legacy, composed), text
         assert _is_subsequence(scan, composed), text
-        # Line breaks are always preserved, so line numbers stay stable.
         assert composed.count("\n") == text.count("\n"), text
         assert composed.count("\r") == text.count("\r"), text
         if composed == legacy:
             equal += 1
         else:
             narrower += 1
-    # Controls: some inputs are masked identically, some strictly less.
     assert narrower and equal
 
 
@@ -309,13 +250,6 @@ _SPLIT_TOKEN_TAIL = corpus.SPLIT_TOKEN_TAIL
 
 
 def test_outbound_refuses_a_token_main_matches_across_a_legacy_only_masked_block() -> None:
-    """md-r4 review B1: masking a subset of main's characters is not enough.
-
-    Main blanks the tab-indented example-secret block (deleting its lines joins
-    the base64 halves into one ``jwt-base64`` match); the strict scan reads it
-    as indented code and keeps it, which breaks that multi-line match. The
-    guard must still refuse, because main does.
-    """
     body = f"{_SPLIT_TOKEN_HEAD}\n\t```example-secret\n\n```\n{_SPLIT_TOKEN_TAIL}\n"
     events: list[Disagreement] = []
     composed = _mask_example_secret_fences(body, on_disagreement=events.append)
@@ -330,8 +264,6 @@ def test_outbound_agreeing_split_token_is_refused_control() -> None:
     assert {m.rule_id for m in scan_outbound_text(body, part="body")} == {"jwt-base64"}
 
 
-# (md-r4 #3036) the shared fixture of the two scans: a mask pair that agrees
-# byte for byte (both parsers blank the same lines) and one that does not.
 _AGREEING_BODY = f"a\n{_AWS}\n```example-secret\n{_KEY}\n```\nb\n"
 _DISAGREEING_BODY = f"{_SPLIT_TOKEN_HEAD}\n\t```example-secret\n\n```\n{_SPLIT_TOKEN_TAIL}\n"
 
@@ -339,14 +271,6 @@ _DISAGREEING_BODY = f"{_SPLIT_TOKEN_HEAD}\n\t```example-secret\n\n```\n{_SPLIT_T
 def test_outbound_scan_skips_the_legacy_pass_for_byte_identical_masks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#3036: an agreeing mask pair makes the legacy scan a no-op rerun.
-
-    ``_scan_masked`` is a pure function of its input string, so when
-    ``_legacy_masked_text(text) == _mask_example_secret_fences(text)`` the
-    second rules pass over the legacy text returns exactly the composed
-    matches, the ``extra`` union is empty, and the scan is skipped. One rules
-    pass per agreeing document; two still pay when the two masks differ.
-    """
     assert _legacy_masked_text(_AGREEING_BODY) == _mask_example_secret_fences(
         _AGREEING_BODY, on_disagreement=lambda _d: None
     )
@@ -366,23 +290,12 @@ def test_outbound_scan_skips_the_legacy_pass_for_byte_identical_masks(
     monkeypatch.setattr(guard, "_scan_masked", counting)
     agreeing = scan_outbound_text(_AGREEING_BODY, part="body")
     disagreeing = scan_outbound_text(_DISAGREEING_BODY, part="body")
-    # The agreeing document pays one rules pass (the composed one); the
-    # disagreeing one still pays both, so its union is unchanged.
     assert calls == 3
-    # ...and the agreeing case's result is the real composed-side matches.
     assert {m.rule_id for m in agreeing} == {"aws-access-token"}
-    # ...and the disagreeing one's union still carries main's lone match.
     assert [m.rule_id for m in disagreeing] == ["jwt-base64"]
 
 
 def test_outbound_scan_reports_every_match_main_reports_over_the_corpus() -> None:
-    """Compared against origin/main's LITERAL match keys, not the branch's own legacy scan.
-
-    The expected side is the golden table (``markdown_legacy_golden.json``,
-    generated by running origin/main's code over the same corpus), so this
-    cannot pass by construction: it fails if the union is dropped, if a legacy
-    body is loosened, or if a legacy-only duplicate is collapsed.
-    """
     golden = corpus.load_golden()
     texts = corpus.secret_corpus()
     assert golden["fingerprints"]["secret"] == corpus.corpus_fingerprint(texts)
@@ -394,11 +307,10 @@ def test_outbound_scan_reports_every_match_main_reports_over_the_corpus() -> Non
             [m.rule_id, m.line, m.match_sha256[:12]] for m in scan_outbound_text(text, part="body")
         ]
         remaining = list(got)
-        for key in main_keys:  # multiset containment: main's count is preserved too
+        for key in main_keys:
             assert key in remaining, (text, key)
             remaining.remove(key)
         with_main_matches += bool(main_keys)
-    # Control: the corpus has plenty of documents main refuses.
     assert with_main_matches > 1000
 
 
@@ -446,15 +358,12 @@ def test_regression_inputs_keep_the_key_detectable(body: str) -> None:
     assert any(m.rule_id == "aws-access-token" for m in scan_outbound_text(body, part="body"))
 
 
-# --- event plumbing ------------------------------------------------------------------
-
-
 def test_default_emitter_writes_a_warning_event_to_the_bound_state_path(tmp_path: Path) -> None:
     state = tmp_path / "state.json"
     markdown_guard.bind_state_path(state)
     try:
-        _extract_verdict_from_text(f"```json\n{_APPROVED}\n")  # legacy none / scan approved
-        _extract_verdict_from_text(f"```json\n{_REQUEST}\n```\n")  # agreement -> no event
+        _extract_verdict_from_text(f"```json\n{_APPROVED}\n")
+        _extract_verdict_from_text(f"```json\n{_REQUEST}\n```\n")
         rows = query_events(state, kind=markdown_guard.DISAGREEMENT_KIND)
     finally:
         markdown_guard.bind_state_path(None)
@@ -482,9 +391,7 @@ def test_a_failing_callback_never_changes_the_result() -> None:
     assert _extract_verdict_from_text(f"```json\n{_APPROVED}\n", on_disagreement=boom) is None
 
 
-# --- disagreement sink: per repo, never last-writer-wins ---------------------------------
-
-_BARE_CR_BODY = f"x\r```example-secret\r{_KEY}\r```\r"  # legacy/scan masks disagree, no secret
+_BARE_CR_BODY = f"x\r```example-secret\r{_KEY}\r```\r"
 
 
 def _state_file(repo_root: Path) -> Path:
@@ -511,7 +418,7 @@ def test_outbound_disagreement_goes_to_the_writing_clients_repo_not_the_ambient_
 
     other, mine = tmp_path / "other-repo", tmp_path / "my-repo"
     ambient = _state_file(other)
-    markdown_guard.bind_state_path(ambient, other.name)  # the last-constructed app
+    markdown_guard.bind_state_path(ambient, other.name)
     try:
         assert (
             check_outbound_write(
@@ -530,7 +437,6 @@ def test_outbound_disagreement_goes_to_the_writing_clients_repo_not_the_ambient_
 
 
 def test_ambient_sinks_are_isolated_per_thread(tmp_path: Path) -> None:
-    """Two fleet lanes on two pool threads each write to their own repo."""
     import threading
 
     states = {name: tmp_path / name / "state.json" for name in ("a", "b")}
@@ -539,7 +445,7 @@ def test_ambient_sinks_are_isolated_per_thread(tmp_path: Path) -> None:
     def lane(name: str) -> None:
         token = markdown_guard.bind_sink(states[name], name)
         try:
-            barrier.wait(timeout=10)  # both bound before either emits
+            barrier.wait(timeout=10)
             _extract_verdict_from_text(f"```json\n{_APPROVED}\n")
         finally:
             markdown_guard.unbind_sink(token)
@@ -559,12 +465,8 @@ def test_ambient_sinks_are_isolated_per_thread(tmp_path: Path) -> None:
 
 
 def test_the_autouse_fixture_leaves_no_ambient_sink_bound() -> None:
-    """tests/conftest.py resets the binding around every test (no cross-test leakage)."""
     assert markdown_guard._sink.get() is None
-    markdown_guard.bind_state_path(Path("leak") / "state.json", "leak")  # reset after this test
-
-
-# --- N4: legacy-only duplicates keep main's count ----------------------------------------
+    markdown_guard.bind_state_path(Path("leak") / "state.json", "leak")
 
 
 def test_legacy_only_duplicate_matches_keep_mains_count(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -577,6 +479,4 @@ def test_legacy_only_duplicate_matches_keep_mains_count(monkeypatch: pytest.Monk
     monkeypatch.setattr(guard, "_legacy_masked_text", lambda _t: "legacy")
     monkeypatch.setattr(guard, "_scan_masked", lambda masked, *, part: by_text[masked])
     result = scan_outbound_text("anything", part="body")
-    # main reported 3 matches; the composed side already covers `other`, so the two
-    # legacy-only `dup` matches must both survive (not be collapsed to one).
     assert result == (other, dup, dup)

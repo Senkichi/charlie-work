@@ -1,32 +1,3 @@
-"""Re-arm a no-remote rework worker that exited without committing (issue #2094).
-
-On a backend with no pull requests, ``local_work_park.park_unpublishable_work``
-is the single edge every dead worker's branch passes through: it applies
-``agent:review-ready`` and parks the issue ``open_passive``. That is right for a
-worker that committed. It is wrong for a *rework* worker that died without
-moving the branch: the head still equals the verdict's ``reviewed_head_sha``,
-so ``_local_review_packets`` sees no new head to review, and
-``_local_dispatch_rework`` selects only issue status ``rework_requested``.
-Nothing selects the parked issue again -- the mdls wedge of 2026-09-29.
-
-:func:`rearm_no_op_local_rework` is called from that park edge before the park
-write. When the parked head equals ``reviewed_head_sha`` and the local PR
-record's pending disposition is rework (``request_changes`` verdict, or an
-approved verdict re-routed by a merge-conflict / check-failure rework, whose
-record status is ``rework_requested``), it restores ``rework_requested`` instead.
-The repeat is bounded by the same ``no_op_rework_attempts`` counter and
-``review.max_no_op_rework_attempts`` cap the remote janitor lane uses; past the
-cap the issue is escalated, never left passive.
-
-A death the dead-worker classification resolved to a provider throttle
-(``rate_limited``, ``quota_exhausted``, ... -- the kinds
-``rework_attempt_exemption.is_provider_throttle_rework_death`` admits) is not a
-no-op attempt: the worker never got to try the rework. It is re-armed without
-advancing the counter, so it can never escalate; the provider-throttle launch
-gate defers the relaunch until the window passes. The mdls #109 wedge of
-2026-10-06 escalated an issue on three throttled deaths and zero real attempts.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -48,16 +19,12 @@ from .write_gate import WriteGate
 
 ATTEMPTS_KEY = "no_op_rework_attempts"
 ESCALATION_REASON = f"{ATTEMPTS_KEY}_cap_exceeded"
-# Local PR-record statuses meaning "a rework disposition is pending": the
-# ``request_changes`` verdict value, or ``rework_requested`` (set by
-# ``_route_to_rework`` for an approved verdict sent back for a conflict / CI fix).
 _PENDING_REWORK_STATUSES = frozenset({"request_changes", "rework_requested"})
 
 
 def _pending_rework_record(
     state: dict[str, Any], issue_number: int, head: str
 ) -> tuple[str, dict[str, Any]] | None:
-    """The local PR record whose pending rework this unchanged ``head`` left unserved."""
     for key, record in local_pr_records(state).items():
         if int(record.get("issue_number") or key) != issue_number:
             continue
@@ -78,20 +45,6 @@ def rearm_no_op_local_rework(
     write_gate: WriteGate,
     failure_kind: str | None = None,
 ) -> tuple[bool, str | None] | None:
-    """Re-arm (or escalate) a dead local rework worker that changed nothing.
-
-    ``failure_kind`` is the dead worker's classification as the park edge
-    received it. When the caller has none, the locked entry's epoch-scoped
-    ``dead_worker_failure_kind`` stamp is read instead (the rework dispatch
-    clears it, so it can only describe this death). A provider-throttle kind
-    re-arms without counting.
-
-    Returns ``None`` when the park should proceed as usual: the branch head
-    moved (the worker committed), no local record carries a pending rework for
-    this head, or the head cannot be resolved. Otherwise returns the park
-    edge's ``(ok, error)`` contract -- ``ok`` means handled, do not redispatch.
-    Errors come back as values; a failed label write returns ``ok=False``.
-    """
     head = branch_head_sha(repo_root, branch)
     if head is None:
         return None

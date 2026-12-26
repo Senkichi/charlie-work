@@ -1,25 +1,3 @@
-"""Ratchet for the remaining GitHub-client ``.run(...)`` call sites.
-
-Census rule:
-
-- Walk every ``*.py`` file under ``src/charlie_work`` (using ``source_files``
-  from ``tests/_src_ast.py``), skipping the parse for files whose text cannot
-  contain a ``.run`` attribute reference.
-- Count each ``ast.Call`` whose ``func`` is an ``ast.Attribute`` with
-  ``attr == "run"`` and whose receiver, rendered with
-  ``ast.unparse(func.value)``, is ``gh``, ``self.gh`` or ``repo_gh``; or is
-  ``self`` when the innermost enclosing class is named ``GitHub`` or
-  ``LocalFileGitHub``, or lists ``CapabilityCollaborator`` among its bases
-  (matching the last dotted part of each base).
-- Do not count anything else. In particular ``subprocess.run``,
-  ``asyncio.run`` and a call whose receiver is itself a call (such as
-  ``self.gh.ci_fleet_client().run(...)``) are not counted.
-- Key the counts by the path relative to ``src/charlie_work``, in POSIX form.
-
-Converting a call site means lowering that file's entry in the same PR. An
-entry reaching zero is deleted. An entry is never added or raised.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -35,8 +13,6 @@ _SRC = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 _COUNTED_RECEIVERS = frozenset({"gh", "self.gh", "repo_gh"})
 _COUNTED_CLASS_NAMES = frozenset({"GitHub", "LocalFileGitHub"})
 
-# Inside brackets, whitespace and comments may separate the dot from the
-# attribute name: ``(obj.  # note\nrun())`` is valid Python.
 _RUN_ATTRIBUTE_PREFILTER = re.compile(r"\.\s*(?:#[^\n]*\n\s*)*run\b")
 
 EXPECTED_RUN_CALL_SITES: dict[str, int] = {}
@@ -110,7 +86,6 @@ def _live_census() -> dict[str, int]:
 
 @pytest.fixture(scope="module")
 def live_run_census() -> dict[str, int]:
-    """The package census, charged to setup rather than the ledger-timed call phase."""
     return _live_census()
 
 

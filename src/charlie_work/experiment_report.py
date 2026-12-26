@@ -1,76 +1,3 @@
-"""Per-PR experiment read-out over ``events.db`` (issue #1701).
-
-The reviewer-effort experiment has been assigning PRs to arms since
-2026-07-26 and recording the arm in ``record_review`` session metrics, but
-nothing consumed the signal.  This module is the read-out: it reads the
-event log, groups everything **by PR** (the arm assignment is a pure
-function of ``(pr_number, salt)`` and is stable across rework rounds, so the
-PR -- not the review round -- is the unit of analysis), and reports
-activity and outcome metrics per arm with intervals, plus the experiment's
-stopping rule.
-
-The module is split under the repo's 800-line cap:
-
-* :mod:`charlie_work.experiment_report_intervals` -- Wilson per-arm
-  intervals and the Newcombe hybrid-score difference interval.
-* :mod:`charlie_work.experiment_report_scan` -- the event vocabulary and
-  the payload scanners that turn raw events into ``(pr, arm)``
-  observations and per-PR flags.
-* :mod:`charlie_work.experiment_report_stopping` -- the stopping rule and
-  its constants (the equivalence margin and observed-event floor live
-  there).
-* :mod:`charlie_work.experiment_report_render` -- the text rendering.
-
-This module keeps the report assembly (:func:`build_report`), the window
-semantics, and the public names the command layer and tests import --
-re-exported deliberately per the repo's facade pattern.
-
-Design invariants:
-
-* **PR-level unit.**  A PR can have many ``record_review`` rounds.  Rates
-  are computed over PRs (first-round decision, escalation, merge, outcome
-  flags); only ``rounds_per_pr`` and ``review_cost_per_pr`` aggregate
-  rounds.  Per-round rates would inflate ``request_changes`` because each
-  kickback creates another round in the same arm.
-* **Arm values are derived, never named.**  Arm labels come from the
-  recorded values of the ``--experiment``-selected session-metrics key
-  (``<experiment>_arm``; a value already ending in ``_arm`` is used
-  verbatim).  Nothing in this module knows the experiment's arm names, so
-  the same code serves the current experiment and any future one that
-  records an ``*_arm`` key (e.g. the planned ``brief_arm``, issue #1276).
-* **Outcomes vs. activity.**  Every metric is labelled ``"activity"`` or
-  ``"outcome"``.  Outcome metrics measure *whether the review was right*
-  and are the only signals allowed to drive the stopping rule.  The
-  events under ``REVIEW_DEFECT_KINDS`` are the recorded outcome signals
-  (issue #1717 landed the post-merge recording): an approved branch found
-  to silently revert a base commit, a main-branch CI failure on a required
-  check attributable to the merged PR, and a follow-up fix or revert PR
-  naming that merged PR -- each a miss an approval cannot have gotten.  ``check_failure_rework_requested`` is deliberately **not** an
-  outcome: its own rework brief says the approval stands ("do not
-  re-litigate the review"), so it is pipeline state, not evidence the
-  review was wrong.  ``no_op_rework_repair_requested`` measures an empty
-  rework *cycle*, not a wrong kickback.  Where no outcome metric is
-  derivable, the report says so explicitly and the stopping rule stays
-  ``not_met`` -- activity metrics never imply a conclusion they cannot
-  support.  "Derivable" means the emitter exists; the report additionally
-  distinguishes *events observed in the window* from a merely-derivable
-  metric, because an outcome channel that never fires cannot conclude the
-  experiment either way.
-* **Merged status comes from state.json, not only from events.**  Most
-  merges land through the Aviator merge queue, which emits no
-  ``merge_succeeded`` event, so the merge-event vocabulary alone
-  undercounts merges badly.  The command layer passes a read-only
-  snapshot of ``state.json``'s ``prs`` map (``status == "merged"`` is the
-  fleet's ground truth) and the report unions it with event-observed
-  merges; ``merge_coverage`` states how many state-merged PRs were never
-  seen in a merge event.
-* **Read-only.**  The command layer gates on ``events.db`` existence before
-  calling :func:`charlie_work.instrumentation.query_events`, because
-  ``_get_db`` performs WAL setup / schema migration / legacy-jsonl import
-  on first open.  This module itself never opens the database; it consumes
-  the event list and the ``state_prs`` snapshot the caller fetched.
-"""
-
 from __future__ import annotations
 
 import statistics
@@ -103,23 +30,6 @@ from .experiment_report_stopping import (
     evaluate_stopping_rule,  # noqa: F401  (deliberate re-export)
 )
 
-# Post-approval signal classification -- see the taxonomy docstring in
-# experiment_report_scan.py for what each kind measures.  These sets live
-# in THIS module (the consumption site) rather than the vocabulary module
-# on purpose: tests/test_event_kind_consumers.py counts a kind as consumed
-# only when its literal sits in a read position resolvable within the same
-# file, and an imported-name comparison is invisible to that audit.
-
-# Post-approval signals that measure review correctness -- the only kind
-# allowed into the outcome aggregate and the stopping rule.
-#
-# ``post_merge_main_ci_failure`` and ``post_merge_followup_attribution``
-# (issue #1717) are recorded by
-# ``post_merge_attribution_scan``/``orchestration.post_merge_attribution``:
-# a merged PR whose merge commit failed a required check on main, and an
-# open follow-up fix/revert PR naming the merged PR. Each is an exit-path
-# miss the approval could not have prevented -- same error class as the
-# silent-revert signal already here.
 REVIEW_DEFECT_KINDS = frozenset(
     {
         "cross_pr_revert_rework_requested",
@@ -128,8 +38,6 @@ REVIEW_DEFECT_KINDS = frozenset(
     }
 )
 
-# Post-approval signals that measure pipeline state, not review
-# correctness.  Reported as activity; never input to the stopping rule.
 PIPELINE_REWORK_KINDS = frozenset(
     {
         "check_failure_rework_requested",
@@ -138,37 +46,20 @@ PIPELINE_REWORK_KINDS = frozenset(
 
 POST_APPROVAL_SIGNAL_KINDS = REVIEW_DEFECT_KINDS | PIPELINE_REWORK_KINDS
 
-# A rework cycle that produced no content change relative to the last
-# request_changes verdict (janitor._check_no_op_rework consumer) -- a
-# rework-cycle measure, not a wrong-kickback measure.
 NO_OP_REWORK_KINDS = frozenset(
     {
         "no_op_rework_repair_requested",
     }
 )
 
-# The outcome aggregate that feeds the stopping rule.  Kept as a named
-# constant so the rule's input is declared once; the metric itself counts
-# every kind in REVIEW_DEFECT_KINDS.
 STOPPING_RULE_OUTCOME_METRIC = "post_approval_defect_rate"
 
 
 def metrics_key_for_experiment(experiment: str) -> str:
-    """Map ``--experiment`` to the session-metrics key carrying the arm.
-
-    ``review_effort`` -> ``review_effort_arm``; a value already ending in
-    ``_arm`` (e.g. ``brief_arm``) is used verbatim.
-    """
     return experiment if experiment.endswith("_arm") else f"{experiment}_arm"
 
 
-# ---------------------------------------------------------------------------
-# Timestamp helpers
-# ---------------------------------------------------------------------------
-
-
 def _parse_ts(ts: Any) -> datetime | None:
-    """Parse an ISO-8601 event timestamp; None when absent/malformed."""
     if not isinstance(ts, str) or not ts:
         return None
     try:
@@ -179,12 +70,6 @@ def _parse_ts(ts: Any) -> datetime | None:
 
 
 def parse_window_bound(value: str | None) -> datetime | None:
-    """Parse a CLI ``--since``/``--until``/``--exclude-window`` bound.
-
-    Naive inputs are interpreted as UTC.  Returns None for None input;
-    raises ``ValueError`` for an unparseable string (the caller turns that
-    into a user-facing error message).
-    """
     if value is None:
         return None
     dt = _parse_ts(value)
@@ -199,13 +84,6 @@ def _in_window(
     until: datetime | None,
     exclude_windows: Sequence[tuple[datetime, datetime]],
 ) -> bool:
-    """True when an event at *ts* contributes to the report.
-
-    ``--since``/``--until`` are inclusive bounds; each ``--exclude-window``
-    is an inclusive [start, end] interval whose events contribute to no
-    figure.  An event with an unparseable timestamp is kept (fail-open: it
-    is better counted than silently dropped from a read-out).
-    """
     if ts is None:
         return True
     if since is not None and ts < since:
@@ -216,11 +94,6 @@ def _in_window(
         if start <= ts <= end:
             return False
     return True
-
-
-# ---------------------------------------------------------------------------
-# Report construction
-# ---------------------------------------------------------------------------
 
 
 def _rate_entry(k: int, n: int, z: float) -> dict[str, Any]:
@@ -324,23 +197,6 @@ def _outcome_coverage(
     observed_events_per_arm: Mapping[str, int] | None = None,
     observed_events_total: int | None = None,
 ) -> dict[str, Any]:
-    """Assemble the report's outcome-coverage section.
-
-    ``derivable`` is derived from the metrics themselves (every metric
-    labelled ``outcome``), never enumerated -- a future outcome signal is
-    covered the moment it is recorded.  When the list is empty the section
-    carries the explicit ``statement`` the issue requires, and the
-    stopping rule reports ``not_met`` rather than implying a conclusion
-    from activity metrics.
-
-    ``derivable`` means *the emitter exists* -- it says nothing about
-    whether the outcome channel produced any events in the window.
-    ``observed_outcome_events_per_arm`` (raw ``REVIEW_DEFECT_KINDS`` event
-    counts over assigned PRs) makes that liveness visible: an arm with
-    zero observed outcome events cannot be distinguished from a dead
-    outcome channel, and the stopping rule cannot conclude while that
-    holds.
-    """
     derivable = [name for name, m in metrics.items() if m["measure"] == "outcome"]
     return {
         "derivable": derivable,
@@ -362,24 +218,6 @@ def build_report(
     min_prs_per_arm: int = DEFAULT_MIN_PRS_PER_ARM,
     z: float = CONFIDENCE_Z,
 ) -> dict[str, Any]:
-    """Build the per-PR experiment report from an event list.
-
-    *events* is the caller-fetched event list (oldest-first, as
-    ``query_events`` returns).  Window filtering happens here so
-    ``--since``/``--until``/``--exclude-window`` share one inclusive
-    semantics implemented once.
-
-    *state_prs* is a read-only snapshot of ``state.json``'s ``prs`` map
-    (PR number -> entry), supplied by the command layer.  Entries with
-    ``status == "merged"`` are the fleet's merge ground truth: most merges
-    land through the Aviator merge queue, which emits no merge event, so
-    the event vocabulary alone undercounts ``merge_rate`` badly (on the
-    live fleet, events covered fewer than half of state-merged PRs).  A
-    PR's merge counts when *either* source says merged; ``merged_at`` is
-    window-filtered the same way event timestamps are (absent/unparseable
-    is fail-open, matching ``_in_window``).  ``None`` degrades to
-    event-only coverage, which ``merge_coverage`` states explicitly.
-    """
     kept = [e for e in events if _in_window(_parse_ts(e.get("ts")), since, until, exclude_windows)]
 
     arm_obs: dict[int, set[str]] = {}
@@ -433,7 +271,6 @@ def build_report(
             if pr is not None:
                 noop_kickback_prs.add(pr)
 
-    # Second pass: dispatch timestamps need the complete PR->issue map.
     issue_to_prs: dict[int, set[int]] = {}
     for pr, issue in issue_of.items():
         issue_to_prs.setdefault(issue, set()).add(pr)
@@ -446,11 +283,6 @@ def build_report(
             if pr not in dispatch_ts or ts < dispatch_ts[pr]:
                 dispatch_ts[pr] = ts
 
-    # Merge set: state.json is the ground truth -- externally-landed merges
-    # (Aviator) emit no merge event, so events alone undercount.  A state
-    # entry's merged_at is window-filtered like an event timestamp; an
-    # absent/unparseable merged_at is fail-open (matching _in_window on
-    # events).  merge_ts takes the earliest timestamp across both sources.
     state_merged_prs: set[int] = set()
     merged_prs: set[int] = set(event_merged_prs)
     if state_prs is not None:
@@ -465,8 +297,6 @@ def build_report(
             if merged_at is not None and (pr not in merge_ts or merged_at < merge_ts[pr]):
                 merge_ts[pr] = merged_at
 
-    # Arm assignment: a PR belongs to an arm iff every observed arm value
-    # for it agrees.  A conflict is a data-integrity finding, not a vote.
     conflicted: dict[int, set[str]] = {pr: arms for pr, arms in arm_obs.items() if len(arms) > 1}
     assigned: dict[int, str] = {
         pr: next(iter(arms)) for pr, arms in arm_obs.items() if len(arms) == 1
@@ -476,7 +306,6 @@ def build_report(
     for pr, arm in assigned.items():
         prs_by_arm[arm].add(pr)
 
-    # ---- per-arm raw tallies ----
     prs_assigned = {a: len(prs_by_arm[a]) for a in arms}
     prs_with_rounds = {a: sum(1 for p in prs_by_arm[a] if rounds.get(p)) for a in arms}
     first_decision_k: dict[str, dict[str, int]] = {a: {d: 0 for d in DECISIONS} for a in arms}
@@ -522,8 +351,6 @@ def build_report(
         cost_per_pr[arm].append(total_cost)
         if "approved" in decisions:
             approved_n[arm] += 1
-            # Per-PR, not per-kind: a PR flagged by N defect kinds counts
-            # once, so k <= n holds as the kind vocabulary grows.
             kinds = defect_events.get(pr, set())
             if kinds & REVIEW_DEFECT_KINDS:
                 review_defect_k[arm] += 1
@@ -534,7 +361,6 @@ def build_report(
             if pr in noop_kickback_prs:
                 noop_k[arm] += 1
 
-    # ---- metrics ----
     metrics: dict[str, dict[str, Any]] = {}
     metrics["prs_assigned"] = _metric(
         "prs_assigned",
@@ -652,10 +478,6 @@ def build_report(
         z,
     )
 
-    # Observed outcome-event counts per arm -- the outcome channel's
-    # liveness signal.  Counts raw REVIEW_DEFECT_KINDS events on assigned
-    # PRs (not just approved ones): any observation proves the channel
-    # fires, and an arm at zero cannot be told apart from a dead channel.
     outcome_events_by_arm = {a: 0 for a in arms}
     for pr, count in outcome_event_count.items():
         arm = assigned.get(pr)

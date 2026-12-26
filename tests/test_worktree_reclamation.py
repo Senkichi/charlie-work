@@ -1,5 +1,3 @@
-"""Tests for OrchestratorApp._maybe_reclaim_worktrees, carved out of test_charlie_work.py (#1284) -- named for the worktree_reclamation domain the lane wires around (charlie_work.worktree's clean_worktrees is the stubbed dependency the lane exercises, supplying the filename), not a literal 1:1 extraction of worktree.py itself."""
-
 from __future__ import annotations
 
 from datetime import timedelta
@@ -84,8 +82,6 @@ def test_worktree_reclamation_config_rejects_zero_interval(tmp_path: Path) -> No
 def test_is_worktree_reclamation_due_when_no_schedule() -> None:
     from charlie_work.state import is_worktree_reclamation_due
 
-    # An absent schedule means "never run yet" -> due, so the first fleet pass
-    # after startup clears the existing backlog (issue #636).
     assert is_worktree_reclamation_due({}) is True
     assert is_worktree_reclamation_due({"worktree_reclamation": {}}) is True
 
@@ -127,7 +123,6 @@ def test_is_worktree_reclamation_due_treats_malformed_as_due() -> None:
 
     state = schedule_worktree_reclamation({}, "not-a-timestamp")
 
-    # A corrupt value must not wedge reclamation off forever.
     assert is_worktree_reclamation_due(state) is True
 
 
@@ -175,7 +170,6 @@ def test_maybe_reclaim_worktrees_not_due_does_not_sweep(tmp_path: Path) -> None:
     finally:
         monkeypatch.undo()
 
-    # Schedule is untouched when not due.
     state = load_state(app.paths.state_file)
     assert state["worktree_reclamation"]["next_run_at"] == future
 
@@ -183,9 +177,6 @@ def test_maybe_reclaim_worktrees_not_due_does_not_sweep(tmp_path: Path) -> None:
 def test_maybe_reclaim_worktrees_dry_run_threads_and_removes_nothing(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A --dry-run fleet pass must run the sweep in preview mode, which removes
-    nothing (the preview-vs-act class tracked in #614-#619). ``dry_run`` is
-    threaded from the app into ``clean_worktrees``."""
     from charlie_work import workflow as workflow_module
     from charlie_work.worktree import WorktreeCleanResult
 
@@ -216,28 +207,13 @@ def test_maybe_reclaim_worktrees_dry_run_threads_and_removes_nothing(
 
     assert summary is not None
     assert len(calls) == 1
-    # dry_run is threaded honestly into the sweep.
     assert calls[0]["kwargs"]["dry_run"] is True
-    # The canonical resolved worktrees root is passed -- not a manual
-    # re-derivation -- so this call site can never diverge from dispatch's
-    # and `charlie worktree-clean`'s (the create/sweep split documented in
-    # layout.py's module docstring, "74-uncollected-worktrees").
     assert calls[0]["args"][1] == app.layout.worktrees
-    # A preview removes nothing.
     assert summary["removed"] == 0
     assert summary["planned"] == 2
     assert summary["dry_run"] is True
-    # The schedule is advanced even in dry-run: clean_worktrees makes its
-    # live `gh pr view` fan-out unconditionally (dry_run only gates the final
-    # `git worktree remove`), so the cadence gate's cost is identical in both
-    # modes and must be rate-limited in both.
     state = load_state(app.paths.state_file)
     assert state["worktree_reclamation"]["next_run_at"] is not None
-    # Under dry_run the worktrees_reclaimed event is suppressed per #1324:
-    # _record_event now routes through WriteGate, which produces zero
-    # events.db/state.json writes under dry_run -- the exact leak this fix
-    # closes. The schedule still advances (see above) because that save_state
-    # is a raw call outside _record_event's gate.
     events = [e for e in state["events"] if e["kind"] == "worktrees_reclaimed"]
     assert len(events) == 0
 
@@ -245,10 +221,6 @@ def test_maybe_reclaim_worktrees_dry_run_threads_and_removes_nothing(
 def test_maybe_reclaim_worktrees_runs_and_emits_event(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A live (non-dry-run) pass runs the sweep, records a
-    ``worktrees_reclaimed`` event with the counts, and advances the cadence
-    schedule (issue #636: a maintenance action that leaves no trace is
-    indistinguishable from one that never ran -- lesson from #595/#621)."""
     from datetime import UTC, datetime
 
     from charlie_work import workflow as workflow_module
@@ -274,10 +246,6 @@ def test_maybe_reclaim_worktrees_runs_and_emits_event(
 
     monkeypatch.setattr(workflow_module, "clean_worktrees", _fake_clean)
 
-    # frozen_now (issue #828) injected so the schedule assertion below is
-    # exact instead of racing the sweep's own duration (or a CI stall
-    # between the schedule computation and this assertion). No downstream
-    # real-clock dependency follows in this test, so no offset is needed.
     frozen_now = datetime.now(UTC)
     summary = app._maybe_reclaim_worktrees(now=frozen_now)
 
@@ -289,8 +257,6 @@ def test_maybe_reclaim_worktrees_runs_and_emits_event(
     events = [e for e in state["events"] if e["kind"] == "worktrees_reclaimed"]
     assert len(events) == 1
     assert events[0]["payload"]["removed"] == 3
-    # The schedule was advanced ~interval_minutes into the future, so the very
-    # next pass does not re-fire the per-candidate gh fan-out.
     next_run_at = state["worktree_reclamation"]["next_run_at"]
     expected = (
         (frozen_now + timedelta(minutes=60))
@@ -304,12 +270,6 @@ def test_maybe_reclaim_worktrees_runs_and_emits_event(
 def test_maybe_reclaim_worktrees_event_carries_skip_reasons(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Issue #1012: ``clean_worktrees`` computes a distinct ``reason`` string
-    per skipped worktree, but only ``skipped_count`` used to reach the durable
-    ``worktrees_reclaimed`` event. The full reason strings, plus the
-    out-of-scope/registered counts, must now survive into the persisted
-    payload -- an operator reading events.db, not live output, is the actual
-    consumer this event exists for."""
     from charlie_work import workflow as workflow_module
     from charlie_work.worktree import WorktreeCleanResult
 
@@ -357,7 +317,6 @@ def test_maybe_reclaim_worktrees_event_carries_skip_reasons(
 
     assert summary is not None
     assert summary["skipped_count"] == 2
-    # The exact reason strings -- not just a count -- reach the summary.
     assert summary["skipped_examples"] == skipped_entries
     assert summary["worktrees_registered"] == 3
     assert summary["worktrees_out_of_scope"] == 1
@@ -366,19 +325,11 @@ def test_maybe_reclaim_worktrees_event_carries_skip_reasons(
     events = [e for e in state["events"] if e["kind"] == "worktrees_reclaimed"]
     assert len(events) == 1
     payload = events[0]["payload"]
-    # This is the load-bearing assertion: the durable event -- not just the
-    # in-memory summary -- carries the reasons. Before this fix, `payload`
-    # had no `skipped_examples` key at all.
     assert payload["skipped_examples"] == skipped_entries
     assert "stray post-merge commit(s)" in payload["skipped_examples"][0]["reason"]
     assert "live worker detected" in payload["skipped_examples"][1]["reason"]
     assert payload["worktrees_out_of_scope"] == 1
 
-    # The issue's actual complaint is that reconstructing "why" from events.db
-    # was impossible -- state.json's 200-entry array is a convenience cache,
-    # not the durable store an operator queries after the fact. Round-trip
-    # through the real SQLite dual-write (append_event -> events.db) via the
-    # same query_events() helper an operator would use, not just state.json.
     db_events = query_events(app.paths.state_file, kind="worktrees_reclaimed")
     assert len(db_events) == 1
     db_payload = db_events[0]["payload"]
@@ -392,10 +343,6 @@ def test_maybe_reclaim_worktrees_event_carries_skip_reasons(
 def test_maybe_reclaim_worktrees_skip_examples_truncated(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A standing backlog of skipped worktrees must not re-emit every reason
-    string into events.db on every cadence interval -- the same idiom as
-    ``_MAX_DEFERRED_CONCURRENCY_EXAMPLES`` (issue #1005). ``skipped`` stays
-    the exact count; ``skipped_examples`` is capped."""
     from charlie_work import workflow as workflow_module
     from charlie_work.workflow import _MAX_SKIPPED_WORKTREE_EXAMPLES
     from charlie_work.worktree import WorktreeCleanResult
@@ -436,9 +383,7 @@ def test_maybe_reclaim_worktrees_skip_examples_truncated(
     summary = app._maybe_reclaim_worktrees()
 
     assert summary is not None
-    # The exact count is never truncated.
     assert summary["skipped_count"] == len(many_skipped)
-    # The examples list IS truncated.
     assert len(summary["skipped_examples"]) == _MAX_SKIPPED_WORKTREE_EXAMPLES
     assert summary["skipped_examples"] == many_skipped[:_MAX_SKIPPED_WORKTREE_EXAMPLES]
 
@@ -451,17 +396,12 @@ def test_maybe_reclaim_worktrees_skip_examples_truncated(
 def test_maybe_reclaim_worktrees_advances_schedule_before_sweep(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The schedule is advanced BEFORE the sweep runs, so a sweep that errors
-    or takes longer than one poll interval cannot double-fire on the next
-    pass."""
     from charlie_work import workflow as workflow_module
     from charlie_work.worktree import WorktreeCleanResult
 
     app = _reclamation_app(tmp_path, interval_minutes=60)
 
     def _exploding_clean(*_args: object, **_kwargs: object) -> WorktreeCleanResult:
-        # Simulate a sweep that fails: the schedule must already have been
-        # advanced before this point.
         state = load_state(app.paths.state_file)
         assert state["worktree_reclamation"]["next_run_at"] is not None
         return WorktreeCleanResult(
@@ -486,8 +426,6 @@ def test_maybe_reclaim_worktrees_advances_schedule_before_sweep(
     assert summary is not None
     assert summary["ok"] is False
     assert summary["failed"] == 1
-    # A failed sweep still records an event (observability) and keeps the
-    # advanced schedule (no immediate retry storm).
     state = load_state(app.paths.state_file)
     assert state["worktree_reclamation"]["next_run_at"] is not None
     events = [e for e in state["events"] if e["kind"] == "worktrees_reclaimed"]

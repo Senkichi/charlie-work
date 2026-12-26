@@ -1,27 +1,3 @@
-"""Issue #2279: regression tests for the window-arming sites the review found
-untested, plus direct unit tests of the sidecar read itself.
-
-Every quota-window writer stamps the window (or the ``reviewer_quota``
-record) with the dead session's ``role_entry`` ``(harness, model)`` so
-``role_selection.window_covered`` can tell a fallback's quota window from
-the selected entry's own death. A dropped stamp silently reverts a site to
-adapter-wide blocking, so each site gets a test that fails if the stamp
-never reaches the record:
-
-* ``dead_worker_sweep.dead_sessions._persist_failure`` -- the
-  ``dead_sessions_reap`` and ``dead_sessions_launch_failure`` sources;
-* ``dead_worker_sweep.apply_stalled._arm_throttle`` -- the
-  ``stalled_sessions_reap`` and ``stalled_sessions_rate_limit_defer``
-  sources;
-* ``role_quota_ledger.role_key_for_session`` /
-  ``role_key_for_view`` -- the sidecar read every site shares.
-
-The reconcile ``provider_throttle_detected`` and ``stalled_review_reap``
-provider-API-error arms are covered in ``test_reconcile_drift_sessions.py``
-and ``test_issue_1808_provider_api_error.py`` respectively, where their
-fixtures already live.
-"""
-
 from __future__ import annotations
 
 import json
@@ -46,8 +22,6 @@ STAMP = ("devin-shell", "swe-2-high")
 
 
 def _until() -> str:
-    # Derived from the clock, never a literal: ``set_throttled_until`` is
-    # monotonic against the live window, so a hardcoded date rots.
     return (datetime.now(UTC) + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
 
 
@@ -72,11 +46,6 @@ _UNSTAMPED = object()
 
 
 def _stamp_sidecar(sessions_dir: Path, stamp: object = _UNSTAMPED) -> None:
-    """Write a devin sidecar for ISSUE carrying ``stamp`` as ``role_entry``.
-
-    The default stamps the full STAMP entry; pass ``None`` explicitly for a
-    pre-#2086 (unstamped) sidecar.
-    """
     payload: dict = {"issue_number": ISSUE}
     if stamp is not None:
         payload[role_quota_ledger.SESSION_ROLE_KEY] = (
@@ -115,9 +84,6 @@ def _window_events(state: dict) -> list[dict]:
     return [e for e in state["events"] if e["kind"] == "throttle_window_set"]
 
 
-# --- role_key_for_session: the sidecar read -----------------------------------
-
-
 def _write_devin_sidecar(sessions_dir: Path, payload: object) -> Path:
     sessions_dir.mkdir(parents=True, exist_ok=True)
     path = sessions_dir / f"issue-{ISSUE}.json"
@@ -154,7 +120,6 @@ def test_role_key_for_session_yields_none(tmp_path: Path, payload: object) -> No
 
 
 def test_role_key_for_session_unknown_adapter_kind(tmp_path: Path) -> None:
-    """An adapter_kind with no harness mapping can never name a sidecar."""
     sessions_dir = tmp_path / "sessions"
     _write_devin_sidecar(
         sessions_dir,
@@ -164,8 +129,6 @@ def test_role_key_for_session_unknown_adapter_kind(tmp_path: Path) -> None:
 
 
 def test_role_key_for_view_unpacks_to_a_pair_of_nones(tmp_path: Path) -> None:
-    """The one unwrapping site: every caller gets ``(None, None)`` unstamped,
-    never ``None`` itself."""
     sessions_dir = tmp_path / "sessions"
     w = _worker()
     assert role_quota_ledger.role_key_for_view(sessions_dir, w) == (None, None)
@@ -174,9 +137,6 @@ def test_role_key_for_view_unpacks_to_a_pair_of_nones(tmp_path: Path) -> None:
         {role_quota_ledger.SESSION_ROLE_KEY: role_quota_ledger.session_stamp("worker", *STAMP, 0)},
     )
     assert role_quota_ledger.role_key_for_view(sessions_dir, w) == STAMP
-
-
-# --- dead_sessions._persist_failure --------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -189,9 +149,6 @@ def test_role_key_for_view_unpacks_to_a_pair_of_nones(tmp_path: Path) -> None:
 def test_persist_failure_stamps_the_window_with_the_dead_sessions_role_key(
     tmp_path: Path, launch_failure: bool, source: str
 ) -> None:
-    """Both ``_persist_failure`` sources stamp the window with the dying
-    session's role entry; dropping the stamp reverts to adapter-wide
-    blocking for a fallback's window."""
     ctx, state_file = _ctx(tmp_path)
     _stamp_sidecar(ctx.sessions_dir)
 
@@ -207,8 +164,6 @@ def test_persist_failure_stamps_the_window_with_the_dead_sessions_role_key(
 
 
 def test_persist_failure_without_a_stamp_leaves_the_window_untagged(tmp_path: Path) -> None:
-    """A pre-#2086 sidecar (no ``role_entry``) writes the untagged window
-    shape -- it must keep blocking."""
     ctx, state_file = _ctx(tmp_path)
     _stamp_sidecar(ctx.sessions_dir, stamp=None)
 
@@ -217,9 +172,6 @@ def test_persist_failure_without_a_stamp_leaves_the_window_untagged(tmp_path: Pa
     state = load_state(state_file)
     assert state["throttle_harness"] is None
     assert state["throttle_model"] is None
-
-
-# --- apply_stalled._arm_throttle ------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -236,8 +188,6 @@ def test_persist_failure_without_a_stamp_leaves_the_window_untagged(tmp_path: Pa
 def test_arm_throttle_stamps_the_window_with_the_sessions_role_key(
     tmp_path: Path, source: str, event_source: str
 ) -> None:
-    """Both ``_arm_throttle`` branches stamp the window from the live
-    sidecar -- this lane never reaps it, so the stamp is always readable."""
     sessions_dir = tmp_path / "sessions"
     _write_devin_sidecar(
         sessions_dir,

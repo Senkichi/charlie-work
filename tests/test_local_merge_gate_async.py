@@ -1,24 +1,3 @@
-"""Issue #1974: the local merge gate launches the full suite asynchronously.
-
-Before the fix, ``_local_merge_approved`` ran ``run_full_suite`` synchronously
-inside the supervisor pass -- 33-47 minutes per approved record froze every
-fleet lane. The gate is now a two-phase state machine:
-
-* pass N   -- base-sync merge inline (fast), then ``Popen`` the suite runner
-  (``python -m charlie_work.local_suite_runner``) and return; the claim
-  (``local_suite_pid``/``local_suite_started_at``/``local_suite_log``/head+base
-  SHAs) is persisted on the record;
-* pass N+k -- read ``suite-result.json``/live-pid state, advance the base on
-  green, route to rework on red/timeout, re-sync + relaunch when the base
-  moved, and relaunch (bounded) when the runner died without reporting.
-
-At most one gate is in flight per repository; other approved records get
-``local_merge_deferred``. Every test below drives a real git repo and a real
-``LocalFileGitHub`` backend. The process-behavior tests also spawn real runner
-processes (``python -c`` suites); the bounded-relaunch tests seed gate artifacts
-and use the shared scrubbing fake launch instead.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -64,26 +43,14 @@ from _local_gate_async_fixtures import (  # noqa: E402
 )
 from _local_gate_journal import install_fake_launch
 
-# The gate delegate does ``import charlie_work.workflow as _wf`` at module
-# level, so it may only be imported *after* ``charlie_work.workflow`` has been
-# fully imported -- otherwise delegate discovery sees it partially initialized
-# and raises (the #1798 hazard; same pattern as
-# ``test_issue_1314_operator_queue_followups``).
 from charlie_work.orchestration.local_merge_gate import (  # noqa: E402
     LOCAL_SUITE_GATE_MAX_ORPHANS,
     LOCAL_SUITE_GATE_MAX_RESYNCS,
 )
 
 
-# Suite commands: ``python -c`` bodies keep every test hermetic -- no pytest
-# collection, no imports, deterministic exits. ``suite_command_argv`` appends
-# ``-q --tb=short`` which lands harmlessly in ``sys.argv`` for ``-c``.
-
-
 @pytest.fixture
 def lane_repo() -> Path:
-    """Real git repo under the system temp dir (``$GIT_DIR``-path headroom --
-    see ``test_local_issues_merge_gate.lane_repo``)."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-async-"))
 
 
@@ -99,12 +66,6 @@ def _wait_for_pid_file(app: OrchestratorApp, pr_number: int, timeout_seconds: fl
 
 
 def _kill_any_claimed_gates(app: OrchestratorApp, *pr_numbers: int) -> None:
-    """Kill every suite tree the records claim; tolerant of missing claims.
-
-    Cleanup for the multi-record ordering tests must also cover the buggy
-    shape they assert against -- a run that wrongly launched a second suite
-    leaves a claim on the lower-numbered record too.
-    """
     state = load_state_locked(app.paths.state_file)
     for pr_number in pr_numbers:
         record = state["prs"].get(str(pr_number), {})
@@ -114,8 +75,6 @@ def _kill_any_claimed_gates(app: OrchestratorApp, *pr_numbers: int) -> None:
 
 
 def _strip_claim_fields(app: OrchestratorApp, pr_number: int) -> None:
-    """Erase the in-flight claim -- simulates a crash between the wrapper's
-    Popen and the claim write, or any state loss that orphaned the runner."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         record = state["prs"][str(pr_number)]
@@ -136,7 +95,6 @@ def _strip_claim_fields(app: OrchestratorApp, pr_number: int) -> None:
 
 
 def _backdate_gate_start(app: OrchestratorApp, pr_number: int) -> None:
-    """Age the in-flight claim past ``SUITE_TIMEOUT_SECONDS``."""
     stale = (
         (datetime.now(UTC) - timedelta(seconds=SUITE_TIMEOUT_SECONDS + 60))
         .isoformat()
@@ -146,13 +104,6 @@ def _backdate_gate_start(app: OrchestratorApp, pr_number: int) -> None:
         state = load_state(app.paths.state_file)
         state["prs"][str(pr_number)]["local_suite_started_at"] = stale
         save_state(app.paths.state_file, state)
-
-
-# ---------------------------------------------------------------------------
-# AC: "A fleet pass with an approved local record returns in seconds, not
-# suite-duration. Test: a fake suite command that sleeps, and assert that the
-# pass returns before it exits."
-# ---------------------------------------------------------------------------
 
 
 def test_approved_record_launches_suite_and_pass_returns_immediately(
@@ -177,13 +128,10 @@ def test_approved_record_launches_suite_and_pass_returns_immediately(
     launched = _events_of_kind(app, "local_suite_launched")
     assert len(launched) == 1
     assert launched[0]["payload"]["pid"] == pid
-    # The suite is genuinely still running -- the pass did not wait for it.
     assert is_pid_alive(pid)
 
 
 def test_gate_suite_runs_with_the_reserved_slot_env(lane_repo: Path) -> None:
-    """Issue #2124 wiring: the launched suite sees the plugin armed for the gate
-    role (slot 0), not the agent role."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -207,7 +155,6 @@ def test_gate_suite_runs_with_the_reserved_slot_env(lane_repo: Path) -> None:
 
 
 def test_green_result_advances_base_on_next_pass(lane_repo: Path) -> None:
-    """AC: a green suite result on a later pass advances the base."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -237,7 +184,6 @@ def test_green_result_advances_base_on_next_pass(lane_repo: Path) -> None:
 
 
 def test_red_result_routes_to_rework(lane_repo: Path) -> None:
-    """AC: a red suite result on a later pass routes to rework."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -266,7 +212,6 @@ def test_red_result_routes_to_rework(lane_repo: Path) -> None:
 
 
 def test_second_approved_record_deferred_while_gate_in_flight(lane_repo: Path) -> None:
-    """AC: at most one gate in flight per repo; others get local_merge_deferred."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head7 = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -294,19 +239,12 @@ def test_second_approved_record_deferred_while_gate_in_flight(lane_repo: Path) -
 
 
 def test_unclaimed_lower_record_defers_while_higher_gate_claimed(lane_repo: Path) -> None:
-    """Regression: the one-gate-per-repo bound must not depend on iteration
-    order. A higher-numbered record already holds a live claimed suite; the
-    walk reaches the lower-numbered unclaimed record first, so a flag that
-    only fills in as the walk proceeds would launch a second concurrent
-    suite. PR 7 must defer, not launch."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head7 = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
     head9 = _make_branch(lane_repo, "agent/issue-9-z", "c.py", "c = 1\n")
     config = _lane_config(lane_repo, issues_dir, dispatch={"test_command": SLEEP_SUITE})
     app = _lane_app(lane_repo, issues_dir, config=config)
-    # Only the higher-numbered record is approved for the first pass, so it
-    # owns the in-flight gate; the lower-numbered record is approved after.
     _seed_approved(app, issues_dir, 9, "agent/issue-9-z", head9)
     first = app._local_merge_approved()
     assert first[0]["outcome"] == "suite_launched"
@@ -324,8 +262,6 @@ def test_unclaimed_lower_record_defers_while_higher_gate_claimed(lane_repo: Path
         assert deferred[-1]["payload"]["issue_number"] == 7
         assert "in flight" in deferred[-1]["payload"]["detail"]
         state = load_state_locked(app.paths.state_file)
-        # No second runner pid or claim for the deferred record, and PR 9's
-        # suite is still the only one running.
         assert state["prs"]["7"]["status"] == "approved"
         assert state["prs"]["7"].get("local_suite_pid") is None
         assert int(state["prs"]["9"]["local_suite_pid"]) == pid9
@@ -336,10 +272,6 @@ def test_unclaimed_lower_record_defers_while_higher_gate_claimed(lane_repo: Path
 
 
 def test_unclaimed_lower_record_defers_while_higher_runner_adopted(lane_repo: Path) -> None:
-    """Same ordering bound through the crash-recovery path: a live
-    ``suite-runner.json`` on a higher-numbered record whose claim write never
-    landed still holds the gate -- the adopt step re-attaches it and the
-    lower-numbered unclaimed record defers rather than launching beside it."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head7 = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -371,8 +303,6 @@ def test_unclaimed_lower_record_defers_while_higher_runner_adopted(lane_repo: Pa
 
 
 def test_restart_mid_suite_resumes_no_double_launch(lane_repo: Path) -> None:
-    """AC: a supervisor restart mid-suite resumes from persisted state and
-    never runs the suite twice at once."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -384,8 +314,6 @@ def test_restart_mid_suite_resumes_no_double_launch(lane_repo: Path) -> None:
     pid = int(load_state_locked(app.paths.state_file)["prs"]["7"]["local_suite_pid"])
 
     try:
-        # "Restart": a fresh OrchestratorApp on the same state -- the only
-        # continuity is the persisted claim plus the live runner process.
         restarted = _lane_app(lane_repo, issues_dir, config=config)
         results = restarted._local_merge_approved()
 
@@ -399,9 +327,6 @@ def test_restart_mid_suite_resumes_no_double_launch(lane_repo: Path) -> None:
 
 
 def test_lost_claim_adopts_live_runner_via_pid_file(lane_repo: Path) -> None:
-    """Crash window: the wrapper outlived a claim write that never landed (or
-    was lost). The pid file it wrote re-attaches the gate instead of launching
-    a second suite."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -428,8 +353,6 @@ def test_lost_claim_adopts_live_runner_via_pid_file(lane_repo: Path) -> None:
 
 
 def test_base_moved_during_suite_resyncs_and_relaunches(lane_repo: Path) -> None:
-    """AC: base-moved-during-suite causes a re-sync and relaunch -- the merge
-    must never land a head that wasn't tested against the current base."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -439,7 +362,6 @@ def test_base_moved_during_suite_resyncs_and_relaunches(lane_repo: Path) -> None
     app._local_merge_approved()
     first = _wait_for_result(app, 7)
     assert first["ok"] is True
-    # The base advances AFTER the suite under test finished.
     _commit_file(lane_repo, "base_new.py", "n = 1\n", "base moved during suite")
     moved_base = branch_head_sha(lane_repo, "main")
 
@@ -451,8 +373,6 @@ def test_base_moved_during_suite_resyncs_and_relaunches(lane_repo: Path) -> None
     assert record["local_suite_resync_count"] == 1
     assert not is_ancestor(lane_repo, head, branch_head_sha(lane_repo, "main"))
 
-    # The relaunched suite runs green against the resynced base; the next
-    # pass is free to merge.
     second = _wait_for_result(app, 7)
     assert second["ok"] is True
     results = app._local_merge_approved()
@@ -461,8 +381,6 @@ def test_base_moved_during_suite_resyncs_and_relaunches(lane_repo: Path) -> None
 
 
 def test_timeout_kills_tree_and_relaunches_without_rework(lane_repo: Path) -> None:
-    """Runtime beyond the suite timeout kills the process tree and relaunches
-    (#2127: wall clock measures the host, so it is never a rework)."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -493,8 +411,6 @@ def test_timeout_kills_tree_and_relaunches_without_rework(lane_repo: Path) -> No
 def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """A runner that died without writing a result is never green: the gate
-    relaunches (bounded), then escalates the infrastructure anomaly."""
     fake = install_fake_launch(monkeypatch)
     fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
@@ -513,7 +429,6 @@ def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
     assert results[0]["reason"] == "orphaned_gate"
     record = load_state_locked(app.paths.state_file)["prs"]["7"]
     assert record["local_suite_orphan_count"] == LOCAL_SUITE_GATE_MAX_ORPHANS
-    # Never green on a missing result.
     assert record["status"] == "approved"
     assert len(fake.calls) == 2
 
@@ -530,8 +445,6 @@ def test_dead_pid_missing_result_relaunches_bounded_then_escalates(
 def test_malformed_result_file_is_never_green(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """A result file the gate cannot parse is not a green suite -- the record
-    stays approved and the gate relaunches rather than merging unverified."""
     fake = install_fake_launch(monkeypatch)
     fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
@@ -558,8 +471,6 @@ def test_malformed_result_file_is_never_green(
 def test_result_for_wrong_head_is_not_accepted(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """A result file from an earlier gate epoch (different head under test)
-    must not resolve the current claim -- missing-result safety."""
     fake = install_fake_launch(monkeypatch)
     fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
@@ -569,7 +480,6 @@ def test_result_for_wrong_head_is_not_accepted(
     _seed_approved(app, issues_dir, 7, "agent/issue-7-x", head)
     paths = _gate_paths(app, 7)
     paths.gate_dir.mkdir(parents=True, exist_ok=True)
-    # Stale green result stamped for a different head.
     paths.result.write_text(
         '{"ok": true, "returncode": 0, "head_sha": "deadbeef", "argv": []}',
         encoding="utf-8",
@@ -587,9 +497,6 @@ def test_result_for_wrong_head_is_not_accepted(
 def test_resync_bound_escalates_when_base_never_settles(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """A base that keeps moving during the suite is bounded: after
-    ``LOCAL_SUITE_GATE_MAX_RESYNCS`` relaunches the gate escalates instead of
-    spinning forever."""
     fake = install_fake_launch(monkeypatch)
     fake_host(probe=FakeProcessProbe({}))
     _init_repo(lane_repo)
@@ -632,9 +539,6 @@ def test_resync_bound_escalates_when_base_never_settles(
 
 
 def test_gate_aborted_when_record_leaves_approved(lane_repo: Path) -> None:
-    """An approved record re-routed (operator escalation, packet void) while
-    its suite runs must kill the tree and clear the claim -- a stray gate
-    must not keep running or falsely resolve later."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -657,10 +561,6 @@ def test_gate_aborted_when_record_leaves_approved(lane_repo: Path) -> None:
 
 
 def test_gate_runner_tree_is_host_load_attributable(lane_repo: Path) -> None:
-    """AC: the host-load governor counts the gate's pytest tree. The wrapper
-    argv itself carries the state-dir marker (``--result`` under
-    ``.var/charlie-work/dispatches/``) so the tree attributes even when the
-    suite's own command line is pathless (``uv run pytest``)."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     config = _lane_config(lane_repo, issues_dir)
@@ -692,8 +592,6 @@ def test_gate_runner_tree_is_host_load_attributable(lane_repo: Path) -> None:
 
 
 def test_suite_log_captures_output_under_dispatch_dir(lane_repo: Path) -> None:
-    """The suite's stdout+stderr stream to ``suite.log`` under the lane's
-    dispatch dir so a red gate's tail is recoverable for the rework brief."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -715,10 +613,6 @@ def test_suite_log_captures_output_under_dispatch_dir(lane_repo: Path) -> None:
 
 
 def test_ff_deferral_keeps_green_pairing_and_retries_merge_only(lane_repo: Path) -> None:
-    """Issue #2189: a green suite whose fast-forward is deferred (the base
-    checkout is dirty on a path the branch touches) must not re-run the suite
-    once the dirt clears -- the tested head/base pairing is unchanged, so the
-    next pass retries the merge alone."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -727,8 +621,6 @@ def test_ff_deferral_keeps_green_pairing_and_retries_merge_only(lane_repo: Path)
 
     app._local_merge_approved()
     assert _wait_for_result(app, 7)["ok"] is True
-    # Operator WIP in the base checkout on a path the branch adds: the
-    # ``git merge --ff-only`` refuses to overwrite it.
     dirt = lane_repo / "a.py"
     dirt.write_text("operator wip\n", encoding="utf-8")
 
@@ -736,8 +628,6 @@ def test_ff_deferral_keeps_green_pairing_and_retries_merge_only(lane_repo: Path)
     assert results[0]["outcome"] == "deferred"
     launches_before = len(_events_of_kind(app, "local_suite_launched"))
 
-    # A deferred pairing still holds the gate: re-deferring while dirty
-    # must not relaunch either.
     results = app._local_merge_approved()
     assert results[0]["outcome"] == "deferred"
     assert len(_events_of_kind(app, "local_suite_launched")) == launches_before
@@ -755,9 +645,6 @@ def test_ff_deferral_keeps_green_pairing_and_retries_merge_only(lane_repo: Path)
 
 
 def test_ff_deferral_then_base_moves_relaunches_suite(lane_repo: Path) -> None:
-    """Issue #2189: the retained green pairing is only honoured while the base
-    is unchanged -- a base that advances after the deferral invalidates it and
-    the gate re-syncs and re-runs, exactly as before."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")

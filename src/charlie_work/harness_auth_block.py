@@ -1,45 +1,3 @@
-"""Harness-auth fault response (issue #2810).
-
-A harness CLI that cannot authenticate (``devin`` with a dead or missing
-credential) fails *every* launch on that harness the same way, whatever the
-issue, repo or model. Before this module the fleet never noticed: each death was
-charged to its own issue and the next pass launched again (31 dispatches in 22
-hours on the operator host). This module is the fleet-level response, built from
-parts that already exist rather than a second mechanism:
-
-* **Classify** -- ``throttle_signatures.devin_harness_auth_evidence`` (declared on
-  ``AdapterFateProfile.harness_auth_evidence``) turns the dead session's log into
-  the failure kind ``harness_auth_failed``; the kind is exempt from every cap
-  through ``is_provider_throttle_failure``.
-* **Block** -- ``role_quota_ledger.record_classified_death`` records a
-  harness-wide block in the existing quota ledger; ``role_selection`` routes
-  every chain around it and ``worker_launch_gate`` defers an exhausted chain as
-  ``harness_auth_blocked``. Live sessions are untouched.
-* **Alert once** -- :func:`run_fleet_pass` claims the episode's alert in the
-  ledger (so racing passes cannot both send it), emits ``harness_auth_blocked``
-  and one ``notify`` digest.
-* **Resume** -- in two stages, driven by the same pass. Stage A
-  (:func:`run_stage_a`) runs the harness's own ``auth status`` in a sanitized
-  environment once the block's window lapses; red re-arms the window with no
-  launch. Green only *permits* Stage B: :func:`decide_for_harness` admits exactly
-  one real launch as the probe, through ``fleet_provider_throttle``'s admit-one /
-  survival gate under the key ``harness_auth:<harness>``. The harness reopens when
-  that probe outlives the survival period (:func:`run_fleet_pass` then ends the
-  episode and emits ``harness_auth_resumed``); a probe that dies of the signature
-  re-arms the block with the ledger's escalating backoff and sends no second
-  alert for the same episode.
-
-Stage A deliberately does not trust ``devin auth status``'s exit code: it exits 0
-and prints "Logged in" while its team-info section reports the invalid-key error
-(owner comment on #2810). It is green only for exit 0 with no auth-error text, and
-even then it is a cheap pre-filter, not proof: the Stage B launch is the proof that
-the credential works (the team-settings fetch succeeds and the worker stays up).
-
-``fleet.harness_auth_block_enabled: false`` is the kill switch: nothing here
-classifies, blocks, probes or alerts, and an already-recorded block is ignored by
-every reader (``role_quota_ledger.load_restrictions(harness_auth=False)``).
-"""
-
 from __future__ import annotations
 
 import logging
@@ -59,26 +17,14 @@ from .subprocess_runner import RunResult, run_captured
 
 logger = logging.getLogger(__name__)
 
-#: Bound on the Stage A ``auth status`` subprocess (timeout counts as red).
 STAGE_A_TIMEOUT_SECONDS = 20
 
-#: Probe-marker key prefix in ``provider_resume_probe.json``.
 PROBE_KEY_PREFIX = "harness_auth:"
 
-#: Scratch directory (under the fleet dir) the Stage A subprocess runs in, so
-#: ``sanitize_env``'s per-target tmp/gh-config directories never touch a worktree.
 PROBE_DIRNAME = "harness_auth_probe"
 
-#: ``<harness> -> args`` of its credential-status command, appended to the
-#: harness's own executable. A harness is listed only once its real output has
-#: been captured -- it is the Stage A counterpart of
-#: ``AdapterFateProfile.harness_auth_evidence``. A harness with a block but no
-#: entry here skips Stage A (green) and lets the one real probe launch decide.
 _STATUS_ARGS: Mapping[str, tuple[str, ...]] = {"devin-shell": ("auth", "status")}
 
-# Output of the status command that means the credential is NOT working,
-# whatever the exit code: the CLI's own "not logged in", the server-side
-# rejection, and a failed team-settings fetch (the call the invalid key fails).
 _STAGE_A_RED = re.compile(
     r"Not logged in|Authentication required:\s*invalid api key|"
     r"Failed to (?:load|fetch) team settings",
@@ -87,26 +33,10 @@ _STAGE_A_RED = re.compile(
 
 
 def probe_key(harness: str) -> str:
-    """The ``provider_resume_probe.json`` key of ``harness``'s resume probe."""
     return f"{PROBE_KEY_PREFIX}{harness}"
 
 
 def _repo_from_worktree_path(worktree_path: str) -> str | None:
-    """The repo name a worker worktree path belongs to, or ``None`` for an unknown shape.
-
-    Two layouts put a ``worktrees`` directory in the path (``paths.worktree_roots``):
-
-    * the default, ``<repo>/.var/<state dir>/worktrees/<slug>`` -- the repo is the
-      directory that owns the ``.var`` root, *not* the state dir (``charlie-work``)
-      that sits right above ``worktrees``;
-    * the host I/O volume, ``<worker_root>/<repo name>/worktrees/<slug>`` -- the
-      repo is the component right above ``worktrees``.
-
-    ``.var`` only counts as the repo's state root when it is one or two
-    components above ``worktrees`` (``.var/worktrees`` or ``.var/<state dir>/
-    worktrees``), so a host I/O ``worker_root`` that merely contains a ``.var``
-    directory further up is not mistaken for one.
-    """
     parts = Path(worktree_path).parts
     for index in range(len(parts) - 1, 0, -1):
         if parts[index] != layout.WORKTREES_DIRNAME:
@@ -119,14 +49,6 @@ def _repo_from_worktree_path(worktree_path: str) -> str | None:
 
 
 def session_repo_label(payload: Mapping[str, Any], sessions_dir: Path) -> str | None:
-    """Best-effort repo name of a dead session, for the alert's "affected" list.
-
-    The sidecar carries no repo field, so it is read off the layout: the repo
-    owning the session's ``worktree_path`` (:func:`_repo_from_worktree_path`),
-    else the directory that owns the ``.var`` state root ``sessions_dir`` lives
-    under. ``None`` when neither shape fits (the issue number is still recorded
-    by the caller's ledger write only when a repo is known).
-    """
     worktree_path = payload.get("worktree_path")
     if isinstance(worktree_path, str) and worktree_path:
         label = _repo_from_worktree_path(worktree_path)
@@ -142,12 +64,6 @@ def session_repo_label(payload: Mapping[str, Any], sessions_dir: Path) -> str | 
 def death_hook_fields(
     adapter_kind: str, log_path: Path, payload: Mapping[str, Any], sessions_dir: Path
 ) -> dict[str, str | None]:
-    """Extra ``record_classified_death`` fields for a ``harness_auth_failed`` death.
-
-    ``harness`` (so an unstamped, pre-#2086 sidecar still blocks), ``evidence``
-    (the line the classification fired on) and ``repo``. Never raises.
-    """
-    # Lazy: adapter_fate_profile imports the adapter modules' dependencies.
     from . import adapter_fate_profile
     from .failure_classifier import harness_auth_evidence_from_log
 
@@ -168,15 +84,8 @@ def death_hook_fields(
     }
 
 
-# ---------------------------------------------------------------------------
-# Stage A -- the cheap credential check.
-# ---------------------------------------------------------------------------
-
-
 @dataclass(frozen=True)
 class StageAResult:
-    """Outcome of the credential check: ``green`` plus a short operator-readable reason."""
-
     green: bool
     detail: str
 
@@ -198,19 +107,6 @@ def run_stage_a(
     fleet_dir_override: str | None = None,
     runner: Callable[..., RunResult] = run_captured,
 ) -> StageAResult:
-    """Run the harness's credential-status command in a sanitized environment.
-
-    Red: a non-zero exit, a timeout, a missing binary, or any output matching
-    :data:`_STAGE_A_RED` (checked even on exit 0 -- the exit code is not trusted).
-    Green otherwise; a harness with no declared status command is green by
-    default (the one real probe launch decides). Never raises: the subprocess
-    comes back as a value (``run_captured``).
-
-    The command runs under :func:`env_sanitize.sanitize_env` passed as the full
-    ``base_env`` -- layering it onto ``os.environ`` could not drop an ambient
-    ``ACP_BACKEND`` (issue #2784), which would make a daemon started from an IDE
-    terminal read "Not logged in" forever and never resume.
-    """
     command = _status_command(harness, config)
     if command is None:
         return StageAResult(True, "no credential-status command declared; one real launch decides")
@@ -238,30 +134,9 @@ def run_stage_a(
     return StageAResult(True, f"`{command_text}` shows no auth error")
 
 
-# ---------------------------------------------------------------------------
-# Stage B -- the launch gate (one real launch as the probe).
-# ---------------------------------------------------------------------------
-
-
 def decide_for_harness(
     harness: str, *, fleet_dir_override: str | None = None, now: datetime | None = None
 ) -> Any:
-    """The harness-auth half of the fleet launch gate, or ``None`` for "not blocked".
-
-    ``None`` when ``harness`` has no open block episode. Otherwise a
-    ``ResumeDecision`` flagged ``harness_auth``:
-
-    * ``defer_throttled`` while the block's window is live, or has lapsed but
-      Stage A has not yet passed for it (a launch must never be the credential
-      check);
-    * then ``fleet_provider_throttle.decide_probe_gate`` under
-      :func:`probe_key`: ``admit_one`` (carrying the probe key so the launch
-      stamps it), ``defer_probe`` while the probe is inside the survival period,
-      and ``open`` once it provably outlived it.
-
-    A survival the gate observes is persisted here so a probe that later exits
-    normally cannot put the fleet back into single-launch mode.
-    """
     from . import fleet_provider_throttle
 
     block = role_quota_ledger.read_harness_block(harness)
@@ -286,11 +161,6 @@ def decide_for_harness(
         probe_survived=False,
         probe_keys=(key,) if gate.action == "admit_one" else (),
     )
-
-
-# ---------------------------------------------------------------------------
-# The fleet pass: alert once, run Stage A, end the episode on a surviving probe.
-# ---------------------------------------------------------------------------
 
 
 def _iso(moment: datetime) -> str:
@@ -372,29 +242,11 @@ def run_fleet_pass(
     now: datetime | None = None,
     stage_a: Callable[..., StageAResult] = run_stage_a,
 ) -> list[str]:
-    """One fleet-pass step over every open harness-auth block; returns what it did.
-
-    For each harness block with an open episode:
-
-    1. take the episode's alert claim and, if this call won it, emit
-       ``harness_auth_blocked`` and the notify digest (exactly once per episode);
-    2. once the window has lapsed, run Stage A: green stamps the block so one
-       probe launch may be admitted, red re-arms the window *without* escalating
-       (no launch happened);
-    3. once Stage A passed and the probe outlived the survival period, end the
-       episode and emit ``harness_auth_resumed``.
-
-    A no-op under ``dry_run`` or with the kill switch off. Never raises: a failure
-    on one harness is logged and the pass moves on.
-    """
     if dry_run or config is None or not harness_auth_enabled(config):
         return []
     from . import fleet_provider_throttle
     from .fleet_paths import fleet_dir
 
-    # The state file ``fleet_loop`` itself writes -- derived here, from the one
-    # ``fleet_dir_override`` the pass already holds, so the caller cannot hand in
-    # a path that disagrees with the fleet directory the probe/Stage A use.
     fleet_state_path = layout.state_file_path(fleet_dir(override=fleet_dir_override))
     resolved_now = (now if now is not None else datetime.now(UTC)).replace(microsecond=0)
     actions: list[str] = []

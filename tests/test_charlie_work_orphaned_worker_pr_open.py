@@ -1,9 +1,3 @@
-"""Orphaned-worker unreviewed-open-PR advancement and drift bookkeeping: pr_open label advancement, label-failure fallback, rework-status advance-not-reset, and drift-fingerprint clearing on redispatch.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
-wave 5/8).
-"""
-
 from __future__ import annotations
 
 import json
@@ -33,16 +27,6 @@ from charlie_work.workflow import OrchestratorApp
 def test_orphaned_worker_approved_without_rework_status_still_drifts(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """#2135 (supersedes #1109): an approved PR whose PR state carries no
-    ``status="rework_requested"`` is still a post-approval rework when its issue
-    is ``dispatched`` -- carry-forward can rewrite the status back to ``approved``
-    mid-rework -- so the dead worker is recovered instead of wedging as
-    ``dead_worker_unsafe_to_auto_reset`` drift.
-
-    The leaf name predates #2135 and is kept so the collect-only gate sees the
-    test as modified rather than removed.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -57,8 +41,6 @@ def test_orphaned_worker_approved_without_rework_status_still_drifts(
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
-    # Approved but NO status="rework_requested" -- no evidence a rework lane
-    # dispatched this worker.
     state["prs"]["100"] = {
         "decision": "approved",
         "reviewed_head_sha": "abc123",
@@ -103,7 +85,6 @@ def test_orphaned_worker_approved_without_rework_status_still_drifts(
     state = load_state(paths.state_file)
     entry = state["issues"]["1109"]
 
-    # Recovered to the rework lane, no drift.
     assert entry.get("status") == "rework_requested"
 
     events = state.get("events", [])
@@ -116,13 +97,6 @@ def test_orphaned_worker_approved_without_rework_status_still_drifts(
 def test_orphaned_worker_drift_fingerprint_cleared_on_redispatch(
     tmp_path: Path, fake_host, monkeypatch
 ) -> None:
-    """Issue #457 review: a fresh dispatch clears the drift fingerprint.
-
-    Without this, a worker that dies twice in the same failure class would
-    recompute an identical fingerprint and the second orphaned_worker_drift
-    event would be suppressed forever.
-    """
-
     from charlie_work.adapters import SessionDispatchResult
 
     config = OrchestratorConfig(
@@ -135,9 +109,6 @@ def test_orphaned_worker_drift_fingerprint_cleared_on_redispatch(
     class FakeGitHubForOrphan(FakeGitHub):
         def __init__(self):
             super().__init__()
-            # Issue #457 must appear in issue_list() (the open-issue snapshot)
-            # as well as issue_view(), so the branch-issue validator added in
-            # issue #1229 accepts agent/issue-457 as a real open issue.
             self.issues = [
                 *self.issues,
                 {
@@ -189,11 +160,6 @@ def test_orphaned_worker_drift_fingerprint_cleared_on_redispatch(
     }
     save_state(paths.state_file, state)
 
-    # Issue #1229: review_decision() reads from the file, not state.json.
-    # Without a review-decision.json file, last_decision is None, which
-    # routes through the #1128 pr-open transition instead of the
-    # dead_worker_unsafe_to_auto_reset drift path this test exercises.
-    # Write the file so last_decision is "approved" as the state entry implies.
     pr_dir = paths.prs / "pr-100"
     pr_dir.mkdir(parents=True, exist_ok=True)
     (pr_dir / "review-decision.json").write_text(
@@ -218,8 +184,6 @@ def test_orphaned_worker_drift_fingerprint_cleared_on_redispatch(
     assert drift_events[0]["payload"]["reason"] == "dead_worker_unsafe_to_auto_reset"
     assert "orphan_drift_fingerprint" in state["issues"]["457"]
 
-    # Simulate an external claim reset/redispatch: the issue returns to the
-    # rework queue and dispatch_rework claims it again.
     state = load_state(paths.state_file)
     state["issues"]["457"]["status"] = "rework_requested"
     save_state(paths.state_file, state)
@@ -255,7 +219,6 @@ def test_orphaned_worker_drift_fingerprint_cleared_on_redispatch(
     assert state["issues"]["457"]["status"] == "dispatched"
     assert "orphan_drift_fingerprint" not in state["issues"]["457"]
 
-    # Force the identical drift conditions again after the redispatch.
     with host_probe(monkeypatch, alive=False):
         _detect_and_handle_orphaned_workers(
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
@@ -273,18 +236,6 @@ def test_orphaned_worker_drift_fingerprint_cleared_on_redispatch(
 def test_orphaned_worker_unreviewed_open_pr_pending_file_advances_to_pr_open(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1362 Stage 1 regression: a dead worker with an OPEN PR that has
-    a *pending* placeholder ``review-decision.json`` (not a missing file, and
-    no ``decision`` recorded in state.json either) must still be advanced
-    from ``agent:in-progress`` to ``agent:pr-open`` -- a pending packet is
-    "no verdict yet" exactly like a wholly-absent decision file, per the
-    #1128 intent this lane implements. The single-reader predicate must check
-    both ``.missing`` and a ``pending`` decision, not ``.missing`` alone --
-    narrowing to ``.missing`` only would silently exclude this PR and
-    re-strand the issue on ``agent:in-progress``, the precise #1128 failure
-    this lane exists to fix.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -302,8 +253,6 @@ def test_orphaned_worker_unreviewed_open_pr_pending_file_advances_to_pr_open(
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
-    # No ``decision`` key in state -- but the flat file records a pending
-    # placeholder, not a missing file.
     state["prs"]["1585"] = {}
     save_state(paths.state_file, state)
 
@@ -368,7 +317,6 @@ def test_orphaned_worker_unreviewed_open_pr_pending_file_advances_to_pr_open(
     assert payload["pr_number"] == 1585
     assert payload["reason"] == "dead_worker_unsafe_to_auto_reset_open_unreviewed_pr"
 
-    # The label swap mirrors the orphaned_worker_opened_pr lane.
     assert (1578, in_progress) in fake_gh.labels_removed
     assert (1578, pr_open) in fake_gh.labels_added
 
@@ -376,12 +324,6 @@ def test_orphaned_worker_unreviewed_open_pr_pending_file_advances_to_pr_open(
 def test_orphaned_worker_unreviewed_open_pr_advances_to_pr_open(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1128: a dead worker with an OPEN, unreviewed PR (no decision)
-    must be advanced from ``agent:in-progress`` to ``agent:pr-open`` so review
-    dispatch can claim the salvage PR.  Before the fix this cell advanced no
-    label and the issue sat on ``agent:in-progress`` indefinitely.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -399,7 +341,6 @@ def test_orphaned_worker_unreviewed_open_pr_advances_to_pr_open(
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
-    # No ``decision`` key -- the PR has not been reviewed yet.
     state["prs"]["1585"] = {
         "reviewed_head_sha": None,
     }
@@ -464,16 +405,12 @@ def test_orphaned_worker_unreviewed_open_pr_advances_to_pr_open(
     assert payload["label_write_ok"] is True
     assert in_progress in payload["removed_labels"]
 
-    # No drift should be emitted -- the transition succeeded.
     drift_events = [e for e in events if e.get("kind") == "orphaned_worker_drift"]
     assert drift_events == []
 
-    # The label swap mirrors the orphaned_worker_opened_pr lane.
     assert (1578, in_progress) in fake_gh.labels_removed
     assert (1578, pr_open) in fake_gh.labels_added
 
-    # A second pass must not re-advance or re-emit (status is no longer
-    # dispatched, so the sweep skips it entirely).
     with host_probe(monkeypatch, alive=False):
         _detect_and_handle_orphaned_workers(
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
@@ -488,17 +425,6 @@ def test_orphaned_worker_unreviewed_open_pr_advances_to_pr_open(
 def test_orphaned_worker_unreviewed_open_pr_credits_worker_death(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Job-cannon #1320: before this fix, the #1128 advance-to-pr-open lane
-    was the one dead-worker branch (of four across this file and
-    ``dead_worker_reap.py``) that never touched ``worker_death_at`` -- a
-    redispatch that ended here read back as an uncredited no-op on every
-    later no-op-rework-cap check in ``state_dispatch_rework.py``
-    (``no_op_count = len(redispatch_at) - len(worker_death_at)``),
-    overstating the count and contributing to false escalation. Assert the
-    death is now credited here exactly as it already was in the
-    request_changes/approved sibling branches.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -517,7 +443,6 @@ def test_orphaned_worker_unreviewed_open_pr_credits_worker_death(
         "dispatched_at": "2024-01-01T00:00:00Z",
         "redispatch_at": ["2026-01-01T00:00:00Z"],
     }
-    # No ``decision`` key -- the PR has not been reviewed yet.
     state["prs"]["1585"] = {
         "reviewed_head_sha": None,
     }
@@ -568,11 +493,7 @@ def test_orphaned_worker_unreviewed_open_pr_credits_worker_death(
     entry = state["issues"]["1578"]
     assert entry["status"] == PASSIVE_OPEN_STATUS
 
-    # The core assertion: this death must now be credited. Before the fix,
-    # this list stayed empty regardless of how many workers died here.
     assert len(entry.get("worker_death_at", [])) == 1
-    # redispatch_at is untouched by this branch -- only worker_death_at is
-    # the crediting mechanism's job.
     assert entry["redispatch_at"] == ["2026-01-01T00:00:00Z"]
 
     events = state.get("events", [])
@@ -580,11 +501,8 @@ def test_orphaned_worker_unreviewed_open_pr_credits_worker_death(
     assert len(advance_events) == 1
     payload = advance_events[0]["payload"]
     assert payload["reason"] == "dead_worker_unsafe_to_auto_reset_open_unreviewed_pr"
-    # The event payload records the credited timestamp too, matching the
-    # shape of the request_changes/approved sibling branches' events.
     assert "worker_death_at" in payload
 
-    # The label swap mirrors the orphaned_worker_opened_pr lane.
     assert (1578, in_progress) in fake_gh.labels_removed
     assert (1578, pr_open) in fake_gh.labels_added
 
@@ -592,11 +510,6 @@ def test_orphaned_worker_unreviewed_open_pr_credits_worker_death(
 def test_orphaned_worker_unreviewed_open_pr_label_failure_falls_back_to_drift(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1128: when the label write fails, the sweep must keep the
-    conservative drift behavior (stay ``dispatched``, emit drift once) so the
-    next pass re-attempts the transition rather than resetting the worker.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -648,7 +561,6 @@ def test_orphaned_worker_unreviewed_open_pr_label_failure_falls_back_to_drift(
             ]
 
         def remove_issue_label(self, number: int, label: str) -> bool:
-            # Simulate a transient GitHub API failure on the label removal.
             return False
 
     fake_gh = FakeGitHubForOrphan()
@@ -665,8 +577,6 @@ def test_orphaned_worker_unreviewed_open_pr_label_failure_falls_back_to_drift(
 
     state = load_state(paths.state_file)
     entry = state["issues"]["1578"]
-    # Label write failed -- status must stay dispatched so the next pass
-    # re-attempts rather than leaving the issue in a half-transitioned state.
     assert entry["status"] == "dispatched"
 
     events = state.get("events", [])
@@ -684,20 +594,6 @@ def test_orphaned_worker_unreviewed_open_pr_label_failure_falls_back_to_drift(
 def test_orphaned_worker_unreviewed_pr_with_rework_status_advances_not_resets(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1128 rework after merge with #1109: an issue that could plausibly
-    match both lanes -- ``last_decision`` is None (the #1128 condition) while
-    ``pr_state.status`` is ``"rework_requested"`` (part of the #1109 condition) --
-    must go through the #1128 advance-to-pr-open lane, NOT the #1109
-    auto-reset-to-rework_requested lane.
-
-    The ``if``/``else`` structure keys the #1109 lane on
-    ``last_decision == "approved"``; a PR with no decision but a
-    ``rework_requested`` status is an inconsistent state that the #1109 guard
-    correctly rejects (no evidence an approved review dispatched this worker).
-    The #1128 lane then advances it to ``pr-open`` so review can assess it,
-    rather than guessing a re-dispatch.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -715,8 +611,6 @@ def test_orphaned_worker_unreviewed_pr_with_rework_status_advances_not_resets(
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
-    # No ``decision`` key (last_decision will be None), but PR-state status
-    # is ``rework_requested`` -- this is the "plausibly matches both" edge.
     state["prs"]["1585"] = {
         "status": "rework_requested",
         "reviewed_head_sha": None,
@@ -767,8 +661,6 @@ def test_orphaned_worker_unreviewed_pr_with_rework_status_advances_not_resets(
     state = load_state(paths.state_file)
     entry = state["issues"]["1578"]
 
-    # Must advance to pr-open (#1128 lane), NOT reset to rework_requested
-    # (#1109 lane).
     assert entry["status"] == PASSIVE_OPEN_STATUS, (
         f"expected open_passive (#1128 lane), got {entry['status']!r}"
     )
@@ -781,7 +673,6 @@ def test_orphaned_worker_unreviewed_pr_with_rework_status_advances_not_resets(
         == "dead_worker_unsafe_to_auto_reset_open_unreviewed_pr"
     )
 
-    # #1109 lane must NOT fire -- no recovered event, no clean_exit_no_op drift.
     recovered_events = [e for e in events if e.get("kind") == "orphaned_worker_recovered"]
     assert recovered_events == [], "#1109 auto-reset must not misfire on a None-decision PR"
 
@@ -793,6 +684,5 @@ def test_orphaned_worker_unreviewed_pr_with_rework_status_advances_not_resets(
     ]
     assert clean_exit_drifts == [], "#1109 clean-exit-no-op drift must not misfire"
 
-    # The label swap mirrors the #1128 lane.
     assert (1578, in_progress) in fake_gh.labels_removed
     assert (1578, pr_open) in fake_gh.labels_added

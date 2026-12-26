@@ -1,20 +1,3 @@
-"""Regression tests for per-pass GitHub list-cache invalidation.
-
-A long-running supervisor (``charlie fleet supervise``) reuses one
-``OrchestratorApp`` -- and therefore one ``GitHub`` instance -- across many
-loop passes. The list cache exists to dedupe expensive list calls *within*
-one pass; before this fix nothing ever cleared it, so a daemon's very first
-pass froze the issue/PR list snapshot for the entire process lifetime:
-issues filed or PRs opened after startup stayed invisible until the daemon
-restarted (observed live 2026-07-24: intake frozen at a stale 10-issue set
-while two freshly filed ``automated-ready`` issues sat unseen for an hour).
-
-The invariant, enforced at the pass boundary (``_loop_body``): every
-orchestrator pass begins with ``gh.invalidate_list_cache()`` and therefore
-observes a fresh GitHub snapshot, no matter how many passes share one
-process.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -30,12 +13,6 @@ from _fakes_github import FakeGitHub
 
 
 def _counting_github(tmp_path: Path, counter: dict[str, int]):
-    """A real ``GitHub`` over a fake transport that counts requests per kind.
-
-    GraphQL list reads are keyed by their connection (``issue`` / ``pr``); REST
-    reads are keyed ``api``. Every reply is an empty page / empty list.
-    """
-
     def handler(request: Request) -> Response:
         if isinstance(request, GraphQLRequest):
             kind = "pr" if "pullRequests" in request.document else "issue"
@@ -52,7 +29,6 @@ def test_issue_list_caches_within_pass_and_refetches_after_invalidate(tmp_path: 
     counter: dict[str, int] = {}
     gh = _counting_github(tmp_path, counter)
 
-    # Issue #2443: open issues are one REST read (counted under "api").
     gh.issue_list("automated-ready")
     gh.issue_list("automated-ready")
     gh.issue_list("some-other-label")
@@ -84,9 +60,6 @@ def test_pr_and_merged_pr_lists_refetch_after_invalidate(tmp_path: Path) -> None
 
 
 def test_pr_edit_invalidates_pr_list_cache(tmp_path: Path) -> None:
-    """A body edit mutates exactly the snapshot ``pr_list()`` caches; keeping
-    the pre-edit row makes same-pass consumers compare against a body GitHub
-    no longer has."""
     counter: dict[str, int] = {}
     gh = _counting_github(tmp_path, counter)
 
@@ -114,11 +87,6 @@ def test_loop_invalidates_list_cache_every_pass(tmp_path: Path) -> None:
 
 
 class CachingFakeGitHub(FakeGitHub):
-    """A fake reproducing the real GitHub's cache semantics for issue_list:
-    results freeze until invalidate_list_cache() is called. Lets the
-    daemon-staleness regression run at the workflow level without real gh.
-    """
-
     def __init__(self) -> None:
         super().__init__()
         self._fake_list_cache: dict = {}
@@ -139,8 +107,6 @@ class CachingFakeGitHub(FakeGitHub):
 
 
 def test_issue_filed_between_passes_is_intaken_by_next_pass(tmp_path: Path) -> None:
-    """The live daemon-staleness shape: one app, many passes, an issue filed
-    after pass N must be visible to pass N+1 without a process restart."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = CachingFakeGitHub()

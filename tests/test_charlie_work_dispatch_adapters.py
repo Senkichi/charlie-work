@@ -1,9 +1,3 @@
-"""Dispatch adapter wiring: command-adapter rendering, adapter settings, adapter label, per-adapter launch/label paths.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1554,
-Track-1 wave 8/8).
-"""
-
 from __future__ import annotations
 
 import sys
@@ -25,7 +19,6 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_command_adapter_render_error_returns_error_record(tmp_path: Path) -> None:
-    """Defense-in-depth: render errors past the load gate return error records, not exceptions."""
     from charlie_work.adapters import AdapterSettings, SessionRequest, dispatch_sessions
 
     repo_root = tmp_path / "repo"
@@ -57,15 +50,6 @@ def test_command_adapter_render_error_returns_error_record(tmp_path: Path) -> No
 
 
 def test_command_adapter_positional_placeholder_returns_error_record(tmp_path: Path) -> None:
-    """AC #2: Command adapter positional placeholder {0} returns error record, not raise.
-
-    The command adapter's render try/except catches IndexError for positional {0} templates.
-    This test verifies that a config built directly (bypassing load_config) with a positional
-    placeholder returns an error record instead of raising.
-
-    Mutation to verify: remove IndexError from the except clause in adapters.py line 281,
-    and the test will fail (it will raise IndexError instead of returning an error record).
-    """
     from charlie_work.adapters import AdapterSettings, SessionRequest, dispatch_sessions
 
     repo_root = tmp_path / "repo"
@@ -82,7 +66,6 @@ def test_command_adapter_positional_placeholder_returns_error_record(tmp_path: P
         branch_name="agent/issue-1",
     )
 
-    # Config built directly (bypassing load_config) with a positional placeholder
     settings = AdapterSettings(
         adapter="command",
         dispatch_command=("echo", "{0}"),
@@ -94,15 +77,12 @@ def test_command_adapter_positional_placeholder_returns_error_record(tmp_path: P
     assert len(results) == 1
     assert results[0].ok is False
     assert results[0].error is not None
-    # The error should mention the positional placeholder issue
     assert "0" in results[0].error or "positional" in results[0].error.lower()
 
 
 def test_adapter_settings_launch_stagger_seconds_wired_from_dispatch_config(
     tmp_path: Path,
 ) -> None:
-    """_adapter_settings() must read dispatch.launch_stagger_seconds -- the
-    single point of enforcement between config and both dispatch lanes."""
     config = OrchestratorConfig(dispatch=DispatchConfig(launch_stagger_seconds=17))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
@@ -113,13 +93,6 @@ def test_adapter_settings_launch_stagger_seconds_wired_from_dispatch_config(
 def test_adapter_settings_api_branch_carries_api_worker_config(
     tmp_path: Path,
 ) -> None:
-    """_adapter_settings() with devin.adapter='api' must carry the resolved
-    ApiWorkerConfig into AdapterSettings and reuse the claude-code
-    venv_source/worker_env. This is the single point that routes the provider
-    registry into the api dispatch lane; a regression here silently breaks all
-    api dispatches with no downstream error (the adapter raises an error
-    result only at dispatch time, by which point the misconfiguration is
-    already fleet-wide)."""
     from charlie_work.config import (
         ApiBudgetConfig,
         ApiProviderConfig,
@@ -156,30 +129,16 @@ def test_adapter_settings_api_branch_carries_api_worker_config(
 
     settings = app._adapter_settings()
     assert settings.adapter == "api"
-    # The api branch must carry the resolved ApiWorkerConfig (not None) so the
-    # api dispatch lane can resolve the provider. This is the regression guard:
-    # test_dispatch_sessions_api_adapter_end_to_end constructs AdapterSettings
-    # directly and bypasses this path, so without this test a broken wiring
-    # (e.g. dropping the api_worker_config= line) would go undetected.
     assert settings.api_worker_config is api_cfg
-    # The api branch reuses the claude-code venv_source/worker_env resolution.
     assert settings.venv_source == tmp_path / ".venv"
-    # The operator's worker_env wins over the armed test-slot defaults (#2124),
-    # which ride alongside it.
     assert settings.worker_env["PYTEST_XDIST_AUTO_NUM_WORKERS"] == "2"
     assert settings.worker_env["PYTEST_PLUGINS"].startswith("test_slot_plugin")
-    # tee_stream_json is read from claude_code config (launch_api_worker
-    # force-enables it internally, but AdapterSettings still carries the
-    # configured value for the manifest/results surface).
     assert settings.tee_stream_json is True
 
 
 def test_adapter_settings_non_api_branches_omit_api_worker_config(
     tmp_path: Path,
 ) -> None:
-    """For devin-shell / claude-code / manual adapters, _adapter_settings()
-    must set api_worker_config=None so a stale config block cannot leak into a
-    non-api dispatch lane."""
     for adapter in ("devin-shell", "claude-code", "manual"):
         config = OrchestratorConfig(worker=WorkerRoleConfig(harness=adapter))
         paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -269,8 +228,8 @@ def test_claude_code_dispatch_routes_and_labels(tmp_path: Path, monkeypatch) -> 
     result = app.dispatch(limit=1)
 
     assert result.ok is True
-    assert "Issue #123" in str(captured["prompt_text"])  # rendered prompt fed through
-    assert captured["venv_source"] is None  # issue #274: no shared venv by default
+    assert "Issue #123" in str(captured["prompt_text"])
+    assert captured["venv_source"] is None
     assert (123, "agent:in-progress") in fake_gh.labels_added
 
 
@@ -314,7 +273,7 @@ def test_claude_cloud_dispatch_routes_and_labels(tmp_path: Path, monkeypatch) ->
     result = app.dispatch(limit=1)
 
     assert result.ok is True
-    assert "Issue #123" in str(captured["prompt_text"])  # rendered prompt fed through
+    assert "Issue #123" in str(captured["prompt_text"])
     assert str(captured["branch"]).startswith("agent/issue-123")
     assert captured["venv_source"] is None
     assert dict(captured["worker_env"])["CLOUD_X"] == "1"  # type: ignore[call-overload]
@@ -323,8 +282,6 @@ def test_claude_cloud_dispatch_routes_and_labels(tmp_path: Path, monkeypatch) ->
 
 
 def test_adapter_settings_claude_cloud_branch_carries_the_cloud_section(tmp_path: Path) -> None:
-    """The claude-cloud adapter takes its environment from ``cloud.worker_env``,
-    not from another harness's section, and never materializes a virtualenv."""
     config = OrchestratorConfig(
         worker=WorkerRoleConfig(harness="claude-code"),
         claude_code=ClaudeCodeConfig(venv_source=".venv", worker_env={"CLAUDE_ONLY": "1"}),
@@ -361,8 +318,6 @@ def test_claude_code_dispatch_failure_stays_out_of_progress(tmp_path: Path, monk
 
 
 def test_manifest_adapter_label_helper() -> None:
-    """Issue #626: ``manifest_adapter_label`` is the single point of label
-    derivation. One kind → that kind; more than one → ``"mixed"``."""
     from charlie_work.adapters import manifest_adapter_label
 
     assert manifest_adapter_label({"devin-shell"}) == "devin-shell"

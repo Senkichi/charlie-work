@@ -1,12 +1,3 @@
-"""Dry-run previews versus the Apply pause gate (issue #3124).
-
-``test_foreman_apply.py`` is attachment-point saturated, so this seams out:
-pause stops effects, never previews. ``--dry-run --only`` is the probation
-workflow of design §16 — a paused foreman's Apply walk must still evaluate
-every action (so the operator reviews the plan it would apply when resumed)
-while writing nothing.
-"""
-
 from __future__ import annotations
 
 import json
@@ -37,8 +28,6 @@ def _setup(tmp_path: Path, *, state: str = "paused") -> tuple[Path, LocalFileGit
 
 
 def test_dry_run_previews_a_paused_foreman(tmp_path: Path) -> None:
-    """A paused foreman under ``--dry-run`` reports the plan it would apply —
-    not all-skipped — and still writes nothing."""
     froot, gh, charter = _setup(tmp_path)
     turn = froot / "turns" / "t1"
     turn.mkdir(parents=True)
@@ -65,7 +54,6 @@ def test_dry_run_previews_a_paused_foreman(tmp_path: Path) -> None:
     assert outcome.outcome == OUTCOME_APPLIED
     assert "would file" in (outcome.detail or "")
     assert not result.value.stopped_by_pause
-    # The preview leaves no trace: foreman still paused, no issue, no record.
     assert read_state_snapshot(froot).state == "paused"
     assert gh.issue_list() == []
     assert load_items(froot) == ()

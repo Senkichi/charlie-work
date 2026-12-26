@@ -1,30 +1,3 @@
-"""Structural guard: per-repo lanes actually enforce repo retirement.
-
-Issue #2754. Retirement is only enforced if every function that builds a
-per-repo ``OrchestratorApp`` from the fleet registry also goes through
-``FleetRegistry.select`` or
-``_iter_registered_repo_contexts`` (which skips retired repos), *and* the
-lane itself acts on the flag. A new lane that re-reads ``fleet.json`` and
-constructs an app directly would silently reintroduce the defect this issue
-exists to remove.
-
-The scanned set is every ``.py`` under the ``charlie_work`` package; nothing
-is listed by hand except the two allowed selectors, which are imported from
-their live modules.
-
-Evidence is AST-shaped, never textual. An earlier version counted string
-constants, dict keys and keyword names as "references to retirement", so
-``fleet_loop`` still passed after both its ``retired_pass_disposition``
-block and its ``retired=`` kwarg were deleted -- the ``"retired"`` summary
-key alone satisfied it. That is exactly the failure this module must catch,
-so the checks below accept only:
-
-* a direct call to a retirement helper (``retired_pass_disposition`` etc.),
-* an ``if``/``while``/``if-exp`` that branches on a read of the ``retired``
-  registry field (``entry.get("retired")`` or ``entry["retired"]``) or on
-  the typed registry's ``repo.read_retired()`` reader.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -48,9 +21,6 @@ SELECTORS = {
 }
 REGISTRY_READS = {"_load_registry", read_fleet_registry.__name__}
 
-# Calling one of these *is* a retirement check. ``retired_pass_disposition``
-# is the pass-level wind-down/skip decision; ``run_wind_down`` is the
-# retirement-only lane body; the rest are the shared derivations.
 RETIREMENT_CALLS = {
     "retired_pass_disposition",
     "run_wind_down",
@@ -60,22 +30,12 @@ RETIREMENT_CALLS = {
     "active_registry_repos",
 }
 
-# Every known per-repo consumer must prove its own check at its own call
-# site. ``call`` requires a direct call to that helper (fleet_loop's
-# wind-down dispatch must not be able to disappear behind a helper that is
-# merely imported); ``field`` requires branching on the derived registry
-# field or the typed registry's retirement reader. Keyed by
-# ``module:qualname`` so a rename fails loudly instead of silently shrinking
-# the checked set.
 REQUIRED_EVIDENCE: dict[str, tuple[str, str]] = {
     "charlie_work.fleet_lanes:open_lane": ("call", "retired_pass_disposition"),
     "charlie_work.fleet_lanes:_run_fleet_reap_sweep": ("field", "retired"),
     "charlie_work.cli:run_fleet_review_queue": ("field", "retired"),
     "charlie_work.cli:run_fleet_operator_queue": ("field", "retired"),
     "charlie_work.fleet_status:run_fleet_status": ("field", "retired"),
-    # The config-retirement sweep consumes ``FleetRegistry.select`` output even
-    # though it builds no app; a retired repo must not arm or block a
-    # deprecated-key retirement.
     "charlie_work.config_retirement_sweep:_enumerate_layer_slots": ("field", "retired"),
 }
 
@@ -86,7 +46,6 @@ def _module_name(path: Path) -> str:
 
 
 def _direct_calls(node: ast.AST) -> set[str]:
-    """Names called directly inside *node*, not inside nested defs/classes."""
     calls: set[str] = set()
 
     def visit(current: ast.AST) -> None:
@@ -108,7 +67,6 @@ def _direct_calls(node: ast.AST) -> set[str]:
 
 
 def _same_scope_nodes(node: ast.AST):
-    """Yield *node* and its descendants without descending into nested defs/classes."""
     yield node
     for child in ast.iter_child_nodes(node):
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -121,7 +79,6 @@ def _is_retired_key(node: ast.AST) -> bool:
 
 
 def _reads_retired_field(node: ast.AST) -> bool:
-    """Whether *node* reads retirement through a registry field or typed reader."""
     read_retired = RegisteredRepo.read_retired.__name__
     for current in _same_scope_nodes(node):
         if isinstance(current, ast.Subscript) and _is_retired_key(current.slice):
@@ -151,7 +108,6 @@ def _reads_retired_field(node: ast.AST) -> bool:
 
 
 def _branches_on_retired_field(node: ast.AST) -> bool:
-    """Whether *node* has an if/while/ternary whose condition reads ``retired``."""
     return any(
         isinstance(current, (ast.If, ast.While, ast.IfExp)) and _reads_retired_field(current.test)
         for current in _same_scope_nodes(node)
@@ -163,15 +119,6 @@ def _has_retirement_evidence(node: ast.AST) -> bool:
 
 
 def _app_building_scopes(module: str, tree: ast.AST) -> list[tuple[str, str, ast.AST, int]]:
-    """The app-building ``(module, qualname, node, line)`` scopes in one parsed tree.
-
-    One walk: attribute each Call to its innermost enclosing def. The
-    innermost-scope attribution is exactly what ``_direct_calls`` computes
-    for a def (a Call directly in the def, not inside a nested def), and
-    class scopes do not extend the qualname or swallow the calls in their
-    methods, so the reported ``(module, qualname, node, line)`` set matches
-    the previous two-walk-per-file version; see the #3040 ledger fix.
-    """
     found: list[tuple[str, str, ast.AST, int]] = []
 
     def visit(node: ast.AST, qualname: str, calls: set[str]) -> None:
@@ -190,8 +137,6 @@ def _app_building_scopes(module: str, tree: ast.AST) -> list[tuple[str, str, ast
             elif isinstance(func, ast.Attribute):
                 calls.add(func.attr)
         elif isinstance(node, ast.ClassDef):
-            # ``_direct_calls`` never descends into a class scope: calls
-            # written directly in a nested class body belong to no def.
             for child in ast.iter_child_nodes(node):
                 visit(child, qualname, set())
             return
@@ -203,17 +148,6 @@ def _app_building_scopes(module: str, tree: ast.AST) -> list[tuple[str, str, ast
 
 
 def test_app_building_scopes_flags_only_the_innermost_def_and_never_a_class_body() -> None:
-    """Unit test of the single-pass walk: call attribution is per enclosing def.
-
-    The walk must attribute every ``Call`` to its innermost enclosing def --
-    a call inside a nested ``def`` belongs to that nested def alone and must
-    not leak into the enclosing ``def``'s call set (a leak would flag a lane
-    whose helpers only sit behind a nested helper); a call written directly
-    in a nested ``class`` body belongs to no ``def``; and a method inside a
-    class is still discovered as its own def, with the class name kept out
-    of the qualname -- the scope ``_direct_calls`` computes for the same
-    node must stay identical (#3040).
-    """
     module = "unit_test_module"
     tree = ast.parse(
         "\n".join(
@@ -245,27 +179,13 @@ def test_app_building_scopes_flags_only_the_innermost_def_and_never_a_class_body
 
     scopes = {(found_module, qualname) for found_module, qualname, _node, _line in found}
     assert scopes == {
-        (module, "lane"),  # the plain positive: both helpers called directly
-        (module, "outsider.nested"),  # a nested def is its own scope, found there only
-        (module, "host.build"),  # methods inside a class are found, class names omitted
+        (module, "lane"),
+        (module, "outsider.nested"),
+        (module, "host.build"),
     }, "call attribution leaked across a nested def or class boundary"
 
 
 def _scan_lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
-    """``(module, qualname, node, line)`` for every app-building per-repo scope.
-
-    A scope needs one of ``REGISTRY_READS`` *and* ``OrchestratorApp`` as
-    direct call names, and ``_direct_calls`` reads those names only off
-    ``ast.Name`` ids and ``ast.Attribute`` attrs -- every such identifier
-    appears verbatim in the file text. A file missing those tokens cannot
-    hold a matching scope, so it is skipped before ``parsed()`` (the
-    sibling-filter shape of issue #2606's family; the residual -- an
-    identifier assembled from adjacent string literals -- is out of scope:
-    this guard does tripwire duty for accidental bypasses, not
-    adversarial ones).
-
-    One walk per file: see ``_app_building_scopes`` for the attribution.
-    """
     found: list[tuple[str, str, ast.AST, int]] = []
     for path in source_files(PACKAGE_ROOT):
         text = source_text(path)
@@ -280,12 +200,6 @@ _LANE_SCOPE_CACHE: list[tuple[str, str, ast.AST, int]] | None = None
 
 
 def _lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
-    """``(module, qualname, node, line)`` for every app-building per-repo scope.
-
-    Scanned once per pytest process: the scan is one read-only walk per file
-    over the whole package, and three tests in this module consume the same
-    result (the trees come from ``_src_ast`` and are never mutated).
-    """
     global _LANE_SCOPE_CACHE
     if _LANE_SCOPE_CACHE is None:
         _LANE_SCOPE_CACHE = _scan_lane_scopes()
@@ -293,12 +207,6 @@ def _lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
 
 
 def _scope_by_name(module: str, qualname: str) -> ast.AST:
-    """Resolve one ``module:qualname`` to its function AST node.
-
-    Used to check consumers that never build an app themselves (the config
-    sweep's slot enumerator, ``fleet status``), which the discovery scan
-    cannot classify as lanes.
-    """
     for path in source_files(PACKAGE_ROOT):
         if _module_name(path) != module:
             continue
@@ -328,29 +236,15 @@ def _scope_by_name(module: str, qualname: str) -> ast.AST:
 
 @pytest.fixture(scope="module")
 def lane_scopes() -> list[tuple[str, str, ast.AST, int]]:
-    """The app-building per-repo scope scan, shared by the module's consumers.
-
-    Scanning the package is the module's dominant cost and three of its
-    tests spend exactly the same scan, so they charge it to this module
-    fixture instead of repeating it per call (the accepted #2662/#2867/
-    #2875/#2882 remedy family; the scan now runs once per module instead
-    of up to three times). The scan's output is shared, read-only data:
-    the consumers only read/iterate it and never mutate the handed-out
-    trees (the ``_src_ast`` shared-tree discipline). The first consumer's
-    setup owns the scan; if it ever flags, ``ci-fleet ledger report
-    --section slow-fixtures`` is its owner.
-    """
     return _lane_scopes()
 
 
 def test_scan_sees_the_known_lane(lane_scopes) -> None:
-    """Positive control: the typed registry read keeps the Reap sweep scanned."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
     assert ("charlie_work.fleet_lanes", "_run_fleet_reap_sweep") in scopes
 
 
 def test_scan_sees_the_typed_registry_lanes(lane_scopes) -> None:
-    """The queue commands stay scanned when they read the typed registry."""
     scopes = {(module, scope) for module, scope, _node, _line in lane_scopes}
     assert ("charlie_work.cli", "run_fleet_review_queue") in scopes
     assert ("charlie_work.cli", "run_fleet_operator_queue") in scopes
@@ -378,13 +272,6 @@ def test_every_per_repo_lane_uses_retirement_aware_selection(lane_scopes) -> Non
 
 
 def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
-    """Removing a lane's own skip/wind-down check must fail this guard.
-
-    Selecting a retired repo through ``FleetRegistry.select`` only labels it; each
-    lane still needs its own early return (the full-loop skip, the reap
-    sweep's skip, the queue commands' skip). The selector-only guard passed
-    even when every one of those checks was deleted.
-    """
     offenders = [
         f"{module}:{line} {scope}"
         for module, scope, node, line in lane_scopes
@@ -398,14 +285,6 @@ def test_every_per_repo_lane_actually_checks_retirement(lane_scopes) -> None:
 
 
 def test_required_lanes_prove_their_retirement_evidence() -> None:
-    """Pin the exact AST evidence for every known consumer.
-
-    ``open_lane`` must call ``retired_pass_disposition``; the reap sweep
-    branches on ``repo.read_retired()`` while the queue commands, status and
-    config sweep branch on the retired field. A bare ``"retired"`` string
-    constant or a ``retired=`` keyword does not count (see the module
-    docstring).
-    """
     failures: list[str] = []
     for symbol, (kind, expected) in REQUIRED_EVIDENCE.items():
         module, qualname = symbol.split(":", 1)

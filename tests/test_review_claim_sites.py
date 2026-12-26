@@ -1,11 +1,3 @@
-"""Characterization pins for every write site of a Review claim.
-
-A Review claim (CONTEXT.md) is the cluster of review-dispatch fields on a PR
-record. These tests are deliberately behavioural snapshots, not prescriptions:
-the refactor series that follows must leave them passing unedited unless it
-declares and names a behaviour change.
-"""
-
 from __future__ import annotations
 
 from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # noqa: F401
@@ -46,7 +38,6 @@ from _review_claim_sites_sweep_driver import (
 
 
 def _seeded_claim(**overrides):
-    """The full pre-write Review claim projection, updated by literal overrides."""
     claim = {
         "review_dispatch_status": None,
         "review_dispatch_pending_at": "2026-02-03T04:05:06Z",
@@ -297,8 +288,6 @@ def test_local_pending_claim(tmp_path, fake_host) -> None:
 
 
 def test_local_dispatched(tmp_path, fake_host) -> None:
-    # Not observable at this settle: review_dispatch_pending_at and
-    # review_dispatch_failed_at were already nulled by the pending claim in the same call.
     result = local_dispatched(tmp_path, fake_host)
     assert result.claims == {'7': _seeded_claim(**{'issue_number': '<absent>',
  'number': 7,

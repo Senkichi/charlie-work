@@ -1,9 +1,3 @@
-"""``_update_open_agent_prs`` approval-head recording and per-PR skip/update decisions.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1553,
-Track-1 wave 7/8).
-"""
-
 from __future__ import annotations
 
 import json
@@ -19,11 +13,6 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_update_approval_head_records_event_for_every_tier(tmp_path: Path) -> None:
-    """Issue #638: ``_update_approval_head`` must record a carry-forward event
-    itself, so a new call site cannot forget it. The event kind is
-    tier-dependent so the three mechanisms (patch-id, line-content,
-    verified-sync) stay separately auditable, and exactly one event is
-    emitted per call."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     (paths.root).mkdir(parents=True, exist_ok=True)
@@ -78,9 +67,6 @@ def test_update_approval_head_records_event_for_every_tier(tmp_path: Path) -> No
 def test_update_open_agent_prs_front_of_train_records_verified_sync_event(
     tmp_path: Path,
 ) -> None:
-    """Issue #638: the front-of-train ``_update_open_agent_prs`` carry-forward
-    (a previously-silent ``verified-sync`` call site) must record a
-    ``verdict_carried_forward_verified_sync`` event."""
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -148,7 +134,6 @@ def test_update_open_agent_prs_front_of_train_records_verified_sync_event(
 
 
 def test_update_open_agent_prs_reports_failure_as_value(tmp_path: Path) -> None:
-    """Test that pr_update_branch failures are reported as values, not successes."""
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -159,7 +144,6 @@ def test_update_open_agent_prs_reports_failure_as_value(tmp_path: Path) -> None:
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
-    # Add a second PR to test batch behavior
     fake_gh.prs = [
         {
             "number": 456,
@@ -192,10 +176,8 @@ def test_update_open_agent_prs_reports_failure_as_value(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
         },
     ]
-    # Make update-branch fail for the second PR
     fake_gh.update_branch_ok = False
 
-    # Override prs to return two PRs
     fake_gh.prs = [
         {
             "number": 456,
@@ -222,20 +204,12 @@ def test_update_open_agent_prs_reports_failure_as_value(tmp_path: Path) -> None:
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Call _update_open_agent_prs directly
     results = app._update_open_agent_prs(merged_pr_number=456)
 
-    # Should have results for both PRs (excluding the merged one)
-    assert len(results) == 1  # Only PR 789 (456 is excluded as the merged PR)
+    assert len(results) == 1
 
 
 def test_update_open_agent_prs_skips_approved_pending_ship_prs(tmp_path: Path) -> None:
-    """Test that approved-pending-ship PRs are skipped to avoid invalidating approvals.
-
-    Regression test for issue #89: when two PRs are approved in the same operator pass,
-    merging the first should not base-update the second (which would move its head and
-    invalidate its approval, forcing a manual re-approve loop).
-    """
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -247,14 +221,13 @@ def test_update_open_agent_prs_skips_approved_pending_ship_prs(tmp_path: Path) -
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
 
-    # Set up two approved PRs
     fake_gh.prs = [
         {
             "number": 456,
             "title": "Fix #123: search",
             "url": "https://example.test/pull/456",
             "headRefName": "agent/issue-123-fix-search",
-            "headRefOid": "sha-abc123",  # Live head matches reviewed head
+            "headRefOid": "sha-abc123",
             "body": "Closes #123\n\nTests: regression coverage added.",
             "labels": [],
             "isCrossRepository": False,
@@ -264,14 +237,13 @@ def test_update_open_agent_prs_skips_approved_pending_ship_prs(tmp_path: Path) -
             "title": "Fix #124: another",
             "url": "https://example.test/pull/789",
             "headRefName": "agent/issue-124-fix-another",
-            "headRefOid": "sha-def456",  # Live head matches reviewed head
+            "headRefOid": "sha-def456",
             "body": "Closes #124\n\nTests: added.",
             "labels": [],
             "isCrossRepository": False,
         },
     ]
 
-    # Create review decision files for both PRs (approved state)
     pr_456_decision_dir = paths.prs / "pr-456"
     pr_456_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_456_decision_dir / "review-decision.json").write_text(
@@ -294,25 +266,17 @@ def test_update_open_agent_prs_skips_approved_pending_ship_prs(tmp_path: Path) -
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Simulate merging PR 456: update remaining open PRs
     results = app._update_open_agent_prs(merged_pr_number=456)
 
-    # PR 789 should be skipped (approved-pending-ship)
     assert len(results) == 1
     assert results[0]["pr_number"] == 789
     assert results[0]["updated"] is False
     assert results[0]["skipped_reason"] == "approved-pending-ship"
 
-    # Verify pr_update_branch was NOT called for PR 789
-    assert fake_gh.update_branch_ok is True  # Should still be True (never called)
+    assert fake_gh.update_branch_ok is True
 
 
 def test_update_open_agent_prs_skips_request_changes_and_blocked(tmp_path: Path) -> None:
-    """Issue #404: broadcast mode must not update-branch request_changes or blocked PRs.
-
-    Rework or human intervention will replace the head, so the CI run would be
-    guaranteed-wasted runner time.
-    """
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -359,7 +323,6 @@ def test_update_open_agent_prs_skips_request_changes_and_blocked(tmp_path: Path)
         },
     ]
 
-    # PR 456 approved and merged
     pr_456_decision_dir = paths.prs / "pr-456"
     pr_456_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_456_decision_dir / "review-decision.json").write_text(
@@ -370,7 +333,6 @@ def test_update_open_agent_prs_skips_request_changes_and_blocked(tmp_path: Path)
         encoding="utf-8",
     )
 
-    # PR 789 in rework (request_changes)
     pr_789_decision_dir = paths.prs / "pr-789"
     pr_789_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_789_decision_dir / "review-decision.json").write_text(
@@ -378,7 +340,6 @@ def test_update_open_agent_prs_skips_request_changes_and_blocked(tmp_path: Path)
         encoding="utf-8",
     )
 
-    # PR 101 blocked
     pr_101_decision_dir = paths.prs / "pr-101"
     pr_101_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_101_decision_dir / "review-decision.json").write_text(
@@ -398,10 +359,6 @@ def test_update_open_agent_prs_skips_request_changes_and_blocked(tmp_path: Path)
 
 
 def test_update_open_agent_prs_updates_approved_prs_with_moved_head(tmp_path: Path) -> None:
-    """Test that approved PRs with moved heads are still updated (not skipped).
-
-    This ensures the head-moved gate remains intact for content-bearing moves.
-    """
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -413,7 +370,6 @@ def test_update_open_agent_prs_updates_approved_prs_with_moved_head(tmp_path: Pa
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
 
-    # Set up an approved PR whose head has moved since approval
     fake_gh.prs = [
         {
             "number": 456,
@@ -430,7 +386,7 @@ def test_update_open_agent_prs_updates_approved_prs_with_moved_head(tmp_path: Pa
             "title": "Fix #124: another",
             "url": "https://example.test/pull/789",
             "headRefName": "agent/issue-124-fix-another",
-            "headRefOid": "sha-new456",  # Head has moved since approval
+            "headRefOid": "sha-new456",
             "mergeStateStatus": "BEHIND",
             "body": "Closes #124\n\nTests: added.",
             "labels": [],
@@ -438,12 +394,11 @@ def test_update_open_agent_prs_updates_approved_prs_with_moved_head(tmp_path: Pa
         },
     ]
 
-    # Create review decision for PR 789 with old head
     pr_789_decision_dir = paths.prs / "pr-789"
     pr_789_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_789_decision_dir / "review-decision.json").write_text(
         json.dumps(
-            {"decision": "approved", "reviewed_head_sha": "sha-def456"},  # Old head
+            {"decision": "approved", "reviewed_head_sha": "sha-def456"},
             indent=2,
         ),
         encoding="utf-8",
@@ -451,10 +406,8 @@ def test_update_open_agent_prs_updates_approved_prs_with_moved_head(tmp_path: Pa
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Simulate merging PR 456: update remaining open PRs
     results = app._update_open_agent_prs(merged_pr_number=456)
 
-    # PR 789 should be updated (head moved, so not approved-pending-ship)
     assert len(results) == 1
     assert results[0]["pr_number"] == 789
     assert results[0]["updated"] is True
@@ -462,13 +415,6 @@ def test_update_open_agent_prs_updates_approved_prs_with_moved_head(tmp_path: Pa
 
 
 def test_update_open_agent_prs_skips_prs_with_pending_required_checks(tmp_path: Path) -> None:
-    """Test that PRs with required checks in PENDING/IN_PROGRESS are skipped to avoid cancelling in-flight CI.
-
-    Regression test for issue #209: when ship-it merges a PR with update_open_prs enabled,
-    update-branch on sibling PRs cancels their in-flight CI, which can permanently wedge
-    aggregate-gate checks. This test verifies the avoidance approach: skip update-branch
-    for PRs whose required checks are in PENDING/IN_PROGRESS state.
-    """
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -480,7 +426,6 @@ def test_update_open_agent_prs_skips_prs_with_pending_required_checks(tmp_path: 
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
 
-    # Set up a PR with PENDING required checks
     fake_gh.prs = [
         {
             "number": 456,
@@ -496,7 +441,7 @@ def test_update_open_agent_prs_skips_prs_with_pending_required_checks(tmp_path: 
                 {
                     "__typename": "CheckRun",
                     "name": "Tests passed",
-                    "status": "IN_PROGRESS",  # Required check is in-flight
+                    "status": "IN_PROGRESS",
                     "conclusion": "",
                 },
                 {
@@ -527,7 +472,7 @@ def test_update_open_agent_prs_skips_prs_with_pending_required_checks(tmp_path: 
                 {
                     "__typename": "CheckRun",
                     "name": "Tests passed",
-                    "status": "QUEUED",  # Required check is pending
+                    "status": "QUEUED",
                     "conclusion": "",
                 },
                 {
@@ -548,10 +493,8 @@ def test_update_open_agent_prs_skips_prs_with_pending_required_checks(tmp_path: 
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
-    # Simulate merging a different PR: update remaining open PRs
     results = app._update_open_agent_prs(merged_pr_number=999)
 
-    # Both PRs should be skipped due to pending required checks
     assert len(results) == 2
     assert results[0]["pr_number"] == 456
     assert results[0]["updated"] is False
@@ -560,5 +503,4 @@ def test_update_open_agent_prs_skips_prs_with_pending_required_checks(tmp_path: 
     assert results[1]["updated"] is False
     assert results[1]["skipped_reason"] == "pending-required-checks"
 
-    # Verify update-branch was NOT called
-    assert fake_gh.update_branch_ok is True  # Never set to False by a call
+    assert fake_gh.update_branch_ok is True

@@ -1,11 +1,3 @@
-"""Issue #2195: foreign adoption refuses interactive operator session worktrees.
-
-An interactive Claude Code session writes no ``.charlie-writer.json`` marker, so
-the #1476 marker gate cannot see it. ``runtime.operator_worktree_roots``
-(default ``[".claude/worktrees"]``) names directories whose worktrees are never
-adopted.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -94,13 +86,10 @@ def _link_dir(link: Path, target: Path) -> None:
 def test_junction_under_root_pointing_elsewhere_is_judged_by_resolved_path(
     tmp_path: Path,
 ) -> None:
-    """A link under the root whose target is outside it is not an operator
-    worktree (resolved path wins), so it is adopted."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     real = tmp_path / "real-wt"
     _git(repo_root, "worktree", "add", str(real), "-b", BRANCH)
-    # Register the worktree under its junction path by pointing the link at it.
     link = repo_root / ".claude" / "worktrees" / "link"
     _link_dir(link, real)
 

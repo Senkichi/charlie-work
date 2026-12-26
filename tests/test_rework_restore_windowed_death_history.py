@@ -1,9 +1,3 @@
-"""The dead-session Rework restore must compare its caps against the windowed
-``worker_death_at`` tally while persisting the raw history, and a
-provider-throttle death (which credits nothing) must leave the stored
-``worker_death_at`` untouched. Only read-time accessors window the history
-(issue 1784 finding 4)."""
-
 from __future__ import annotations
 
 import json
@@ -37,8 +31,6 @@ def _run_restore(
     old_deaths: list[str],
     log_text: str,
 ) -> dict:
-    """Seed a dispatched Rework issue with in-window redispatches and the
-    given death history, reap its dead Worker, and return the State cache."""
     config = OrchestratorConfig(
         devin=DevinConfig(
             dispatch_command=(
@@ -117,9 +109,6 @@ def _old_deaths() -> list[str]:
 
 @pytest.mark.parametrize("old", [True, False], ids=["old_deaths", "control"])
 def test_old_deaths_do_not_hide_no_op_stagnation(tmp_path: Path, old: bool) -> None:
-    """Five in-window Rework launches and one in-window death are four no-ops,
-    over the cap of 3. Deaths from a day earlier must not be subtracted from
-    that no-op count or be paired into a death loop."""
     old_deaths = _old_deaths() if old else []
     state = _run_restore(
         tmp_path,
@@ -132,7 +121,6 @@ def test_old_deaths_do_not_hide_no_op_stagnation(tmp_path: Path, old: bool) -> N
         "escalated",
         "redispatch_cap_exceeded",
     )
-    # The credited death is persisted on top of the raw history.
     assert entry["worker_death_at"][: len(old_deaths)] == old_deaths, entry["worker_death_at"]
     assert len(entry["worker_death_at"]) == len(old_deaths) + 1
 
@@ -146,11 +134,9 @@ def test_throttle_restore_keeps_raw_worker_death_history(tmp_path: Path) -> None
         log_text=RATE_LIMIT_LOG,
     )
     entry = state["issues"]["123"]
-    # Precondition: the restore took the throttle arm (not escalated).
     assert entry["status"] == "rework_requested", entry.get("escalation_reason")
     assert state["prs"]["456"]["last_rework_failure_kind"] in (
         "rate_limited",
         "quota_exhausted",
     ), state["prs"]["456"]
-    # A throttle death credits nothing, so the stored history is unchanged.
     assert entry.get("worker_death_at") == old_deaths, entry.get("worker_death_at")

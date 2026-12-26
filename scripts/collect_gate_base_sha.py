@@ -1,30 +1,13 @@
-"""Print the base SHA the collect-only gate must collect at (issue #2123).
-
-On a ``pull_request`` run, ``actions/checkout`` checks out ``refs/pull/N/merge``:
-GitHub's merge of the PR head onto the *current* base tip. The head-side
-collection therefore already contains every PR merged since this one branched.
-``github.event.pull_request.base.sha`` is the base tip when the PR was last
-synchronized and can be older, so collecting the base side there attributes
-another PR's removals to this one. The merge commit's first parent is the exact
-base the head was merged onto, so that is the only consistent base-side ref.
-
-Fails loudly (exit 1, nothing on stdout) unless ``HEAD`` is a two-parent merge
-commit: a non-merge checkout (e.g. the head SHA itself) would silently compare
-the wrong snapshots.
-"""
-
 from __future__ import annotations
 
 import subprocess
 import sys
 
 
-class NotAMergeCommitError(RuntimeError):
-    """HEAD is not a two-parent merge commit."""
+class NotAMergeCommitError(RuntimeError): ...
 
 
 def merge_base_parent(repo: str = ".", rev: str = "HEAD") -> str:
-    """Return the first-parent SHA of *rev*, which must be a two-parent merge."""
     proc = subprocess.run(
         ["git", "-C", repo, "rev-list", "--parents", "-n", "1", rev],
         capture_output=True,

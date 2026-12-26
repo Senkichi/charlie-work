@@ -1,13 +1,3 @@
-"""ci-fleet's ledger files ``local/*`` issues that this tracker then edits.
-
-The ledger (``ci_fleet.ledger.issues``) writes issue files for nightly breaks,
-regressions and consolidation tickets, and reads them back to dedupe them and
-to see them closed. This tracker parses, relabels and closes the same files.
-Each side's own tests use its own fixtures; this one runs both real
-implementations against one file, so a format change on either side is
-caught here.
-"""
-
 from __future__ import annotations
 
 import json
@@ -21,7 +11,6 @@ from charlie_work.local_issue_files import scan_issues
 from charlie_work.local_issues import LocalFileGitHub
 
 REPO = "local/widget"
-# A parametrized test id: backslashes and quotes that a hand-rolled writer mangles.
 TITLE = 'nightly-break: tests/test_a.py::test_x[C:\\tmp\\new "q"] (break 7)'
 LABELS = ["nightly-break", "model:opus", "priority:critical"]
 

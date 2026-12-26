@@ -1,7 +1,3 @@
-"""``clean_worktrees``: removal of a junctioned worktree preserves the shared venv,
-and the orphan sweep (reparse points, live foreign worktrees, ``worktree list``
-failure)."""
-
 from __future__ import annotations
 
 import os
@@ -25,17 +21,8 @@ from charlie_work.worktree import (
 def test_clean_worktrees_removes_junctioned_worktree_and_preserves_shared_venv_contents(
     tmp_path: Path,
 ) -> None:
-    """Non-blocking review item: junction safety through the clean_worktrees
-    path itself (not just remove_worktree in isolation). A worktree with a
-    live ``.venv`` junction removed via clean_worktrees must delete only the
-    reparse point, never the shared venv's real contents.
-    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
-    # Mirror this repo's own .gitignore (.venv/ is ignored); otherwise the
-    # .venv junction itself shows up as an untracked path under `git status
-    # --porcelain` and the dirty check would (incorrectly, for this test's
-    # purposes) treat every junctioned worktree as dirty.
     (repo_root / ".gitignore").write_text(".venv/\n", encoding="utf-8")
     _git(repo_root, "add", ".gitignore")
     _git(repo_root, "commit", "-m", "add .gitignore")
@@ -51,9 +38,6 @@ def test_clean_worktrees_removes_junctioned_worktree_and_preserves_shared_venv_c
     head_sha = _git(info.path, "rev-parse", "HEAD").stdout.strip()
 
     worktrees_dir = _default_worktrees_dir(repo_root)
-    # No devin.venv_source configured here: this test is only about the
-    # removal path's junction safety (remove_worktree), not the separate
-    # post-removal poisoned-.pth check, which has its own dedicated tests.
     config = OrchestratorConfig()
     state = _make_state(issue_number=12, pr_number=112)
 
@@ -67,8 +51,6 @@ def test_clean_worktrees_removes_junctioned_worktree_and_preserves_shared_venv_c
 
     assert len(result.data["removed"]) == 1
     assert not info.path.exists()
-    # The shared venv itself, and its contents, must survive the junction-safe
-    # removal driven through clean_worktrees.
     assert venv_source.exists()
     assert marker.exists()
     assert marker.read_text(encoding="utf-8") == "shared contents\n"
@@ -78,9 +60,6 @@ def test_clean_worktrees_removes_junctioned_worktree_and_preserves_shared_venv_c
 def test_clean_worktrees_orphan_sweep_removes_unregistered_tree_with_reparse_point(
     tmp_path: Path,
 ) -> None:
-    """Issue #462: orphan directories left after a failed git worktree remove are
-    detected and removed without following reparse points.
-    """
     import _winapi
 
     repo_root = tmp_path / "repo"
@@ -114,13 +93,6 @@ def test_clean_worktrees_orphan_sweep_removes_unregistered_tree_with_reparse_poi
 def test_clean_worktrees_orphan_sweep_spares_live_foreign_worktree(
     tmp_path: Path,
 ) -> None:
-    """2026-08-09 incident: the orphan sweep deleted the sibling ci_runners
-    worktree (another repo's live checkout inside this repo's worktrees dir,
-    provisioned by worker launch shims for the ci-fleet editable) because it
-    can never appear in this repo's own ``git worktree list``. A live foreign
-    worktree must be spared; a dangling one (admin dir gone) is residue and
-    stays sweepable.
-    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     worktrees_dir = _default_worktrees_dir(repo_root)
@@ -147,8 +119,6 @@ def test_clean_worktrees_orphan_sweep_spares_live_foreign_worktree(
     assert str(plain_orphan) in removed_paths
     assert str(foreign_sibling) not in removed_paths
 
-    # Dangle the foreign worktree's registration: with the admin dir gone it
-    # is residue, and the next sweep must reclaim it.
     shutil.rmtree(foreign_repo / ".git" / "worktrees")
     result = clean_worktrees(repo_root, worktrees_dir, state, config, _FakeGH())
     assert result.ok is True
@@ -161,11 +131,6 @@ def test_clean_worktrees_skips_orphan_sweep_when_worktree_list_fails(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A git worktree list failure must not be read as zero registered worktrees.
-
-    The orphan sweep must be skipped and surfaced as an attention event so a
-    transient git hiccup cannot silently destroy live worker state.
-    """
     from charlie_work.subprocess_runner import RunResult
     import charlie_work.worktree as worktree_mod
 

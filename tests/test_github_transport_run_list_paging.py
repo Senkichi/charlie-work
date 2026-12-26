@@ -1,12 +1,3 @@
-"""``RunListRead`` reads the workflow's own runs route, never an offset-paged repo list (r5).
-
-``gh run list --workflow W`` resolves W and reads
-``actions/workflows/{id}/runs`` with ``branch``/``status``/``event`` filtered
-server side. The repo-wide ``actions/runs`` list shifts between page reads (a
-run queued between two reads repeats the boundary entry), which made
-``cancel_superseded_runs`` cancel the run it keeps.
-"""
-
 from __future__ import annotations
 
 import json
@@ -35,8 +26,6 @@ def _ids(out) -> list[int]:  # noqa: ANN001
 
 
 def test_a_run_queued_between_pages_does_not_repeat_the_boundary_run() -> None:
-    """The r5 probe: the newest run sits at the last slot of page 1, a new run
-    shifts it onto page 2, and the keep-newest consumer must still see it once."""
     pages = {
         1: [_run(1000 + k) for k in range(99)] + [_run(500, "2026-09-30T11:00:00Z")],
         2: [_run(500, "2026-09-30T11:00:00Z"), _run(400, "2026-09-30T10:00:00Z")],
@@ -58,7 +47,7 @@ def test_a_workflow_file_reads_its_own_runs_route_with_server_side_filters() -> 
     )
     out = read.execute(transport, "o", "r")
     assert _ids(out) == [1, 2]
-    (request,) = transport.requests  # one request, no workflow lookup for a file name
+    (request,) = transport.requests
     assert request.route == "repos/{owner}/{repo}/actions/workflows/ci.yml/runs"
     assert _query(request) == {
         "per_page": "100",
@@ -70,8 +59,6 @@ def test_a_workflow_file_reads_its_own_runs_route_with_server_side_filters() -> 
 
 
 def test_the_repo_wide_run_list_also_sends_exclude_pull_requests() -> None:
-    """gh sends ``exclude_pull_requests=true`` to shrink run-list payloads;
-    no ``_RUN_FIELDS`` column reads ``pull_requests``."""
     transport = FakeTransport(lambda r: ok({"workflow_runs": [_run(1)]}))
     out = RunListRead("databaseId", limit=5).execute(transport, "o", "r")
     assert _ids(out) == [1]
@@ -82,8 +69,6 @@ def test_the_repo_wide_run_list_also_sends_exclude_pull_requests() -> None:
 
 @pytest.mark.parametrize("limit", [0, -3])
 def test_a_limit_below_one_is_refused_before_any_request(limit: int) -> None:
-    """gh rejects ``run list --limit < 1``; a non-positive limit is a defect,
-    never an empty list and never a request."""
     transport = FakeTransport(lambda r: ok({"workflow_runs": [_run(1)]}))
     out = RunListRead("databaseId", limit=limit).execute(transport, "o", "r")
     assert isinstance(out, TransportFailure)
@@ -129,7 +114,7 @@ def test_an_unknown_or_ambiguous_workflow_name_is_a_failed_read_not_an_empty_lis
     out = RunListRead("databaseId", workflow="CI").execute(transport, "o", "r")
     assert isinstance(out, TransportFailure)
     assert out.kind is FailureKind.ADAPTER_DEFECT
-    assert len(transport.requests) == 1  # no runs read
+    assert len(transport.requests) == 1
 
 
 def _resolved_route(workflow: str, workflows: list[dict]) -> str | TransportFailure:
@@ -170,14 +155,14 @@ def test_a_non_manually_disabled_workflow_still_resolves_by_name_like_gh(state: 
 def test_an_uppercase_file_suffix_is_a_file_not_a_name() -> None:
     transport = FakeTransport(lambda r: ok({"workflow_runs": [_run(1)]}))
     RunListRead("databaseId", workflow="CI.YML").execute(transport, "o", "r")
-    (request,) = transport.requests  # no workflow lookup
+    (request,) = transport.requests
     assert request.route == f"{WORKFLOWS}/CI.YML/runs"
 
 
 def test_a_limit_over_one_page_pages_the_workflow_route_and_dedupes_by_run_id() -> None:
     pages = {
         1: [_run(i) for i in range(100)],
-        2: [_run(99), _run(100), _run(101)],  # 99 repeats: the list shifted between reads
+        2: [_run(99), _run(100), _run(101)],
     }
     transport = FakeTransport(
         lambda r: ok({"workflow_runs": pages[int(_query(r).get("page", 1))]})
@@ -222,7 +207,6 @@ def _issues_page(nodes: list, more: bool) -> dict:
 
 
 def test_a_repeated_node_across_graphql_pages_is_dropped() -> None:
-    """Defensive dedupe on the GraphQL list path."""
     replies = iter(
         [
             _issues_page([{"id": "A", "number": 1}, {"id": "B", "number": 2}], True),

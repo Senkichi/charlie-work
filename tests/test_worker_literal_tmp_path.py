@@ -1,22 +1,3 @@
-"""Issue #1780: post-hoc ``worker_literal_tmp_path`` signal for literal ``/tmp`` misuse.
-
-#1767 retargeted ``TMP``/``TEMP``/``TMPDIR`` at a worktree-local directory,
-but a literal ``/tmp/...`` path typed into a shell command still resolves
-through MSYS's install-wide cached mount under Git Bash (and to the single
-shared temp dir on POSIX) — shared across every concurrent worker session.
-The rendered prompt now forbids the literal path (``session_scratch_dir``
-section + the ``assert_session_scratch_dir`` dispatch-boundary guard); this
-module's tests pin the other half of the issue — the structural signal that
-a dead claude/api session did it anyway:
-
-* ``worker_literal_tmp.literal_tmp_shell_commands`` scans a session's
-  stream-json transcript for ``tool_use`` blocks carrying a shell
-  ``command`` with a literal ``/tmp`` token, and
-* the dead-session lane in ``dead_worker_reap`` emits a warning-level
-  ``worker_literal_tmp_path`` event once per offending session, via
-  ``worker_literal_tmp.emit_literal_tmp_path_warning``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -33,7 +14,6 @@ from charlie_work.worker_literal_tmp import literal_tmp_shell_commands
 
 
 def _assistant_tool_use(command: str, *, tool_name: str = "Bash") -> dict:
-    """One real-schema ``assistant`` stream-json event carrying a shell tool_use."""
     return {
         "type": "assistant",
         "message": {
@@ -56,13 +36,7 @@ def _write_jsonl(path: Path, events: list[dict]) -> Path:
     return path
 
 
-# ---------------------------------------------------------------------------
-# literal_tmp_shell_commands: unit coverage of the scan itself
-# ---------------------------------------------------------------------------
-
-
 def test_flags_the_incident_shape(tmp_path: Path) -> None:
-    """The motivating failure — ``gh pr view ... > /tmp/pr-body.md`` — is caught."""
     log = _write_jsonl(
         tmp_path / "issue-1780.claude.log",
         [
@@ -76,8 +50,6 @@ def test_flags_the_incident_shape(tmp_path: Path) -> None:
 
 
 def test_flags_every_literal_tmp_surface(tmp_path: Path) -> None:
-    """Redirects, mktemp templates, cd, and plain args all count — a literal
-    ``/tmp`` token anywhere in the command is the same shared-dir hazard."""
     commands = [
         "mktemp -d /tmp/work.XXXXXX",
         "cd /tmp && ls",
@@ -92,8 +64,6 @@ def test_flags_every_literal_tmp_surface(tmp_path: Path) -> None:
 
 
 def test_flags_tmpdir_default_fallback(tmp_path: Path) -> None:
-    """``${TMPDIR:-/tmp}`` still hard-codes the shared path as a fallback — a
-    real residual when TMPDIR is unset, so it is flagged like any literal."""
     log = _write_jsonl(
         tmp_path / "issue-1.claude.log",
         [_assistant_tool_use("out=${TMPDIR:-/tmp}/x && echo $out")],
@@ -102,13 +72,6 @@ def test_flags_tmpdir_default_fallback(tmp_path: Path) -> None:
 
 
 def test_ignores_env_and_non_absolute_tmp_shapes(tmp_path: Path) -> None:
-    """Compliant/env-mediated and non-``/tmp``-absolute shapes must not flag.
-
-    ``$TMPDIR``/``${TMPDIR}`` never contain the literal substring at all;
-    ``foo/tmp``, ``./tmp``, ``~/tmp`` are relative/home paths that stay inside
-    the worktree or home dir; ``/var/tmp``/``/tmpdir``/``/tmp-x`` are not the
-    shared ``/tmp`` root itself.
-    """
     commands = [
         'gh pr view 5 --json body -q .body > "$TMPDIR/pr-body.md"',
         "mktemp -d ${TMPDIR}/work.XXXXXX",
@@ -127,9 +90,6 @@ def test_ignores_env_and_non_absolute_tmp_shapes(tmp_path: Path) -> None:
 
 
 def test_ignores_prose_mentions_of_tmp(tmp_path: Path) -> None:
-    """Assistant *text* and ``result`` prose mentioning ``/tmp`` is not misuse —
-    a worker explaining why it avoided the shared dir must not trip the signal.
-    Only ``tool_use`` shell commands count."""
     log = _write_jsonl(
         tmp_path / "issue-1.claude.log",
         [
@@ -156,8 +116,6 @@ def test_ignores_prose_mentions_of_tmp(tmp_path: Path) -> None:
 
 
 def test_missing_or_plaintext_log_yields_nothing(tmp_path: Path) -> None:
-    """A non-tee'd ``.claude.log`` is plain model output — no tool_use evidence —
-    and a missing file is a valid absence state; both return empty."""
     assert literal_tmp_shell_commands(tmp_path / "absent.claude.log") == []
 
     plain = tmp_path / "issue-1.claude.log"
@@ -169,18 +127,11 @@ def test_missing_or_plaintext_log_yields_nothing(tmp_path: Path) -> None:
 
 
 def test_shell_shaped_tool_names_other_than_bash(tmp_path: Path) -> None:
-    """The match is on the ``input.command`` shape, not the tool name — a future
-    shell tool (or a renamed one) carrying a ``command`` string is still caught."""
     log = _write_jsonl(
         tmp_path / "issue-1.claude.log",
         [_assistant_tool_use("cat /tmp/x", tool_name="PowerShell")],
     )
     assert literal_tmp_shell_commands(log) == ["cat /tmp/x"]
-
-
-# ---------------------------------------------------------------------------
-# The dead-session lane: worker_literal_tmp_path warning event
-# ---------------------------------------------------------------------------
 
 
 def _dead_api_worker(
@@ -270,14 +221,10 @@ def _run_dead_lane(
 def test_dead_api_worker_literal_tmp_emits_warning_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A dead api session whose tee'd log shows a literal ``/tmp`` shell command
-    emits exactly one warning-level ``worker_literal_tmp_path`` event carrying
-    the offending commands — a diagnosable record, not a silent integrity bug."""
     issue_number = 1780
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
-    # Tee'd stream-json .claude.log — the shape api sessions always write.
     log_path = sessions_dir / f"issue-{issue_number}.claude.log"
     _write_jsonl(
         log_path,
@@ -310,8 +257,6 @@ def test_dead_api_worker_literal_tmp_emits_warning_event(
 def test_dead_api_worker_compliant_tmpdir_emits_no_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A dead session whose commands only use ``$TMPDIR``/``mktemp -d`` —
-    the instructed forms — emits nothing."""
     issue_number = 1780
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -343,9 +288,6 @@ def test_dead_api_worker_compliant_tmpdir_emits_no_event(
 def test_dead_claude_code_worker_plain_log_emits_no_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Documented residual gap: a claude-code session launched without
-    ``tee_stream_json`` leaves a plain-text log with no tool_use evidence —
-    the scan finds nothing rather than false-flagging prose."""
     issue_number = 1780
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -390,8 +332,6 @@ def test_dead_claude_code_worker_plain_log_emits_no_event(
 def test_dead_claude_code_worker_stream_json_log_emits_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A claude-code session launched WITH ``tee_stream_json`` writes the same
-    stream-json log api sessions write — the detector covers it identically."""
     issue_number = 1780
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)

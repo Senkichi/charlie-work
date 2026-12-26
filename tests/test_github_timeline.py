@@ -1,5 +1,3 @@
-"""Contract tests for the Timeline capability."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime

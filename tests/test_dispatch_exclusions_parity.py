@@ -1,5 +1,3 @@
-"""Fresh dry-run and live dispatch agree on each State-cache exclusion."""
-
 from __future__ import annotations
 
 import sys
@@ -39,7 +37,6 @@ def _dispatch_with_entry(tmp_path: Path, entry: dict, dry_run: bool) -> CommandR
         save_state(paths.state_file, state)
 
     fake_gh = FakeGitHub()
-    # Avoid the open-PR exclusion by closing the default fixture PR.
     fake_gh.prs[0]["state"] = "CLOSED"
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=dry_run)
     return app.dispatch(limit=1)

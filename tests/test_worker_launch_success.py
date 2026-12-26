@@ -1,16 +1,3 @@
-"""Issue #3100: what both dispatch lanes record when a launch succeeds.
-
-Characterisation suite for the success entry shared by fresh ``dispatch`` and
-remote ``dispatch_rework``: the base issue record, the stale keys a success
-drops and the ones it leaves standing, the orphan flags, the dead-worker failure
-kind, the worker process stamp, Event order, save timing, label edges and
-result data. Lane-only steps are pinned too: fresh's manual harness
-(``manifest_written``) and escalation clear with its PR mirror-clear; rework's
-PR reset, redispatch counter and cap. Every test drives the public entry points
-with a scripted ``FakeWorkerLauncher`` and plants the stale keys while the launch
-is in flight, so the success arm (not the claim before it) is what is observed.
-"""
-
 from __future__ import annotations
 
 import re
@@ -57,8 +44,6 @@ def _issue(app: Any) -> dict[str, Any]:
 
 
 def _plant(app: Any, lane: str, **extra: Any):
-    """Plant stale keys (and the rework PR record) once the claim has run."""
-
     def _edit(state: dict[str, Any]) -> None:
         state["issues"]["123"].update({**_EPOCH_STALE, **extra})
         state.setdefault("prs", {})["456"] = {
@@ -76,8 +61,6 @@ def _plant(app: Any, lane: str, **extra: Any):
 
 
 class _Recorder:
-    """Every ``save_state`` and ``transition`` on ``charlie_work.workflow``, in order."""
-
     def __init__(self, app: Any, monkeypatch: pytest.MonkeyPatch) -> None:
         self.calls: list[tuple[Any, ...]] = []
         real_save, real_transition = wf.save_state, wf.transition
@@ -97,7 +80,6 @@ class _Recorder:
 
     @property
     def after_claim(self) -> list[tuple[Any, ...]]:
-        """Calls from the success outcome on (the claim saves before the launch)."""
         start = next(i for i, c in enumerate(self.calls) if c[0] == "save" and c[2] is not None)
         return self.calls[start:]
 
@@ -114,12 +96,8 @@ def _launched(app: Any, lane: str, fake_host: Any, monkeypatch: pytest.MonkeyPat
     return _run(app, lane), recorder
 
 
-# --- the base success record, both lanes ---------------------------------------
-
-
 @LANES
 def test_success_record_keys(tmp_path: Path, fake_host, monkeypatch, lane: str) -> None:
-    """Every stored key after a launch: written, dropped, and stale-but-surviving."""
     app = _app(lane, tmp_path, config=_config(max_auto_redispatch=5))
     result, _ = _launched(app, lane, fake_host, monkeypatch)
 
@@ -135,7 +113,6 @@ def test_success_record_keys(tmp_path: Path, fake_host, monkeypatch, lane: str) 
     assert _STAMP.match(entry["dispatched_at"])
     assert entry["worker_pid"] == 4242
     assert entry["worker_process_start_time"] == 1700000000.5
-    # dropped by both lanes
     for key in ("dispatch_pending_at", "label_error", "dead_worker_failure_kind", *_ORPHANS):
         assert key not in entry, key
     assert entry["kept_marker"] == "survives"
@@ -144,11 +121,8 @@ def test_success_record_keys(tmp_path: Path, fake_host, monkeypatch, lane: str) 
         "dispatched_at", "worker_pid", "worker_process_start_time", "kept_marker",
     }  # fmt: skip
     if lane == FRESH:
-        # fresh also supersedes the failure counter and any escalation
         assert set(entry) - common == set(), sorted(set(entry) - common)
     else:
-        # rework leaves the failure counter and the escalation standing, and
-        # appends this launch to the windowed redispatch counter
         assert entry["dispatch_failed_at"] == ["2026-01-01T00:00:00+00:00"]
         assert entry["escalation_reason"] == "worker_blocked"
         assert entry["reason_class"] == "mechanical"
@@ -164,7 +138,6 @@ def test_success_record_keys(tmp_path: Path, fake_host, monkeypatch, lane: str) 
 def test_success_record_overwrites_stale_identity(
     tmp_path: Path, fake_host, monkeypatch, lane: str
 ) -> None:
-    """Title, url, branch and prompt come from this launch, not the stored record."""
     app = _app(lane, tmp_path, config=_config(max_auto_redispatch=5))
     _launched(
         app,
@@ -203,7 +176,6 @@ def test_success_without_pid_drops_previous_epoch_pid(
 def test_success_uses_workflow_clock_and_stamp(
     tmp_path: Path, fake_host, monkeypatch, lane: str
 ) -> None:
-    """``utc_now`` is read from ``charlie_work.workflow`` by the lane at call time."""
     app = _app(lane, tmp_path, config=_config(max_auto_redispatch=5))
     monkeypatch.setattr(wf, "utc_now", lambda: "2031-02-03T04:05:06Z")
     _launch(fake_host, ok=True, pid=4242, during=_plant(app, lane))
@@ -217,13 +189,10 @@ def test_success_uses_workflow_clock_and_stamp(
 def test_success_events_saves_labels_and_result(
     tmp_path: Path, fake_host, monkeypatch, lane: str
 ) -> None:
-    """Event kinds in order, save-before-label timing, label edge and result data."""
     app = _app(lane, tmp_path, config=_config(max_auto_redispatch=5))
     result, recorder = _launched(app, lane, fake_host, monkeypatch)
 
     edge = "dispatched" if lane == FRESH else "rework_dispatched"
-    # The worker is persisted (one save) BEFORE the label transition, and the
-    # transition sees the persisted record; the lane's closing save follows.
     assert recorder.after_claim == [
         ("save", "dispatched", 4242),
         ("transition", edge, "dispatched"),
@@ -248,9 +217,6 @@ def test_success_events_saves_labels_and_result(
     assert result.data["dispatch_results"][0]["pid"] == 4242
 
 
-# --- fresh only -----------------------------------------------------------------
-
-
 def test_fresh_success_clears_escalation_and_pr_mirror(
     tmp_path: Path, fake_host, monkeypatch
 ) -> None:
@@ -262,7 +228,6 @@ def test_fresh_success_clears_escalation_and_pr_mirror(
         assert key not in state["issues"]["123"], key
         assert key not in state["prs"]["456"], key
     assert state["prs"]["456"]["kept_pr_marker"] == "survives"
-    # fresh never touches the rework resets
     assert state["prs"]["456"]["last_rework_failure_kind"] == "provider_throttle"
     assert state["prs"]["456"]["last_rework_was_startup_death"] is True
     assert "redispatch_at" not in state["issues"]["123"]
@@ -286,9 +251,6 @@ def test_fresh_manual_harness_records_manifest_written(
     assert transitions == [("transition", "queued", "manifest_written")]
 
 
-# --- rework only ----------------------------------------------------------------
-
-
 def test_rework_success_resets_the_pr_failure_markers(
     tmp_path: Path, fake_host, monkeypatch
 ) -> None:
@@ -298,7 +260,6 @@ def test_rework_success_resets_the_pr_failure_markers(
     pr = load_state(app.paths.state_file)["prs"]["456"]
     assert pr["last_rework_failure_kind"] is None
     assert pr["last_rework_was_startup_death"] is False
-    # only those two keys change; the PR's escalation is not cleared by rework
     assert pr["kept_pr_marker"] == "survives"
     assert pr["escalation_reason"] == "worker_blocked"
 
@@ -317,7 +278,7 @@ def test_rework_success_without_pr_record_creates_none(
 def test_rework_success_appends_to_the_windowed_redispatch_counter(
     tmp_path: Path, fake_host, monkeypatch
 ) -> None:
-    old = "2020-01-01T00:00:00Z"  # outside the 240-minute window: pruned
+    old = "2020-01-01T00:00:00Z"
     recent = wf.utc_now()
     app = _app(REWORK, tmp_path, config=_config(max_auto_redispatch=5))
     _launched(app, REWORK, fake_host, monkeypatch, redispatch_at=[old, recent])
@@ -366,12 +327,6 @@ def test_rework_success_past_the_cap_escalates_but_keeps_worker_facts(
 def test_rework_success_past_the_cap_full_stored_record(
     tmp_path: Path, fake_host, monkeypatch, pid: int | None
 ) -> None:
-    """The escalated record merges over the STORED one: popped keys survive.
-
-    The success arm's pops act on a copy that ``_escalate_issue`` never sees, so
-    the stale orphan flags, ``dead_worker_failure_kind`` and ``label_error`` stay,
-    and with no pid from the launch the previous ``worker_pid`` stays too.
-    """
     recent = wf.utc_now()
     app = _app(REWORK, tmp_path, config=_config(max_auto_redispatch=1))
     _launch(

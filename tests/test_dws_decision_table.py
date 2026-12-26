@@ -1,11 +1,3 @@
-"""Decision-table tests for the dead-worker sweep, through the public interface.
-
-``decide(facts, observed)`` is pure, so each row builds facts, answers the
-requests the plan asks for, and asserts the commits. The apply shell is covered
-by a few gate tests with fake ports. (Named ``test_dws_*`` so the dormant-module
-guard does not mistake this for a one-module-one-test file.)
-"""
-
 from __future__ import annotations
 
 import ast
@@ -107,9 +99,6 @@ def _answers(extra=None):
     return base | (extra or {})
 
 
-# ------------------------------------------------------------------ pre: early exit
-
-
 def test_no_dispatched_issues_exits_after_the_handoff_probe() -> None:
     facts = make_facts(state_with({}))
     trace = drive(facts, {CollectLiveHandoff: LiveHandoffFound({})})
@@ -139,9 +128,6 @@ def test_stale_live_handoff_alone_keeps_the_sweep_going() -> None:
     )
     assert FetchOpenPrs() in trace.observed
     assert "FetchOpenIssues" in trace.request_types()
-
-
-# ------------------------------------------------------------------ no open PR
 
 
 def test_blocked_escalatable_no_pr_strips_labels_then_escalates_and_relabels() -> None:
@@ -273,9 +259,6 @@ def test_redispatch_cap(max_redispatch: int, escalated: bool, probe_failed: bool
     assert update.set_fields["orphan_redispatch_at"] == history + [STAMP]
 
 
-# ------------------------------------------------------------------ with an open PR
-
-
 def _pr_answers(*, decision="request_changes", reviewed="old", exit_code=1, extra=None):
     def decision_for(req: ReadReviewDecision) -> ReviewDecisionFacts:
         return ReviewDecisionFacts(decision, False, False, reviewed)
@@ -330,7 +313,7 @@ def test_head_changed_routes_to_review_and_flips_status_under_guards() -> None:
     assert update.require_pr_reviewed_head == "old"
     assert update.event is not None and update.event[0] == "orphaned_worker_routed_to_review"
     assert dict(update.event[1])["routed"] is True
-    assert "orphaned_worker_routed_to_review" not in post.emitted()  # rides the write
+    assert "orphaned_worker_routed_to_review" not in post.emitted()
     assert not lock.commits_of(UpdateIssue) or all(
         u.set_fields.get("status") != "reviewing" for u in lock.commits_of(UpdateIssue)
     )
@@ -341,7 +324,7 @@ def test_review_callback_error_emits_a_warning_and_changes_nothing() -> None:
     assert not _guarded(post)
     (warn,) = [c for c in post.commits_of(Emit) if c.kind == "orphaned_worker_review_route_failed"]
     assert warn.level == "warning"
-    assert warn.audit_only  # events.db only, as the original ``log_event``
+    assert warn.audit_only
     assert warn.payload["error"] == "RuntimeError: boom"
 
 
@@ -354,11 +337,11 @@ def test_failed_review_records_drift_under_a_status_guard() -> None:
     _pre, _lock, post = _head_changed_run(_review_ok(ok=False))
     (update,) = _guarded(post)
     assert {k for k, _ in update.set_items} == {"orphan_drift_fingerprint"}
-    assert update.stamp_fields == ("orphan_drift_at",)  # stamped at write time
+    assert update.stamp_fields == ("orphan_drift_at",)
     assert update.require_status == "dispatched"
     assert update.require_pr_reviewed_head is None
     assert update.event is not None and update.event[0] == "orphaned_worker_drift"
-    assert "orphaned_worker_drift" not in post.emitted()  # rides the write
+    assert "orphaned_worker_drift" not in post.emitted()
 
 
 def test_issue_that_left_dispatched_during_review_is_left_alone() -> None:
@@ -372,7 +355,6 @@ def test_reviewed_head_that_moved_during_review_is_not_marked_reviewing() -> Non
 
 
 def test_refused_guarded_write_suppresses_the_dependent_event() -> None:
-    """A write the shell refused (concurrent writer won) records no routed event."""
     facts = make_facts(state_with({7: dispatched()}))
     answers = _pr_answers(extra={Review: _review_ok(), GuardedUpdate: False})
     _pre, _lock, post = drive_all_phases(facts, answers)
@@ -381,7 +363,6 @@ def test_refused_guarded_write_suppresses_the_dependent_event() -> None:
 
 
 def test_refused_reviewing_flip_falls_through_like_the_elif_chain() -> None:
-    """Refused ok-route flip: the not-ok arms need ``not ok``, so nothing else writes."""
     facts = make_facts(state_with({7: dispatched()}))
     answers = _pr_answers(extra={Review: _review_ok(), GuardedUpdate: False})
     _pre, _lock, post = drive_all_phases(facts, answers)
@@ -397,8 +378,6 @@ def test_without_a_review_callback_head_change_is_recorded_as_drift() -> None:
 def test_same_head_nonzero_exit_resets_to_rework_and_credits_the_death() -> None:
     answers = _pr_answers(reviewed="live1", exit_code=1)
     pre, lock, post = drive_all_phases(make_facts(state_with({7: dispatched()})), answers)
-    # Issue #2282: the request carries the dead epoch's dispatch stamp and PR so
-    # a provider-throttle death can refund its own dispatch.
     assert (
         CreditDeadWorker(7, dispatched_at=dispatched()["dispatched_at"], pr_number=70)
         in lock.requests
@@ -413,8 +392,6 @@ def test_same_head_clean_exit_queues_the_no_op_drain() -> None:
     answers = _pr_answers(reviewed="live1", exit_code=0)
     _pre, lock, post = drive_all_phases(make_facts(state_with({7: dispatched()})), answers)
     assert "CreditDeadWorker" not in lock.request_types()
-    # Issue #2286: the clean-exit branch asks the throttle question first; an
-    # unexempted answer falls through to the ordinary no-op route.
     assert (
         ExemptThrottleCleanExit(7, dispatched_at=dispatched()["dispatched_at"], pr_number=70)
         in lock.requests
@@ -424,7 +401,6 @@ def test_same_head_clean_exit_queues_the_no_op_drain() -> None:
 
 
 def test_same_head_clean_exit_throttle_restores_rework_without_no_op() -> None:
-    """Issue #2286: a terminal-throttle answer resets like a death, with no drain."""
     answers = _pr_answers(
         reviewed="live1",
         exit_code=0,
@@ -462,9 +438,6 @@ def test_unverdicted_pr_advances_to_pr_open() -> None:
     assert AdvanceToPrOpen(7) in lock.requests
     assert "orphaned_worker_advanced_to_pr_open" in lock.emitted()
     assert CreditDeadWorker(7, classify_log=False) in lock.requests
-
-
-# ------------------------------------------------------------------ phase contract
 
 
 def test_lock_phase_before_pre_completes_is_a_phase_order_error() -> None:
@@ -508,7 +481,7 @@ def test_commits_only_grow_as_results_arrive() -> None:
         prefix = plan.commits
 
     drive(facts, answers, observed=observed, on_round=check)
-    prefix = ()  # a new phase starts a new commit sequence
+    prefix = ()
     drive(for_phase(facts, "lock"), answers, observed=observed, on_round=check)
 
 
@@ -523,8 +496,6 @@ def test_facts_are_frozen() -> None:
     with pytest.raises(dataclasses.FrozenInstanceError):
         facts.phase = "lock"  # type: ignore[misc]
 
-
-# ------------------------------------------------------------------ purity guard
 
 _PKG = Path(__file__).resolve().parents[1] / "src" / "charlie_work" / "dead_worker_sweep"
 _FORBIDDEN_MODULES = {
@@ -575,7 +546,6 @@ def test_decide_modules_are_pure(path: Path) -> None:
 
 
 def test_the_purity_guard_detects_a_violation() -> None:
-    """Control: the guard's import/call scan flags a module that breaks the rule."""
     tree = ast.parse("import subprocess\nfrom datetime import datetime\ndatetime.now()\n")
     assert "subprocess" in _imports(tree)
     assert any(
@@ -584,11 +554,7 @@ def test_the_purity_guard_detects_a_violation() -> None:
     )
 
 
-# ------------------------------------------------------------------ shell gates
-
-
 def _shell(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, plans, **port_overrides):
-    """Run ``run_orphan_sweep`` with ``decide`` replaced by ``plans(facts, observed)``."""
     from _rework_dispatch_fixtures import _wg
     from charlie_work import state as state_mod
     from charlie_work.dead_worker_sweep import SweepPorts, apply, ports_from_workflow
@@ -637,7 +603,6 @@ def test_shell_aborts_when_the_commit_prefix_changes(
             return SweepPlan((), (Emit("a", {}),))
         return SweepPlan((), (Emit("b", {}),))
 
-    # Two rounds are needed: the first plan must carry a request so the loop continues.
     def plans(facts, observed):
         plan = flapping(facts, observed)
         return SweepPlan((CollectLiveHandoff(),), plan.commits) if calls["n"] == 1 else plan
@@ -656,7 +621,7 @@ def test_shell_aborts_loudly_on_a_phase_order_error(
     def unfinished(facts, observed):
         raise PhaseOrderError("pre flow is unfinished: no observed result")
 
-    state_file = _shell(tmp_path, monkeypatch, unfinished)  # must not raise out of the sweep
+    state_file = _shell(tmp_path, monkeypatch, unfinished)
     (event,) = _events(state_file, "dead_worker_sweep_plan_violation")
     assert event["level"] == "error"
     assert event["payload"]["phase"] == "pre"
@@ -693,8 +658,6 @@ def test_ports_cover_exactly_the_workflow_attributes() -> None:
     import charlie_work.workflow as wf
     from charlie_work.dead_worker_sweep.ports import _WORKFLOW_ATTRS, SweepPorts
 
-    # ``worker_pid_alive`` is the one port with no workflow delegate left
-    # (issue #2235): it binds ``live_session_count._ghost_pid_alive`` instead.
     assert {f.name for f in dataclasses.fields(SweepPorts)} == {"worker_pid_alive"} | set(
         _WORKFLOW_ATTRS
     )
@@ -732,7 +695,7 @@ def test_lock_abort_after_a_network_effect_still_saves_the_committed_prefix(
             return SweepPlan((opened,), ())
         if second not in observed:
             return SweepPlan((second,), (commit,))
-        return SweepPlan((), ())  # commit prefix vanished: plan violation after the effect
+        return SweepPlan((), ())
 
     state_file = _shell(
         tmp_path,
@@ -759,9 +722,6 @@ def test_draft_take_rejects_a_deleted_base_key() -> None:
 def test_strip_and_flag_writes_through_gate_with_repo_bound(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #2226: the sweep's strip lane writes through the WriteGate —
-    the ``lifecycle_transition`` row lands in events.db bound to the sweep's
-    repo (``_wg`` binds ``charlie-work``), not repo=NULL."""
     from _fakes_github import FakeGitHub
     from _rework_dispatch_fixtures import _wg
     from charlie_work import state as state_mod

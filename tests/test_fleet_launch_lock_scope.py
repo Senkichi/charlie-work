@@ -1,20 +1,3 @@
-"""Issue #2055: the fleet launch lock covers only governor -> claim -> launch.
-
-Before the fix both remote lanes took the lock at dispatch entry -- before
-the ``issue_list``/``pr_list``/``issue_view``/stall-sweep scan -- and held it
-across the whole pass, and took it even when the provider was throttled; a
-slow repo starved fast ones (``fleet_lock_held`` -> ``dispatch_starved``).
-These tests pin the new scope: the lane mints a pending handle at entry, the
-OS lock is realized inside ``issue_worker_launch_permit`` with a bounded
-jittered wait (``fleet.launch_lock_wait_seconds``), a throttled repo never
-contends for it, ``live_count`` is computed under it, and the holder sidecar
-(``fleet.lock.holder``) exists only while the lock is held.
-
-App/fixture helpers duplicated from test_worker_launch_gate.py -- the zero
-cross-test-import guard forbids ``from test_* import`` so helpers are
-reinlined per file.
-"""
-
 from __future__ import annotations
 
 import itertools
@@ -80,14 +63,12 @@ def _app(tmp_path: Path, lane: str, *, dry_run: bool = False, **config_kw: Any) 
     paths.root.mkdir(parents=True, exist_ok=True)
     fake_gh = FakeGitHub()
     if lane == REWORK:
-        # FakeGitHub's open PR 456 links issue 123; seed it rework_requested.
         with state_lock(paths.state_file):
             state = load_state(paths.state_file)
             state["issues"]["123"] = {"number": 123, "status": "rework_requested"}
             state["prs"]["456"] = {"number": 456, "issue_number": 123}
             save_state(paths.state_file, state)
     else:
-        # No open PR covers the ready issue, so fresh dispatch selects it.
         fake_gh.prs[0]["state"] = "CLOSED"
     app = OrchestratorApp(
         tmp_path,
@@ -140,7 +121,6 @@ def _throttle(app: OrchestratorApp) -> None:
 
 
 def _lock_is_free(app: OrchestratorApp) -> bool:
-    """Probe the real fleet lock: True when nothing holds it right now."""
     probe = try_acquire_fleet_lock(app.fleet_dir_override)
     if probe is None:
         return False
@@ -148,15 +128,10 @@ def _lock_is_free(app: OrchestratorApp) -> bool:
     return True
 
 
-# --- scan scope -------------------------------------------------------------
-
-
 @LANES
 def test_read_only_scan_runs_without_the_fleet_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """Every scan call issued before issue_worker_launch_permit must observe a
-    free fleet lock -- the lock is realized inside the permit, after the scan."""
     app = _app(tmp_path, lane, fleet_cap=4, launch_lock_wait=0.5)
     calls = _spy_dispatch_sessions(fake_host)
     order = itertools.count()
@@ -201,8 +176,6 @@ def test_read_only_scan_runs_without_the_fleet_lock(
 def test_throttled_repo_never_contends_for_the_fleet_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """A throttled repo defers on the lock-free pre-check -- the acquirer is
-    never invoked, so a throttled fleet cannot saturate the shared lock."""
     app = _app(tmp_path, lane, fleet_cap=4)
     calls = _spy_dispatch_sessions(fake_host)
     acquire_calls: list[int] = []
@@ -222,21 +195,10 @@ def test_throttled_repo_never_contends_for_the_fleet_lock(
     assert result.data["throttled_until"] is not None
 
 
-# --- bounded wait -----------------------------------------------------------
-
-
 @LANES
 def test_briefly_held_lock_is_acquired_within_the_wait(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """A lock released inside the wait budget does not cost a whole pass --
-    the bounded jittered retry lands it and the lane launches.
-
-    The release is driven by the retry itself: the wrapped acquirer frees the
-    held lock on the second attempt and delegates to the real primitive, so a
-    stalled/slow scheduler can only delay the retry, never exhaust the budget
-    against a still-held lock -- no wall-clock race (a ``threading.Timer``
-    release made this test load-sensitive under xdist)."""
     app = _app(tmp_path, lane, fleet_cap=4, launch_lock_wait=2.0)
     calls = _spy_dispatch_sessions(fake_host)
     held = try_acquire_fleet_lock(app.fleet_dir_override)
@@ -253,7 +215,7 @@ def test_briefly_held_lock_is_acquired_within_the_wait(
     try:
         result = _run(app, lane)
     finally:
-        held.release()  # idempotent: safe if the retry already released it
+        held.release()
 
     assert len(attempts) >= 2, "the permit never retried a held lock"
     assert [r.issue_number for r in calls] == [123], result.message
@@ -261,7 +223,6 @@ def test_briefly_held_lock_is_acquired_within_the_wait(
 
 
 def test_wait_zero_is_a_single_attempt(tmp_path: Path) -> None:
-    """``launch_lock_wait_seconds: 0`` restores the old non-blocking try."""
     app = _app(tmp_path, FRESH, fleet_cap=4)
     acquire_calls: list[int] = []
 
@@ -273,7 +234,7 @@ def test_wait_zero_is_a_single_attempt(tmp_path: Path) -> None:
     assert handle.ensure_acquired(0) is None
     assert len(acquire_calls) == 1
     assert not handle.valid
-    handle.release()  # dead handle: nothing to release
+    handle.release()
 
 
 def test_retry_acquires_a_lock_released_mid_wait(tmp_path: Path) -> None:
@@ -300,15 +261,10 @@ def test_retry_acquires_a_lock_released_mid_wait(tmp_path: Path) -> None:
     assert fake.released
 
 
-# --- live_count under the lock ----------------------------------------------
-
-
 @LANES
 def test_governor_receives_a_live_count_computed_under_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """The governor's ``live_count`` kwarg is the int the permit computed while
-    holding the fleet lock, and the governor itself runs under the lock."""
     app = _app(tmp_path, lane, fleet_cap=4)
     calls = _spy_dispatch_sessions(fake_host)
 
@@ -338,20 +294,10 @@ def test_governor_receives_a_live_count_computed_under_the_lock(
     assert count_held and count_held[-1] is True
 
 
-# --- early release: the lock does not outlive the launch window -------------
-
-
 @LANES
 def test_fleet_lock_is_released_before_post_launch_bookkeeping(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """Every ``state_lock`` entry after ``_launch_workers`` returns -- the
-    dispatch_pending -> dispatched upgrade and the rest of the pass's
-    bookkeeping -- must observe a FREE fleet lock: the governor -> claim ->
-    launch window the lock exists to serialize closed when the session
-    sidecars landed. Probes are discriminated by whether dispatch_sessions
-    has already run, so the claim-phase entries (held, by design) do not
-    count."""
     app = _app(tmp_path, lane, fleet_cap=4)
     calls = _spy_dispatch_sessions(fake_host)
     probes: list[tuple[bool, int]] = []
@@ -371,10 +317,6 @@ def test_fleet_lock_is_released_before_post_launch_bookkeeping(
     assert all(post_launch), probes
 
 
-# Probe target inside each lane's dry-run planning branch (post-release):
-# fresh dispatch plans from pr_list; remote rework calls issue_view for each
-# selected candidate. Both run strictly after the dry-run release, and any
-# same-named call in the pre-permit scan is filtered out by the boundary.
 _DRY_RUN_PROBE = {FRESH: "pr_list", REWORK: "issue_view"}
 
 
@@ -382,11 +324,6 @@ _DRY_RUN_PROBE = {FRESH: "pr_list", REWORK: "issue_view"}
 def test_fleet_lock_is_released_before_dry_run_planning(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """The dry-run branch releases the realized lock before its read-only
-    planning pass: every planning probe after issue_worker_launch_permit ran
-    must observe a free fleet lock -- without the branch's early release the
-    lock stayed held to the lane's finally, i.e. across the whole planning
-    pass."""
     app = _app(tmp_path, lane, fleet_cap=4, dry_run=True)
     calls = _spy_dispatch_sessions(fake_host)
     order = itertools.count()
@@ -420,15 +357,10 @@ def test_fleet_lock_is_released_before_dry_run_planning(
     assert all(planning_probes), probes
 
 
-# --- holder metadata ---------------------------------------------------------
-
-
 @LANES
 def test_holder_sidecar_lifecycle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
-    """``fleet.lock.holder`` names the holder while the lock is held and is
-    removed on release -- never a stale sidecar."""
     app = _app(tmp_path, lane, fleet_cap=4)
     calls = _spy_dispatch_sessions(fake_host)
     sidecar = layout.fleet_lock_holder_path(override=app.fleet_dir_override)
@@ -457,8 +389,6 @@ def test_holder_sidecar_lifecycle(
 def test_fleet_lock_held_deferral_reports_holder_and_wait(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """A ``fleet_lock_held`` deferral (ok=True so dispatch_deferral counts it
-    toward starvation) carries the wait budget and the recorded holder."""
     app = _app(tmp_path, lane, fleet_cap=4, launch_lock_wait=0.2)
     calls = _spy_dispatch_sessions(fake_host)
     held = try_acquire_fleet_lock(app.fleet_dir_override)
@@ -491,12 +421,7 @@ def test_fleet_lock_held_deferral_reports_holder_and_wait(
     assert result.data["lock_held_seconds"] >= 0
 
 
-# --- entry handle is pending only -------------------------------------------
-
-
 def test_entry_handle_does_not_touch_the_os_lock(tmp_path: Path) -> None:
-    """acquire_fleet_launch_lock mints the lane handle without acquiring --
-    the OS lock stays free until issue_worker_launch_permit realizes it."""
     app = _app(tmp_path, FRESH, fleet_cap=4)
     handle = acquire_fleet_launch_lock(app)
     try:
@@ -506,9 +431,6 @@ def test_entry_handle_does_not_touch_the_os_lock(tmp_path: Path) -> None:
         probe.release()
     finally:
         handle.release()
-
-
-# --- config knob -------------------------------------------------------------
 
 
 @pytest.mark.parametrize("bad", [-1, -0.5, True, "10", float("inf"), float("-inf"), float("nan")])
@@ -532,7 +454,6 @@ def test_launch_lock_wait_seconds_defaults_to_bounded_wait() -> None:
 def test_fleet_lock_is_released_before_rework_dry_run_head_reads(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host, probe_name: str
 ) -> None:
-    """The dry-run's moved-head GitHub reads run after the fleet lock release."""
     app = _app(tmp_path, REWORK, fleet_cap=4, dry_run=True)
     calls = _spy_dispatch_sessions(fake_host)
     with state_lock(app.paths.state_file):

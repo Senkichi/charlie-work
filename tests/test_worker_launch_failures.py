@@ -1,22 +1,3 @@
-"""Issue #3099: what both dispatch lanes record when a launch fails.
-
-Characterisation suite for the two failure branches shared by fresh ``dispatch``
-and remote ``dispatch_rework`` -- the blocked-environment branch and the
-generic / deterministic failure branch with its escalating cap. Every test drives
-the public entry points with a scripted ``FakeWorkerLauncher`` and pins, per
-lane, the persisted issue record, the result data, the exact Event kinds,
-payloads and events.db ``repo`` column, and the label writes.
-
-The lane differences the branches take as inputs are declared once in
-:data:`LANE_FACTS`: the Event kind prefix, the status after a restore, the failure
-counter (fresh ``dispatch_failed_at``, never pruned, ISO ``+00:00`` stamps;
-rework ``redispatch_at``, windowed, ``Z`` stamps), the cap escalation reason and
-the ``previous_status`` an escalation Event carries. The tests also pin the
-differences that are not inputs but observable today: fresh clears a stale
-escalation on a restore and rework does not, and fresh persists the lane-built
-record on an escalation where rework persists only the counters.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -54,8 +35,6 @@ _BLOCKED = "worktree_foreign_writer"
 
 @dataclass(frozen=True)
 class _LaneFacts:
-    """The per-lane inputs of the failure branches (issue #3099's table)."""
-
     restored_status: str
     blocked_kind: str
     blocked_reaped_kind: str
@@ -97,7 +76,6 @@ def _stamps_ago(*hours: float) -> list[str]:
 
 
 def _seed(lane: str, **fields: Any) -> dict[str, Any]:
-    """A seeded issue record; fresh needs a retryable ``dispatch_failed`` status."""
     seed: dict[str, Any] = {
         "escalation_reason": "stale",
         "label_error": {"edge": "stale", "outcome": "partial_failure"},
@@ -108,14 +86,11 @@ def _seed(lane: str, **fields: Any) -> dict[str, Any]:
 
 
 def _assert_escalated_record_keeps_claim_and_label_error(entry: dict[str, Any]) -> None:
-    """Both lanes escalate onto the STORED record: the claim stamp and a stale
-    ``label_error`` survive (the lane-built entry is never seated before the escalation)."""
     assert "dispatch_pending_at" in entry
     assert entry["label_error"] == {"edge": "stale", "outcome": "partial_failure"}
 
 
 def _failure_data(result: Any) -> None:
-    """The result data of a failed launch, identical in both lanes."""
     assert result.ok is False
     assert result.data["failed_count"] == 1
     assert result.data["failures"] == {123: _FOREIGN_WRITER_ERROR}
@@ -124,9 +99,6 @@ def _failure_data(result: Any) -> None:
 
 def _edges(app: OrchestratorApp) -> list[str]:
     return [e["payload"]["cause"] for e in _events(app, "lifecycle_transition")]
-
-
-# --- blocked environment ---------------------------------------------------------
 
 
 @LANES
@@ -149,12 +121,11 @@ def test_blocked_environment_below_cap_restores_and_counts(
     entry = _issue_entry(app)
     assert entry["status"] == facts.restored_status
     assert entry["dispatched_at"] is None
-    # The window drops the out-of-window stamp in both lanes; the new stamp is Z.
     assert entry["blocked_environment_at"][0] == recent
     assert len(entry["blocked_environment_at"]) == 2
     assert entry["blocked_environment_at"][1].endswith("Z")
-    assert facts.counter not in entry  # an environment block never counts as a failure
-    assert ("escalation_reason" in entry) == (lane == REWORK)  # fresh clears, rework keeps
+    assert facts.counter not in entry
+    assert ("escalation_reason" in entry) == (lane == REWORK)
     (event,) = _events(app, facts.blocked_kind)
     assert event["payload"] == {
         "issue_number": 123,
@@ -172,14 +143,6 @@ def test_blocked_environment_below_cap_restores_and_counts(
 def _blocked_at_cap_app(
     lane: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any, *, reap: bool
 ) -> OrchestratorApp:
-    """An app whose launch fails blocked with the cap already reached by this attempt.
-
-    ``dispatch_rework`` escalates a spent blocked-environment counter before it
-    launches, so the failure branch is only reachable once that pre-claim safety
-    net has reaped an idle foreign writer (one reap, which the failure path then
-    counts); fresh dispatch reaches it with an empty counter and ``cap == 0``.
-    ``reap`` is what the failure path's own reap attempt returns.
-    """
     app = _app(
         lane,
         tmp_path,
@@ -221,11 +184,10 @@ def test_blocked_environment_at_cap_escalates(
     assert ISSUE_BUDGET_RESET_BY_ESCALATION_REASON["dispatch_blocked_environment"] == (
         "blocked_environment_at",
     )
-    # Fresh persists the record it built; rework persists only the counter.
     assert ("branch_name" in entry) == (lane == FRESH)
     assert ("prompt_path" in entry) == (lane == FRESH)
     assert _events(app, facts.blocked_kind) == []
-    assert _events(app, facts.blocked_reaped_kind) == []  # the failure path's reap declined
+    assert _events(app, facts.blocked_reaped_kind) == []
     (event,) = _events(app, "session_failed_escalated")
     assert event["payload"] == {
         "issue_number": 123,
@@ -235,8 +197,6 @@ def test_blocked_environment_at_cap_escalates(
         "blocking_error": _FOREIGN_WRITER_ERROR,
         "blocked_environment_count": 1,
     }
-    # Issue #3099: rework's blocked-environment Events now go through the write
-    # gate, which always binds ``repo`` (they were raw ``append_event`` calls).
     assert event["repo"] == tmp_path.name
     assert _edges(app) == ["redispatch_operator_queued"]
     assert (123, app.config.labels.operator_queue) in app.gh.labels_added
@@ -248,7 +208,7 @@ def test_blocked_environment_at_cap_reaps_instead_of_escalating(
 ) -> None:
     facts = LANE_FACTS[lane]
     app = _blocked_at_cap_app(lane, tmp_path, monkeypatch, fake_host, reap=True)
-    prior_reaps = 1 if lane == REWORK else 0  # rework's pre-claim safety net reaped once
+    prior_reaps = 1 if lane == REWORK else 0
 
     result = _run(app, lane)
 
@@ -258,7 +218,7 @@ def test_blocked_environment_at_cap_reaps_instead_of_escalating(
     assert entry["dispatched_at"] is None
     assert entry["blocked_environment_at"] == []
     assert len(entry["foreign_writer_reaps"]) == prior_reaps + 1
-    assert ("escalation_reason" in entry) == (lane == REWORK)  # fresh clears, rework keeps
+    assert ("escalation_reason" in entry) == (lane == REWORK)
     (event,) = _events(app, facts.blocked_reaped_kind)
     assert event["payload"] == {
         "issue_number": 123,
@@ -272,9 +232,6 @@ def test_blocked_environment_at_cap_reaps_instead_of_escalating(
     assert _events(app, "session_failed_escalated") == []
     assert app.gh.labels_added == []
     assert _edges(app) == []
-
-
-# --- generic and deterministic failure --------------------------------------------
 
 
 @LANES
@@ -299,10 +256,9 @@ def test_generic_failure_below_cap_restores_and_counts(
     assert entry["dispatched_at"] is None
     stamps = entry[facts.counter]
     assert stamps[-1].endswith(facts.stamp_suffix)
-    # Rework prunes its window on every write; fresh keeps every attempt it ever saw.
     assert stamps[:-1] == ([old, recent] if lane == FRESH else [recent])
     assert "blocked_environment_at" not in entry
-    assert ("escalation_reason" in entry) == (lane == REWORK)  # fresh clears, rework keeps
+    assert ("escalation_reason" in entry) == (lane == REWORK)
     for kind in (facts.blocked_kind, facts.blocked_reaped_kind, "session_failed_escalated"):
         assert _events(app, kind) == []
     assert app.gh.labels_added == []
@@ -333,7 +289,6 @@ def test_generic_failure_past_cap_escalates_with_the_cap_reason(
     _assert_escalated_record_keeps_claim_and_label_error(entry)
     assert len(entry[facts.counter]) == 3
     assert entry[facts.counter][-1].endswith(facts.stamp_suffix)
-    # The unescalate registry names the counter this lane just filled.
     assert ISSUE_BUDGET_RESET_BY_ESCALATION_REASON[facts.cap_reason] == (facts.counter,)
     assert ("branch_name" in entry) == (lane == FRESH)
     assert ("prompt_path" in entry) == (lane == FRESH)
@@ -368,23 +323,14 @@ def test_deterministic_failure_escalates_at_once(
     _failure_data(result)
     entry = _issue_entry(app)
     assert entry["status"] == "escalated"
-    assert entry["escalation_reason"] == failure_kind  # not the cap reason
+    assert entry["escalation_reason"] == failure_kind
     assert entry["reason_class"] == reason_class
     assert entry["dispatched_at"] is None
     _assert_escalated_record_keeps_claim_and_label_error(entry)
-    assert len(entry[facts.counter]) == 1  # the attempt is counted even when it escalates
+    assert len(entry[facts.counter]) == 1
     assert entry[facts.counter][0].endswith(facts.stamp_suffix)
     assert _edges(app) == [edge]
     assert (123, getattr(app.config.labels, label)) in app.gh.labels_added
-
-
-# --- the same Events in a real run and a dry run ---------------------------------
-#
-# A dry ``WriteGate`` writes nothing (write_gate.py: "no event at all under
-# dry-run"), and neither lane reaches a failed launch in a dry run: both return
-# from their planning branch before launching. So "the same Events in a real run
-# and a dry run" is pinned as: the conversion of rework's blocked-environment
-# Events onto the gate changes what is written in neither mode.
 
 
 def _rework_blocked_below_cap_app(tmp_path: Path, *, dry_run: bool) -> OrchestratorApp:
@@ -421,7 +367,7 @@ def test_rework_blocked_environment_event_is_not_written_in_a_dry_run(
 
     result = app.dispatch_rework()
 
-    assert result.ok is True  # planning only: the dry run never launches
+    assert result.ok is True
     assert result.data["dispatch_results"] == []
     assert _issue_entry(app) == before
     for kind in (
@@ -435,7 +381,6 @@ def test_rework_blocked_environment_event_is_not_written_in_a_dry_run(
 def _failed_launch_call(
     gate: WriteGate, state_path: Path, *, max_auto_redispatch: int
 ) -> LaunchFailureOutcome:
-    """Drive the module directly with rework's declared inputs and ``gate``."""
     entry = {
         "number": 123,
         "status": "rework_requested",
@@ -500,15 +445,12 @@ def test_failed_launch_decides_the_same_in_a_dry_and_a_real_gate(
         )
 
     real, dry = outcomes[False], outcomes[True]
-    # The same decision in both modes ...
     assert (real.status, real.reason_class) == (dry.status, dry.reason_class)
     assert real.status == status
-    # ... the real gate writes exactly the Events the lane declared, with the repo ...
     assert [e["kind"] for e in query_events(paths[False])] == kinds
     assert {e["repo"] for e in query_events(paths[False])} == {"repo-x"}
     assert [e["kind"] for e in real.state["events"]] == kinds
     assert paths[False].exists()
-    # ... and the dry gate writes nothing: no state file, no Event rows, no ring entry.
     assert not paths[True].exists()
     assert not (paths[True].parent / "events.db").exists()
     assert dry.state.get("events", []) == []

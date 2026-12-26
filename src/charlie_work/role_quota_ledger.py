@@ -1,48 +1,3 @@
-"""Fleet-scoped quota ledger keyed by ``(harness, model)`` (issue #2086).
-
-A provider quota or rate limit is account-wide, so a restriction learned from
-one repo's session death applies to every repo. This ledger is a small JSON
-file in the fleet directory (next to ``fleet.json`` / ``fleet.lock``):
-
-.. code-block:: json
-
-    {"version": 1, "restrictions": {"devin-shell|swe-2-high": {
-        "harness": "devin-shell", "model": "swe-2-high",
-        "until": "2026-09-30T08:00:00Z", "reason": "rate_limited",
-        "source": "dead_worker_classification", "role": "worker",
-        "updated_at": "2026-09-30T06:00:00Z"}}}
-
-Writes are atomic (tmp + ``replace()``), serialized across processes by a
-byte-range lock with a bounded wait, and **monotonic**: a new ``until`` never
-shortens a still-active one (the #2043 ``set_throttled_until`` rule). Entries
-are never cleared early; they simply expire.
-
-Keys come from the **session**, never from config: every launch stamps the
-chosen role-chain entry onto the session sidecar (:func:`stamp_session`), and
-the quota/rate-limit classification sites read that stamp back
-(:func:`record_from_sidecar_payload`). A sidecar without the stamp (launched
-before this module shipped) records nothing -- the per-repo throttle still
-applies to it exactly as before.
-
-The ledger file lives at ``fleet_dir()`` (``CHARLIE_WORK_FLEET_DIR`` or the
-platform default). It deliberately ignores the per-invocation ``--fleet-dir``
-override: the classification sites that write it run deep inside reap lanes
-that never receive that override, and reader and writer must agree.
-
-Harness-wide records (issue #2810): the same file also holds a
-``"<harness>|*"`` record -- ``model`` is the :data:`HARNESS_WIDE_MODEL`
-sentinel -- written when a harness CLI itself cannot authenticate (every launch
-on that harness fails, whatever the model). It restricts every chain entry on
-the harness (:func:`effective_restriction`) and carries the episode fields the
-alert-once and resume logic need (:class:`HarnessBlock`). Unlike a quota
-window it is cleared by proof, not by the clock alone:
-:func:`mark_harness_resumed` is stamped when a probe launch outlives the
-survival period.
-
-Every function here is best-effort and never raises: a ledger I/O problem
-degrades to "no restriction recorded", which is the pre-#2086 behavior.
-"""
-
 from __future__ import annotations
 
 import json
@@ -68,38 +23,18 @@ LEDGER_FILENAME = "role_quota_ledger.json"
 LEDGER_LOCK_FILENAME = "role_quota_ledger.lock"
 LEDGER_VERSION = 1
 
-# Sidecar key carrying the role-chain entry a session was launched with.
 SESSION_ROLE_KEY = "role_entry"
 
-# Worker failure kinds that restrict a model. ``provider_auth`` is excluded:
-# a dead credential is not a quota window, and it keeps its own per-repo
-# handling (``clear_quota_throttles`` treats it specially).
-# ``cloud_unavailable`` is not a quota window either, but it restricts for the
-# same reason: the entry cannot launch for a while. A remote harness's entry is
-# keyed per cloud task (``role_chain.ledger_key``), so it restricts only the
-# repos that fire that task.
 RESTRICTING_FAILURE_KINDS = frozenset({"rate_limited", "quota_exhausted", "cloud_unavailable"})
 
-# Consecutive-hit backoff (issue #2767): a (harness, model) that fails again
-# after its window expired gets an escalating restriction, doubling the base
-# cooldown per consecutive hit. The count resets once a restriction has been
-# expired for longer than the reset window without a new hit.
 CONSECUTIVE_HIT_RESET_WINDOW = timedelta(hours=2)
 MAX_ESCALATED_BACKOFF = timedelta(hours=4)
-# Only short base windows escalate -- a base already past this is a provider
-# reset window (5h Go window, 24h quota, weekly/monthly), not a short
-# unstated-reset cooldown (15m rate limit or 1h Zen cooldown + resume margin).
 _ESCALATABLE_BASE_MAX = timedelta(hours=2)
 
 _LOCK_WAIT_SECONDS = 2.0
 
-# Issue #2810: the ``model`` of a harness-wide record. Not a real model name, so
-# a ``(harness, "*")`` key can never collide with a chain entry's own key.
 HARNESS_WIDE_MODEL = "*"
 HARNESS_AUTH_REASON = HARNESS_AUTH_FAILED_KIND
-# Base window of a harness-wide block. Short on purpose: the resume check
-# (``harness_auth_block``) is a cheap credential probe, so a short window keeps
-# resume latency low; consecutive launch deaths escalate it by the #2767 backoff.
 HARNESS_AUTH_BASE_WINDOW = timedelta(minutes=15)
 
 
@@ -127,7 +62,6 @@ def _read_raw(path: Path) -> dict[str, Any]:
 
 
 def _iter_restrictions(*, wide: bool | None) -> dict[tuple[str, str], datetime]:
-    """Parsed ledger records; ``wide`` True = harness-wide only, False = per-model only."""
     result: dict[tuple[str, str], datetime] = {}
     for record in _read_raw(ledger_path()).get("restrictions", {}).values():
         if not isinstance(record, dict):
@@ -142,27 +76,14 @@ def _iter_restrictions(*, wide: bool | None) -> dict[tuple[str, str], datetime]:
 
 
 def load_restrictions(*, harness_auth: bool = True) -> dict[tuple[str, str], datetime]:
-    """Every recorded ``(harness, model) -> until``, expired or not. Never raises.
-
-    ``harness_auth=False`` (the ``fleet.harness_auth_block_enabled`` kill switch,
-    issue #2810) drops the harness-wide records, so a disabled feature reads the
-    ledger exactly as it did before they existed -- even a block recorded
-    earlier stops being honored the moment the switch flips.
-    """
     return _iter_restrictions(wide=None if harness_auth else False)
 
 
 def load_harness_restrictions() -> dict[tuple[str, str], datetime]:
-    """Only the harness-wide ``(harness, "*") -> until`` records. Never raises.
-
-    What a length-1 role chain reads: with no ``fallbacks:`` it has no per-model
-    routing to do, but a dead harness credential still has to stop the launch.
-    """
     return _iter_restrictions(wide=True)
 
 
 def list_harness_blocks() -> list[HarnessBlock]:
-    """Every harness-wide block in the ledger (any episode state). Never raises."""
     blocks = [
         _parse_block(record)
         for record in _read_raw(ledger_path()).get("restrictions", {}).values()
@@ -174,14 +95,6 @@ def list_harness_blocks() -> list[HarnessBlock]:
 def effective_restriction(
     ledger: Mapping[tuple[str, str], datetime], harness: str, model: str, now: datetime
 ) -> tuple[datetime | None, bool]:
-    """``(until, harness_wide)``: how long ``(harness, model)`` is restricted at ``now``.
-
-    The later of the entry's own window and its harness's wide block (issue
-    #2810), counting only windows still live at ``now``; ``(None, False)`` when
-    neither is. ``harness_wide`` is True when the harness block is what binds
-    (it ends at or after the entry's own window), so callers can tell a dead
-    credential from a quota wall. Pure.
-    """
     own = ledger.get((harness, model))
     wide = ledger.get((harness, HARNESS_WIDE_MODEL))
     own = own if own is not None and own > now else None
@@ -210,11 +123,6 @@ def record_restriction(
     role: str = "",
     now: datetime | None = None,
 ) -> bool:
-    """Restrict ``(harness, model)`` fleet-wide until ``until``; monotonic.
-
-    Returns True when the stored window changed. A shorter window than a
-    still-active stored one is ignored. Never raises.
-    """
     until_dt = parse_iso_timestamp(until)
     if until_dt is None or not isinstance(harness, str) or not isinstance(model, str):
         return False
@@ -223,9 +131,6 @@ def record_restriction(
     path = ledger_path()
     lock = _acquire_lock(path.with_name(LEDGER_LOCK_FILENAME))
     if lock is None:
-        # Bounded wait exhausted: still write (the read-merge below keeps it
-        # monotonic against whatever is on disk); a lost race costs at most
-        # one concurrent extension, never a torn file.
         logger.warning("role quota ledger lock busy; writing without it")
     try:
         raw = _read_raw(path)
@@ -242,10 +147,6 @@ def record_restriction(
             and existing_until <= resolved_now
             and resolved_now - existing_until <= CONSECUTIVE_HIT_RESET_WINDOW
         ):
-            # A post-expiry hit within the reset window: a subsequent launch
-            # failed again, so the short base cooldown escalates. A hit while
-            # the window was still live is the same batch dying, not a new
-            # launch, and never reaches this branch.
             consecutive_hits = prev_hits + 1
             base_duration = until_dt - resolved_now
             if timedelta(0) < base_duration <= _ESCALATABLE_BASE_MAX:
@@ -283,16 +184,6 @@ def record_restriction(
 
 @dataclass(frozen=True)
 class HarnessBlock:
-    """A harness-wide block (issue #2810): the harness CLI cannot authenticate.
-
-    One *episode* runs from the first death that arms the block to the probe
-    that proves the harness healthy again (``resumed_at``). ``alerted_at`` is
-    stamped once per episode (the alert-once claim); ``stage_a_green_at`` says
-    the cheap credential check passed for the current window, so one real probe
-    launch may be admitted. ``affected`` is every ``(repo, issue)`` whose death
-    armed or re-armed the block this episode.
-    """
-
     harness: str
     until: datetime
     evidence: str
@@ -310,14 +201,11 @@ class HarnessBlock:
 
 @dataclass(frozen=True)
 class ArmOutcome:
-    """Result of :func:`arm_harness_block`: the stored block and whether it began an episode."""
-
     block: HarnessBlock | None
     new_episode: bool = False
 
 
 def _backoff_window(base: timedelta, hits: int) -> timedelta:
-    """The #2767 escalation: the base doubles per consecutive hit, capped at 4h."""
     return min(base * (2 ** min(max(hits, 1) - 1, 3)), MAX_ESCALATED_BACKOFF)
 
 
@@ -349,7 +237,6 @@ def _parse_block(record: Any) -> HarnessBlock | None:
 
 
 def read_harness_block(harness: str) -> HarnessBlock | None:
-    """The harness-wide record for ``harness`` (live, lapsed or resumed), else ``None``."""
     record = (
         _read_raw(ledger_path()).get("restrictions", {}).get(_key(harness, HARNESS_WIDE_MODEL))
     )
@@ -359,13 +246,6 @@ def read_harness_block(harness: str) -> HarnessBlock | None:
 def _update_harness_record(
     harness: str, mutate: Callable[[dict[str, Any] | None], dict[str, Any] | None]
 ) -> HarnessBlock | None:
-    """Locked read-modify-write of the harness-wide record; returns the stored block.
-
-    ``mutate`` gets the current record (``None`` when absent) and returns the
-    record to store, or ``None`` for "no change" -- in which case the current
-    record is returned unparsed-as-is. Never raises (an I/O problem is "no
-    change").
-    """
     path = ledger_path()
     lock = _acquire_lock(path.with_name(LEDGER_LOCK_FILENAME))
     if lock is None:
@@ -400,20 +280,6 @@ def arm_harness_block(
     escalate: bool = True,
     affected: tuple[str, int] | None = None,
 ) -> ArmOutcome:
-    """Arm (or re-arm) the harness-wide block for ``harness``. Never raises.
-
-    * No record, or one whose episode has ended (``resumed_at``): a NEW episode
-      -- ``base_window`` from ``now``, one hit, alert not yet sent.
-    * A record whose window is still live: the same batch dying; ``until`` and
-      the hit count are untouched (only evidence and ``affected`` merge).
-    * A lapsed record: ``escalate=True`` (a launch died of the signature) is
-      another consecutive hit and the window grows by the #2767 backoff;
-      ``escalate=False`` (the cheap credential check was still red -- no launch
-      happened) just re-arms ``base_window`` so resume latency stays low.
-
-    Re-arming clears ``stage_a_green_at``. Arming never touches ``alerted_at``:
-    the once-per-episode alert is claimed separately by :func:`claim_harness_alert`.
-    """
     resolved_now = (now if now is not None else datetime.now(UTC)).replace(microsecond=0)
     state: dict[str, bool] = {"new_episode": False}
 
@@ -470,12 +336,6 @@ def arm_harness_block(
 
 
 def claim_harness_alert(harness: str, *, now: datetime | None = None) -> HarnessBlock | None:
-    """Take the once-per-episode alert claim. Never raises.
-
-    Returns the block for exactly ONE caller per open episode -- the claim is a
-    locked read-modify-write, so racing processes cannot both win -- and
-    ``None`` for everyone else (already alerted, no block, episode over).
-    """
     resolved_now = (now if now is not None else datetime.now(UTC)).replace(microsecond=0)
     state = {"claimed": False}
 
@@ -491,10 +351,6 @@ def claim_harness_alert(harness: str, *, now: datetime | None = None) -> Harness
 
 
 def mark_stage_a_green(harness: str, *, now: datetime | None = None) -> bool:
-    """Record that the cheap credential check passed for the current window.
-
-    True when the stamp landed on an open episode. Never raises.
-    """
     resolved_now = (now if now is not None else datetime.now(UTC)).replace(microsecond=0)
 
     def mutate(existing: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -508,11 +364,6 @@ def mark_stage_a_green(harness: str, *, now: datetime | None = None) -> bool:
 
 
 def mark_harness_resumed(harness: str, *, now: datetime | None = None) -> HarnessBlock | None:
-    """End the episode: a probe outlived the survival period. Never raises.
-
-    Returns the final block when THIS call ended an open episode (the caller
-    emits ``harness_auth_resumed`` exactly once), else ``None``.
-    """
     resolved_now = (now if now is not None else datetime.now(UTC)).replace(microsecond=0)
     state = {"ended": False}
 
@@ -532,7 +383,6 @@ def session_stamp(role: str, harness: str, model: str, chain_index: int) -> dict
 
 
 def sidecar_path_for(sessions_dir: Path, harness: str, number: int) -> Path | None:
-    """The sidecar a ``harness`` launch writes for issue/PR ``number``."""
     capabilities = HARNESS_REGISTRY.get(harness)
     if capabilities is None:
         return None
@@ -552,10 +402,6 @@ def _view_kind_to_harness(adapter_kind: str) -> str | None:
 
 
 def stamp_session(sidecar: Path | None, stamp: Mapping[str, Any]) -> bool:
-    """Record the launch's role-chain entry on its sidecar. Never raises.
-
-    A missing sidecar (dry-run, a failed launch, a test fake) is a no-op.
-    """
     if sidecar is None or not sidecar.exists():
         return False
     try:
@@ -573,11 +419,6 @@ def stamp_session(sidecar: Path | None, stamp: Mapping[str, Any]) -> bool:
 def _session_stamp_for(
     sessions_dir: Path, adapter_kind: str, number: int
 ) -> Mapping[str, Any] | None:
-    """The ``role_entry`` stamp on the session's sidecar, else ``None``.
-
-    A missing/unreadable sidecar or an unstamped session (pre-#2086
-    launches) yields ``None``.
-    """
     harness = _view_kind_to_harness(adapter_kind)
     sidecar = sidecar_path_for(sessions_dir, harness, number) if harness else None
     if sidecar is None:
@@ -608,10 +449,6 @@ def record_from_sidecar_payload(
     reason: str | None,
     source: str,
 ) -> bool:
-    """Restrict the stamped ``(harness, model)`` of a classified session.
-
-    No stamp (a pre-#2086 sidecar) or no ``until`` records nothing.
-    """
     stamp = payload.get(SESSION_ROLE_KEY) if isinstance(payload, Mapping) else None
     if not isinstance(stamp, Mapping) or until is None:
         return False
@@ -628,18 +465,6 @@ def record_classified_death(
     evidence: str | None = None,
     repo: str | None = None,
 ) -> bool:
-    """The classification-site hook: record a quota/rate-limit or harness-auth death.
-
-    A ``rate_limited`` / ``quota_exhausted`` death restricts the session's
-    stamped ``(harness, model)`` until ``until``. A ``harness_auth_failed``
-    death (issue #2810) instead arms the harness-wide block for ``harness``
-    (default: the session stamp's harness) -- the stamp's *model* is irrelevant
-    because every launch on a harness with a dead credential fails alike, and an
-    unstamped (pre-#2086) sidecar still blocks when the caller names the
-    ``harness``. ``evidence`` is the log line the classification fired on;
-    ``repo`` and the payload's ``issue_number`` record who was affected. Any
-    other kind records nothing.
-    """
     if failure_kind == HARNESS_AUTH_REASON:
         stamp = payload.get(SESSION_ROLE_KEY) if isinstance(payload, Mapping) else None
         resolved = harness or (stamp.get("harness") if isinstance(stamp, Mapping) else None)
@@ -672,7 +497,6 @@ def record_for_session(
     reason: str | None,
     source: str,
 ) -> bool:
-    """Read a session's sidecar (by ``WorkerView.adapter_kind``) and record it."""
     if until is None:
         return False
     stamp = _session_stamp_for(sessions_dir, adapter_kind, number)
@@ -684,15 +508,6 @@ def record_for_session(
 def role_key_for_session(
     sessions_dir: Path, adapter_kind: str, number: int
 ) -> tuple[str, str] | None:
-    """The ``(harness, model)`` the session's role stamp names, else ``None``.
-
-    Read half of :func:`stamp_session`: the per-repo throttle writers stamp
-    the window with the chain entry whose session produced it (issue #2279)
-    so ``role_selection.window_covered`` can tell a fallback's quota window
-    from the selected entry's own death. A missing/unreadable sidecar or an
-    unstamped session (pre-#2086 launches) yields ``None`` -- the window then
-    keeps its untagged, still-blocking provenance.
-    """
     stamp = _session_stamp_for(sessions_dir, adapter_kind, number)
     if stamp is None:
         return None
@@ -703,14 +518,6 @@ def role_key_for_session(
 
 
 def role_key_for_view(sessions_dir: Path, view: Any) -> tuple[str | None, str | None]:
-    """The ``(harness, model)`` pair of the session's role stamp, unpacked.
-
-    The single unwrapping site for the #2279 window writers: every arming
-    site (``worker_fate`` evidence, the stalled/dead/reconcile throttle
-    lanes, ``stalled_review_reap``'s quota record) needs the stamp as a
-    ``harness``/``model`` kwarg pair, and ``(None, None)`` -- never the
-    ``| None`` key itself -- is the unstamped answer each one writes.
-    """
     return role_key_for_session(sessions_dir, view.adapter_kind, view.issue_number) or (None, None)
 
 
@@ -722,7 +529,6 @@ def record_view(
     write_gate: Any = None,
     reason: str = "quota_exhausted",
 ) -> bool:
-    """:func:`record_for_session` for a ``WorkerView``; a no-op under ``--dry-run``."""
     if write_gate is not None and getattr(write_gate, "dry_run", False):
         return False
     return record_for_session(

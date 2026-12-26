@@ -1,17 +1,3 @@
-"""A ``gh ... --json`` read as one value, executed over GraphQL (ADR-0006, G4).
-
-``JsonRead`` names what a ``gh issue|pr list|view|checks --json F`` call used
-to ask for. ``execute`` builds the document with ``gh_json_fields``, sends it
-through the guarded transport (paginating lists), and returns a ``Response``
-whose body is the exact JSON ``gh`` printed, so ``_outcome.expect_json`` and
-every consumer of ``issue_list`` / ``pr_view`` / ``pr_checks`` is unchanged.
-
-Failures pass through untouched: a GraphQL ``errors`` array is a
-``Response`` with ``graphql_errors`` (so ``Response.ok`` is False and the
-caller renders the API's message), a transport failure stays a
-``TransportFailure``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -36,8 +22,6 @@ def _defect(detail: str) -> TransportFailure:
 
 @dataclass(frozen=True)
 class JsonRead:
-    """One ``--json`` read. Always a query (never a mutation)."""
-
     resource: Literal["issue", "pr"]
     shape: Shape
     fields: str
@@ -55,12 +39,8 @@ class JsonRead:
         what = f"#{self.number}" if self.number is not None else self.shape
         return f"graphql {self.resource} {what} ({self.fields})"
 
-    # -- execution -----------------------------------------------------------
-
     def execute(self, transport: GitHubTransport, owner: str, repo: str) -> Outcome:
         if self.resource == "issue" and self.shape == "list" and len(self.labels) > 1:
-            # GraphQL ``issues(labels:)`` is OR; ``gh --label a --label b`` is AND.
-            # Refuse rather than return the silently-wrong superset; nothing is sent.
             return _defect(
                 f"issue list with {len(self.labels)} labels is unsupported: "
                 "GraphQL matches any label (OR), gh matched all (AND)"
@@ -103,14 +83,6 @@ class JsonRead:
     def _complete(
         self, transport: GitHubTransport, node: dict[str, Any]
     ) -> dict[str, Any] | Outcome:
-        """*node* with every nested connection gh pages to the end fetched in full.
-
-        The first GraphQL page of ``comments``, ``closingIssuesReferences`` and
-        ``statusCheckRollup`` holds 100 items; a connection that reports a next
-        page is followed by node id. Silent truncation is never the result: a
-        failed or non-terminating follow-up returns the failure (or a defect
-        once ``MAX_PAGES`` pages have been read).
-        """
         try:
             pending = pages_mod.pending_pages(self.resource, self.fields, node)
             for name, cursor in pending:
@@ -180,7 +152,6 @@ class JsonRead:
 
     def _search(self, transport: GitHubTransport, owner: str, repo: str) -> Outcome:
         document = fields_mod.document_for("pr", self.fields, "search")
-        # ``--state all`` is no qualifier at all (``is:all`` is not a search term).
         state = "" if self.state.strip().lower() == "all" else f"is:{self.state}"
         query = " ".join(
             part for part in (f"repo:{owner}/{repo}", "is:pr", state, self.search or "") if part
@@ -192,7 +163,6 @@ class JsonRead:
         if not isinstance(nodes, list):
             return _defect("no search nodes in GraphQL response")
         assert isinstance(outcome, Response)
-        # A search hit that is not a PullRequest comes back as an empty object.
         pulls = [n for n in nodes if isinstance(n, dict) and n]
         completed = self._complete_all(transport, pulls)
         if not isinstance(completed, list):
@@ -200,8 +170,6 @@ class JsonRead:
         return _with_body(outcome, fields_mod.normalize_nodes("pr", completed, self.fields))
 
     def _checks(self, transport: GitHubTransport, owner: str, repo: str) -> Outcome:
-        # `gh pr checks` walks every page of contexts; a snapshot cut at 100
-        # could omit a required check and read as green.
         document = fields_mod.checks_document()
         contexts: list[dict[str, Any]] = []
         cursor: str | None = None
@@ -227,7 +195,6 @@ class JsonRead:
         return _defect(f"check contexts exceeded {MAX_PAGES} pages with a next page present")
 
 
-# gh ``run list --json`` field -> REST ``workflow_runs`` entry key.
 _RUN_FIELDS = {
     "databaseId": "id",
     "status": "status",
@@ -251,24 +218,6 @@ def _is_file_name(workflow: str) -> bool:
 
 @dataclass(frozen=True)
 class RunListRead:
-    """``gh run list --json F`` as a REST read (B1: a read).
-
-    Without ``workflow`` it reads ``GET actions/runs``. With one it resolves
-    the workflow exactly as gh does (a numeric id or ``*.yml|*.yaml`` file name,
-    suffix case-insensitive, is used as given; anything else is matched
-    case-insensitively against the names of the repo's workflows other than
-    those in state ``disabled_manually``, and must match exactly one) and reads
-    ``GET actions/workflows/{id_or_file}/runs``. Either way ``branch``,
-    ``status`` and ``event`` are server-side filters, ``per_page`` is
-    ``min(limit, 100)`` so ``limit <= 100`` is one request, and
-    ``exclude_pull_requests=true`` is sent like gh does (no ``--json`` column
-    reads ``pull_requests``). A ``limit`` under 1 is refused up front: gh
-    rejects ``--limit < 1`` rather than listing nothing. The repo-wide list
-    is never filtered client-side: it pages by offset over a list that keeps
-    changing, and a shifted page repeats an entry. A ``limit`` over 100 pages
-    the filtered endpoint and drops a repeated run id.
-    """
-
     fields: str
     workflow: str | None = None
     branch: str | None = None
@@ -283,20 +232,17 @@ class RunListRead:
         return f"rest actions/runs ({self.fields})"
 
     def execute(self, transport: GitHubTransport, owner: str, repo: str) -> Outcome:
-        del owner, repo  # the guard fills the route placeholders
+        del owner, repo
         columns = [f.strip() for f in self.fields.split(",") if f.strip()]
         unknown = [c for c in columns if c not in _RUN_FIELDS]
         if unknown:
             return _defect(f"unknown run field(s): {', '.join(unknown)}")
         if self.limit < 1:
-            # gh rejects `run list --limit < 1`; refuse before any request.
             return _defect(f"run list needs a --limit of at least 1, got {self.limit}")
         route = self._route(transport)
         if not isinstance(route, str):
             return route
         per_page = min(self.limit, _PAGE)
-        # gh sends exclude_pull_requests to shrink run-list payloads; no
-        # _RUN_FIELDS column reads pull_requests.
         filters: dict[str, Any] = {"per_page": per_page, "exclude_pull_requests": "true"}
         for name, value in (
             ("branch", self.branch),
@@ -331,7 +277,6 @@ class RunListRead:
         return _with_body(last, rows)
 
     def _route(self, transport: GitHubTransport) -> str | TransportFailure | Response:
-        """The runs route: repo-wide, or the resolved workflow's own."""
         if not self.workflow:
             return "repos/{owner}/{repo}/actions/runs"
         base = "repos/{owner}/{repo}/actions/workflows"
@@ -367,11 +312,6 @@ def _with_body(outcome: Response, payload: Any) -> Response:
 
 
 def _dig(outcome: Outcome, path: tuple[str, ...]) -> Any:
-    """``data`` at *path*, or *outcome* itself when it is not a usable page.
-
-    Returns the Response/TransportFailure unchanged for any failure (so the
-    caller returns it as is) and ``None`` when the path is absent.
-    """
     if not isinstance(outcome, Response) or not outcome.ok:
         return outcome
     try:

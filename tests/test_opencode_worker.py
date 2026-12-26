@@ -1,10 +1,3 @@
-"""Tests for the opencode worker harness (``opencode_worker`` + its wiring).
-
-Modelled on tests/test_api_worker.py: fake ``create_worktree``, a fake CLI
-script (``sys.executable``) standing in for ``opencode``, sidecar/argv/env
-assertions, and the no-key-material invariant for the forwarded host auth.
-"""
-
 from __future__ import annotations
 
 import json
@@ -56,7 +49,6 @@ def _fake_create_worktree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> No
 
 @pytest.fixture(autouse=True)
 def _isolate_host_auth(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Point the host-auth lookup at an empty dir unless a test seeds it."""
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "host-data"))
     monkeypatch.delenv("OPENCODE_AUTH_CONTENT", raising=False)
 
@@ -68,7 +60,6 @@ def _seed_host_auth(tmp_path: Path, text: str = AUTH_JSON) -> None:
 
 
 def _probe_script(tmp_path: Path) -> tuple[str, ...]:
-    """A python script standing in for ``opencode``: records argv/stdin/env into cwd."""
     script = tmp_path / "fake_opencode.py"
     script.write_text(
         textwrap.dedent(
@@ -121,7 +112,6 @@ def _launch(tmp_path: Path, issue: int = 42, **kwargs: Any):
 
 
 def _read_probe(record) -> dict[str, Any]:
-    """The fake CLI writes probe.json atomically (rename); poll for it."""
     path = Path(record.worktree_path) / "probe.json"
     deadline = time.monotonic() + 30
     while time.monotonic() < deadline:
@@ -129,9 +119,6 @@ def _read_probe(record) -> dict[str, Any]:
             return json.loads(path.read_text(encoding="utf-8"))
         time.sleep(0.05)
     raise AssertionError(f"probe never written: {path}")
-
-
-# --- pure helpers -----------------------------------------------------------
 
 
 def test_registry_declares_opencode_worker_and_reviewer() -> None:
@@ -157,10 +144,6 @@ def test_resolve_model(model: str, provider: str, expected: str) -> None:
 
 
 def test_pin_flags_last_flag_wins_strips_operator_model_and_variant() -> None:
-    """No --variant flag exists on opencode 2.x (verified: `opencode run
-    --variant x` prints `run --help`, exit 1): the variant is folded into the
-    model string as provider/model#variant, and operator --variant/-m/--model
-    tokens are stripped."""
     command = ("opencode", "run", "-m", "x/y", "--model=a/b", "--model", "c/d", "--variant", "low")
     pinned = pin_flags(command, "opencode-go/glm", "high")
     assert pinned.count("--model") == 1
@@ -191,28 +174,18 @@ def test_sanitize_review_command_template_strips_agent_flags() -> None:
 
 
 def test_sanitize_review_command_template_strips_session_movers() -> None:
-    """--continue/--session/--worktree/--fork move the session (and --worktree
-    the checkout) boundary -- the same strip class as --agent."""
     assert sanitize_review_command_template(
         ("opencode", "run", "--continue", "--session", "abc", "--fork", "--worktree")
     ) == ("opencode", "run", "--standalone")
     assert sanitize_review_command_template(
         ("opencode", "run", "--worktree", "side-name", "--auto")
-    ) == ("opencode", "run", "--auto", "--standalone")  # optional worktree name goes too
+    ) == ("opencode", "run", "--auto", "--standalone")
     assert sanitize_review_command_template(
         ("opencode", "run", "-c", "-w=side", "-s", "abc", "--session=x")
     ) == ("opencode", "run", "--standalone")
 
 
 def test_sanitize_review_command_template_strips_server_and_pins_standalone() -> None:
-    """``--server`` is the env-posture bypass (the session would run inside a
-    server whose env/config this launch does not own) and ``--standalone`` is
-    what makes the pins apply -- both are boundary invariants, not defaults.
-
-    An operator ``opencode.command`` replaces DEFAULT_COMMAND_TEMPLATE
-    wholesale, so the pin must survive that path; it is appended once even
-    when the template already carries it.
-    """
     assert sanitize_review_command_template(
         ("opencode", "run", "--server", "http://127.0.0.1:4096", "--auto")
     ) == ("opencode", "run", "--auto", "--standalone")
@@ -226,8 +199,6 @@ def test_sanitize_review_command_template_strips_server_and_pins_standalone() ->
         "run",
         "--standalone",
     )
-    # A value-taking flag at the end is unaffected: the pin is appended, and
-    # --standalone is parsed as a flag, never consumed as that value.
     assert sanitize_review_command_template(("opencode", "run", "--log-level", "warn")) == (
         "opencode",
         "run",
@@ -248,10 +219,6 @@ def _fake_review_checkout(
 def test_review_launch_pins_model_variant_and_deny_policy(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A review=True launch: --model from model_override with the resolved
-    review effort folded in as provider/model#variant, --agent/session-movers
-    stripped, --standalone pinned, claude review pins absent, env carries the
-    deny permission policy."""
     monkeypatch.setattr(launch_checkout, "create_review_checkout", _fake_review_checkout)
     record, sessions_dir = _launch(
         tmp_path,
@@ -264,8 +231,6 @@ def test_review_launch_pins_model_variant_and_deny_policy(
     assert record.ok, record.error
     argv = _read_probe(record)["argv"]
     assert argv[argv.index("--model") + 1] == "opencode-go/glm-5.3-flash#max"
-    # The env posture only applies to a private server, so the pin is part of
-    # the review launch, not of the template that happened to be configured.
     assert "--standalone" in argv
     assert argv.count("--standalone") == 1
     for bad in (
@@ -284,9 +249,6 @@ def test_review_launch_pins_model_variant_and_deny_policy(
     assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"]["*"] == "deny"
     assert json.loads(env["OPENCODE_PERMISSION"])["*"] == "deny"
     assert env["OPENCODE_DISABLE_PROJECT_CONFIG"] == "1"
-    # The 2.x alias (OPENCODE_CONFIG_PROJECT_DISABLE ?? legacy) is pinned too:
-    # the alias wins on 2.3.0, and an unpinned alias re-enables the PR's
-    # .opencode/ project config (verified live 2026-11-18).
     assert env["OPENCODE_CONFIG_PROJECT_DISABLE"] == "1"
     assert env["OPENCODE_PURE"] == "1"
     assert env["XDG_DATA_HOME"] == str(sessions_dir / "opencode-data" / "issue-42")
@@ -306,12 +268,8 @@ def test_review_launch_requires_head_sha(tmp_path: Path, monkeypatch: pytest.Mon
 def test_review_launch_rotates_stale_events_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A leftover issue-N-review.events.jsonl from an earlier claude/api
-    round must be rotated before the opencode launch: opencode never tees
-    into it, so otherwise the summary/metrics readers attribute the stale
-    transcript to this session (the #2036 invariant devin_shell enforces)."""
     monkeypatch.setattr(launch_checkout, "create_review_checkout", _fake_review_checkout)
-    sessions_dir = tmp_path / "sessions"  # the dir _launch passes through
+    sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True)
     stale = sessions_dir / "issue-42-review.events.jsonl"
     stale.write_text('{"type":"assistant","message":{"content":"stale"}}\n', encoding="utf-8")
@@ -321,9 +279,6 @@ def test_review_launch_rotates_stale_events_file(
     rotated = sessions_dir / "issue-42-review.events.jsonl.1"
     assert rotated.exists()
     assert "stale" in rotated.read_text(encoding="utf-8")
-
-
-# --- launch -----------------------------------------------------------------
 
 
 def test_launch_writes_opencode_sidecar_and_pins_single_model(tmp_path: Path) -> None:
@@ -346,7 +301,7 @@ def test_launch_writes_opencode_sidecar_and_pins_single_model(tmp_path: Path) ->
         assert argv[argv.index("--model") + 1] == f"opencode-go/{MODEL}"
         assert "--effort" not in argv
         assert "--permission-mode" not in argv
-        assert "--variant" not in argv  # variant unset -> model pin carries no #variant
+        assert "--variant" not in argv
 
 
 def test_launch_folds_config_variant_into_model_pin(tmp_path: Path) -> None:
@@ -402,7 +357,7 @@ def test_launch_child_env_carries_posture_and_per_issue_data_dir(tmp_path: Path)
     env = _read_probe(record)["env"]
     assert env["XDG_DATA_HOME"] == str(sessions_dir / "opencode-data" / "issue-55")
     assert env["OPENCODE_DISABLE_CLAUDE_CODE_PROMPT"] == "1"
-    assert env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"  # the 2.x name for the same switch
+    assert env["OPENCODE_DISABLE_CLAUDE_CODE"] == "1"
     assert json.loads(env["OPENCODE_CONFIG_CONTENT"])["permission"] == {"*": "allow"}
     assert "OPENCODE_AUTH_CONTENT" not in env
 
@@ -420,11 +375,6 @@ def test_launch_operator_worker_env_overrides_posture(tmp_path: Path) -> None:
 def test_launch_seeds_scoped_auth_file_after_data_dir_wipe(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """opencode 2.x dropped OPENCODE_AUTH_CONTENT (0 occurrences in the
-    installed 2.3.0 binary): credentials live in <XDG_DATA_HOME>/opencode/
-    auth.json. The launcher wipes the per-issue data dir before every launch,
-    so the scoped credential must be written back AFTER the wipe -- and only
-    there, scoped to the selected provider."""
     _seed_host_auth(tmp_path)
     record, sessions_dir = _launch(tmp_path, issue=66)
     assert record.ok, record.error
@@ -433,13 +383,10 @@ def test_launch_seeds_scoped_auth_file_after_data_dir_wipe(
     assert json.loads(auth_file.read_text(encoding="utf-8")) == {"opencode-go": GO_ENTRY}
     assert OTHER_SECRET not in auth_file.read_text(encoding="utf-8")
 
-    # A relaunch wipes the dir and re-seeds: stale session state never
-    # accumulates, and the credential survives every wipe.
     record, _ = _launch(tmp_path, issue=66)
     assert record.ok, record.error
     assert json.loads(auth_file.read_text(encoding="utf-8")) == {"opencode-go": GO_ENTRY}
 
-    # No host credential -> nothing seeded (the child may auth from env keys).
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "empty-host-data"))
     record2, sessions2 = _launch(tmp_path, issue=67)
     assert record2.ok, record2.error
@@ -447,9 +394,6 @@ def test_launch_seeds_scoped_auth_file_after_data_dir_wipe(
 
 
 def test_launch_seeds_auth_scoped_from_operator_env_content(tmp_path: Path) -> None:
-    """An operator who authenticates through the documented OPENCODE_AUTH_CONTENT
-    env channel gets that credential scoped to provider and seeded for 2.x --
-    not dropped (the silent blanking an earlier review flagged)."""
     env_value = json.dumps({"opencode-go": GO_ENTRY, "anthropic": {"refresh": OTHER_SECRET}})
     record, sessions_dir = _launch(
         tmp_path,
@@ -464,11 +408,6 @@ def test_launch_seeds_auth_scoped_from_operator_env_content(tmp_path: Path) -> N
 
 
 def test_launch_forwards_host_auth_but_never_persists_it_outside_data_dir(tmp_path: Path) -> None:
-    """The key reaches only two channels: OPENCODE_AUTH_CONTENT (opencode 1.x,
-    child env) and the per-issue data dir's auth.json (opencode 2.x, removed
-    by the reap with the data dir). It never lands in a sidecar, record dict,
-    argv, log, or any file outside the per-issue data dir (no-key-material
-    invariant, as for the api worker)."""
     _seed_host_auth(tmp_path)
     record, sessions_dir = _launch(tmp_path)
     assert record.ok, record.error
@@ -506,8 +445,6 @@ def test_launch_empty_model_refused_without_popen(
 
 
 def test_review_launch_empty_model_refused_names_reviewer(tmp_path: Path) -> None:
-    """The refused-launch error names the role that owns the empty field --
-    a reviewer launch's model comes from the reviewer chain entry."""
     record, sessions_dir = _launch(
         tmp_path,
         review=True,
@@ -546,9 +483,6 @@ def test_launch_delegates_with_opencode_adapter_kind(
     assert callable(captured["cli_pins"])
 
 
-# --- role chain / worker discovery ------------------------------------------
-
-
 def test_role_quota_ledger_sidecar_path_for_opencode(tmp_path: Path) -> None:
     assert role_quota_ledger.sidecar_path_for(tmp_path, "opencode", 9) == (
         tmp_path / "issue-9.opencode.json"
@@ -565,7 +499,6 @@ def test_classified_quota_death_on_stamped_opencode_session_restricts_ledger(
     stamp = role_quota_ledger.session_stamp("worker", "opencode", MODEL, 1)
     assert role_quota_ledger.stamp_session(sidecar, stamp)
 
-    # Dead session whose log tail carries a quota-exhausted signature.
     payload = json.loads(sidecar.read_text(encoding="utf-8"))
     Path(payload["log_path"]).write_text(
         '{"type":"step_start"}\n'
@@ -601,8 +534,6 @@ def test_iter_workers_discovers_opencode_sidecar_and_is_alive_not_shortcircuited
     view = views[0]
     assert view.adapter_kind == "opencode"
     assert profile_for("opencode") is not None
-    # An unknown adapter kind is conservatively dead; opencode has a profile, so
-    # liveness follows the pid. Point the view at this (live) test process.
     assert replace(view, pid=os.getpid(), process_start_time=None).is_alive() is True
     assert replace(view, pid=999_999_937, process_start_time=None).is_alive() is False
 

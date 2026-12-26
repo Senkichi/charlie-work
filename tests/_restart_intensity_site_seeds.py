@@ -1,11 +1,3 @@
-"""Seed builders for the Restart-intensity cap characterization rows.
-
-The helpers here build the small, wall-clock-recent issue histories the cap
-comparisons read, plus the two app rigs (Rework and fresh dispatch) and the
-dead ``WorkerView`` restore input. They are test seeds only: production entry
-points and assertions stay in ``tests/test_restart_intensity_sites.py``.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -57,7 +49,6 @@ class FreshRig:
 
 
 def recent_stamps(count: int) -> list[str]:
-    """``count`` distinct wall-clock stamps, a few minutes old and inside 240 minutes."""
     now = datetime.now(UTC)
     return [
         (now - timedelta(minutes=5 + index)).isoformat().replace("+00:00", "Z")
@@ -77,8 +68,6 @@ def cap_config(*, cap: int = 3) -> OrchestratorConfig:
 
 
 def install_successful_worker_launch(fake_host: Any, *, pid: int = DEAD_PID) -> FakeWorkerLauncher:
-    """Install a launcher that reports success with a fingerprinted, dead pid."""
-
     def launched(_repo_root, _manifest, _results, settings, requests):
         return [
             SessionDispatchResult(
@@ -109,7 +98,6 @@ def seed_rework_state(
     reviewed_head: bool,
     branch: bool = False,
 ) -> None:
-    """Seed issue 123 and, when requested, the unchanged reviewed head of PR 456."""
     paths.root.mkdir(parents=True, exist_ok=True)
     entry: dict[str, Any] = {
         "number": ISSUE,
@@ -273,7 +261,6 @@ def record_rework_failed_launch(
     blocked: int = 0,
     cap: int = 3,
 ) -> LaunchFailureOutcome:
-    """Drive ``record_failed_launch`` with the Rework lane's declared inputs."""
     entry: dict[str, Any] = {"number": ISSUE, "status": "rework_requested"}
     if redispatch:
         entry["redispatch_at"] = recent_stamps(redispatch)

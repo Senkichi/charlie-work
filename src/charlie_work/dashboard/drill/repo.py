@@ -1,5 +1,3 @@
-"""Repo drill-down: live state from the Now model plus recent history from ``dashboard.db``."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -42,7 +40,7 @@ def _passes(db: sqlite3.Connection, slug: str, limit: int, tz: tzinfo | None):
             local_text(done, tz),
             None if ok is None else bool(ok),
             elapsed if isinstance(elapsed, (int, float)) else None,
-            _int(errors) or 0,  # a TEXT count in a corrupt db is 0, never markup
+            _int(errors) or 0,
             _int(merges) or 0,
             _int(reviews) or 0,
         )  # fmt: skip
@@ -51,12 +49,6 @@ def _passes(db: sqlite3.Connection, slug: str, limit: int, tz: tzinfo | None):
 
 
 def merges_for(db: sqlite3.Connection, slug: str, limit: int, tz: tzinfo | None):
-    """Newest merges, each issue (or PR) once at its first signal, as History's Merges counts.
-
-    The dedup is ``metrics_flow.first_merges``, the one History and Now use. The
-    reconcile-backfill drop sees all firsts (its burst count is per repo-hour), and
-    only after it does ``limit`` apply.
-    """
     rows = first_merges(db, pr_links_max_issue(db, slug), source=slug)
     kept = set(drop_reconcile_backfill([(ts, slug, kind) for ts, _, _, _, kind in rows]))
     out = [
@@ -84,12 +76,6 @@ def repo_drill(
     tz: tzinfo | None = None,
     limit: int = DEFAULT_LIMIT,
 ) -> RepoDrill | DrillError:
-    """One repo: freshness, stage counts, its Needs-me rows, capacity, last passes, merges.
-
-    ``model`` is the collector's current Now model (None before its first tick). The repo
-    must be one the model knows (registry-only); an unreadable ``dashboard.db`` leaves the
-    history fields empty and sets ``history_error`` rather than failing the live part.
-    """
     if (bad := check_slug(slug)) is not None:
         return bad
     if isinstance(limit, bool) or not isinstance(limit, int) or not 0 < limit <= MAX_LIMIT:

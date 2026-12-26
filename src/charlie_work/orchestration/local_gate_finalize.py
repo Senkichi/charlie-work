@@ -1,20 +1,3 @@
-"""Base advance for the asynchronous local merge gate (issues #1974, #2189).
-
-Extracted from ``local_merge_gate.py`` to keep that module under its
-file-size-ratchet mark. This is the gate's terminal half: once a suite
-result proves a head/base pairing green, ``_local_gate_finalize_merge``
-advances the base and runs the merged bookkeeping, or routes the
-conflict/error outcomes. A *deferred* advance (a dirty base checkout refused
-the fast-forward) keeps the green pairing in ``LOCAL_SUITE_PASSED_FIELDS`` so
-later passes retry the merge alone while ``_local_gate_passed_pairing_current``
-holds -- re-running a suite that already passed on that exact pairing proves
-nothing new (issue #2189).
-
-Every top-level ``def`` is installed on ``OrchestratorApp`` by
-``workflow_delegation._install_delegates``; ``local_merge_gate.py`` reaches
-these through ``self.`` and imports ``LOCAL_SUITE_PASSED_FIELDS`` directly.
-"""
-
 from __future__ import annotations
 
 from typing import Any
@@ -37,12 +20,6 @@ from charlie_work.worktree import (
     review_checkout_kwargs,
 )
 
-# Issue #2189: a green result whose base advance was *deferred* (a dirty base
-# checkout refused the fast-forward) keeps the tested pairing here. While the
-# live head and base still equal it, later passes retry the merge alone --
-# re-running a suite that already passed on that exact pairing proves nothing
-# new and burns a full suite run per deferral. Any drift drops the marker and
-# the ordinary launch path re-syncs. Cleared by every terminal outcome.
 LOCAL_SUITE_PASSED_FIELDS = (
     "local_suite_passed_head",
     "local_suite_passed_base",
@@ -52,13 +29,6 @@ LOCAL_SUITE_PASSED_FIELDS = (
 def _local_gate_passed_pairing_current(
     self, record: dict[str, Any], *, live_head: str | None = None
 ) -> bool:
-    """Whether a deferred green pairing (issue #2189) still describes the tree.
-
-    True only when the record carries ``LOCAL_SUITE_PASSED_FIELDS`` and both
-    the branch head and the base still resolve to the tested SHAs -- the one
-    condition under which merging without a re-run is sound. A stale marker
-    must not hold the gate: the walk drops it and relaunches that same pass.
-    """
     passed_head = record.get("local_suite_passed_head")
     passed_base = record.get("local_suite_passed_base")
     if not passed_head or not passed_base:
@@ -83,15 +53,6 @@ def _local_gate_finalize_merge(
     decision: dict[str, Any],
     recovered_head: str | None = None,
 ) -> bool:
-    """Green suite + stable pairing: advance the base and run terminal bookkeeping.
-
-    Same merge outcomes the synchronous gate produced -- deferred / conflict /
-    error / merged -- only reached now from a later pass, after the result
-    file proved the tested pairing. Returns True only for ``deferred``: the
-    green pairing (``LOCAL_SUITE_PASSED_FIELDS``) is kept so the next pass
-    retries the merge without re-running the suite (issue #2189). Every other
-    outcome is terminal for the pairing and clears it.
-    """
     pr_number = int(pr_key)
     issue_number = int(record.get("issue_number") or pr_number)
     worktrees_dir = self._layout.worktrees
@@ -100,9 +61,6 @@ def _local_gate_finalize_merge(
             self.repo_root, base_ref, branch, worktrees_dir=worktrees_dir
         )
     else:
-        # The missing-branch recovery path has already proven that the base
-        # contains this exact green head because the pre-crash merge put it
-        # there. Reconstruct the fast-forward outcome instead of merging again.
         outcome = LocalMergeOutcome(
             status="merged",
             fast_forward=True,
@@ -148,24 +106,11 @@ def _local_gate_finalize_merge(
         self._local_merge_error_escalate(pr_number, issue_number, branch, outcome.detail)
         return False
 
-    # Merged (or already contained): terminal bookkeeping.
     gate_head = record.get("local_suite_head")
     merged_sha = outcome.merged_sha or gate_head or live_head
     entry["outcome"] = "merged" if outcome.status == "merged" else "already_merged"
     entry["fast_forward"] = outcome.fast_forward
     entry["merged_sha"] = merged_sha
-    # force=True like every other worker-worktree teardown: the branch
-    # content is committed to base by construction, so remaining
-    # uncommitted material is worker scratch (.venv, build output,
-    # worker-tmp) -- a plain remove would refuse on a real .venv dir and
-    # leak a worktree per merged issue. ``branch`` also deletes the
-    # merged branch ref when auto_merge.delete_branch is configured,
-    # matching the remote lane's post-merge cleanup.
-    # Issue #1476: a worktree outside the managed dir is a foreign
-    # checkout (``ensure_branch_worktree`` returns the registered path
-    # wherever the branch happens to live) -- it belongs to whoever
-    # created it and is never removed; the branch ref can't be deleted
-    # while checked out anyway.
     worktree_path = worktree_for_branch(self.repo_root, branch)
     if worktree_path is not None and contains(worktrees_dir, worktree_path):
         remove_worktree(
@@ -195,20 +140,12 @@ def _local_gate_finalize_merge(
             "merged_at": _wf.utc_now(),
             "merged_sha": merged_sha,
             "merge_method": "ff" if outcome.fast_forward else "no-ff",
-            # Issue #1972: the merge-gate rework episode is resolved --
-            # both per-kind attempt counters restart from zero. The three
-            # relaunch counters are per gate episode and restart here; the
-            # rework edge and operator unescalate are their other resets.
-            # The relaunch counters deliberately survive packet re-mints and
-            # gate aborts.
             "local_merge_conflict_rework_attempts": 0,
             "local_suite_failed_rework_attempts": 0,
             "local_suite_resync_count": 0,
             "local_suite_orphan_count": 0,
             "local_suite_infra_relaunch_count": 0,
             "local_merge_rework_reason": None,
-            # Issue #2739: the abort streak is per-episode -- a terminal
-            # edge restarts it clean alongside the rework counters.
             "local_gate_abort_streak": 0,
             "local_gate_abort_streak_patch_id": None,
             **{field: None for field in LOCAL_SUITE_PASSED_FIELDS},
@@ -236,7 +173,6 @@ def _local_gate_finalize_merge(
             "edge": "merged",
             "outcome": transition_result.outcome.value,
         }
-    # The issue itself closes on merge, same as a merged remote PR.
     try:
         self.gh.close_issue(issue_number)
     except Exception:

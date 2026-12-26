@@ -1,14 +1,3 @@
-"""The briefing's section builders — one ``_*_section`` per briefing block.
-
-Each builder reads one slice of local state (the foreman store, the hub's
-``state.json``, ``events.db``, the fleet's capacity files) and returns a
-capped :class:`~charlie_work.foreman.briefing.Section`. Design §8.1 gives
-each section its own size cap; the caps live at the top of this module so
-the per-section bound sits next to the others it must compose with.
-``build_briefing`` in ``collect.py`` is the only caller — it owns the read
-order, the cursors and the snapshot freshness gate.
-"""
-
 from __future__ import annotations
 
 import json
@@ -41,13 +30,9 @@ from .paths import TURNS_DIRNAME, charter_path, memory_file
 if TYPE_CHECKING:
     from .collect import Foreman
 
-# --- Section caps (design §8.1: each section has its own size cap) ----------
-
 CHARTER_CAP_BYTES = 32 * 1024
 INSTRUCTIONS_CAP_BYTES = 32 * 1024
 INBOX_CAP_BYTES = 8 * 1024
-#: Design §8.4: at most 24 KB of memory per briefing, oldest-modified dropped
-#: first — stricter than memory.py's per-file bound, on purpose.
 MEMORY_BRIEFING_CAP_BYTES = 24 * 1024
 JOURNAL_ENTRIES = 5
 JOURNAL_CAP_BYTES = 8 * 1024
@@ -60,8 +45,6 @@ SIGNALS_CAP_BYTES = 8 * 1024
 REFUSED_CAP_BYTES = 4 * 1024
 BOUNDS_CAP_BYTES = 4 * 1024
 
-#: Event kinds that say "demand exceeded granted capacity" (design §8.1's
-#: fleet capacity facts). Every other kind lands in the event-delta counts.
 _CAPPED_DEMAND_KINDS = frozenset(
     {
         "dispatch_backpressure",
@@ -94,7 +77,6 @@ def _instructions_section(foreman: Foreman) -> Result[Section]:
 
 
 def _inbox_section(foreman: Foreman, unread: tuple[InboxMessage, ...]) -> Section:
-    """Unread inbox messages, verbatim — the last instruction-shaped section."""
     if not unread:
         return Section("Inbox", "_no unread operator messages_")
     parts = [f"### operator message {msg.id} — {msg.ts}\n\n{msg.text}" for msg in unread]
@@ -113,7 +95,6 @@ def _foreman_state_section(foreman: Foreman) -> Section:
 
 
 def _memory_section(foreman: Foreman) -> Section:
-    """Memory files, 24 KB total, oldest-modified dropped first (design §8.4)."""
     files: list[tuple[str, Path, float]] = []
     for stem in list_memory(foreman.root):
         try:
@@ -124,8 +105,6 @@ def _memory_section(foreman: Foreman) -> Section:
             files.append((stem, path, path.stat().st_mtime))
         except OSError:
             continue
-    # Newest-modified first: the drop loop discards from the back — the
-    # oldest-modified files — until the retained set fits the cap.
     files.sort(key=lambda item: item[2], reverse=True)
     kept: list[tuple[str, str]] = []
     dropped: list[str] = []
@@ -194,14 +173,6 @@ def _owned_section(owned: tuple[OwnedIssue, ...]) -> Section:
 
 
 def _findings_section(foreman: Foreman, owned: tuple[OwnedIssue, ...]) -> Section:
-    """Recorded reviewer findings for escalated / request-changes issues.
-
-    Read through ``resolve_decision_payload`` — the review lane's single
-    reader — capped at 4 KB per issue (design §8.1). Triggered when the
-    issue sits in the human-needed sink (``state.SINK_STATUSES`` or a
-    lifecycle state that says so) or the recorded verdict is
-    ``request_changes``.
-    """
     issue_state = read_hub_state(foreman.state_file)
     hub_issues = (issue_state or {}).get("issues", {})
     blocks: list[str] = []
@@ -245,12 +216,6 @@ def _event_delta_section(
     owned_numbers: set[int],
     pr_numbers: set[int],
 ) -> Section:
-    """The since-cursor delta for owned issues and their PRs, reduced.
-
-    Transitions render as ``from -> to (cause)`` lines; everything else is
-    counts by kind plus the reason-code key set. Raw payloads are never
-    rendered (design §8.1).
-    """
     scoped = [
         event
         for event in delta
@@ -289,7 +254,6 @@ def _event_delta_section(
 
 
 def _capacity_section(foreman: Foreman, delta: list[dict[str, Any]], now: datetime) -> Section:
-    """Fleet capacity facts that explain delay: pause, quota ledger, capped demand."""
     lines: list[str] = []
     pause = read_fleet_pause(str(foreman.fleet_dir))
     if pause is None:
@@ -339,7 +303,6 @@ def _capacity_section(foreman: Foreman, delta: list[dict[str, Any]], now: dateti
 def _items_section(
     foreman: Foreman, now: datetime, unread_inbox: tuple[InboxMessage, ...]
 ) -> Section:
-    """Open items with age, new answers, and the unread-inbox count."""
     items = load_items(foreman.root)
     open_list = open_items(items, now=_fmt(now))
     last_turn = parse_iso_timestamp(foreman.state.last_turn_at)
@@ -373,7 +336,6 @@ def _items_section(
 
 
 def _signals_section(foreman: Foreman) -> tuple[Section, tuple[SignalEntry, ...]]:
-    """Unread signals inside a fenced block headed as untrusted data (§12)."""
     unread = read_signals(foreman.root, after_id=foreman.state.signal_cursor)
     if not unread:
         return Section("Signals", "_no unread signals_"), unread
@@ -389,12 +351,6 @@ def _signals_section(foreman: Foreman) -> tuple[Section, tuple[SignalEntry, ...]
 
 
 def _refused_section(foreman: Foreman) -> Section:
-    """Actions the previous Turn refused, with reasons, from its applied.jsonl.
-
-    Reads the newest ``turns/<id>/applied.jsonl`` — the Apply record the
-    previous Turn left behind. Tolerant like every store read: a missing
-    turns dir or an undecodable line just means "nothing recorded".
-    """
     root = foreman.root / TURNS_DIRNAME
     refused: list[dict[str, Any]] = []
     if root.is_dir():
@@ -433,7 +389,6 @@ def _refused_section(foreman: Foreman) -> Section:
 
 
 def _issues_filed_last_turn(foreman: Foreman) -> int:
-    """Count of ``file_issue`` entries applied by the previous Turn."""
     root = foreman.root / TURNS_DIRNAME
     if not root.is_dir():
         return 0
@@ -460,7 +415,6 @@ def _issues_filed_last_turn(foreman: Foreman) -> int:
 
 
 def _bounds_section(foreman: Foreman, owned: tuple[OwnedIssue, ...], now: datetime) -> Section:
-    """The charter bounds and how much of each is used (design §10)."""
     bounds = foreman.charter.bounds
     open_owned = sum(1 for issue in owned if issue.present)
     last_turn = parse_iso_timestamp(foreman.state.last_turn_at)

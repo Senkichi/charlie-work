@@ -1,13 +1,3 @@
-"""Issue #2813: the watchdog's loop/no-progress check (``worker`` Signal 5)
-against the real Claude Code ``--output-format stream-json`` schema.
-
-Claude Code's stream-json never emits a ``tool_call`` event type: a tool
-call is an ``assistant`` event carrying a ``tool_use`` content block, timed
-by that event's top-level ISO ``timestamp``. ``claude_tool_calls.
-last_tool_call_timestamp`` is the single parser for that; ``worker.
-classify_worker_health``'s Signal 5 reads it.
-"""
-
 from __future__ import annotations
 
 import json
@@ -62,7 +52,6 @@ def _write_events(path: Path, lines: list[object]) -> None:
 
 
 def test_real_stream_json_tool_use_yields_assistant_timestamp(tmp_path: Path) -> None:
-    """A tool_use block in an assistant event is the tool call; later text-only and tool_result events don't supersede it."""
     path = tmp_path / "issue-1.events.jsonl"
     t1 = datetime.now(UTC) - timedelta(minutes=5)
     t2 = t1 + timedelta(seconds=10)
@@ -80,7 +69,6 @@ def test_real_stream_json_tool_use_yields_assistant_timestamp(tmp_path: Path) ->
 
 
 def test_control_without_tool_use_block_yields_none(tmp_path: Path) -> None:
-    """The same file with the tool_use block removed has no tool call at all."""
     path = tmp_path / "issue-1.events.jsonl"
     t2 = datetime.now(UTC) - timedelta(minutes=5)
     t3 = t2 + timedelta(seconds=10)
@@ -96,7 +84,6 @@ def test_control_without_tool_use_block_yields_none(tmp_path: Path) -> None:
 
 
 def test_legacy_tool_call_shape_still_yields_timestamp(tmp_path: Path) -> None:
-    """The legacy ``{"type": "tool_call", ...}`` shape keeps working."""
     path = tmp_path / "issue-1.events.jsonl"
     moment = datetime.now(UTC) - timedelta(minutes=5)
     _write_events(path, [{"type": "tool_call", "timestamp": _ts(moment)}])
@@ -104,7 +91,6 @@ def test_legacy_tool_call_shape_still_yields_timestamp(tmp_path: Path) -> None:
 
 
 def test_legacy_shape_after_real_shape_wins_in_file_order(tmp_path: Path) -> None:
-    """Last valid tool call in file order wins, whichever schema it uses."""
     path = tmp_path / "issue-1.events.jsonl"
     t1 = datetime.now(UTC) - timedelta(minutes=10)
     t2 = datetime.now(UTC) - timedelta(minutes=3)
@@ -119,7 +105,6 @@ def test_legacy_shape_after_real_shape_wins_in_file_order(tmp_path: Path) -> Non
 
 
 def test_truncated_final_line_yields_last_complete_tool_call(tmp_path: Path) -> None:
-    """A session still writing: a partial trailing line is skipped, not raised."""
     path = tmp_path / "issue-1.events.jsonl"
     t1 = datetime.now(UTC) - timedelta(minutes=5)
     _write_events(path, [_assistant_tool_use(_ts(t1))])
@@ -134,7 +119,6 @@ def test_truncated_final_line_yields_last_complete_tool_call(tmp_path: Path) -> 
 
 
 def test_non_json_lines_are_skipped(tmp_path: Path) -> None:
-    """Stderr noise merged into the same file never breaks the read."""
     path = tmp_path / "issue-1.events.jsonl"
     t1 = datetime.now(UTC) - timedelta(minutes=5)
     lines = [json.dumps(_assistant_tool_use(_ts(t1))), "not json at all", "{partial"]
@@ -197,7 +181,6 @@ def _classify(
 def test_loop_check_reads_real_tool_use_recent_not_slow_with_loop_kill_false(
     tmp_path: Path,
 ) -> None:
-    """60-minute-old worker, log advancing, tool call 5 minutes ago: not SLOW."""
     health = _classify(
         tmp_path,
         datetime.now(UTC) - timedelta(minutes=60),
@@ -211,7 +194,6 @@ def test_loop_check_reads_real_tool_use_recent_not_slow_with_loop_kill_false(
 def test_loop_check_reads_real_tool_use_recent_not_slow_with_loop_kill_true(
     tmp_path: Path,
 ) -> None:
-    """Same healthy shape under ``loop_kill: true``: not RUNAWAY."""
     health = _classify(
         tmp_path,
         datetime.now(UTC) - timedelta(minutes=60),
@@ -225,7 +207,6 @@ def test_loop_check_reads_real_tool_use_recent_not_slow_with_loop_kill_true(
 def test_loop_check_stale_tool_use_is_slow_with_loop_kill_false(
     tmp_path: Path,
 ) -> None:
-    """Control: tool call 45 minutes ago (past 2x stall_minutes) is SLOW."""
     health = _classify(
         tmp_path,
         datetime.now(UTC) - timedelta(minutes=60),
@@ -238,7 +219,6 @@ def test_loop_check_stale_tool_use_is_slow_with_loop_kill_false(
 def test_loop_check_stale_tool_use_is_runaway_with_loop_kill_true(
     tmp_path: Path,
 ) -> None:
-    """Control: the same stalled shape under ``loop_kill: true`` is RUNAWAY."""
     health = _classify(
         tmp_path,
         datetime.now(UTC) - timedelta(minutes=60),

@@ -1,14 +1,3 @@
-"""Issue #2920: a PR held by an operator-only required check is not sent to worker rework.
-
-``dispatch.operator_gated_checks`` names required checks that only the operator can
-clear. When every failed required check is in that list, the failure is the PR's sole
-janitor failure, and the bound issue carries a ``dispatch.human_merge_labels`` label,
-``review()`` parks the issue on the operator queue instead of recording
-``request_changes`` and sending a worker to fix what no push can fix. Every other shape
-(another check also failed, no human-merge label, an empty list, a co-occurring janitor
-failure) keeps today's rework routing.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -114,11 +103,6 @@ def _assert_reworked_as_today(app, fake_gh, paths, config, result) -> None:
     assert query_events(paths.state_file, kind="review_dispatch_escalated") == []
 
 
-# --------------------------------------------------------------------------- #
-# Acceptance 1: only failed check is gated + human-merge label -> operator queue
-# --------------------------------------------------------------------------- #
-
-
 def test_only_gated_check_failed_with_human_merge_label_parks_on_operator_queue(
     tmp_path: Path,
 ) -> None:
@@ -133,22 +117,18 @@ def test_only_gated_check_failed_with_human_merge_label_parks_on_operator_queue(
     assert result.data["label_error"] is None
     assert result.data["checks_unavailable"] is False
     state = load_state(paths.state_file)
-    # No request_changes verdict: nothing recorded, no rework brief written.
     assert state["prs"]["456"].get("decision") != "request_changes"
     assert state["prs"]["456"].get("request_changes_count", 0) == 0
     assert not (paths.prs / "pr-456" / "rework-prompt.md").exists()
     assert not (paths.prs / "pr-456" / "review-decision.json").exists()
-    # No rework dispatch: dispatch_rework selects only status == rework_requested.
     issue = state["issues"]["123"]
     assert issue["status"] == "escalated"
     assert issue["reason_class"] == "mechanical"
     assert issue["escalation_reason"] == OPERATOR_GATED_ESCALATION_REASON
     assert state["prs"]["456"]["status"] == "escalated"
-    # The issue goes to the operator queue, not human-needed and not needs-rework.
     assert (123, config.labels.operator_queue) in fake_gh.labels_added
     assert (123, config.labels.needs_rework) not in fake_gh.labels_added
     assert (123, config.labels.human_needed) not in fake_gh.labels_added
-    # The CI-red short-circuit's provenance event is for rework; this is not that.
     assert query_events(paths.state_file, kind="review_dispatch_skipped_ci_red") == []
     (event,) = query_events(paths.state_file, kind="review_dispatch_escalated")
     assert event["payload"]["reason"] == OPERATOR_GATED_ESCALATION_REASON
@@ -159,12 +139,6 @@ def test_only_gated_check_failed_with_human_merge_label_parks_on_operator_queue(
 
 
 def test_operator_gated_check_is_not_flake_rerun(tmp_path: Path) -> None:
-    """A rerun cannot clear a check that waits for an operator, so the route runs first.
-
-    The failed check carries a workflow-run link, which is exactly what makes the
-    flake-aware debounce (#391) trigger ``gh run rerun --failed`` on the first
-    failure of a head.
-    """
     checks = [{**_ONLY_GATED_FAILS[0], "link": _RUN_LINK}, *_ONLY_GATED_FAILS[1:]]
     app, fake_gh, paths = _app(
         tmp_path, _config(), checks=checks, gh_cls=FakeGitHubWithRerunCapture
@@ -179,13 +153,6 @@ def test_operator_gated_check_is_not_flake_rerun(tmp_path: Path) -> None:
 def test_operator_gated_escalation_survives_the_escalated_label_repair_sweep(
     tmp_path: Path,
 ) -> None:
-    """The route is ``mechanical`` so the repair sweep re-derives ``operator-queue``.
-
-    A ``policy`` escalation sitting on the same label is re-derived to
-    ``agent:human-needed`` by that sweep (it maps every non-mechanical class to the
-    ``escalated`` edge). Running the real sweep after the route is what pins the
-    class choice.
-    """
     config = _config()
     app, fake_gh, paths = _app(tmp_path, config)
     app.review(456)
@@ -200,13 +167,6 @@ def test_operator_gated_escalation_survives_the_escalated_label_repair_sweep(
 def test_operator_gated_escalation_clears_once_the_operator_clears_the_check(
     tmp_path: Path,
 ) -> None:
-    """The lifecycle after the route: stays parked while red, resumes when green.
-
-    The mechanical de-escalation sweep is the route's only way back into review, so
-    its ``_NO_COUNTER_ALLOWLIST`` justification (test_issue_1683) is pinned here:
-    the red check is a janitor blocker the sweep will not clear through, and the
-    same check going green clears the escalation.
-    """
     config = _config()
     app, fake_gh, paths = _app(tmp_path, config)
     app.review(456)
@@ -225,7 +185,6 @@ def test_operator_gated_escalation_clears_once_the_operator_clears_the_check(
         {"name": "Lint & Format", "bucket": "pass"},
         {"name": "Pre-commit", "state": "SUCCESS"},
     ]
-    # The sweep is interval-throttled; an absent schedule is "due immediately".
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
         state.pop("deescalation_pass", None)
@@ -336,11 +295,6 @@ def test_collect_gate_failure_on_issue_not_naming_exemption_reworks_as_today(
     _assert_reworked_as_today(app, fake_gh, paths, config, result)
 
 
-# --------------------------------------------------------------------------- #
-# Acceptance 2-4: every other shape keeps today's rework routing
-# --------------------------------------------------------------------------- #
-
-
 def test_another_required_check_also_failed_reworks_as_today(tmp_path: Path) -> None:
     config = _config()
     app, fake_gh, paths = _app(tmp_path, config, checks=_GATED_AND_OTHER_FAIL)
@@ -362,7 +316,6 @@ def test_bound_issue_without_human_merge_label_reworks_as_today(tmp_path: Path) 
 
 
 def test_empty_operator_gated_checks_reworks_as_today(tmp_path: Path) -> None:
-    """Default config: the human-merge label alone changes nothing."""
     config = _config(gated=())
     assert config.dispatch.operator_gated_checks == ()
     app, fake_gh, paths = _app(tmp_path, config)
@@ -382,7 +335,6 @@ def test_no_human_merge_labels_configured_reworks_as_today(tmp_path: Path) -> No
 
 
 def test_co_occurring_janitor_failure_reworks_as_today(tmp_path: Path) -> None:
-    """A body the worker can fix beside a gated check is not an operator-only hold."""
     config = _config()
     app, fake_gh, paths = _app(tmp_path, config)
     fake_gh.prs[0]["body"] = ""
@@ -392,11 +344,6 @@ def test_co_occurring_janitor_failure_reworks_as_today(tmp_path: Path) -> None:
     _assert_reworked_as_today(app, fake_gh, paths, config, result)
     prompt = (paths.prs / "pr-456" / "rework-prompt.md").read_text(encoding="utf-8")
     assert "PR body is empty" in prompt
-
-
-# --------------------------------------------------------------------------- #
-# route_operator_gated_pr: silent and failure exits
-# --------------------------------------------------------------------------- #
 
 
 def _route(app, paths, fake_gh, config):
@@ -413,7 +360,6 @@ def _route(app, paths, fake_gh, config):
 
 
 def test_route_stays_silent_when_another_lane_already_escalated(tmp_path: Path) -> None:
-    """A sink status set since the caller's read wins; its reason is not clobbered (#1461)."""
     config = _config()
     app, fake_gh, paths = _app(tmp_path, config)
     with state_lock(paths.state_file):
@@ -454,10 +400,6 @@ def test_route_records_a_failed_label_edge_for_the_repair_sweep(tmp_path: Path) 
     assert state["issues"]["123"]["status"] == "escalated"
     assert state["issues"]["123"]["label_error"]["edge"] == "operator_queued"
 
-
-# --------------------------------------------------------------------------- #
-# park_operator_gated_review: the glue's non-routing exits
-# --------------------------------------------------------------------------- #
 
 _GATED_VERDICT = JanitorVerdict(
     ok=False,
@@ -584,11 +526,6 @@ def test_collect_gate_exemption_park_returns_none_and_writes_nothing(
     assert query_events(paths.state_file, kind="review_dispatch_escalated") == []
 
 
-# --------------------------------------------------------------------------- #
-# Predicate
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize(
     ("gated", "human_merge", "failed", "labels", "expected"),
     [
@@ -602,18 +539,12 @@ def test_collect_gate_exemption_park_returns_none_and_writes_nothing(
         ((_GATED,), (_HUMAN_MERGE,), (_GATED,), {"x"}, False),
         ((_GATED,), (_HUMAN_MERGE,), (_GATED,), set(), False),
         ((_GATED,), (), (_GATED,), {_HUMAN_MERGE}, False),
-        # An unreadable label set must never become a skipped rework.
         ((_GATED,), (_HUMAN_MERGE,), (_GATED,), None, False),
     ],
 )
 def test_is_operator_gated_failure(gated, human_merge, failed, labels, expected) -> None:
     dispatch = DispatchConfig(operator_gated_checks=gated, human_merge_labels=human_merge)
     assert is_operator_gated_failure(dispatch, failed, labels) is expected
-
-
-# --------------------------------------------------------------------------- #
-# Config
-# --------------------------------------------------------------------------- #
 
 
 def test_dispatch_config_operator_gated_checks_default_empty() -> None:
@@ -649,6 +580,5 @@ def test_load_config_operator_gated_checks_rejects_bad_values(tmp_path: Path, bo
     "name", ["orchestrator.config.devin.yaml", "orchestrator.config.claude-code.yaml"]
 )
 def test_example_configs_document_operator_gated_checks(name: str) -> None:
-    """Both shipped examples document the knob (commented out) and load with it empty."""
     assert "operator_gated_checks" in (EXAMPLES_DIR / name).read_text(encoding="utf-8")
     assert load_config(EXAMPLES_DIR / name).dispatch.operator_gated_checks == ()

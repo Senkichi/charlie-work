@@ -1,5 +1,3 @@
-"""Worker worktrees, uv cache and temp on the ci-fleet host I/O volume (host_io_worker)."""
-
 from __future__ import annotations
 
 import json
@@ -61,9 +59,6 @@ def _volume_root(repo: Path) -> Path:
     return layout.worktrees_dir(Path("Y:\\fleet") / repo.name)
 
 
-# -- resolve_worker_io ----------------------------------------------------------
-
-
 def test_no_manifest_means_no_volume_and_no_note() -> None:
     status = host_io_worker.resolve_worker_io(enabled=True)
     assert status == host_io_worker.WorkerIoStatus(None, "")
@@ -110,14 +105,10 @@ def test_the_configured_manifest_path_wins_over_the_environment(
 
 
 def test_the_suite_never_reads_the_hosts_manifest() -> None:
-    """Control for the autouse ``_isolate_host_io_manifest`` fixture."""
     path = Path(os.environ["CI_FLEET_HOST_IO_MANIFEST"])
     assert path.name == "host-io.json"
     assert not path.exists()
     assert "ProgramData" not in str(path)
-
-
-# -- the worktrees root ---------------------------------------------------------
 
 
 def test_the_volume_moves_the_default_root_and_keeps_the_old_one_as_legacy(
@@ -171,7 +162,7 @@ def test_the_kill_switch_never_reads_the_manifest(
 
     monkeypatch.setattr(host_io_worker, "load_manifest", _boom)
     repo = _repo(tmp_path)
-    with pytest.raises(AssertionError):  # control: the patch is on the read path
+    with pytest.raises(AssertionError):
         resolved_layout(OrchestratorConfig(), repo)
     config = OrchestratorConfig(claude_code=ClaudeCodeConfig(host_io_worktrees=False))
     assert resolved_layout(config, repo).worker_io.io is None
@@ -265,9 +256,6 @@ def test_worktree_clean_sweeps_both_roots(
     assert swept == [_volume_root(repo), legacy]
 
 
-# -- the review-checkouts root (issue #3224) ------------------------------------
-
-
 def _default_reviews_dir(repo: Path) -> Path:
     return layout.reviews_dir_default(runtime_paths(repo, RuntimeConfig().state_dir).root)
 
@@ -280,8 +268,6 @@ def test_the_volume_moves_review_checkouts_and_keeps_reviews_dir_as_legacy(
     resolved = resolved_layout(OrchestratorConfig(), repo)
     assert resolved.review_checkouts == Path("Y:\\fleet") / repo.name / layout.REVIEWS_DIRNAME
     assert resolved.legacy_review_checkouts == _default_reviews_dir(repo)
-    # The bookkeeping root itself never moves: sidecars, logs and session
-    # records stay in reviews_dir.
     assert resolved.reviews_dir == _default_reviews_dir(repo)
 
 
@@ -324,15 +310,10 @@ def test_review_checkout_scan_roots_cover_the_legacy_root_only_while_it_has_pr_d
     assert legacy is not None
     assert resolved.review_checkout_scan_roots() == (resolved.review_checkouts,)
     legacy.mkdir(parents=True)
-    # A sidecar-shaped entry is bookkeeping, not a checkout: the legacy root is
-    # scanned only while an actual pr-<N> dir survives there.
     (legacy / "issue-1.claude.json").write_text("{}", encoding="utf-8")
     assert resolved.review_checkout_scan_roots() == (resolved.review_checkouts,)
     (legacy / "pr-1").mkdir()
     assert resolved.review_checkout_scan_roots() == (resolved.review_checkouts, legacy)
-
-
-# -- merge_clean_results --------------------------------------------------------
 
 
 def _result(ok: bool, *, removed: list, out_of_scope: int, orphan: list) -> WorktreeCleanResult:
@@ -366,7 +347,6 @@ def test_two_roots_merge_lists_counts_and_ok() -> None:
     assert merged.ok is False
     assert merged.data["removed"] == [{"worktree": "a/1"}, {"worktree": "b/1"}]
     assert merged.data["orphans"]["removed"] == [{"worktree": "b/x"}]
-    # 5 registered: 2 in scope under a, 1 under b, so 2 are out of scope under both.
     assert merged.data["worktrees_out_of_scope"] == 2
     assert merged.data["worktrees_registered"] == 5
     assert merged.data["roots"] == ["a", "b"]
@@ -376,9 +356,6 @@ def test_two_roots_merge_lists_counts_and_ok() -> None:
 def test_no_roots_is_an_error() -> None:
     with pytest.raises(ValueError):
         merge_clean_results([])
-
-
-# -- worker env, temp and the cutover marker ------------------------------------
 
 
 def test_worker_env_sets_the_uv_cache_only_when_the_volume_is_used() -> None:
@@ -419,7 +396,6 @@ def test_no_manifest_leaves_the_worker_env_untouched(tmp_path: Path) -> None:
 
 
 def test_temp_follows_the_worktree_onto_the_volume(tmp_path: Path) -> None:
-    """Issue #1767's per-session temp dir is inside the worktree, so it needs no setting."""
     worktree = tmp_path / "fleet" / "repo-a" / layout.WORKTREES_DIRNAME / "agent-issue-1"
     worktree.mkdir(parents=True)
     env = sanitize_env(worktree)
@@ -476,7 +452,6 @@ def test_the_kill_switch_defaults_on() -> None:
 
 
 def test_a_sibling_repos_suite_on_the_volume_is_attributed(tmp_path: Path, mounted: None) -> None:
-    """The governor's scope (reap_dispatch) must count suites in any repo's volume worktree."""
     from charlie_work import host_load, quiesce
 
     _write_manifest()

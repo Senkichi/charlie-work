@@ -1,11 +1,3 @@
-"""Pure Review claim decisions.
-
-``step`` maps one claim step to the exact field writes it implies, and the
-predicates map one record projection to a claimability, reapability, or cap
-answer. They perform no I/O and read no clock; callers supply both the record
-projection and any timestamps inside the step value.
-"""
-
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any
@@ -36,16 +28,6 @@ from charlie_work.state import (
 
 __all__ = ["cap_reached", "claimable", "reap_key", "reap_view", "step"]
 
-# Issue #583: a Reviewer that exhausted its full turn budget did real
-# PR-specific work, so a throttle tail on its final API call does not earn a
-# refund; without the turn-limit guard the attempt cap never converges.
-# Issue #1069: an unreadable or empty log is indeterminate, so the first
-# bounded streak of deaths is refunded; once the streak passes the bound the
-# condition is persistent and the attempt stays spent so the cap can converge.
-# Issue #1808: a provider-side API error is an outage while its consecutive
-# streak is within the bound; past the bound it stays counted so a persistent
-# per-PR poison still converges. A zero API-error bound disables the rollback
-# and treats the death as an ordinary verdictless death.
 _REVIEWER_DIED_ROWS: Mapping[str, Mapping[str, Any]] = {
     "throttled_counted": {
         "counted": True,
@@ -177,10 +159,6 @@ def _reviewer_died(record: Mapping[str, Any], s: ReviewerDied, policy: ClaimPoli
 
 
 def _verdict_recorded() -> ClaimChange:
-    # A recorded verdict completes the Review claim and proves the Reviewer
-    # pipeline reached a conclusion: the in-flight Reviewer identity, the
-    # dispatch-attempt count, and all three death streaks reset together. The
-    # claim timestamps are deliberately left alone.
     return ClaimChange(
         {
             "review_dispatch_status": "review_dispatch_completed",
@@ -199,17 +177,6 @@ def _verdict_recorded() -> ClaimChange:
 
 
 def _packet_built(record: Mapping[str, Any], s: PacketBuilt) -> ClaimChange:
-    # Issue #1351: reset the dispatch attempt counter only when the packet is
-    # for a genuinely new head. Rebuilding the packet for the same head (for
-    # example a stale already_approved / head_matches=False loop that builds a
-    # packet every pass) must not zero the counter: that reset races with the
-    # dispatcher's claim-time increment and max_review_dispatch_attempts never
-    # fires. ``review_dispatch_attempt_last_head`` baselines the head the count
-    # is against, mirroring the no_op/conflict_rework_attempts_last_head
-    # pattern; the counter resets only when the packetized head advances.
-    # Issue #1439: the turn-limit miss streak follows the same same-head
-    # preservation rule, or the cap-aware backstop never converges and a PR
-    # that keeps hitting the turn limit on one head redispatches forever.
     fresh_dispatch_cycle = (
         record.get("review_dispatch_attempt_last_head") is None
         or record.get("review_dispatch_attempt_last_head") != s.head
@@ -220,8 +187,6 @@ def _packet_built(record: Mapping[str, Any], s: PacketBuilt) -> ClaimChange:
                 0 if fresh_dispatch_cycle else int(record.get("review_dispatch_attempt_count", 0))
             ),
             "review_dispatch_attempt_last_head": s.head,
-            # A new packet is a new review cycle, so prior unreadable-log and
-            # API-error conditions do not count against it (issues #1069/#1808).
             "review_log_unreadable_streak": 0,
             "review_api_error_streak": 0,
             "review_turn_limit_miss_streak": (
@@ -236,15 +201,8 @@ def _packet_built(record: Mapping[str, Any], s: PacketBuilt) -> ClaimChange:
 
 
 def _verdict_missed(record: Mapping[str, Any], s: VerdictMissed) -> ClaimChange:
-    # verdict_parsing reaches this package through review_harness_auth, so the
-    # constants import stays inside the step to keep package initialization acyclic.
     from charlie_work.verdict_parsing import REVIEW_MISS_LAUNCH_FAILED, REVIEW_MISS_TURN_LIMIT
 
-    # ``review_turn_limit_summary_posted`` means this dispatch lifecycle's
-    # session did substantial work then died; a launch failure is environmental
-    # and says nothing about the PR. Issue #1439: only a turn-limit death
-    # increments the miss streak -- launch failures and mid-session deaths have
-    # disjoint remediations and are not a "reviewer ran out of budget" signal.
     streak = int(record.get("review_turn_limit_miss_streak", 0))
     if s.reason == REVIEW_MISS_TURN_LIMIT:
         streak += 1
@@ -264,7 +222,6 @@ def _verdict_missed(record: Mapping[str, Any], s: VerdictMissed) -> ClaimChange:
 def step(
     record: Mapping[str, Any], s: ClaimStep, policy: ClaimPolicy | None = None
 ) -> ClaimChange:
-    """Decide the field writes for one Review claim step."""
     if isinstance(s, Claimed):
         fields: dict[str, Any] = {
             "review_dispatch_status": "review_dispatch_pending",
@@ -362,7 +319,6 @@ def step(
 
 
 def reap_key(record: Mapping[str, Any], sidecar_started_at: str) -> str:
-    """The issue #2110 compare-and-set key for one dead Reviewer session."""
     return (
         f"{record.get('review_dispatched_at')}|{sidecar_started_at}"
         f"|{record.get('review_exec_resume_count') or 0}"
@@ -376,7 +332,6 @@ def claimable(
     now: datetime | None,
     is_alive: Callable[[], bool],
 ) -> bool:
-    """Whether a new Reviewer may be claimed for this PR head now."""
     attempt_count = int(record.get("review_dispatch_attempt_count", 0))
     if attempt_count >= policy.max_attempts:
         return False
@@ -426,7 +381,6 @@ def reap_view(
     is_alive: Callable[[], bool],
     sidecar_fresh: bool = False,
 ) -> ReapView | None:
-    """What the claim-level reap would do to this record, if it is open."""
     status = record.get("review_dispatch_status")
     if status == "review_dispatch_pending":
         claim_at = record.get("review_dispatch_pending_at")
@@ -456,7 +410,6 @@ def reap_view(
 
 
 def cap_reached(record: Mapping[str, Any], policy: ClaimPolicy) -> str | None:
-    """Which Review claim cap Escalation reason applies, if any."""
     if 0 < policy.max_turn_limit_misses <= int(record.get("review_turn_limit_miss_streak", 0)):
         return "max_consecutive_turn_limit_misses_exceeded"
     if int(record.get("review_dispatch_attempt_count", 0)) >= policy.max_attempts:

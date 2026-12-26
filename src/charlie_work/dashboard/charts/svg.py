@@ -1,11 +1,3 @@
-"""Markup helpers shared by the chart primitives.
-
-Every helper escapes its dynamic inputs. Colour never appears here: marks carry classes
-that ``theme/static/charts.css`` maps to ``--lj-*`` tokens (CSP forbids inline style).
-Dash patterns are SVG presentation attributes, not style, so they survive without CSS and
-act as the second channel next to colour.
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, tzinfo
@@ -17,7 +9,6 @@ APPROX_DASH = "4 4"
 
 
 def num(value: float) -> str:
-    """Coordinate text: at most one decimal, no trailing zeros, never ``-0``."""
     text = fmt_float(round(value, 1))
     return "0" if text in ("-0", "") else text
 
@@ -29,8 +20,6 @@ def dash_attr(pattern: str | None) -> str:
 def text(
     x: float, y: float, body: str, cls: str, anchor: str = "start", full: str | None = None
 ) -> str:
-    """An SVG ``<text>``; ``body`` is raw and escaped here. ``full`` (the untruncated
-    text) becomes a ``<title>`` hover so a fitted label never loses its meaning."""
     hover = f"<title>{esc(full)}</title>" if full is not None and full != body else ""
     return (
         f'<text class="{esc(cls)}" x="{num(x)}" y="{num(y)}" text-anchor="{anchor}">'
@@ -43,18 +32,12 @@ def local_label(moment: datetime, tz: tzinfo | None) -> str:
 
 
 def time_tag(moment: datetime, tz: tzinfo | None) -> str:
-    """Local wall time for reading, UTC ISO in ``datetime`` for machines."""
     return f'<time datetime="{esc(iso(moment))}">{esc(local_label(moment, tz))}</time>'
 
 
 def svg_open(
     width: float, height: float, label: str, cls: str, attrs: dict[str, str] | None = None
 ) -> str:
-    """Intrinsic-size SVG (1 user unit = 1 CSS px) so text keeps its CSS px size.
-
-    ``role="img"`` is only correct because chart SVGs never contain links; headings that
-    link live in HTML outside the SVG.
-    """
     extra = "".join(f' {k}="{esc(v)}"' for k, v in sorted((attrs or {}).items()))
     return (
         f'<svg class="{esc(cls)}"{extra} width="{num(width)}" height="{num(height)}" '
@@ -69,7 +52,6 @@ def caption(
     takeaway: str | None,
     sources: str = "",
 ) -> str:
-    """Figure caption: takeaway headline, title, and the window the chart covers."""
     parts = []
     if takeaway:
         parts.append(f'<p class="takeaway">{esc(takeaway)}</p>')

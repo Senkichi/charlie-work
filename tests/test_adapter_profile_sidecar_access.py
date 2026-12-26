@@ -1,12 +1,3 @@
-"""The per-harness profile owns Sidecar access (issue #3092).
-
-A caller asks ``AdapterFateProfile.sidecar`` where a harness's Sidecar lives
-and how to rewrite it, instead of branching on the harness name. These tests
-pin that the profile answers exactly what the harness-name branches answered:
-the same path per harness, the Adapter's own write, and no Sidecar for the
-harnesses that never wrote one.
-"""
-
 from __future__ import annotations
 
 import json
@@ -19,7 +10,6 @@ from charlie_work import adapter_fate_profile, role_quota_ledger
 from charlie_work.claude_code import CLAUDE_RECORD_KINDS
 from charlie_work.harnesses import HARNESS_REGISTRY
 
-# harness, WorkerView.adapter_kind, Sidecar filename for number 7, the Adapter's own write.
 SIDECAR_HARNESSES = [
     ("devin-shell", "devin", "issue-7.json", "charlie_work.devin_shell._write_json"),
     (
@@ -47,7 +37,6 @@ def test_profile_gives_each_harness_its_sidecar_path(
     assert profile is not None and profile.sidecar is not None
     assert profile.harness == harness
     assert profile.sidecar.path(tmp_path, 7) == tmp_path / filename
-    # The quota ledger asks by harness name and gets the same file.
     assert role_quota_ledger.sidecar_path_for(tmp_path, harness, 7) == tmp_path / filename
 
 
@@ -66,7 +55,7 @@ def test_profile_sidecar_write_replaces_the_payload(
         "issue_number": 7,
         "failure_kind": "stalled",
     }
-    assert [entry.name for entry in tmp_path.iterdir()] == [filename]  # no temp file left
+    assert [entry.name for entry in tmp_path.iterdir()] == [filename]
 
 
 @pytest.mark.parametrize("harness", ["command", "manual"])
@@ -82,14 +71,12 @@ def test_unknown_harness_has_no_sidecar_path(tmp_path: Path) -> None:
 
 
 def test_sidecar_access_covers_exactly_the_kinds_the_branches_covered() -> None:
-    """The replaced branches were ``== "devin"`` / ``in CLAUDE_RECORD_KINDS``."""
     with_sidecar = set()
     for capabilities in HARNESS_REGISTRY.values():
         profile = adapter_fate_profile.profile_for(capabilities.adapter_kind)
         assert profile is not None
         if profile.sidecar is not None:
             with_sidecar.add(capabilities.adapter_kind)
-        # A failure classification is recorded on the Sidecar: both or neither.
         assert (profile.sidecar is None) == (profile.record_failure is None)
 
     assert with_sidecar == {"devin"} | CLAUDE_RECORD_KINDS
@@ -106,8 +93,6 @@ def test_profile_sidecar_write_is_late_bound(
     writer: str,
     registry_prebuilt: bool,
 ) -> None:
-    """The registry is cached per process: a write bound at build time would
-    make a patch of the Adapter's writer vacuous, or leak the mock."""
     monkeypatch.setattr(adapter_fate_profile, "_PROFILES", None)
     if registry_prebuilt:
         adapter_fate_profile.profile_for(view_kind)

@@ -1,14 +1,3 @@
-"""Local-only repo (``local_issues.enabled``) tests for ``scripts/heartbeat_check.py``.
-
-Issue #1861: a ``local_issues.enabled`` repo (e.g. ``local/mdls``) has no
-GitHub remote, so every ``gh <issue|pr> list -R <slug>`` fails with
-"Could not resolve to a Repository" -- five permanent spurious ANOMALY
-lines per beat (dispatch-coverage, armable-backlog, review-liveness,
-merge-flow, stale-open-issue-mentions). ``RepoInfo.local_issues_enabled``
-is resolved from the layered config in ``load_repos`` and each gh-based
-check emits a ``skipped: local-only repo`` OK line instead of calling gh.
-"""
-
 from __future__ import annotations
 
 import io
@@ -33,18 +22,15 @@ def hb() -> ModuleType:
 
 
 def _write_fleet_json(fleet_dir: Path, entries: dict[str, dict[str, str]]) -> None:
-    """Write a fleet.json registering ``entries`` (slug -> repo fields)."""
     fleet_dir.mkdir(parents=True, exist_ok=True)
     (fleet_dir / "fleet.json").write_text(json.dumps({"repos": entries}), encoding="utf-8")
 
 
 def _local_repo(hb: ModuleType, tmp_path: Path) -> Any:
-    """A RepoInfo flagged local-only, as ``load_repos`` would produce it."""
     return replace(_make_repo(hb, tmp_path), local_issues_enabled=True)
 
 
 def _no_gh(monkeypatch: Any, hb: ModuleType) -> list[list[str]]:
-    """Fail the test if any gh call is attempted; records attempted args."""
     attempted: list[list[str]] = []
 
     def handler(args: list[str], cwd: Path) -> tuple[bool, Any, str]:
@@ -53,11 +39,6 @@ def _no_gh(monkeypatch: Any, hb: ModuleType) -> list[list[str]]:
 
     _gh_dispatch(monkeypatch, hb, handler)
     return attempted
-
-
-# ---------------------------------------------------------------------------
-# load_repos: local_issues_enabled resolution
-# ---------------------------------------------------------------------------
 
 
 def test_load_repos_marks_local_issues_enabled_repo(
@@ -87,7 +68,6 @@ def test_load_repos_marks_local_issues_enabled_repo(
 def test_load_repos_defaults_to_github_repo(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """No ``local_issues`` section anywhere -> GitHub-backed (flag False)."""
     fleet_dir = tmp_path / "fleet"
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text("dispatch:\n  max_concurrent_sessions: 3\n", encoding="utf-8")
@@ -111,8 +91,6 @@ def test_load_repos_defaults_to_github_repo(
 def test_load_repos_local_issues_enabled_via_fleet_layer(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """The knob can live only in <fleet_dir>/config.yaml (fleet_registry's
-    documented case): a bare per-repo read would resolve False."""
     fleet_dir = tmp_path / "fleet"
     _write_fleet_json(
         fleet_dir,
@@ -135,8 +113,6 @@ def test_load_repos_local_issues_enabled_via_fleet_layer(
 def test_load_repos_repo_config_overrides_fleet_layer(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """Layered-config precedence: an explicit per-repo ``enabled: false``
-    wins over a fleet-layer ``enabled: true``."""
     fleet_dir = tmp_path / "fleet"
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text("local_issues:\n  enabled: false\n", encoding="utf-8")
@@ -161,8 +137,6 @@ def test_load_repos_repo_config_overrides_fleet_layer(
 def test_load_repos_unreadable_config_reads_as_github_repo(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A config that cannot be parsed cannot prove the repo is local --
-    treat it as GitHub-backed (the fleet_registry posture)."""
     fleet_dir = tmp_path / "fleet"
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text("local_issues: [unterminated\n", encoding="utf-8")
@@ -183,11 +157,6 @@ def test_load_repos_unreadable_config_reads_as_github_repo(
     assert repos[0].local_issues_enabled is False
 
 
-# ---------------------------------------------------------------------------
-# gh-based checks: skip instead of calling gh on a local-only repo
-# ---------------------------------------------------------------------------
-
-
 def test_check_dispatch_coverage_skips_local_repo(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
@@ -201,9 +170,7 @@ def test_check_dispatch_coverage_skips_local_repo(
     )
     assert not report.anomaly
     assert report.lines[0] == (f"OK dispatch-coverage {repo.slug}: {hb.LOCAL_ONLY_SKIP_DETAIL}")
-    # The delta snapshot is carried forward untouched (nothing measured).
     assert new["dispatchable_issues"] == [7]
-    # The two non-gh sub-checks still emit their own lines.
     assert any(line.startswith(f"OK dispatch-throttle {repo.slug}:") for line in report.lines)
     assert any(
         line.startswith(f"OK in-progress-stale {repo.slug}:")
@@ -227,8 +194,6 @@ def test_check_review_liveness_skips_local_repo(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
     repo = _local_repo(hb, tmp_path)
-    # The prs dir must exist so the check reaches the gh call on the
-    # un-gated path (a missing dir already short-circuits OK).
     (repo.state_dir / "prs").mkdir(parents=True)
     _no_gh(monkeypatch, hb)
     report = hb.Report()
@@ -279,32 +244,18 @@ def test_check_in_progress_staleness_skips_local_repo(
     hb.check_in_progress_staleness(report, repo, [], prev, new, skip_delta=False)
     assert not report.anomaly
     assert report.lines == [f"OK in-progress-stale {repo.slug}: {hb.LOCAL_ONLY_SKIP_DETAIL}"]
-    # The last real beat's snapshot is carried forward untouched.
     assert new["in_progress"] == prev["in_progress"]
-
-
-# ---------------------------------------------------------------------------
-# main() end-to-end: a registered local-only repo produces no gh call and
-# no ANOMALY line
-# ---------------------------------------------------------------------------
 
 
 def test_main_emits_no_anomaly_or_gh_repo_call_for_local_repo(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """Full-beat regression: with ``local/mdls`` registered and every gh
-    call failing the way the real CLI does (``Could not resolve to a
-    Repository``), no ANOMALY line may mention the local slug and no
-    ``-R local/mdls`` argv may be attempted."""
     fleet_dir = tmp_path / "fleet"
     repo_root = tmp_path / "mdls"
     state_dir = tmp_path / "mdls-state"
     config_path = tmp_path / "orchestrator.config.yaml"
     for d in (repo_root, state_dir):
         d.mkdir(parents=True, exist_ok=True)
-    # A present-but-empty prs dir matches production (the state dir ships
-    # one) and forces review-liveness past its no-dir early return so the
-    # local-only gate is what produces its line.
     (state_dir / "prs").mkdir()
     config_path.write_text(
         "local_issues:\n  enabled: true\n  issues_dir: docs/issues\n", encoding="utf-8"
@@ -340,8 +291,6 @@ def test_main_emits_no_anomaly_or_gh_repo_call_for_local_repo(
             return _FakeProc(returncode=0, stdout=fleet_status_payload, stderr="")
         if args and args[0] == "gh":
             if "-R" in args:
-                # Any -R <slug> call means a check ignored the local-only
-                # gate; record it for the assertion below.
                 gh_repo_calls.append(list(args))
                 return _FakeProc(
                     returncode=1,
@@ -351,14 +300,11 @@ def test_main_emits_no_anomaly_or_gh_repo_call_for_local_repo(
                         "name 'local/mdls'. (repository)"
                     ),
                 )
-            # Non-repo-scoped gh (check_github_rate's `gh api rate_limit`)
-            # still runs -- it is not repo-bound.
             return _FakeProc(
                 returncode=0,
                 stdout=json.dumps({"resources": {"graphql": {"remaining": 5000}}}),
                 stderr="",
             )
-        # git log / schtasks / everything else fails benignly.
         return _FakeProc(returncode=1, stdout="", stderr="fake subprocess disabled in test")
 
     monkeypatch.setattr(hb.subprocess, "run", fake_run)
@@ -386,16 +332,9 @@ def test_main_emits_no_anomaly_or_gh_repo_call_for_local_repo(
         assert not any(line.startswith(f"ANOMALY {check} local/mdls:") for line in lines), (
             f"ANOMALY line for {check} in:\n{output}"
         )
-    # The non-gh sub-check under dispatch-coverage still reports its real
-    # state (its contract is that the line always prints).
     assert any(line.startswith("OK dispatch-throttle local/mdls:") for line in lines), (
         f"missing dispatch-throttle line in:\n{output}"
     )
-
-
-# ---------------------------------------------------------------------------
-# load_repos: fleet.retired resolution (issue #2754)
-# ---------------------------------------------------------------------------
 
 
 def test_load_repos_marks_retired_repo(hb: ModuleType, monkeypatch: Any, tmp_path: Path) -> None:
@@ -423,7 +362,6 @@ def test_load_repos_marks_retired_repo(hb: ModuleType, monkeypatch: Any, tmp_pat
 def test_load_repos_ignores_fleet_layer_retirement(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """retirement is per-repo: a global fleet.retired must not apply."""
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True)
     (fleet_dir / "config.yaml").write_text("fleet:\n  retired: true\n", encoding="utf-8")
@@ -449,7 +387,6 @@ def test_load_repos_ignores_fleet_layer_retirement(
 def test_main_skips_every_per_repo_check_for_a_retired_repo(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A retired repo emits one OK line and no per-repo check at all."""
     fleet_dir = tmp_path / "fleet"
     repo_root = tmp_path / "repo"
     repo_root.mkdir()

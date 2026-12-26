@@ -1,11 +1,3 @@
-"""POSIX ports for the Mac host (spec C2, CW-3): ``ps`` listing and the launchd probe.
-
-macOS has no ``/proc`` and no ``schtasks``. Each test forces the macOS branch by
-replacing the module's own ``os``/``sys`` binding, so the suite runs the same on
-the Windows CI shards as on a Mac.
-
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -40,10 +32,7 @@ _PS_OUT = (
     "garbage line\n"
 )
 _LABEL = "com.senkichi.hosts.charlie-fleet"
-# Bound at import, before conftest's autouse stub replaces the module attribute
-# for every test (the test_host_load.py idiom).
 _REAL_LIST_HOST_PROCESSES = host_load.list_host_processes
-# Bound at import, before any test can fake ``psutil.Process``.
 _REAL_PSUTIL_PROCESS = psutil.Process
 
 
@@ -52,8 +41,6 @@ def _rows() -> tuple[ProcessInfo, ...]:
 
 
 class _Runner:
-    """Records each command and answers from ``replies`` in order."""
-
     def __init__(self, *replies: RunResult) -> None:
         self.replies = list(replies)
         self.calls: list[tuple[list[str], Any, int]] = []
@@ -168,17 +155,6 @@ class _FakeProcess:
 
 
 def _fake_macos_psutil(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Force the macOS start-time branch onto a fake ``psutil.Process``.
-
-    The fake is bound on ``process_utils``' own ``psutil`` name, never on the
-    shared ``psutil`` module: ``process_utils.psutil`` *is* that module, so
-    ``setattr(process_utils.psutil, "Process", ...)`` swaps ``Process`` for every
-    caller in the interpreter -- including ``tests/conftest.py``'s autouse
-    ``_reap_launched_worker_pids`` teardown, which runs while the patch is still
-    active and calls ``psutil.Process(pid).children()`` for any pid a launcher
-    returned. That is the ``AttributeError: '_FakeProcess' object has no
-    attribute 'children'`` teardown failure seen in PR #2844's "Tests shard 4/6".
-    """
     monkeypatch.setattr(process_utils, "sys", SimpleNamespace(platform="darwin"))
     monkeypatch.setattr(
         process_utils,
@@ -196,13 +172,6 @@ def test_start_time_on_macos_comes_from_psutil(monkeypatch: pytest.MonkeyPatch) 
 def test_macos_start_time_fake_does_not_reach_the_teardown_helpers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The fake must stay local to ``process_utils``.
-
-    ``reap_pid`` is what the autouse ``_reap_launched_worker_pids`` fixture runs
-    for every pid a launcher returned, *before* ``monkeypatch`` is undone. Run
-    it here, with the fake installed, as the teardown would: it must still see
-    the real ``psutil.Process`` (a fabricated pid is declined, never killed).
-    """
     _fake_macos_psutil(monkeypatch)
     reap_pid(4242)
     assert psutil.Process is _REAL_PSUTIL_PROCESS

@@ -1,12 +1,3 @@
-"""In-pass deadline enforcement + last_seen rotation for ``fleet_loop`` (issue #1832).
-
-Split out of ``tests/test_fleet_dispatch_loop_pass.py`` to keep that file under
-the repo's 800-line file-size cap (issue #1442) -- these tests were net-new
-additions, not a relocation of pre-existing coverage, so growing the existing
-file past its cap for them (rather than adding a new, appropriately-sized
-file) would have been the wrong call.
-"""
-
 from __future__ import annotations
 
 import datetime
@@ -33,23 +24,6 @@ def test_fleet_loop_deadline_defers_later_repos(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """Issue #1832: a pass over its in-pass deadline defers later repos cleanly.
-
-    Three repos are selected explicitly (bypassing registry ordering). The
-    clock stays under the deadline until repo1's lane is observed dispatching,
-    then reports it blown -- repo2 and repo3's lanes must never start (no
-    app.dispatch() call, no per_repo_results entry for either), and both must
-    show up in ``data["deferred"]`` instead of being counted as failed.
-
-    Issue #1948 changed the clock's shape: the deadline predicate is now
-    also invoked from lane THREADS (``_run_fleet_repo_lane``'s own yield
-    checks and ``gh.run``'s retry loop), so a call-order step clock would be
-    consumed in a nondeterministic interleaving. The flag flips inside
-    repo1's ``dispatch`` -- a named happens-before edge -- and
-    ``fleet_lane_concurrency=1`` makes the pool wait collect repo1's lane
-    before repo2's re-check, so the outcome is identical whether repo2's
-    top-of-loop check or its post-wait re-check observes the trip first.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -66,8 +40,6 @@ def test_fleet_loop_deadline_defers_later_repos(
     for name in ("repo1", "repo2", "repo3"):
         (tmp_path / name).mkdir()
 
-    # Deadline budget spent the moment repo1's lane dispatches: repo1's own
-    # in-lane check already passed, repo2/repo3 defer.
     budget_spent = threading.Event()
     clock = lambda: 10000.0 if budget_spent.is_set() else 0.0  # noqa: E731
 
@@ -95,7 +67,6 @@ def test_fleet_loop_deadline_defers_later_repos(
     assert result.data["repos"].keys() == {"owner/repo1"}
     assert result.data["repos"]["owner/repo1"]["ok"] is True
     assert result.data["deferred"] == ["owner/repo2", "owner/repo3"]
-    # A deferred repo is not a failure -- overall ok stays True.
     assert result.ok is True
     mock_app.dispatch.assert_called_once()
 
@@ -111,15 +82,6 @@ def test_fleet_loop_deadline_rotates_last_seen(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """Issue #1832: only repos actually attempted this pass get last_seen bumped.
-
-    FleetRegistry.select orders an implicit (no explicit repos=) pass by oldest
-    last_seen first. Without bumping last_seen for attempted repos, that
-    order never changes pass to pass; a repo deferred every time would keep
-    sorting identically to one that always runs. This test proves the fix:
-    repo1 (attempted) gets a fresh last_seen; repo2/repo3 (deferred) keep
-    their original last_seen, so it sorts them first next pass.
-    """
     from charlie_work.fleet_registry import _load_registry
     from charlie_work.registered_repos import parse_registry
 
@@ -150,9 +112,6 @@ def test_fleet_loop_deadline_rotates_last_seen(
     for name in ("repo1", "repo2", "repo3"):
         (tmp_path / name).mkdir()
 
-    # Same event-gated clock as the sibling test above (issue #1948): lane
-    # threads consume pass_clock reads now, so the budget flips inside
-    # repo1's dispatch -- an observed edge -- not on a call ordinal.
     budget_spent = threading.Event()
     clock = lambda: 10000.0 if budget_spent.is_set() else 0.0  # noqa: E731
 
@@ -186,8 +145,6 @@ def test_fleet_loop_deadline_rotates_last_seen(
     assert updated["repos"]["owner/repo2"]["last_seen"] == old_last_seen
     assert updated["repos"]["owner/repo3"]["last_seen"] == old_last_seen
 
-    # Rotation in practice: next pass's implicit ordering now starts with
-    # the two repos that were deferred, not the one that just ran.
     next_registry = parse_registry(
         json.dumps(updated), path=Path("fleet.json"), fleet_dir_override=None
     )
@@ -204,13 +161,7 @@ def test_fleet_loop_deadline_defers_autoscale_prologue(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """Issue #1832: the deadline is also checked between the two prologue "lanes".
-
-    An empty registry means the per-repo loop body never runs, isolating
-    this test to the allocation-vs-autoscale prologue boundary. The fake
-    clock reports the deadline exceeded immediately after the allocation
-    prologue returns, so autoscale must never be called.
-    """
+    """Issue #1832: the deadline is also checked between the two prologue "lanes"."""
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -220,8 +171,6 @@ def test_fleet_loop_deadline_defers_autoscale_prologue(
     mock_allocation_prologue.return_value = []
     opener = scripted_lanes({}, fleet_dir=fleet_dir)
 
-    # steps: pass_started_at=0, allocation_lane_start=0, elapsed-log call=5
-    # (>= the 3s deadline) -> autoscale prologue must be skipped.
     clock = _StepClock(steps=[0.0, 0.0, 5.0], after=5.0)
 
     result = fleet_loop(

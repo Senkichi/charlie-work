@@ -1,5 +1,3 @@
-"""Import-cost and re-export guards for the local merge gate's pure package."""
-
 from __future__ import annotations
 
 import os
@@ -12,15 +10,6 @@ _STARTUP_HOOK_ENV_VARS = frozenset({"COVERAGE_PROCESS_START", "COVERAGE_PROCESS_
 
 
 def _probe_env() -> dict[str, str]:
-    """The environment minus the test runner's child-process startup hooks.
-
-    The nightly's map mode sets ``CI_FLEET_MAP_NODEID`` and
-    ``COVERAGE_PROCESS_START`` around every test. Both are acted on by `.pth`
-    files at interpreter startup -- before this probe can measure anything:
-    the ci-fleet hook imports ``ci_fleet``, and coverage imports ``sqlite3``.
-    Import isolation is a property of ``charlie_work.local_gate``, so those
-    runner hooks do not belong in its measurement child.
-    """
     return {
         key: value
         for key, value in os.environ.items()

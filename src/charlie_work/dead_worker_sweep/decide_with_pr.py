@@ -1,12 +1,3 @@
-"""The in-lock arm for a dead worker that still has an open PR.
-
-Ports ``orphaned_worker_sweep.handle_dead_worker_with_pr`` and
-``handle_dead_worker_completed_outcome``: completed-outcome recovery (#1911),
-declared-blocked escalation, clean-exit no-op (#773), death reset to
-``rework_requested`` (#1134), head-advanced review routing (#339), ``pr-open``
-advance for an unverdicted PR (#1128), and the shared drift fallback.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -64,11 +55,6 @@ def _no_op_route(ctx: _Ctx, entry: Mapping[str, Any]) -> NoOpRoute:
 
 
 def _resolve_outcome(facts: SweepFacts, draft: Draft, ctx: _Ctx) -> Flow:
-    """The fresh, on-target completed outcome for this dead worker, or ``None``.
-
-    A request is keyed by value, so the second caller on a pass (the same-head
-    route re-resolves it for routing) is served from ``observed`` -- one read.
-    """
     if not ctx.live:
         return None
     branch = ctx.pr.get("headRefName") or draft.work.get("branch_name")
@@ -78,7 +64,6 @@ def _resolve_outcome(facts: SweepFacts, draft: Draft, ctx: _Ctx) -> Flow:
 
 
 def _queue_apply(facts: SweepFacts, acc: LockAcc, ctx: _Ctx, outcome: Mapping[str, Any]) -> None:
-    """Queue the post-lock apply unless this outcome's head is already recorded applied."""
     applied = (facts.locked or {}).get(APPLIED_HEADS_KEY) or {}
     if applied.get(str(ctx.number)) != outcome["head_sha"]:
         acc.outcome_apply_routes.append((ctx.number, ctx.pr_number))
@@ -87,12 +72,6 @@ def _queue_apply(facts: SweepFacts, acc: LockAcc, ctx: _Ctx, outcome: Mapping[st
 def _completed_outcome(
     facts: SweepFacts, draft: Draft, acc: LockAcc, ctx: _Ctx, extra: Mapping[str, Any]
 ) -> Flow:
-    """True when a fresh, on-target completed outcome exists (and was routed).
-
-    Routing only: with ``apply_rework_outcome_on_every_route`` the apply was already
-    queued ahead of the route fan-out (issue #2826), so queueing here too would
-    double-queue it. With the switch off this is the only queueing site, as before.
-    """
     entry = draft.work
     outcome = yield from _resolve_outcome(facts, draft, ctx)
     if outcome is None:
@@ -142,7 +121,6 @@ def _same_head(
     recovered_reason: str,
     extra: Mapping[str, Any],
 ) -> Flow:
-    """Reviewed head == live head: completed, blocked, clean-exit no-op, or death."""
     entry = draft.work
     number = ctx.number
     if (yield from _completed_outcome(facts, draft, acc, ctx, extra)):
@@ -172,12 +150,6 @@ def _same_head(
         )
         return
     if ctx.exit_code == 0:
-        # Issue #2286: an exit-0 session whose log ENDS in a provider throttle is
-        # a provider death, not a no-op -- restore it like one. The handler's
-        # terminal-line check (never the whole transcript, per #656) decides;
-        # it also refunds the dispatch stamp, flags the PR, and arms the
-        # cooldown, so the fall-through path sees an unexempted exit as a real
-        # no-op.
         throttle = yield ExemptThrottleCleanExit(
             number, dispatched_at=entry.get("dispatched_at"), pr_number=ctx.pr_number
         )
@@ -241,8 +213,6 @@ def _head_changed(
     *,
     carries_apply: bool,
 ) -> Flow:
-    """Reviewed head != live head. ``carries_apply``: a completed outcome was queued
-    for apply, so the review route must hold until its head is recorded applied."""
     entry = draft.work
     fingerprint = drift_fingerprint(
         reason="dead_worker_with_head_change",
@@ -256,9 +226,6 @@ def _head_changed(
         return
     if facts.review_available:
         if carries_apply and entry.get("orphan_drift_at") is None:
-            # A held route writes no drift of its own, so anchor the #654 backstop
-            # here (as the completed-outcome route does): an apply that can never
-            # land must end in the dead-dispatched reap, not hold the issue forever.
             entry["orphan_drift_at"] = facts.stamp
         acc.review_routes.append(
             ReviewRoute(
@@ -291,7 +258,6 @@ def _head_changed(
 def _advance_unreviewed(
     facts: SweepFacts, pre: PreOutcome, draft: Draft, acc: LockAcc, ctx: _Ctx
 ) -> Flow:
-    """#1128: move an unverdicted PR's issue to pr-open. True when it advanced."""
     active = pre.unreviewed.get(ctx.number)
     if active is None:
         return False
@@ -343,19 +309,12 @@ def with_pr_flow(
     )
     last_decision = resolved.decision
 
-    # Issue #2826: a rework worker's ``pr_body``/``pr_comment`` is applied whenever it
-    # left a fresh outcome, not only on the routes that happened to read one. Resolved
-    # once here, ahead of the fan-out, so a branch added later cannot skip the apply.
     outcome = None
     if facts.config.watchdog.apply_rework_outcome_on_every_route:
         outcome = yield from _resolve_outcome(facts, draft, ctx)
         if outcome is not None:
             _queue_apply(facts, acc, ctx, outcome)
 
-    # An issue can only be ``dispatched`` while its PR's verdict is ``approved`` if
-    # that dispatch is a post-approval rework (check failure or conflict), so the
-    # PR ``status`` is not consulted: carry-forward (#2135) can rewrite it back to
-    # ``approved`` mid-rework, and enumerating writers would rot.
     if last_decision in ("request_changes", "approved") and ctx.reviewed and ctx.live:
         if ctx.reviewed != ctx.live:
             yield from _head_changed(

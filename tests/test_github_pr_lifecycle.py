@@ -1,11 +1,3 @@
-"""PR-lifecycle mutation tests: ``pr_close``, ``pr_reopen``, and
-``push_empty_commit`` (issue #1274, W17).
-
-Split out of ``tests/test_github.py`` (issue #1572, Track 1 shoulder) --
-bodies are verbatim relocations; shared helpers live in
-``tests/_github_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -16,17 +8,7 @@ from _fake_transport import FakeAdapter, make_github, ok, sent
 from charlie_work import github as github_module
 
 
-# --- pr_close / pr_reopen / push_empty_commit (issue #1274, W17) -----------
-#
-# These three exercise only the GitHub-client-surface contract in isolation
-# (dry-run synthetic-ok, allow_failure propagation, never-raises) -- nothing
-# in review()'s janitor-gate path calls them yet. That wiring, and its own
-# fixture-level tests (AC3-AC8/AC10/AC11), land in a later step of this
-# item.
-
-
 def test_pr_close_dry_run_returns_synthetic_ok_without_subprocess_call(tmp_path: Path) -> None:
-    """Dry-run must short-circuit before any request is sent (the transport owns the guard)."""
     gh, http, _ = make_github(tmp_path, dry_run=True)
     result = gh.pr_close(42)
 
@@ -55,7 +37,6 @@ def test_pr_close_failure_never_raises_returns_error_result(tmp_path: Path) -> N
 
 
 def test_pr_reopen_dry_run_returns_synthetic_ok_without_subprocess_call(tmp_path: Path) -> None:
-    """Dry-run must short-circuit before any request is sent (the transport owns the guard)."""
     gh, http, _ = make_github(tmp_path, dry_run=True)
     result = gh.pr_reopen(42)
 
@@ -90,11 +71,6 @@ def _push_empty_commit_adapter(
     new_sha: str = "new-sha-ghi",
     fail_at_step: int | None = None,
 ) -> FakeAdapter:
-    """A scripted adapter covering ``push_empty_commit``'s four ordered
-    requests: GET ref -> GET commit -> POST commit -> PATCH ref. ``fail_at_step``
-    (1-indexed) makes that call answer 422 so callers can assert the method
-    stops there rather than proceeding against inconsistent state.
-    """
     script = [
         ok({"object": {"sha": tip_sha}}),
         ok({"tree": {"sha": tree_sha}}),
@@ -109,10 +85,6 @@ def _push_empty_commit_adapter(
 def test_push_empty_commit_dry_run_returns_synthetic_ok_without_subprocess_call(
     tmp_path: Path,
 ) -> None:
-    """Dry-run must short-circuit before ANY request -- including the
-    read-only ref/commit lookups -- because the operation as a whole is
-    unconditionally mutating.
-    """
     gh, http, _ = make_github(tmp_path, dry_run=True)
     result = gh.push_empty_commit("agent/issue-123-fix")
 
@@ -138,9 +110,6 @@ def test_push_empty_commit_success_walks_all_four_steps(tmp_path: Path) -> None:
 def test_push_empty_commit_never_raises_stops_at_first_failure(
     fail_at_step: int, tmp_path: Path
 ) -> None:
-    """A failure at any of the four steps returns ok=False and does not
-    attempt any later step against now-inconsistent state.
-    """
     adapter = _push_empty_commit_adapter(fail_at_step=fail_at_step)
     gh, http, _ = make_github(tmp_path, http=adapter)
     result = gh.push_empty_commit("agent/issue-123-fix")

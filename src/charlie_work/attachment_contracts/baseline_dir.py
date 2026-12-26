@@ -1,49 +1,3 @@
-"""On-disk baseline store: the per-entry ``.attachment-budgets/`` directory.
-
-Issue #1839: the single ``.attachment-budgets.json`` document was a shared
-append point -- two PRs touching DIFFERENT attachment points still edited
-the same JSON ``entries`` array, so they conflicted on merge, and a
-conflicting PR gets no ``pull_request`` CI run at all (the #1801 silent-
-stall class; same defect as #1802's file-size/private-slug registries).
-
-Layout (mirrors ``charlie_work.ratchet_baseline``'s per-entry-directory
-precedent -- reimplemented rather than imported because this package ships
-as a standalone wheel that must not import from outside
-``charlie_work.attachment_contracts``, per issue #1544):
-
-- ``meta.json`` -- every top-level document key EXCEPT ``entries``
-  (``version``/``generated_by``/``generated_at``/``floor``, plus optional
-  ``kind_stats`` and ``mode``). Carrying ``entries`` here would recreate
-  the shared registry inside the directory, so a meta.json that has the
-  key fails closed.
-- ``entries/<file>/<kind>--<leaf>.json`` -- one self-describing entry
-  object per baselined attachment point. ``<file>`` is the entry's host
-  file path mirrored verbatim, so diffs group under the file they guard;
-  ``<leaf>`` is the identity with its redundant ``<file>::`` prefix
-  stripped (test-module identities read ``<file>::module``) and the
-  remainder percent-escaped so no Windows-unsafe or ``/``-bearing
-  character can reach the filesystem. The filename is DERIVED from the
-  entry's ``(kind, file, identity)`` key -- a file whose content names a
-  different key than its path fails closed.
-
-Two PRs that touch different entries therefore touch different files and
-merge cleanly; two PRs editing the SAME attachment point still meet in the
-same file, which is the required control direction.
-
-Reads fail closed on anything structurally off (``TamperError``): a missing
-``meta.json``, a stray file under ``entries/`` that is not a ``.json``
-entry, malformed JSON, a non-object entry, a path/content key mismatch, or
-a duplicate ``(kind, file, identity)`` key. Writes are atomic per file
-(temp + ``replace()``), skip byte-identical rewrites, delete entries absent
-from the document, and prune emptied subdirectories (git cannot track
-them).
-
-Legacy fallback: pre-#1839 checkouts carry ``.attachment-budgets.json``.
-``find_baseline`` prefers the directory and falls back to the file, and
-``load``/``dump`` dispatch on the name so both layouts flow through the
-same entry points; the single-file codec itself stays in ``baseline.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -65,25 +19,10 @@ ENTRY_SUFFIX = ".json"
 
 
 def _escape_leaf(identity: str) -> str:
-    """Percent-encode an identity leaf segment for the filesystem.
-
-    ``quote(safe="")`` leaves only unreserved characters (``A-Z a-z 0-9
-    _ . - ~``) -- every ``/``, ``\\``, ``:``, ``*``, ``?``, ``<``, ``>``,
-    ``|``, ``"``, and ``%`` is encoded, so the result is a single safe
-    filename component on any filesystem and the mapping is injective
-    (distinct identities can never collide on one leaf name).
-    """
     return quote(identity, safe="")
 
 
 def _validate_entry_file(file: str) -> str:
-    """Return ``file`` unchanged, or raise if it could escape ``entries/``.
-
-    Entry ``file`` fields become real path segments under the baseline
-    directory. Anything absolute, backslashed, colon-bearing, or containing
-    ``.``/``..``/empty segments would let a crafted document write outside
-    it (same key-safety contract as ``ratchet_baseline._validate_key``).
-    """
     parts = file.split("/")
     if (
         not file
@@ -100,11 +39,6 @@ def _validate_entry_file(file: str) -> str:
 
 
 def entry_relpath(entry: BaselineEntry) -> str:
-    """Baseline-relative POSIX path of the file carrying *entry*.
-
-    ``entries/<file>/<kind>--<leaf>.json`` where ``<leaf>`` is the identity
-    minus a redundant ``<file>::`` prefix, percent-escaped.
-    """
     _validate_entry_file(entry.file)
     identity = entry.identity
     prefix = entry.file + "::"
@@ -125,16 +59,6 @@ def _parse_json(text: str, *, name: str) -> object:
 
 
 def document_files(document: dict[str, object]) -> dict[str, str]:
-    """The exact ``{relative-path: text}`` payload a document writes to disk.
-
-    ``meta.json`` carries every top-level key except ``entries``; each entry
-    lands at its derived ``entries/...`` path serialized verbatim (unknown
-    keys on an entry survive a round-trip, matching ``dumps()``'s passthrough
-    of the raw entry dicts). Every payload is serialized BEFORE any caller
-    writes, so a non-JSON-serializable document fails without a partial
-    directory. No filesystem I/O -- used by ``dump_dir`` and available to
-    tests/review code that need the file map without touching disk.
-    """
     meta = {key: value for key, value in document.items() if key != "entries"}
     files: dict[str, str] = {META_FILENAME: _canonical_json(meta)}
     entries_raw = document.get("entries", [])
@@ -151,28 +75,16 @@ def document_files(document: dict[str, object]) -> dict[str, str]:
 
 
 def _write_entry_file(path: Path, payload: str) -> None:
-    """Atomic temp-file + replace write; skips byte-identical rewrites.
-
-    Leaving an unchanged entry's bytes (and mtime) alone keeps a routine
-    ``--ratchet`` diff minimal -- only the entries that actually changed
-    appear in the commit.
-    """
     if path.is_file():
         try:
             if path.read_text(encoding="utf-8") == payload:
                 return
         except (OSError, UnicodeDecodeError):
-            pass  # unreadable or non-UTF-8 -- rewrite it below
+            pass
     baseline._write_text_atomic(path, payload)
 
 
 def _prune_empty_dirs(directory: Path) -> None:
-    """Remove now-empty subdirectories under *directory* (deepest first).
-
-    Mirrors ``ratchet_baseline._prune_empty_dirs``: git does not track empty
-    directories, so a sync that deletes the last entry in a mirrored subdir
-    must remove the husk or the tree accumulates untracked empties.
-    """
     for path in sorted(
         (p for p in directory.rglob("*") if p.is_dir()),
         key=lambda p: len(p.parts),
@@ -185,14 +97,6 @@ def _prune_empty_dirs(directory: Path) -> None:
 
 
 def dump_dir(document: dict[str, object], directory: Path) -> None:
-    """Sync *directory* to exactly *document* -- create, update, delete.
-
-    ``meta.json`` and each ``entries/`` file are written atomically; files
-    under ``entries/`` absent from the document are deleted and emptied
-    directories pruned. Top-level files that are not entries (e.g. a
-    README.md) are left alone -- ``load_files`` ignores them, and
-    ``load_dir`` only fails on files *inside* ``entries/``.
-    """
     wanted = document_files(document)
     for rel in sorted(wanted):
         _write_entry_file(directory / Path(rel), wanted[rel])
@@ -208,12 +112,6 @@ def dump_dir(document: dict[str, object], directory: Path) -> None:
 
 
 def read_files(directory: Path) -> dict[str, str]:
-    """Every regular file under *directory* as ``{relative-path: text}``.
-
-    The raw map the review packet feeds ``load_files`` after reconstructing
-    PR-head content from a diff. Fails closed (``TamperError``) on a missing
-    directory or an unreadable/non-UTF-8 member.
-    """
     if not directory.is_dir():
         raise TamperError(f"baseline directory not found: {directory}")
     files: dict[str, str] = {}
@@ -229,16 +127,6 @@ def read_files(directory: Path) -> dict[str, str]:
 
 
 def load_files(files: Mapping[str, str]) -> dict[str, object]:
-    """Reassemble and validate a baseline document from a file map.
-
-    ``files`` maps paths relative to the baseline directory to file text
-    (``read_files`` output, or the same shape reconstructed from a diff).
-    ``meta.json`` supplies every top-level key; each ``entries/**/*.json``
-    file contributes one entry. Anything structurally off -- missing meta,
-    a stray non-``.json`` file under ``entries/``, malformed JSON, a
-    non-object entry, a path whose content names a different key, or a
-    duplicate entry -- raises ``TamperError`` rather than silently passing.
-    """
     meta_text = files.get(META_FILENAME)
     if meta_text is None:
         raise TamperError(f"baseline directory is missing {META_FILENAME}")
@@ -281,17 +169,10 @@ def load_files(files: Mapping[str, str]) -> dict[str, object]:
 
 
 def load_dir(directory: Path) -> dict[str, object]:
-    """Load a ``.attachment-budgets/`` directory into a baseline document."""
     return load_files(read_files(directory))
 
 
 def find_baseline(root: Path) -> Path | None:
-    """Locate a checkout's committed baseline: the directory, else the file.
-
-    The ``.attachment-budgets/`` directory wins when both exist (the
-    directory is the current layout; a leftover ``.attachment-budgets.json``
-    beside it is stale). ``None`` when neither is present.
-    """
     directory = root / BASELINE_DIRNAME
     if directory.is_dir():
         return directory
@@ -302,25 +183,12 @@ def find_baseline(root: Path) -> Path | None:
 
 
 def load(path: Path) -> dict[str, object]:
-    """Load a baseline from either on-disk layout, dispatched by name.
-
-    ``<root>/.attachment-budgets`` -> the per-entry directory;
-    anything else (i.e. ``<root>/.attachment-budgets.json``) -> the legacy
-    single-file codec in ``baseline.py``.
-    """
     if path.name == BASELINE_DIRNAME:
         return load_dir(path)
     return baseline.load(path)
 
 
 def dump(document: dict[str, object], path: Path) -> None:
-    """Write a baseline to either on-disk layout, dispatched by name.
-
-    Same rule as ``load``: a path named ``.attachment-budgets`` is written
-    as the directory layout, anything else as the single JSON file. Callers
-    pass ``find_baseline()``'s result (preserving whatever layout exists) or
-    ``root / BASELINE_DIRNAME`` for a fresh write.
-    """
     if path.name == BASELINE_DIRNAME:
         dump_dir(document, path)
     else:

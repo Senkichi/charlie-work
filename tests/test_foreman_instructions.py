@@ -1,5 +1,3 @@
-"""``instructions.md`` + ``_shared`` partial rendering (issue #3117)."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -39,7 +37,6 @@ def test_shared_partial_substitution(tmp_path: Path) -> None:
     )
     result = load_instructions(tmp_path, fdir)
     assert result.ok, result.error
-    # Partial bodies are inserted verbatim, trailing newline included.
     assert result.value == "style: TITLE BODY LABELS\n\nfacts: facts here\n\n"
 
 
@@ -52,7 +49,6 @@ def test_missing_partial_is_an_error_value(tmp_path: Path) -> None:
 
 
 def test_partial_from_another_foreman_is_not_shared(tmp_path: Path) -> None:
-    """Only ``_shared`` resolves partials — a sibling foreman's files do not leak in."""
     fdir = _setup(tmp_path)
     other = _setup(tmp_path, "g2")
     (other / "instructions.md").write_text("private\n", encoding="utf-8")
@@ -62,7 +58,6 @@ def test_partial_from_another_foreman_is_not_shared(tmp_path: Path) -> None:
 
 
 def test_freshly_scaffolded_instructions_render(tmp_path: Path) -> None:
-    """The built-in scaffold must render — its ``$section_<stem>`` is ``$$``-escaped."""
     from charlie_work.foreman.store import scaffold_foreman
 
     created = scaffold_foreman(tmp_path, "g1")
@@ -86,7 +81,6 @@ def test_sentence_final_placeholder_keeps_its_period(tmp_path: Path) -> None:
 
 
 def test_literal_dollar_text_passes_through(tmp_path: Path) -> None:
-    """Ordinary ``$``-text (``$HOME``, ``$5``) is literal — only ``$section_*`` resolves."""
     fdir = _setup(tmp_path)
     (fdir / "instructions.md").write_text(
         "home is $HOME, budget is $5, keep $HOME.\n", encoding="utf-8"

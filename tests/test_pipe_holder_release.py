@@ -1,21 +1,3 @@
-"""``pipe_holder_release.release_pipe_holders`` against real processes (issue #2794).
-
-A stalled opencode worker is blocked on a tool call whose output pipe an orphaned
-process still holds. The primitive kills exactly those orphans -- selected by a
-cwd inside the worker's worktree, a start after the worker's own, and a parent
-that is gone -- and must touch nothing when it cannot anchor on the worker. Each
-row spawns real interpreters: the selection rule *is* the behaviour, so a fake
-process table would only restate it. (The one branch a real process cannot
-produce on demand -- a recycled parent pid -- is a unit row on ``_is_orphan``.)
-
-Every would-be holder in a refusal row is a *real orphan*. A holder with a live
-parent would be spared by the orphan rule whatever the guard under test did, so
-the row would pass with the guard deleted -- the guard, not luck, must save it.
-Windows never reparents, so an orphan keeps its dead parent's pid; on POSIX the
-kernel hands it to init, which is a live parent and so is (by design) not a
-holder. The suite therefore runs on Windows, the fleet's host and CI's OS.
-"""
-
 from __future__ import annotations
 
 import os
@@ -42,12 +24,7 @@ pytestmark = pytest.mark.skipif(
     reason="orphans are only parentless on Windows; POSIX reparents them to a live init",
 )
 
-# Longer than the primitive's 1s start-time tolerance, so "started before the
-# worker" is unambiguous.
 _BEFORE_WORKER_GAP_SECONDS = 1.3
-# A live look-alike that is nobody's sleeper: same shape, different script, so
-# the identity check must reject a printed pid naming it -- and never touch
-# the process behind that pid.
 _STRANGER = "import time; print('f', flush=True); time.sleep(120)"
 
 
@@ -59,16 +36,8 @@ def spawned() -> Iterator[list[subprocess.Popen[str]]]:
         _reap(proc)
 
 
-# Same ``orphans`` lifecycle guard the settle rows of
-# tests/test_pipe_holder_spawn_parent_settle.py declare: at import time the
-# fixture name would collide with every test's ``orphans`` parameter (ruff's
-# redefinition rules), so each suite keeps this one-line teardown local rather
-# than importing it from _pipe_holder_fixtures.
-
-
 @pytest.fixture
 def orphans() -> Iterator[list[psutil.Process]]:
-    """Orphans the test made; killed on teardown (pinned to pid + create time)."""
     procs: list[psutil.Process] = []
     yield procs
     for proc in procs:
@@ -104,7 +73,6 @@ def _spawn(
     *,
     announce: str = "r",
 ) -> subprocess.Popen[str]:
-    """Start ``python -c code`` in ``cwd`` and wait until it has announced itself."""
     proc = subprocess.Popen(
         [_PYTHON, "-c", code],
         cwd=cwd,
@@ -136,28 +104,11 @@ def worktree(tmp_path: Path) -> Path:
 
 @pytest.fixture
 def stale_process_cache() -> Iterator[Callable[[int, float], psutil.Process]]:
-    """Plant, in psutil's own ``process_iter`` cache, a ``Process`` that remembers an older owner.
-
-    ``process_iter`` caches one ``Process`` per pid and evicts a pid only when it
-    is absent from a sweep. Windows recycles pids, so a pid an earlier sweep cached
-    can be reborn as a new process before the next sweep; the cached instance then
-    still carries the previous owner's start time. Which earlier sweep populated the
-    cache is test order, so the failure appears only in a full, shuffled run.
-
-    The cache is the process-global one, so teardown empties it (public
-    ``cache_clear``): a planted entry must not outlive the pid it names.
-    """
-
     def plant(pid: int, created: float) -> psutil.Process:
         stale = psutil.Process(pid)
-        # psutil caches a Process's identity at construction and exposes no way to
-        # age one; these two attributes are what a previous owner's instance holds.
         stale._create_time = created  # type: ignore[attr-defined]
         stale._ident = (pid, created)  # type: ignore[attr-defined]
         psutil._pmap[pid] = stale  # type: ignore[attr-defined]
-        # Positive controls: the aging took, and the cache really serves the stale
-        # instance -- so a pass cannot mean the plant silently missed (a psutil
-        # upgrade that renames these internals fails here, not by passing).
         assert stale.create_time() == created, "positive control: the instance must be aged"
         assert any(p is stale for p in psutil.process_iter()), (
             "positive control: process_iter must serve the planted instance"
@@ -171,11 +122,6 @@ def stale_process_cache() -> Iterator[Callable[[int, float], psutil.Process]]:
 def test_an_orphan_started_after_the_worker_is_killed_and_the_worker_is_spared(
     worktree: Path, spawned: list[subprocess.Popen[str]], orphans: list[psutil.Process]
 ) -> None:
-    """The real shape: the tool's shell backgrounds a child and exits (#2794).
-
-    Windows never reparents, so the holder's ppid names a dead process; ancestry
-    cannot find it, the shared cwd can.
-    """
     worker = _spawn(spawned, worktree)
     holder = _spawn_orphan(orphans, worktree)
     assert holder.pid not in {p.pid for p in _tree(worker.pid)}, "not a descendant of the worker"
@@ -190,14 +136,8 @@ def test_an_orphan_started_after_the_worker_is_killed_and_the_worker_is_spared(
 def test_a_live_parent_process_started_after_the_worker_is_spared(
     worktree: Path, spawned: list[subprocess.Popen[str]], orphans: list[psutil.Process]
 ) -> None:
-    """A process with a live parent is legitimate even with a cwd in the worktree.
-
-    An operator shell opened in the worktree *after* the dispatch, or a tool
-    another live process started there, shares the cwd and starts after the worker.
-    Only its live parent distinguishes it from the real holder next to it.
-    """
     worker = _spawn(spawned, worktree)
-    bystander = _spawn(spawned, worktree)  # parent: this (live, older) test process
+    bystander = _spawn(spawned, worktree)
     holder = _spawn_orphan(orphans, worktree)
     assert psutil.Process(bystander.pid).parent() is not None, "positive control: a live parent"
 
@@ -212,7 +152,6 @@ def test_a_live_parent_process_started_after_the_worker_is_spared(
 def test_with_only_live_parent_processes_nothing_is_killed_and_the_result_is_empty(
     worktree: Path, spawned: list[subprocess.Popen[str]]
 ) -> None:
-    """A miss is an empty result, which the stalled lane turns into the ordinary reap."""
     worker = _spawn(spawned, worktree)
     bystander = _spawn(spawned, worktree)
 
@@ -224,7 +163,6 @@ def test_with_only_live_parent_processes_nothing_is_killed_and_the_result_is_emp
 def test_a_process_that_started_before_the_worker_is_spared(
     worktree: Path, spawned: list[subprocess.Popen[str]], orphans: list[psutil.Process]
 ) -> None:
-    """An orphan already in the worktree before the dispatch is not this call's holder."""
     earlier = _spawn_orphan(orphans, worktree)
     time.sleep(_BEFORE_WORKER_GAP_SECONDS)
     worker = _spawn(spawned, worktree)
@@ -242,13 +180,6 @@ def test_a_stale_cached_process_for_the_holders_pid_does_not_hide_the_holder(
     orphans: list[psutil.Process],
     stale_process_cache: Callable[[int, float], psutil.Process],
 ) -> None:
-    """The holder's pid is one ``process_iter`` already cached for an older process (#3028).
-
-    Selecting from the cached instance reads the previous owner's start time, so a
-    holder that started *after* the worker looks like it started before it and is
-    spared: the call stays blocked and the lane falls through to its ordinary reap.
-    The holder's own start time, not the cache's, decides.
-    """
     worker = _spawn(spawned, worktree)
     holder = _spawn_orphan(orphans, worktree)
     worker_started = _start_time(worker)
@@ -266,7 +197,6 @@ def test_a_stale_cached_process_for_the_holders_pid_does_not_hide_the_holder(
 def test_a_live_descendant_of_the_worker_is_spared(
     worktree: Path, spawned: list[subprocess.Popen[str]], orphans: list[psutil.Process]
 ) -> None:
-    """The worker's own helpers (LSP/MCP servers) share its cwd and start after it."""
     worker = _spawn(
         spawned,
         worktree,
@@ -315,13 +245,6 @@ def test_no_holder_means_nothing_is_killed_and_an_empty_result(
 
 
 def _exited_interpreters_pid() -> int:
-    """A pid whose owner already exited: the recycling race, staged on demand.
-
-    Freed under no handle holders, exactly like the real sleeper's pid after the
-    launcher that printed it exits. Whether the pid is still free (psutil answers
-    ``NoSuchProcess``) or already reborn as an unrelated process (a foreign
-    cmdline), the identity check rejects it either way.
-    """
     child = subprocess.Popen([sys.executable, "-c", "pass"])
     child.wait(timeout=10)
     return child.pid
@@ -333,15 +256,6 @@ def test_a_printed_pid_that_names_a_live_stranger_is_rejected_untouched(
     spawned: list[subprocess.Popen[str]],
     orphans: list[psutil.Process],
 ) -> None:
-    """A live pid that is not the sleeper is rejected on its cmdline, untouched.
-
-    Staged: the first launch attempt's launcher prints the pid of a live
-    process that is not the sleeper (its cmdline is a different script), so
-    ``psutil.Process(pid)`` succeeds and is_running says yes. The identity
-    check must reject it as the attempt's evidence, never report it as the
-    orphan, retry the spawn for real, and leave the stranger running -- it was
-    never ours, whatever it shares the worktree with.
-    """
     stranger = _spawn(spawned, worktree, code=_STRANGER, announce="f")
     real_run = subprocess.run
     state = {"stranger": True}
@@ -369,15 +283,6 @@ def test_a_printed_pid_that_names_a_stray_sleeper_is_killed_and_the_spawn_retrie
     spawned: list[subprocess.Popen[str]],
     orphans: list[psutil.Process],
 ) -> None:
-    """A printed pid can name a sleeper that is not an orphan: kill it, retry.
-
-    Staged: the first launch attempt's launcher prints the pid of a sleeper
-    this test process itself parented. The cmdline check accepts it (it really
-    is the sleeper code), but psutil's ``parent()`` answers a live process
-    even after the poll -- the helper must record that as the attempt's
-    evidence, kill the stray (a verified sleeper is pinned to its (pid, create
-    time) either way), retry the spawn, and record only the verified orphan.
-    """
     stray = _spawn(spawned, worktree)
     assert psutil.Process(stray.pid).parent() is not None, "positive control: a live parent"
     real_run = subprocess.run
@@ -402,14 +307,6 @@ def test_a_printed_pid_that_names_a_stray_sleeper_is_killed_and_the_spawn_retrie
 def test_spawn_orphan_never_touches_a_foreign_pid_and_fails_loudly_when_raced_out(
     monkeypatch: pytest.MonkeyPatch, worktree: Path
 ) -> None:
-    """A printed pid whose owner already exited is dropped, never reported.
-
-    Every attempt is handed a pid that no longer names the sleeper: gone, or
-    reborn as someone else. The helper must (a) refuse to trust that pid
-    whatever now holds it -- it was never ours -- and (b) raise with the last
-    attempt's evidence rather than an assert against a phantom, so the failure
-    names the race instead of blaming the guard under test.
-    """
     foreign_pid = _exited_interpreters_pid()
     no_owners: list[psutil.Process] = []
 
@@ -425,8 +322,6 @@ def test_spawn_orphan_never_touches_a_foreign_pid_and_fails_loudly_when_raced_ou
 
 
 class _FakeProc:
-    """The two reads ``_is_orphan`` makes of a process: its ppid and its create time."""
-
     def __init__(self, ppid: int, created: float) -> None:
         self._ppid = ppid
         self._created = created
@@ -467,13 +362,12 @@ def _parent_created_at(created: float) -> Callable[[int], _FakeProc]:
 def test_orphan_rule_on_the_parent_link(
     lookup: Callable[[int], _FakeProc], expected: bool, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The recycled-pid branch cannot be staged with a real process; pin it here."""
     monkeypatch.setattr(pipe_holder_release.psutil, "Process", lookup)
 
     assert _is_orphan(_FakeProc(ppid=7, created=_CHILD_CREATED)) is expected  # type: ignore[arg-type]
 
 
-_UNREADABLE_PID = 4_000_001  # patched ``psutil.pids`` names it; no real process is asked about it
+_UNREADABLE_PID = 4_000_001
 
 
 @pytest.mark.parametrize(
@@ -487,14 +381,6 @@ _UNREADABLE_PID = 4_000_001  # patched ``psutil.pids`` names it; no real process
 def test_a_pid_that_cannot_be_read_is_skipped_and_the_sweep_goes_on(
     error: Exception, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A pid that vanishes or cannot be opened mid-sweep must not end the sweep (#3028).
-
-    ``_fresh_processes`` replaced ``process_iter``'s own handling of this with a
-    ``try``/``except``. Nothing else exercises it: a real sweep rarely meets an unreadable
-    pid, and an exception escaping the generator is swallowed by ``release_pipe_holders``'
-    outer ``except`` -- the lane would silently become a no-op. The unreadable pid comes
-    *first*, so a ``return`` or an uncaught raise in its place would lose the live pid.
-    """
     live_pid = os.getpid()
     real_process = psutil.Process
 
@@ -511,13 +397,10 @@ def test_a_pid_that_cannot_be_read_is_skipped_and_the_sweep_goes_on(
 
 @pytest.mark.parametrize("ppid", [0, -1])
 def test_a_process_with_no_recorded_parent_is_not_an_orphan(ppid: int) -> None:
-    """No parent on record is not the same as a dead one: spare it."""
     assert _is_orphan(_FakeProc(ppid=ppid, created=1.0)) is False  # type: ignore[arg-type]
 
 
 class _SweepProbe:
-    """The reads ``_holders`` makes of a candidate: pid, cwd, create_time, ppid."""
-
     def __init__(self, pid: int, cwd: Path | None, created: float) -> None:
         self.pid = pid
         self._cwd = cwd
@@ -534,7 +417,7 @@ class _SweepProbe:
         return self._created
 
     def ppid(self) -> int:
-        return 0  # no recorded parent: _is_orphan spares without further reads
+        return 0
 
 
 def test_a_process_whose_cwd_cannot_be_read_is_spared_before_its_start_time_is(
@@ -543,15 +426,6 @@ def test_a_process_whose_cwd_cannot_be_read_is_spared_before_its_start_time_is(
     tmp_path: Path,
     spawned: list[subprocess.Popen[str]],
 ) -> None:
-    """The cwd gate runs before the start-time read (#3257).
-
-    ``create_time`` on a pid the construction-time fast read already refused
-    falls back to a per-pid scan of the whole process table -- one such read
-    per foreign process is the sweep's dominant cost on a busy host. A pid
-    whose cwd cannot be opened can never pass the gate that selects holders,
-    so it is spared on the fast cwd denial and never pays that read; only a
-    candidate already inside the worktree does.
-    """
     worker = _spawn(spawned, worktree)
     worker_started = _start_time(worker)
     foreign = _SweepProbe(_UNREADABLE_PID + 1, cwd=None, created=0.0)
@@ -574,17 +448,6 @@ def test_a_process_whose_cwd_cannot_be_read_is_spared_before_its_start_time_is(
 def test_the_sweep_reads_the_clock_only_for_processes_in_the_worktree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """``create_time`` costs a table-scan fallback on Windows; spend it on candidates only.
-
-    The ledger caught the sweep at ~1s on a ~500-pid host (issue #3256): the
-    start-time gate ran before the cwd gate, so every live process paid a
-    ``create_time`` read whose permission-denied fallback is a full-table
-    scan. The cwd gate runs first -- ``cwd()`` answers in microseconds -- so
-    the clock and the parent link are read only for processes already inside
-    the worktree, and the sweep's cost tracks the candidate set, not the
-    host's process table. The pinned rule: a process outside the worktree
-    must never see a ``create_time`` call.
-    """
     worktree = tmp_path / "wt"
     worktree.mkdir()
     elsewhere = tmp_path / "elsewhere"
@@ -594,8 +457,6 @@ def test_the_sweep_reads_the_clock_only_for_processes_in_the_worktree(
     clock_reads: list[int] = []
 
     class _Proc:
-        """The four reads the sweep makes of a process; the clock counts itself."""
-
         def __init__(self, pid: int, cwd: Path) -> None:
             self.pid = pid
             self._cwd = cwd
@@ -605,7 +466,7 @@ def test_the_sweep_reads_the_clock_only_for_processes_in_the_worktree(
 
         def create_time(self) -> float:
             clock_reads.append(self.pid)
-            return worker_start + 60  # started after the worker: still eligible
+            return worker_start + 60
 
         def ppid(self) -> int:
             return 9999
@@ -619,15 +480,11 @@ def test_the_sweep_reads_the_clock_only_for_processes_in_the_worktree(
         + [_Proc(4_200_000, worktree), _Proc(4_200_001, worktree)]
     )
     monkeypatch.setattr(pipe_holder_release, "_fresh_processes", lambda: iter(procs))
-    # ``_is_orphan`` looks the parent up through ``psutil.Process``; answering
-    # gone makes every candidate an orphan, the holder-verdict half of the row.
     monkeypatch.setattr(pipe_holder_release.psutil, "Process", gone)
 
     holders = _holders(worktree, worker_pid, worker_start, frozenset())
 
     assert [p.pid for p in holders] == [4_200_000, 4_200_001]
-    # ``_is_orphan`` re-reads the clock for each candidate, so count the pids,
-    # not the calls: the pinned rule is only that no outside-worktree pid pays.
     assert set(clock_reads) == {4_200_000, 4_200_001}, (
         "a clock read outside the candidate set means the sweep's cost tracks "
         "the host's process table again"
@@ -635,8 +492,6 @@ def test_the_sweep_reads_the_clock_only_for_processes_in_the_worktree(
 
 
 class TestRefusesWithoutAnAnchor:
-    """Each row leaves a would-be holder -- a real orphan -- untouched: the guard saves it."""
-
     def test_a_missing_pid_or_start_time(
         self,
         worktree: Path,
@@ -658,7 +513,6 @@ class TestRefusesWithoutAnAnchor:
         spawned: list[subprocess.Popen[str]],
         orphans: list[psutil.Process],
     ) -> None:
-        """A recycled pid: same number, different process."""
         worker = _spawn(spawned, worktree)
         holder = _spawn_orphan(orphans, worktree)
 
@@ -686,7 +540,6 @@ class TestRefusesWithoutAnAnchor:
         spawned: list[subprocess.Popen[str]],
         orphans: list[psutil.Process],
     ) -> None:
-        """The anchor assertion: a wrong ``worktree_path`` must not select processes."""
         elsewhere = tmp_path / "elsewhere"
         elsewhere.mkdir()
         worker = _spawn(spawned, elsewhere)
@@ -704,7 +557,6 @@ class TestRefusesWithoutAnAnchor:
         spawned: list[subprocess.Popen[str]],
         orphans: list[psutil.Process],
     ) -> None:
-        """``Path("")`` is this process's cwd; run from the worktree it would match."""
         worker = _spawn(spawned, worktree)
         holder = _spawn_orphan(orphans, worktree)
         monkeypatch.chdir(worktree.parent)

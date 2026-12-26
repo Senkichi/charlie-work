@@ -1,10 +1,3 @@
-"""Worker-facing doctor checks: worker model, GitHub token, role config.
-
-Split out of ``tests/test_doctor.py`` (issue #1563, Track 1 shoulder) --
-bodies are verbatim relocations; shared helpers live in
-``tests/_doctor_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,7 +18,6 @@ from _doctor_fixtures import (
 
 
 def test_doctor_reports_config_driven_worker_model(tmp_path: Path) -> None:
-    """When devin.worker_model is set, doctor must report the config-driven model."""
     config = _config(
         auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
         devin=DevinConfig(
@@ -48,7 +40,6 @@ def test_doctor_reports_config_driven_worker_model(tmp_path: Path) -> None:
 
 
 def test_doctor_reports_cli_default_when_worker_model_empty(tmp_path: Path) -> None:
-    """When devin.worker_model is empty (default), doctor must report CLI default."""
     config = _config(
         auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
         devin=DevinConfig(
@@ -68,11 +59,10 @@ def test_doctor_reports_cli_default_when_worker_model_empty(tmp_path: Path) -> N
     assert model_check.ok is True
     assert "CLI default" in model_check.detail
     assert model_check.severity == "warning"
-    assert ok is True  # warning-only, not a blocking failure
+    assert ok is True
 
 
 def test_doctor_omits_worker_model_check_for_non_devin_shell_adapters(tmp_path: Path) -> None:
-    """When adapter is not devin-shell, the worker model check must not appear."""
     config = _config(
         auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
         devin=DevinConfig(
@@ -91,13 +81,6 @@ def test_doctor_omits_worker_model_check_for_non_devin_shell_adapters(tmp_path: 
 
 
 def test_worker_github_token_check_is_retired(tmp_path: Path) -> None:
-    """Issue #1853: doctor must not report a "worker GitHub token" finding.
-
-    Workers are credential-free by design (operator decision, 2026-09-23):
-    ``gh`` is unavailable to them and every PR mutation flows through
-    ``.worker-outcome.json`` instead. The #873/#1001 check was retired —
-    a missing ``worker_env`` token is the intended state, not a defect.
-    """
     for adapter in ("devin-shell", "claude-code", "manual", "command"):
         config = _config(
             auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
@@ -149,11 +132,6 @@ def test_doctor_role_config_summary_reports_cross_family_yes_when_models_differ(
 
     by_name = {check.name: check for check in checks}
     assert "cross-family: yes" in by_name["role config"].detail
-
-
-# ---------------------------------------------------------------------------
-# claude-code worker tool scope / MCP isolation (issue #2836)
-# ---------------------------------------------------------------------------
 
 
 def _doctor_checks_for(tmp_path: Path, config) -> dict:
@@ -218,9 +196,6 @@ def test_doctor_warns_when_worker_tools_empty(tmp_path: Path) -> None:
 
 
 def test_doctor_tool_scope_ignores_command_carried_tools_pin(tmp_path: Path) -> None:
-    """A --tools carried in claude_code.command is stripped by _apply_tool_scope
-    at launch, so the doctor must not report it as the effective scope (issue
-    #2836 review): the configured worker_tools pin is what actually ships."""
     from charlie_work.config import ClaudeCodeConfig
 
     config = _config(
@@ -233,8 +208,6 @@ def test_doctor_tool_scope_ignores_command_carried_tools_pin(tmp_path: Path) -> 
     by_name = _doctor_checks_for(tmp_path, config)
 
     check = by_name["claude-code worker tool scope"]
-    # Default worker_tools pin applies; the command-carried value never lands
-    # in the launch argv, so it cannot appear as the effective scope.
     assert check.ok is True
     assert "--tools Bash,Read,Edit,Write,Grep,Glob,Monitor,TaskStop" in check.detail
     assert "Artifact,Workflow" not in check.detail
@@ -244,9 +217,6 @@ def test_doctor_tool_scope_ignores_command_carried_tools_pin(tmp_path: Path) -> 
 def test_doctor_tool_scope_warns_when_worker_tools_empty_despite_command_pin(
     tmp_path: Path,
 ) -> None:
-    """worker_tools: "" widens nothing via claude_code.command: the pin strips
-    any command-carried --tools too, so the kill-switch warning must fire on
-    the real (empty) effective allowlist (issue #2836 review)."""
     from charlie_work.config import ClaudeCodeConfig
 
     config = _config(

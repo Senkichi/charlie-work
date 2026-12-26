@@ -1,13 +1,3 @@
-"""The app-side seam of the GraphQL budget governor (issue #2442).
-
-``budget_deferral(app, lane)`` is the one question a gated lane asks. It reads
-the live shared ``graphql`` window through the app's guarded transport, applies
-the tier mapping in ``github_transport.governor``, and on a deferral records
-one ``graphql_rate_limit_deferred`` event (the kind reconcile already emits)
-per lane per repo per window. Clients that are not guarded transports (local
-backends, test doubles) and a disabled governor never defer.
-"""
-
 from __future__ import annotations
 
 import threading
@@ -28,11 +18,6 @@ _EMITTED_LOCK = threading.Lock()
 
 
 def governor_for(app: Any) -> BudgetGovernor | None:
-    """The governor over *app*'s transport, or ``None`` when it cannot apply.
-
-    A client that publishes no pull requests (``LocalFileGitHub``: the no-remote
-    ``local/`` lane) spends no GitHub budget, so no lane of its app ever defers.
-    """
     if not publishes_pull_requests(app.gh):
         return None
     transport = getattr(app.gh, "_transport_v2", None)
@@ -46,7 +31,6 @@ def governor_for(app: Any) -> BudgetGovernor | None:
 
 
 def budget_deferral(app: Any, lane: str) -> BudgetDecision | None:
-    """The decision when *lane* must defer for budget (event recorded), else ``None``."""
     governor = governor_for(app)
     if governor is None:
         return None
@@ -72,5 +56,4 @@ def budget_deferral(app: Any, lane: str) -> BudgetDecision | None:
 
 
 def budget_gate_for(app: Any) -> Callable[[str], bool]:
-    """``PassDeadline``'s gate: ``True`` when *lane* defers for budget."""
     return lambda lane: budget_deferral(app, lane) is not None

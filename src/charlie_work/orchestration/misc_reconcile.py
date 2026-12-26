@@ -1,22 +1,3 @@
-"""Reconcile-loop delegates moved out of ``OrchestratorApp``.
-
-Track 2 Phase B, L03 batch 3 (design doc
-``docs/design/2026-09-04-orchestratorapp-mikado-graph-and-delegation-plan.md``,
-Sections 3.1/3.2). Bodies relocated verbatim from ``charlie_work.workflow``;
-``workflow_delegation._install_delegates`` re-attaches each top-level ``def``
-unwrapped onto ``OrchestratorApp``.
-
-Workflow-defined names are reached through ``_wf.``: the ``CommandResult`` class,
-the ``_state_lock_busy_result`` helper, the Tier D ``state_lock`` primitive
-(patched on ``charlie_work.workflow`` by the suite), and ``layout`` -- the
-``from charlie_work import layout`` module import, bound via ``_wf.layout`` so the
-bare read never resolves to the L09 ``layout`` PROPERTY on ``OrchestratorApp``
-(LEGB resolves the free name to the module import, not the class property; the
-``_wf`` qualification makes that explicit). The intra-module ``reconcile ->
-self._reconcile_locked`` call and the ``self._record_event`` sibling call stay
-``self.`` calls.
-"""
-
 from __future__ import annotations
 
 import charlie_work.workflow as _wf
@@ -41,28 +22,6 @@ def reconcile(
     fix: bool = False,
     dry_run: bool | None = None,
 ) -> CommandResult:
-    """Detect (and optionally repair) drift between GitHub reality and the
-    orchestrator's labels/state — e.g. a PR merged by hand outside
-    merge-ready leaving `agent:in-progress` stale forever. Read-only unless
-    ``fix`` is passed.
-
-    ``mop-up --fix`` first runs the dead-worker sweep under
-    ``supervisor.lock``, then repairs drift. It is a state writer and must
-    be mutually exclusive with a supervised ``bash-rats``/fleet pass on the
-    same repo. It acquires the same ``supervisor.lock`` used by
-    fleet/supervise. If either the supervisor lock or the state lock is
-    held, the call returns a skipped value result rather than blocking or
-    writing unlocked.
-
-    This is the public entry point: acquire ``supervisor.lock`` (only
-    when ``fix``, matching today's behavior), then delegate drift
-    detection and repair to ``_reconcile_locked``, which requires the lock
-    already be held. Do not inline the body back here — the periodic in-loop caller
-    (``_maybe_reconcile_drift``) already holds ``supervisor.lock`` via
-    its own caller (``loop()``) and must call ``_reconcile_locked``
-    directly; re-entering this method would always fail to reacquire the
-    same non-reentrant lock and silently no-op (merge-lane-recovery D-8a).
-    """
     if dry_run is None:
         dry_run = getattr(self, "dry_run", False)
     supervisor_lock = None
@@ -108,23 +67,6 @@ def _reconcile_locked(
     fix: bool = False,
     dry_run: bool = False,
 ) -> CommandResult:
-    """Run drift detection (and optional repair) against GitHub/state.
-
-    Precondition: the caller MUST already hold ``supervisor.lock`` — this
-    method never acquires it itself. ``reconcile()`` is the only method
-    that acquires the lock (and only when ``fix``); it delegates here
-    immediately afterward. The periodic in-loop caller
-    (``_maybe_reconcile_drift``) calls this directly, bypassing
-    ``reconcile()``'s lock-acquisition entirely, because ``loop()``'s own
-    caller already holds ``supervisor.lock`` for the whole pass —
-    acquiring it a second time on the same non-reentrant byte-range lock
-    would always fail and silently no-op (merge-lane-recovery D-8a).
-
-    Extracted verbatim from ``reconcile()``'s former body — logic here is
-    unchanged from before the split, including the GraphQL rate-limit
-    deferral, so ``charlie mop-up --fix`` (which still goes through
-    ``reconcile()``) is byte-for-byte unchanged in behaviour.
-    """
     try:
         with _wf.state_lock(self.paths.state_file):
             state = _wf.load_state(self.paths.state_file)
@@ -178,10 +120,6 @@ def _reconcile_locked(
                         state_path=self.paths.state_file,
                     )
                     _wf.save_state(self.paths.state_file, new_state)
-                    # Post-#134: transition() returns TransitionResult with PARTIAL_FAILURE
-                    # for failed adds/removes, and apply_fixes records the outcome in the
-                    # reconcile event. Re-detect against the new state to verify the repairs
-                    # actually landed before reporting success.
                     now = _host.current().clock.now()
                     post_fix_drift = detect_all_drift(
                         self.gh,
@@ -195,7 +133,6 @@ def _reconcile_locked(
                 elif fix and dry_run and drift:
                     post_fix_drift = drift
             except GraphQLBudgetError as exc:
-                # Defensive: detect_drift re-checks the budget and may raise.
                 if not dry_run:
                     new_state = self._record_event(
                         new_state,
@@ -231,8 +168,6 @@ def _reconcile_locked(
                 message += f" — partially fixed — {len(post_fix_drift)} item(s) remain"
             else:
                 message += " (read-only; pass --fix to repair)"
-        # ok=False when drift is present and not fixed: scripts and CI can gate
-        # on exit code to detect unresolved drift, matching how `doctor` gates.
         ok = not drift or fixed or (dry_run and fix)
         return CommandResult(
             ok,

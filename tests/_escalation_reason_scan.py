@@ -1,37 +1,3 @@
-"""AST machinery behind the issue-#1683 structural guard in
-``test_issue_1683_review_dispatch_deescalation.py``: derive every
-``escalation_reason`` reachable with ``reason_class="mechanical"`` from
-``_escalate_issue`` call sites, so the test can assert each one is mapped
-or allowlisted.
-
-The defect class the guard covers is "a mechanical escalation reason
-whose lane gates on a per-mechanism counter had no map entry".  A
-hand-maintained copy of the reason list in a test would silently drift
-the moment a new lane is added, so the set is DERIVED from the source:
-every ``_escalate_issue`` call in ``charlie_work`` whose ``reason_class``
-argument can be ``"mechanical"``, with the ``reason`` argument resolved
-through local assignments, if-expression branches, f-strings, and
-function-parameter call-site propagation.
-
-Reasons that cannot be reduced to a finite literal set are represented
-by dynamic descriptors:
-
-- ``failure_kind`` (bare name or ``*.failure_kind`` attribute): every
-  mechanical-classed call site membership-gates it on
-  ``DETERMINISTIC_ESCALATION_FAILURE_KINDS`` (deterministic-judgment
-  kinds select ``reason_class="judgment"`` instead), so the live
-  frozenset is substituted -- a new kind added to that set is checked
-  automatically.
-- ``fstring:<skeleton>`` and ``expr:<source>``: genuinely unbounded
-  domains, allowlisted per-shape in the test module with a justification.
-
-``_SourceIndex`` answers "what literal strings can flow into the
-``reason`` and ``reason_class`` kwargs of an ``_escalate_issue`` call?"
--- which requires resolving names through local assignments and (for
-parameters like ``attempts_key``) through the enclosing function's own
-call sites.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -44,66 +10,24 @@ from charlie_work.config import DETERMINISTIC_ESCALATION_FAILURE_KINDS
 
 
 class _SourceIndex:
-    """AST index over every ``charlie_work`` module: every call site in the
-    package, plus scope, name-assignment, and parameter indexes that are
-    derived lazily -- only for the scopes ``resolve`` actually visits.
-
-    Nothing is walked eagerly.  ``call_sites`` answers "every call to
-    ``name`` in the package" by first restricting candidate modules by
-    source text -- a call to ``name`` requires the name to appear
-    literally in the file -- and AST-walking only the modules that pass,
-    bucketing every call they contain by callee name so one walk serves
-    all later queries.  An earlier version instead recursed through every
-    node of all ~470 modules up front to tag each call with its enclosing
-    scope and eagerly indexed the body of all ~3800 functions; that
-    per-node descent cost ~2 s per build while the actual resolution
-    below takes ~0.1 s and touches a few dozen scopes out of thousands
-    (issue #2722).  A call's innermost enclosing scope is likewise derived
-    on demand through a per-module child->parent map, and each scope's
-    name assignments and parameter list are indexed the first time a name
-    lookup reaches that scope.
-    """
-
     def __init__(self) -> None:
         pkg_dir = Path(charlie_work.__file__).resolve().parent
         self._paths = source_files(pkg_dir)
-        # path -> callee-name-bucketed calls; a path enters only once a
-        # queried name is found in its source text and it has been walked.
         self._module_calls: dict[Path, dict[str | None, list[ast.Call]]] = {}
-        # path -> parsed module tree (from the shared _src_ast cache).
         self._trees: dict[Path, ast.Module] = {}
-        # path -> source text; a local memo because every _src_ast read
-        # pays a resolve() syscall per queried name otherwise.
         self._texts: dict[Path, str] = {}
-        # Everything below is keyed by node identity and filled on demand.
-        # scope node -> {name: [assigned exprs]}; module trees and
-        # function defs are both scope nodes.
         self.assigns: dict[int, dict[str, list[ast.expr]]] = {}
-        # func node -> (ordered parameter names, {param name: default expr}).
         self.params: dict[int, tuple[list[str], dict[str, ast.expr]]] = {}
-        # func node -> enclosing module tree (for module-scope fallback).
         self.parent_scope: dict[int, ast.Module] = {}
-        # module tree -> {id(child node): parent node}.
         self._parents: dict[int, dict[int, ast.AST]] = {}
-        # call node -> innermost enclosing scope (FunctionDef or Module).
         self._call_scope: dict[int, ast.AST] = {}
-        # callee name -> top-level function defs across the package.
         self._top_level_defs_cache: dict[str, list[tuple[ast.Module, ast.AST]]] = {}
 
     def call_sites(self, name: str) -> list[tuple[ast.Module, ast.Call]]:
-        """Every ``(module tree, call)`` in the package whose callee is
-        named ``name`` -- matching ``_callee_name`` exactly (bare ``name(...)``
-        and ``anything.name(...)``).
-        """
         out: list[tuple[ast.Module, ast.Call]] = []
         for path in self._paths:
             index = self._module_calls.get(path)
             if index is None:
-                # A call to ``name`` cannot exist in a file whose source
-                # lacks the name, and _callee_name renders callees as
-                # literal name/attribute text, so the substring check
-                # loses nothing; matches inside comments or longer
-                # identifiers only cost a walk.
                 text = self._texts.get(path)
                 if text is None:
                     text = self._texts[path] = source_text(path)
@@ -119,15 +43,7 @@ class _SourceIndex:
                 out.append((self._trees[path], call))
         return out
 
-    # -- lazy scope/assignment/parameter indexes --
-
     def scope_of(self, call: ast.Call, tree: ast.Module) -> ast.AST:
-        """The innermost ``FunctionDef`` enclosing ``call``, else ``tree``.
-
-        ``ClassDef`` and ``Lambda`` do not open scopes here, matching the
-        resolver's rule that a function's parent scope is always its
-        module.
-        """
         scope = self._call_scope.get(id(call))
         if scope is not None:
             return scope
@@ -143,7 +59,7 @@ class _SourceIndex:
         while True:
             parent = parents.get(id(node))
             if parent is None:
-                break  # node is the module tree itself
+                break
             if isinstance(parent, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 scope = parent
                 break
@@ -186,7 +102,6 @@ class _SourceIndex:
 
         def visit(node: ast.AST) -> None:
             for child in ast.iter_child_nodes(node):
-                # Nested scopes bind their own names; do not descend.
                 if isinstance(
                     child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Lambda)
                 ):
@@ -204,7 +119,6 @@ class _SourceIndex:
                 elif isinstance(child, (ast.For, ast.AsyncFor)) and isinstance(
                     child.target, ast.Name
                 ):
-                    # Loop targets are bound but not literal-resolvable.
                     assigns.setdefault(child.target.id, []).append(child.iter)
                 elif isinstance(child, (ast.With, ast.AsyncWith)):
                     for item in child.items:
@@ -238,7 +152,6 @@ class _SourceIndex:
         return cached
 
     def _top_level_defs(self, name: str) -> list[tuple[ast.Module, ast.AST]]:
-        """Top-level function definitions named ``name`` across the package."""
         cached = self._top_level_defs_cache.get(name)
         if cached is not None:
             return cached
@@ -259,7 +172,6 @@ class _SourceIndex:
 
     @staticmethod
     def _return_exprs(func: ast.AST) -> list[ast.expr]:
-        """Return expressions belonging to ``func`` itself, never nested scopes."""
         returns: list[ast.expr] = []
 
         def visit(node: ast.AST) -> None:
@@ -278,17 +190,9 @@ class _SourceIndex:
         visit(func)
         return returns
 
-    # -- expression resolution --
-
     def resolve(
         self, node: ast.expr, scope: ast.AST, in_progress: frozenset
     ) -> tuple[set[str], set[str]]:
-        """Resolve ``node`` to (literal strings, dynamic descriptors).
-
-        Over-approximates literals (union of every branch/assignment) so a
-        missed string is never silently dropped; anything not reducible to
-        a literal becomes a descriptor the caller must allowlist.
-        """
         literals: set[str] = set()
         dynamics: set[str] = set()
 
@@ -310,16 +214,9 @@ class _SourceIndex:
         elif isinstance(node, ast.JoinedStr):
             merge(self._resolve_joined(node, scope, in_progress))
         elif isinstance(node, ast.Subscript) and isinstance(node.value, ast.Dict):
-            # ``{...literal dict...}[key]``: the result is one of the dict's
-            # values, so the union of every value over-approximates it (the
-            # dead-worker sweep maps an escalation kind to its reason this
-            # way).
             for value in node.value.values:
                 merge(self.resolve(value, scope, in_progress))
         elif isinstance(node, ast.Attribute) and node.attr == "failure_kind":
-            # ``foo.failure_kind`` reaching a mechanical escalation site is
-            # membership-gated to DETERMINISTIC_ESCALATION_FAILURE_KINDS at
-            # every call site (judgment kinds take reason_class="judgment").
             literals.update(DETERMINISTIC_ESCALATION_FAILURE_KINDS)
         elif isinstance(node, ast.Call):
             callee = _callee_name(node)
@@ -366,11 +263,6 @@ class _SourceIndex:
     def _resolve_name(
         self, name: str, scope: ast.AST, in_progress: frozenset
     ) -> tuple[set[str], set[str]]:
-        # ``failure_kind`` is the one name that must never be chased
-        # through the call graph: every mechanical-classed escalation site
-        # membership-gates it on DETERMINISTIC_ESCALATION_FAILURE_KINDS
-        # before it can reach ``_escalate_issue``, so the live frozenset
-        # IS the mechanical domain (a new kind is picked up automatically).
         if name == "failure_kind":
             return set(DETERMINISTIC_ESCALATION_FAILURE_KINDS), set()
         seen_scope = scope
@@ -383,9 +275,6 @@ class _SourceIndex:
                     lits, dyn = self.resolve(expr, seen_scope, in_progress)
                     literals |= lits
                     dynamics |= dyn
-                # A name that is both assigned and a parameter can still
-                # carry the caller's value into reads that precede the
-                # assignment; union the parameter domain (over-approximate).
                 if name in self._params_of(seen_scope)[0]:
                     lits, dyn = self._param_domain(seen_scope, name, in_progress)
                     literals |= lits
@@ -399,7 +288,6 @@ class _SourceIndex:
     def _param_domain(
         self, func: ast.AST, param: str, in_progress: frozenset
     ) -> tuple[set[str], set[str]]:
-        """Resolve a function parameter from every call site of ``func``."""
         key = (id(func), param)
         if key in in_progress:
             return set(), set()
@@ -422,7 +310,6 @@ class _SourceIndex:
                 if idx < len(call.args):
                     arg = call.args[idx]
             if arg is None:
-                # ``**kwargs`` could smuggle a binding we cannot see.
                 if any(keyword.arg is None for keyword in call.keywords):
                     dynamics.add(f"param:{func_name}:{param}:**kwargs")
                 continue
@@ -449,23 +336,10 @@ def _callee_name(call: ast.Call) -> str | None:
     return None
 
 
-# ``_escalate_issue`` is the imperative escalation site; the dead-worker
-# sweep's pure decide phase instead yields the ``Escalate`` commit value
-# (same ``reason`` / ``reason_class`` kwargs), which the apply phase feeds
-# to ``_escalate_issue`` through a port -- a call the scan cannot follow.
-# Treat the commit constructor as an escalation site so its literals count.
 _ESCALATION_SITE_CALLEES = frozenset({"_escalate_issue", "Escalate"})
 
 
 def _mechanical_escalation_reasons() -> tuple[set[str], set[str]]:
-    """Derive every ``escalation_reason`` reachable with
-    ``reason_class="mechanical"`` from ``_escalate_issue`` call sites.
-
-    Returns ``(literal_reasons, dynamic_descriptors)``.  A call site is
-    mechanical-capable when its ``reason_class`` resolves to a set
-    containing ``"mechanical"`` or to anything unresolvable (conservative:
-    an unresolvable class could be mechanical at runtime).
-    """
     index = _SourceIndex()
     literal_reasons: set[str] = set()
     dynamic_sites: set[str] = set()

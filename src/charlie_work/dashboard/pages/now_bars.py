@@ -1,10 +1,3 @@
-"""Per-repo horizontal bars for the Now page drawers.
-
-Text is HTML (CSS-sized), the bar is an ``aria-hidden`` SVG whose geometry is an SVG
-attribute (the CSP forbids inline styles). A repo name links to its drill-down only once
-that route is registered (``now_fmt.link``).
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -19,7 +12,6 @@ def repo_label(repo: str) -> str:
 def hbars(
     title: str, rows: Sequence[tuple[str, float, float, str]], *, empty: str = "none"
 ) -> str:
-    """``rows``: (label markup, value, scale, shown text). Bar width is value / scale."""
     head = f'<p class="dtitle">{esc(title)}</p>'
     if not rows:
         return f'{head}<p class="dim">{esc(empty)}</p>'

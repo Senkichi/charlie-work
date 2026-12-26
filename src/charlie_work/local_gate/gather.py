@@ -1,9 +1,3 @@
-"""Gather step for a claimed Local merge-gate record.
-
-Reads only what the decision guards ask for, in the poll's exact read order.
-Nothing here writes or blocks on the suite process.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
@@ -73,7 +67,6 @@ def gather_claimed(
     probe: ProcessProbe,
     clock: Clock,
 ) -> ClaimedFacts:
-    """Read the facts of one claimed gate in the poll's exact order."""
     facts = ClaimedFacts(
         pr_number=pr_number,
         claim=claim,
@@ -99,17 +92,12 @@ def gather_claimed(
             facts = replace(facts, age_seconds=age, timeout_seconds=timeout)
 
     if needs_runner_file(facts):
-        # A dead recorded pid can still mean a live runner under a corrected
-        # identity: the wrapper's pid file is the one place that identity can
-        # be recovered from before the orphan verdict.
         meta = local_suite_runner.read_gate_pid(paths)
         facts = replace(
             facts,
             runner_file=_runner_file_fact(meta, claim=claim, probe=probe),
         )
         if needs_reread(facts):
-            # The wrapper writes its result and then exits, so a result can
-            # land between the first read and the liveness probes (issue #3337).
             facts = replace(facts, result_reread=_result_fact(read_result()))
 
     return _gather_result_facts(facts, paths=paths, repo_root=repo_root, base_ref=base_ref)
@@ -139,7 +127,6 @@ def gather_reused(
     repo_root: Path,
     base_ref: str,
 ) -> ClaimedFacts:
-    """Read the live-base facts a reused passing suite result is checked against."""
     facts = reused_result_facts(
         pr_number=pr_number,
         claim=claim,

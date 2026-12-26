@@ -1,29 +1,3 @@
-"""Config sections validate themselves from field metadata (ADR-0007).
-
-A section declares its type and range rules as ``typing.Annotated`` metadata on
-the fields of its existing frozen dataclass (``Annotated[int, NonNeg]``).
-:func:`validate_section` is the single generic validator that reads that
-metadata, coerces structurally, and constructs the section. Rules that span
-fields or sections live in a per-section ``validate(self, config)`` hook that
-:func:`run_section_hooks` calls once the whole ``OrchestratorConfig`` exists.
-
-Every failure reads ``<dotted.key.path>: expected <rule>, got <value>``.
-
-Design notes that are easy to get wrong:
-
-* A field with NO rule-bearing marker is not checked at all (its current
-  laxness is preserved); any rule-bearing marker turns on the base-type check.
-* ``key: null`` handling is derived from the annotation (issue #2116): a non-Optional
-  scalar knob never builds ``None`` — an explicit null is omitted the ``NullIsDefault``
-  way (the dataclass default applies, derived from ``kind`` + ``Optional``) unless
-  ``NotNull`` rejects it; Optional scalars and non-scalar kinds keep design P2.
-* ``bool`` is an ``int`` in Python; ``int``/``number`` fields reject it unless
-  the field carries ``BoolTolerant`` (a legacy tolerance, preserved per key).
-* ``ConfigError`` lives here so section modules can raise it without the
-  ``config.py`` circular-import workaround; ``config`` re-exports it.
-* No state writes or event emission happen here (write-gate ratchet n/a).
-"""
-
 from __future__ import annotations
 
 import functools
@@ -42,17 +16,10 @@ T = TypeVar("T")
 _MAX_REPR = 80
 
 
-class ConfigError(ValueError):
-    """A config file was structurally invalid (unknown keys, wrong shapes)."""
+class ConfigError(ValueError): ...
 
 
-class ConstructionError(ConfigError):
-    """A section dataclass's own constructor raised a plain ``ValueError``/``TypeError``.
-
-    Callers that catch ``ConfigError`` handle it (design F1), but the #665 layered-load
-    rescue must NOT: such errors come from host-wide sections (``ci_fleet``'s
-    ``__post_init__``) and ``rescue.worker``, which live in the very global layer that
-    rescue discards. Before the wrap they escaped the rescue as raw ``ValueError``."""
+class ConstructionError(ConfigError): ...
 
 
 def _trunc(text: str) -> str:
@@ -60,7 +27,6 @@ def _trunc(text: str) -> str:
 
 
 def render_got(value: object, kind: GotKind = "value") -> str:
-    """Render the ``got`` clause; ``repr`` output is capped at 80 characters."""
     if kind == "raw":
         return str(value)
     if kind == "type":
@@ -69,8 +35,6 @@ def render_got(value: object, kind: GotKind = "value") -> str:
 
 
 class FieldError(ConfigError):
-    """One field violated a rule: ``<key>: expected <expected>, got <got>``."""
-
     def __init__(self, key: str, expected: str, got: object, got_kind: GotKind = "value") -> None:
         self.key, self.expected, self.got, self.got_kind = key, expected, got, got_kind
         super().__init__(f"{key}: expected {expected}, got {render_got(got, got_kind)}")
@@ -79,22 +43,17 @@ class FieldError(ConfigError):
         return (type(self), (self.key, self.expected, self.got, self.got_kind))
 
     def with_prefix(self, prefix: str) -> FieldError:
-        """Copy with ``prefix`` prepended to the key path (``[i]`` joins without a dot)."""
         if not prefix:
             return self
         sep = "" if self.key.startswith("[") or not self.key else "."
         return FieldError(f"{prefix}{sep}{self.key}", self.expected, self.got, self.got_kind)
 
 
-# --------------------------------------------------------------------- markers
 class Marker:
-    """Base of every constraint marker. ``kinds`` = base kinds it may annotate."""
-
-    kinds: ClassVar[frozenset[str] | None] = None  # None = any supported kind
-    checks_type: ClassVar[bool] = True  # does its presence turn on the base-type check?
+    kinds: ClassVar[frozenset[str] | None] = None
+    checks_type: ClassVar[bool] = True
 
     def problem(self, value: Any) -> tuple[str, object, GotKind] | None:  # noqa: ARG002
-        """``(expected, got, got_kind)`` if ``value`` violates the rule, else None."""
         return None
 
 
@@ -113,8 +72,6 @@ class Ge(Marker):
     kinds: ClassVar[frozenset[str] | None] = _NUM
 
     def problem(self, value: Any) -> tuple[str, object, GotKind] | None:
-        # Violation is ``value < bound`` (not ``not value >= bound``): NaN passes, as it
-        # always has; pair with ``Finite`` where NaN must be rejected.
         return (f">= {self.bound}", value, "value") if value < self.bound else None
 
 
@@ -170,8 +127,6 @@ class OneOf(Marker):
 
 @dataclass(frozen=True, init=False)
 class Placeholders(Marker):
-    """``{name}`` placeholders in a command string must come from ``allowed``."""
-
     allowed: frozenset[str]
     kinds: ClassVar[frozenset[str] | None] = _STR
     _PATTERN: ClassVar[re.Pattern[str]] = re.compile(r"\{([^{}]*)\}")
@@ -189,7 +144,7 @@ class Placeholders(Marker):
                 return (expected, "empty placeholder {}", "raw")
             if name not in self.allowed:
                 return (expected, f"unknown placeholder {{{name}}}", "raw")
-        try:  # the regex misses bare '{', unclosed '{x', stray '}', positional '{0}'
+        try:
             value.format(**{n: "" for n in self.allowed})
         except (ValueError, KeyError, IndexError) as exc:
             return (expected, f"malformed placeholder in {value!r} ({exc})", "raw")
@@ -198,8 +153,6 @@ class Placeholders(Marker):
 
 @dataclass(frozen=True)
 class _NonEmptyRaw(Marker):
-    """Legacy: rejects only ``""``; a whitespace-only string is accepted (preserved per key)."""
-
     kinds: ClassVar[frozenset[str] | None] = _STR
 
     def problem(self, value: Any) -> tuple[str, object, GotKind] | None:
@@ -223,7 +176,6 @@ class _RelativePath(Marker):
     kinds: ClassVar[frozenset[str] | None] = _STR
 
     def problem(self, value: Any) -> tuple[str, object, GotKind] | None:
-        # Legacy semantics kept exactly: a drive-relative ``C:foo`` is NOT absolute.
         posix = PurePosixPath(value.replace("\\", "/"))
         if posix.is_absolute() or PureWindowsPath(value).is_absolute() or ".." in posix.parts:
             return ("relative path without '..'", value, "value")
@@ -232,52 +184,33 @@ class _RelativePath(Marker):
 
 @dataclass(frozen=True)
 class _BoolTolerant(Marker):
-    """Legacy: an int/number field also accepts True/False (preserved per key)."""
-
     kinds: ClassVar[frozenset[str] | None] = _NUM
 
 
 @dataclass(frozen=True)
 class _LenientMapping(Marker):
-    """Legacy: a non-mapping value for a nested-section field is treated as ``{}``."""
-
     kinds: ClassVar[frozenset[str] | None] = frozenset({"nested"})
     checks_type: ClassVar[bool] = False
 
 
 @dataclass(frozen=True)
 class _NotNull(Marker):
-    """Legacy: ``key: null`` is rejected (the default is NOT substituted) for this field."""
-
     checks_type: ClassVar[bool] = False
 
 
 @dataclass(frozen=True)
 class _NullIsDefault(Marker):
-    """Legacy: ``key: null`` builds the field's default (base normalized it, e.g. ``or ""``).
-
-    Without this marker an explicit null is preserved as ``None`` (design P2)."""
-
     checks_type: ClassVar[bool] = False
 
 
 @dataclass(frozen=True)
 class _Coerced(Marker):
-    """Legacy: a list has every element ``str()``-coerced with no element check.
-
-    ``strict`` additionally requires a list; lenient lets any other value through
-    unchanged (``notify.shell_command``)."""
-
     strict: bool = True
-    kinds: ClassVar[frozenset[str] | None] = frozenset({"str"})  # element kind of seq_str
+    kinds: ClassVar[frozenset[str] | None] = frozenset({"str"})
 
 
 @dataclass(frozen=True, init=False)
 class CommandTemplate(Marker):
-    """Legacy command-template field: a list is ``str()``-coerced to a tuple; a truthy value
-    must then be a string or tuple whose parts only use ``allowed`` placeholders.  A falsy
-    value (``""``, ``0``, ``{}``) passes through untouched (preserved per key)."""
-
     allowed: frozenset[str]
     checks_type: ClassVar[bool] = False
 
@@ -302,16 +235,12 @@ class CommandTemplate(Marker):
 
 @dataclass(frozen=True)
 class Note(Marker):
-    """Parenthetical appended to the ``expected`` clause of any failure on the field."""
-
     text: str
     checks_type: ClassVar[bool] = False
 
 
 @dataclass(frozen=True, init=False)
 class FieldRules(Marker):
-    """Use-site markers for fields of a nested/section class (incl. classes we cannot edit)."""
-
     items: tuple[tuple[str, tuple[Marker, ...]], ...]
     kinds: ClassVar[frozenset[str] | None] = frozenset({"nested"})
     checks_type: ClassVar[bool] = False
@@ -326,10 +255,6 @@ class FieldRules(Marker):
 
 @dataclass(frozen=True, init=False)
 class Entries(Marker):
-    """Use-site rules for a ``tuple[SomeDataclass, ...]`` field: a length cap, per-element
-    ``FieldRules``-style markers, and element keys the class declares but this site forbids
-    (reported exactly like an unknown key)."""
-
     max_len: int | None
     forbid: tuple[str, ...]
     items: tuple[tuple[str, tuple[Marker, ...]], ...]
@@ -351,23 +276,17 @@ class Entries(Marker):
 
 @dataclass(frozen=True)
 class _Verbatim(Marker):
-    """Legacy: a sequence-of-sections field keeps the value exactly as written, unparsed."""
-
     kinds: ClassVar[frozenset[str] | None] = frozenset({"seq_dc"})
     checks_type: ClassVar[bool] = False
 
 
 @dataclass(frozen=True)
 class _HostWideOnly(Marker):
-    """The section may not appear in a per-repo layer (declared on the root field)."""
-
     checks_type: ClassVar[bool] = False
 
 
 @dataclass(frozen=True)
 class Check(Marker):
-    """Section hook ``fn(section_value, config)`` for a class we cannot edit (ci_fleet)."""
-
     fn: Callable[[Any, Any], None]
     checks_type: ClassVar[bool] = False
 
@@ -391,17 +310,16 @@ HostWideOnly = _HostWideOnly()
 Verbatim = _Verbatim()
 
 
-# ----------------------------------------------------------- annotation parsing
 @dataclass(frozen=True)
 class FieldSpec:
     name: str
-    kind: str  # int number bool str union seq_str seq_dc map_str map_dc nested opaque
-    item: type | None  # nested / element dataclass
-    scalars: tuple[type, ...]  # union members
+    kind: str
+    item: type | None
+    scalars: tuple[type, ...]
     markers: tuple[Marker, ...]
     required: bool
-    mapping_factory: str  # "dict" or "proxy" for map kinds
-    optional: bool  # annotation includes ``None``; drives the #2116 class-level null rule
+    mapping_factory: str
+    optional: bool
 
 
 _SCALARS: dict[Any, str] = {int: "int", float: "number", bool: "bool", str: "str"}
@@ -449,13 +367,11 @@ def _classify(tp: Any) -> tuple[str, type | None, tuple[type, ...], str]:
 
 @functools.cache
 def _hints(cls: type) -> dict[str, Any]:
-    """Resolved annotations incl. ``Annotated`` extras (resolution is slow; classes are static)."""
     return typing.get_type_hints(cls, include_extras=True)
 
 
 @functools.cache
 def field_specs(cls: type) -> tuple[FieldSpec, ...]:
-    """Per-class field specs, in dataclass order (``init=False`` fields excluded)."""
     hints = _hints(cls)
     specs = []
     for f in fields(cls):
@@ -471,18 +387,15 @@ def field_specs(cls: type) -> tuple[FieldSpec, ...]:
 
 
 def field_rules(cls: type, name: str) -> dict[str, tuple[Marker, ...]]:
-    """Use-site ``FieldRules`` declared on ``cls.name`` (for the nested section's fields)."""
     return _rules_of(field_markers(cls, name))
 
 
 def field_markers(cls: type, name: str) -> tuple[Marker, ...]:
-    """Annotation markers on one field (e.g. ``HostWideOnly`` on an OrchestratorConfig field)."""
     hint = _hints(cls)[name]
     return _markers_of(hint)[1]
 
 
 def host_wide_sections(root: type | None = None) -> frozenset[str]:
-    """Names of root-config fields marked ``HostWideOnly`` (derived, never hand-listed)."""
     if root is None:
         from .config import OrchestratorConfig as root  # noqa: N813  (lazy: avoids a cycle)
     return frozenset(
@@ -510,7 +423,6 @@ def host_wide_error(section: str, *, fleet_dir: object, repo_path: object) -> Fi
     )
 
 
-# ------------------------------------------------------------------ validation
 _NO_RULES: Mapping[str, tuple[Marker, ...]] = MappingProxyType({})
 
 
@@ -519,7 +431,6 @@ def _element_kind(kind: str) -> str:
 
 
 def _check_compat(spec: FieldSpec, markers: tuple[Marker, ...], cls: type) -> None:
-    """Programming errors (a marker on an unsupported annotation) raise TypeError."""
     where = f"{cls.__name__}.{spec.name}"
     if spec.kind == "opaque" and any(m.checks_type for m in markers):
         raise TypeError(f"{where}: markers on an unsupported annotation")
@@ -539,7 +450,7 @@ def _scalar_ok(kind: str, value: Any, tolerant: bool, spec: FieldSpec) -> bool:
         return is_bool
     if kind == "str":
         return isinstance(value, str)
-    return isinstance(value, spec.scalars)  # union
+    return isinstance(value, spec.scalars)
 
 
 def _scalar_expected(spec: FieldSpec, kind: str) -> str:
@@ -597,7 +508,7 @@ def _coerce(spec: FieldSpec, markers: tuple[Marker, ...], value: Any, path: str)
         return validate_section(spec.item, value, path=path, rules=_rules_of(markers))  # type: ignore[arg-type]
     if kind == "seq_dc":
         entries = next((m for m in markers if isinstance(m, Entries)), None)
-        if Verbatim in markers and entries is None:  # a use-site ``Entries`` overrides it
+        if Verbatim in markers and entries is None:
             return value
         if not _is_seq(value):
             raise FieldError(path, "list of mappings", value, "type")
@@ -636,7 +547,6 @@ def _coerce(spec: FieldSpec, markers: tuple[Marker, ...], value: Any, path: str)
             raise FieldError(path, "list", value, "type")
         return value
     if kind == "opaque" or not any(m.checks_type for m in markers):
-        # Unchecked field: only the structural list -> tuple coercion applies.
         return tuple(value) if kind == "seq_str" and _is_seq(value) else value
     tolerant = BoolTolerant in markers
     if kind == "seq_str":
@@ -670,13 +580,6 @@ def validate_section(
     path: str,
     rules: Mapping[str, tuple[Marker, ...]] = _NO_RULES,
 ) -> T:
-    """Check ``raw`` against ``cls``'s field metadata (plus use-site ``rules``) and build it.
-
-    Never mutates ``raw``. Raises :class:`ConfigError` (a :class:`FieldError` for
-    rule failures) whose message starts with the dotted key path. Order is fixed so
-    the first error is deterministic: unknown keys, missing required keys, then
-    each present field in dataclass order.
-    """
     if not isinstance(raw, Mapping):
         raise FieldError(path, "mapping", raw, "type")
     specs = field_specs(cls)
@@ -700,7 +603,7 @@ def validate_section(
         value = raw.get(spec.name)
         markers = spec.markers + tuple(rules.get(spec.name, ()))
         if value is None and LenientMapping in markers and spec.name in raw:
-            value = {}  # legacy: ``key: null`` on a lenient nested section builds a bare one
+            value = {}
         if value is None:
             if spec.name in raw:
                 if NotNull in markers:
@@ -708,9 +611,7 @@ def validate_section(
                 omitted = NullIsDefault in markers or (
                     spec.kind in ("int", "number", "bool", "str", "union") and not spec.optional
                 )
-                if not omitted:  # else: omitted -- derived/explicit NullIsDefault (issue #2116)
-                    # ``key: null`` is preserved, never checked and never replaced by the
-                    # default (design P2): a falsy None differs from a default True.
+                if not omitted:
                     built[spec.name] = None
             continue
         _check_compat(spec, markers, cls)
@@ -731,16 +632,13 @@ def validate_section(
         raise
     except (ValueError, TypeError) as exc:
         text = str(exc)
-        if text.startswith(f"{path}."):  # ci_fleet text already names the key path
+        if text.startswith(f"{path}."):
             raise ConstructionError(text) from exc
         nulls = sorted(k for k, v in built.items() if v is None)
-        # A ``key: null`` the constructor cannot compare surfaces as an opaque TypeError
-        # ("'<' not supported ... 'NoneType'"); name the candidate keys so it stays actionable.
         hint = f" (null keys: {', '.join(f'{path}.{k}' for k in nulls)})" if nulls else ""
         raise ConstructionError(f"{path}: expected valid construction, got {text}{hint}") from exc
 
 
-# ----------------------------------------------------------------------- hooks
 def _call_hook(path: str, fn: Callable[..., None], *args: Any) -> None:
     try:
         fn(*args)
@@ -768,12 +666,6 @@ def _hook_value(value: Any, config: Any, path: str) -> None:
 
 
 def run_section_hooks(config: Any) -> None:
-    """Phase 2: run cross-field/cross-section rules over a fully built root config.
-
-    For each section field (declaration order): the value's ``validate(config)``
-    method, then any ``Check`` markers on the field, then the same for nested
-    dataclass values. A ``FieldError`` leaves prefixed with the section path.
-    """
     hints = _hints(type(config))
     for f in fields(config):
         if f.metadata.get("provenance"):

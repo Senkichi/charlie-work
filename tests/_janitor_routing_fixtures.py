@@ -1,11 +1,3 @@
-"""Shared fixtures for the janitor merge-conflict / no-op-rework routing tests.
-
-Hoisted out of ``test_fix_janitor_routing.py`` (issue #1284): a
-review-decision.json writer and a FakeGitHub-backed app builder pre-seeded
-with a CONFLICTING/DIRTY PR, both imported by other test modules that
-exercise the same conflict-routing paths.
-"""
-
 from __future__ import annotations
 
 import json

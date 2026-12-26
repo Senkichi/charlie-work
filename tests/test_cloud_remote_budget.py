@@ -1,13 +1,3 @@
-"""A full host does not hold back a launch that runs off the host.
-
-``fleet.global_max_concurrent_sessions`` and the host-load term protect this
-machine. A session of a ``remote`` harness spends neither, so a fresh launch whose
-role-chain entry is remote is bounded by the terms that bind a session wherever it
-runs (the per-repo cap, open-PR backpressure, CI headroom) and by the harness's own
-cap, not by how many local sessions are live. Launches that do land on this host
-keep the host's limit.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -97,9 +87,6 @@ def _permit(app: OrchestratorApp, requested: int = 5, **kwargs: object) -> Worke
     return permit
 
 
-# --- the fresh lane's permit -----------------------------------------------------------
-
-
 def test_a_full_host_leaves_a_remote_fresh_launch_its_own_budget(
     tmp_path: Path, fake_host
 ) -> None:
@@ -185,14 +172,11 @@ def test_open_pr_backpressure_still_binds_a_remote_fresh_launch(tmp_path: Path, 
         host_load_max_pytest_trees=0,
     )
     app = _app(tmp_path, _config(CLOUD, LOCAL, dispatch=dispatch))
-    app.gh.prs[0]["state"] = "OPEN"  # one open agent PR of the two allowed
+    app.gh.prs[0]["state"] = "OPEN"
     with _permit(app, apply_open_pr_backpressure=True, remote_budget=True) as permit:
         assert permit.role_selection.entry == CLOUD
         assert permit.max_launches == 1
         assert permit.governor.clamped_by == "open_pr_max"
-
-
-# --- what a permit on the remote budget may launch on this host ------------------------
 
 
 def test_a_launch_as_configured_on_the_remote_budget_needs_host_room(
@@ -208,7 +192,6 @@ def test_a_launch_as_configured_on_the_remote_budget_needs_host_room(
 
 
 def _spy(fake_host) -> list[tuple[str, int]]:
-    """Record ``(adapter, issue number)`` for each launch instead of starting a worker."""
     calls: list[tuple[str, int]] = []
 
     def _fake(_repo_root, _manifest, _results, settings, requests):
@@ -258,9 +241,6 @@ def test_a_tier_group_launches_on_this_host_while_it_has_room(tmp_path: Path, fa
     assert result.ok, result.message
     assert calls == [("claude-code", 123)]
     assert _tier_fallbacks(app) == []
-
-
-# --- the governor's own numbers --------------------------------------------------------
 
 
 def _result(**fields: object) -> ConcurrencyGovernorResult:
@@ -318,7 +298,6 @@ def test_the_governor_reports_the_request_and_the_free_remote_slots(
 def test_a_remote_harness_behind_a_host_entry_offers_no_remote_slots(
     tmp_path: Path, fake_host
 ) -> None:
-    """Selection does not move past a host entry because the host is full."""
     _live(fake_host, local=HOST_CAP)
     behind = _app(tmp_path, _config(LOCAL, CLOUD))._apply_concurrency_governor(5)
     assert (behind.remote_free, behind.fresh_wave_limit) == (0, 0)
@@ -350,9 +329,6 @@ def test_a_busy_host_does_not_shrink_a_remote_fresh_launch(
     with _permit(app, requested=3, remote_budget=True) as permit:
         assert (permit.max_launches, permit.governor.clamped) == (3, False)
         assert permit.governor.host_dispatch_limit == 0
-
-
-# --- the loop's wave budget ------------------------------------------------------------
 
 
 def test_the_loop_offers_the_fresh_lane_the_remote_budget_on_a_full_host(

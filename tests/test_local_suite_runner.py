@@ -1,5 +1,3 @@
-"""Direct pins for the detached local merge-gate suite runner."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace

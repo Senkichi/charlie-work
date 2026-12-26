@@ -1,10 +1,3 @@
-"""Review-recording delegate for ``OrchestratorApp``.
-
-Track 2 Phase B leaf L01 batch 2 (issue #1645, parent #1632, umbrella #1582).
-Method bodies moved verbatim from ``OrchestratorApp`` in ``charlie_work.workflow``;
-the ``workflow_delegation`` installer re-attaches each ``def`` onto the class.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,7 +10,6 @@ import charlie_work.verdict_rules as verdict_rules
 import charlie_work.workflow as _wf
 from charlie_work.command_result import CommandResult
 
-# How the PR path differs from the Local path when it records a Verdict (issue #3102).
 _PR_DIFFERENCES = verdict_recording.VerdictDifferences(
     wording=verdict_recording.VerdictWording(
         invalid_decision="decision must be approved, request_changes, or blocked",
@@ -46,12 +38,6 @@ def record_review(
     allow_stale_head: bool = False,
     verdict_source: str | None = None,
 ) -> CommandResult:
-    # Issue #2095: a backend that publishes no pull requests has nothing for
-    # ``pr_view`` to read, so the operator ``charlie verdict`` path must take
-    # the same local ingestion as the reviewer-verdict and stranded-verdict
-    # sites (#1844). ``record_local_review`` owns the merged/closed terminal
-    # guard, the record-authoritative issue/branch, and fails closed (never
-    # mints a non-local ``prs[N]`` record) when no lane record exists.
     if not publishes_pull_requests(self.gh):
         return self.record_local_review(
             pr_number,
@@ -100,9 +86,6 @@ def record_review(
         else None
     )
 
-    # GitHub's PR ``state`` is the authoritative terminal-state signal; ``pr`` is falsy
-    # only when ``pr_view`` itself failed, in which case the head resolution below fails
-    # safe on its own and this guard correctly does not fire on missing data.
     pr_github_state = str(pr.get("state") or "").upper() if pr else ""
     terminal_refusal = (
         CommandResult(
@@ -162,8 +145,6 @@ def record_review(
     reviewed_head_source = pinned.source
     live_head_sha = pinned.live_head_sha
 
-    # The diff the verdict applies to: the packet's when the verdict is pinned to the
-    # packet, the live PR diff otherwise.
     diff: str | None = None
     if pr:
         if reviewed_head_source == "packet":
@@ -175,17 +156,6 @@ def record_review(
     content = verdict_recording.reviewed_content(diff)
     reviewed_patch_id = content.patch_id
 
-    # Issue #1939: stamp a hash of the PR body the reviewer read alongside
-    # reviewed_patch_id. A request_changes finding whose required fix lives
-    # in the PR description produces no code delta, so the janitor's
-    # no-op-rework gate compares the live body against this baseline to
-    # tell a body-only rework apart from a genuine no-op. Same source rule
-    # as reviewed_head_sha/reviewed_patch_id above: the packet's pr.json
-    # when the verdict is pinned to the packet, the live PR body otherwise
-    # (a body edit landing between packet generation and verdict recording
-    # is content the reviewer has not seen and must NOT be stamped as
-    # reviewed). "" when neither source yields a body -- the gate fails
-    # closed on a missing baseline, preserving the pre-#1939 behavior.
     packet_body = self._read_packet_body(pr_number) if reviewed_head_source == "packet" else None
     if packet_body is not None:
         reviewed_body_sha256 = _wf._body_content_sha256(packet_body)
@@ -194,60 +164,7 @@ def record_review(
     else:
         reviewed_body_sha256 = ""
 
-    # Issue #950 / #998: fold non-bot findings from the PR's own external
-    # review surfaces into the verdict at write time. This is a live fetch
-    # at record_review time, not at render time, so _render_rework_prompt
-    # stays a pure function of the durable verdict file.
-    #
-    # The ingestion window is bounded on both sides by *time*, not by
-    # author identity (the orchestrator and workers both post through user
-    # tokens, so identity cannot separate their output from a genuine
-    # human's -- see ORCHESTRATOR_COMMENT_MARKER and issue #998):
-    #   * lower bound ``since``  = the previous round's *upper* bound
-    #     (``before``), falling back to its ``reviewed_at`` only when no
-    #     ``before`` was recorded -- see the contiguity note below;
-    #   * upper bound ``before`` = the current reviewed_head_sha's committer
-    #     date -- a worker's own rework reply is posted *after* the rework
-    #     commit it describes (which is the head the reviewer is now
-    #     reading), so it falls outside the window and is not fed back to
-    #     the worker as a "required change". This also closes the
-    #     pre-ORCHESTRATOR_COMMENT_MARKER comment gap (#998 comment): those
-    #     comments predate every future reviewed_head_sha and are excluded
-    #     by the lower bound from the second round on.
-    # Both bounds fail toward ingestion when their timestamp is missing or
-    # unparsable: losing a genuine human finding is the expensive direction.
-    # This block runs after reviewed_head_sha is resolved (and after the
-    # --reviewed-head validation that can return early), so the upper bound
-    # always reflects the exact head the verdict is pinned to.
-    #
-    # Contiguity across rounds (issue #998 rework): the next round's
-    # ``since`` MUST be this round's ``before``, not this round's
-    # ``reviewed_at``. A genuine human comment posted in the gap
-    # ``(before, reviewed_at]`` -- between the reviewed head commit landing
-    # and the verdict being written -- is excluded by ``before`` this round
-    # (item_dt > before). If the next round used ``reviewed_at`` as its
-    # ``since``, that comment would satisfy ``item_dt <= reviewed_at`` and
-    # be dropped by the lower bound *forever* -- a silent hole in the
-    # window that violates the "fail toward ingestion" invariant above.
-    # Deriving ``since`` from the previous round's persisted ``before``
-    # makes the per-round windows contiguous: every comment falls in
-    # exactly one round's ``(since, before]`` window, so nothing is
-    # permanently lost. The ``reviewed_at`` fallback is only taken when no
-    # ``before`` was recorded -- which happens precisely when the upper
-    # bound was not applied (the commit timestamp could not be resolved),
-    # so nothing was excluded by ``before`` and ``reviewed_at`` remains the
-    # correct lower bound.
     ingestion_before: str | None = None
-    # Issue #999: external findings no longer merge into
-    # ``required_changes``. They ride in their own ``external_findings``
-    # field so ``findings_channel`` keeps describing *only* the reviewer's
-    # list -- ``"derived"`` is never overwritten and keeps its tier-2
-    # verbatim rendering. The one exception is ``"vacuous"``: a
-    # content-free reviewer summary has nothing worth rendering above the
-    # external items, so that case still *replaces* ``required_changes``
-    # (flipping the channel to ``"external"``) exactly as before #999 --
-    # no ``external_findings`` field is written, and the renderer's
-    # old-shape ``"external"`` path handles it unchanged.
     recorded_external_findings: list[str] | None = None
     if decision in {"request_changes", "blocked"}:
         previous_decision = self._review_decision(pr_number)
@@ -272,13 +189,10 @@ def record_review(
     reviewed_at = _wf.utc_now()
     decision_path = pr_dir / "review-decision.json"
     round_number: int = 0
-    # Persist BEFORE any GitHub label mutation: a label-write failure or crash must not
-    # desync the durable decision/counter from what actually happened.
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
         pr_state = state["prs"].get(str(pr_number), {})
         rework_path: str | None = None
-        # The Rescue tier is the configured value on the PR path (the Local path passes False).
         outcome = verdict_rules.decide_rework(
             decision=decision,
             reviewed_head_sha=reviewed_head_sha,
@@ -292,9 +206,6 @@ def record_review(
         escalated = outcome.escalated
         rescue_dispatched = outcome.rescue_dispatched
         request_changes_count = outcome.request_changes_count
-        # Persist the verdict BEFORE rendering the rework brief: the brief reads
-        # review-decision.json itself (issue #632), so the decision file must be on disk
-        # first. A label-write failure or crash after this point leaves a durable verdict.
         decision_round = verdict_recording.write_decision_round(
             pr_dir,
             subject,
@@ -320,12 +231,6 @@ def record_review(
         provenance_caveat = decision_round.provenance_caveat
         if decision == "request_changes" and not escalated:
             rework_path = str(self._write_rework_prompt(pr, issue_number, outcome.rework_summary))
-            # Archived alongside the decision above, same round_dir: this
-            # branch is the only one that produces these two live files
-            # (an approved/blocked round has no rework brief), so only
-            # archive them here. Read back the just-written live files
-            # rather than re-deriving the rendered text, so the archive
-            # copy is guaranteed byte-identical to what actually shipped.
             _wf._write_text_atomic(
                 round_dir / "rework-prompt.md",
                 Path(rework_path).read_text(encoding="utf-8"),
@@ -360,8 +265,6 @@ def record_review(
             utc_now=_wf.utc_now,
         )
         _wf.save_state(self.paths.state_file, state)
-    # GitHub label side effects are best-effort and isolated: the durable
-    # decision above is the authority; a label failure is reported, not fatal.
     label_error: dict[str, Any] | None = None
     if issue_number is not None:
         label_edge = verdict_rules.choose_label_edge(
@@ -393,27 +296,6 @@ def record_review(
                 pr_number=pr_number,
             )
             label_error = verdict_rules.label_error(label_edge.error_edge, result)
-    # Issue #1268 (W11), item 3: was `decision == "request_changes" and
-    # comment and summary_text` -- request_changes-only, and silent
-    # unless a caller explicitly passed comment=True. Widened to fire
-    # for every terminal decision this call actually recorded
-    # (approved/request_changes/blocked), gated on the config default
-    # (`review.post_verdict_comment`, True) OR the existing `comment`
-    # force-on override -- the CLI's `--comment` flag stays a strict
-    # superset of the config default, never replaced by it. Still
-    # excludes `escalated`: that is the SAME in-call local flipped by
-    # the rework-cap logic above (not the early state-guard escalated
-    # return at the top of this function, which never reaches this far)
-    # -- the rescue tier and the rework-cap escalation path already post
-    # their own comment for that case (_process_rescue_review,
-    # rescue_helpers), so leaving this gate open on escalated=True would
-    # double-post. `summary_text` is no longer required to be truthy:
-    # it is guaranteed non-empty for request_changes/blocked (the reject
-    # gate near the top of this function), but NOT for approved (no
-    # validation requires it) -- dropping the clause means an
-    # empty-summary approval still gets its header + required-changes
-    # section posted rather than silently skipping the comment for a
-    # decision type this gate previously never even reached.
     if not escalated and (comment or self.config.review.post_verdict_comment):
         comment_error = verdict_recording.post_verdict_comment(
             subject,
@@ -440,9 +322,6 @@ def record_review(
     else:
         message = f"review recorded ({source_note})"
     if reclassified_human_call is not None:
-        # Issue #1642: caller-visible explanation so `charlie verdict` /
-        # orchestration logs show why a recorded request_changes landed as
-        # blocked in the operator queue.
         message += (
             " — request_changes reclassified as blocked: finding "
             f"{reclassified_human_call[0]!r} asks for a human/operator decision"

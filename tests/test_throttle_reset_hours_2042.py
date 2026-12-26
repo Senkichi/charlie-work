@@ -1,5 +1,3 @@
-"""Issue #2042: hour-stated provider resets and monotonic throttle writes."""
-
 from __future__ import annotations
 
 import os
@@ -53,7 +51,6 @@ def test_classify_session_failure_verbatim_hours_notice(tmp_path: Path) -> None:
     assert kind == "rate_limited"
     assert until is not None
     parsed = datetime.fromisoformat(until.replace("Z", "+00:00"))
-    # 4h08m plus at most a small resume margin; never the 15-minute fallback.
     delta = parsed - now
     assert timedelta(hours=4, minutes=8) <= delta < timedelta(hours=4, minutes=20)
 

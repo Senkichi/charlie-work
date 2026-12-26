@@ -1,9 +1,3 @@
-"""Issue #2086: role-chain config, pure selection, and the fleet quota ledger.
-
-App-level lane tests live in ``test_role_waterfall_workers.py`` and
-``test_role_waterfall_reviewers.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,9 +19,6 @@ NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
 
 def _z(moment: datetime) -> str:
     return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
-
-
-# --- config parse / validation ------------------------------------------------
 
 
 def test_default_roles_have_length_one_chains() -> None:
@@ -66,9 +57,6 @@ def test_fallbacks_parse_into_frozen_entries_in_order() -> None:
         config.worker.fallbacks[0].model = "x"  # type: ignore[misc]
 
 
-# Explicit ids keep every leaf's node id as it was when ``match`` was a loose substring
-# (the collect-only gate treats a renamed leaf as a deletion); ``match`` itself is now
-# anchored to the key path the section validator reports (ADR-0007).
 @pytest.mark.parametrize(
     ("section", "fallbacks", "match"),
     [
@@ -150,7 +138,6 @@ def test_bad_fallbacks_raise_config_error(section: str, fallbacks: object, match
 
 @pytest.mark.parametrize("section", ["worker", "reviewer"])
 def test_null_fallbacks_normalize_to_an_empty_chain(section: str) -> None:
-    """``fallbacks: null`` builds ``()`` (what ``chain_of`` expects), never ``None``."""
     role = getattr(build_config_from_data({section: {"fallbacks": None}}), section)
     assert role.fallbacks == ()
     assert len(role.chain) == 1
@@ -170,33 +157,17 @@ def test_null_fallbacks_normalize_to_an_empty_chain(section: str) -> None:
     ],
 )
 def test_rescue_roles_reject_fallbacks(section: str, fallbacks: object) -> None:
-    """Issue #2118: ``fallbacks`` is a forbidden key at the rescue use-sites.
-
-    No ``src/`` consumer reads the nested ``config.rescue.worker``/``.reviewer``
-    roles (rescue dispatch consumes the flat ``rescue.*`` fields), so the key is
-    rejected like an unknown key instead of being parsed and chain-checked.
-    """
     with pytest.raises(ConfigError, match=rf"^rescue\.{section}\.fallbacks: "):
         build_config_from_data({"rescue": {section: {"fallbacks": fallbacks}}})
 
 
 def test_rescue_roles_keep_fallbacks_unparsed() -> None:
-    """Leaf name kept verbatim for the collect-only gate (issue #1538).
-
-    The #2118 fix changed what this name used to pin ("rescue.* stores
-    ``fallbacks`` as written", the known gap from #2088), so the body asserts
-    the replacement truth: the unparsed-verbatim storage is gone and the raw
-    value is rejected instead. Precedent for restoring a renamed leaf with the
-    body updated to the post-change truth: 141ac0202c, 50bb9fa0d, b0ddd09de.
-    """
     raw = [{"harness": "not-a-harness"}]
     with pytest.raises(ConfigError, match=r"^rescue\.worker\.fallbacks: "):
         build_config_from_data({"rescue": {"worker": {"fallbacks": raw}}})
 
 
 def test_rescue_roles_without_fallbacks_still_load() -> None:
-    """The fix must not narrow the accepted rescue section: an absent ``fallbacks``
-    key (the only accepted spelling) builds the roles exactly as before."""
     config = build_config_from_data(
         {
             "rescue": {
@@ -211,16 +182,10 @@ def test_rescue_roles_without_fallbacks_still_load() -> None:
 
 
 def test_reviewer_fallback_harness_must_be_review_capable() -> None:
-    """``command`` is a worker harness but cannot review: reviewer chains reject it."""
     with pytest.raises(ConfigError, match=r"^reviewer\.fallbacks\[0\]\.harness: expected one of "):
         build_config_from_data({"reviewer": {"fallbacks": [{"harness": "command"}]}})
 
 
-# Issue #2117: the primaries' ``model`` fields carry ``Typed``/``NotNull`` metadata
-# so a non-string is a FieldError at the boundary; without it the raw value survived
-# the build and only crashed ``model_family`` with a bare AttributeError later.
-# Fallbacks entries are checked separately (``worker-fallbacks8-must be a string``
-# above); rescue reuses ``WorkerRoleConfig``, so it is covered by the same marker.
 @pytest.mark.parametrize(
     ("raw", "match"),
     [
@@ -262,8 +227,6 @@ def test_non_string_role_model_rejected_at_build(raw: dict, match: str) -> None:
 
 
 def test_empty_string_worker_model_still_means_harness_default() -> None:
-    """Positive control: the Typed marker checks the type, it does not change the
-    empty-string-is-default contract of ``worker.model``."""
     config = build_config_from_data({"worker": {"model": ""}})
     assert config.worker.model == ""
 
@@ -300,8 +263,6 @@ def test_cross_family_chains_do_not_warn(caplog: pytest.LogCaptureFixture) -> No
         )
     assert not [r for r in caplog.records if "family" in r.getMessage()]
 
-
-# --- pure selection -------------------------------------------------------------
 
 CHAIN = (
     RoleEntry("devin-shell", "swe-2"),
@@ -363,7 +324,6 @@ def test_length_one_chain_never_reads_the_ledger(monkeypatch: pytest.MonkeyPatch
     assert selection.chain_report_fields() == {}
 
 
-# CHAIN[0] is devin-shell/swe-2 (adapter "devin"); CHAIN[1] is claude-code (adapter "claude-code").
 QUOTA = {"reason": "quota_exhausted", "adapter_kind": "devin"}
 
 
@@ -412,8 +372,6 @@ def test_window_covered_refuses_windows_the_ledger_does_not_explain(
 
 
 def test_window_covered_ignores_restrictions_on_entries_selection_did_not_skip() -> None:
-    # The primary is free; only a LATER entry is restricted. No skipped entry
-    # exists, so no per-repo window is explained -- even a short, stamped one.
     later_only = role_selection.build_selection(
         CHAIN, {CHAIN[2].key: NOW + timedelta(hours=9)}, NOW
     )
@@ -434,12 +392,6 @@ def test_window_covered_never_for_a_length_one_chain_or_an_exhausted_chain() -> 
     assert not role_selection.window_covered(_z(until), exhausted, **QUOTA)
 
 
-# --- issue #2279: the window's own (harness, model) stamp ---------------------
-#
-# A chain on ONE adapter: the shape the issue hit. B's quota death arms a
-# per-repo window stamped with B's (harness, model); once A's own ledger
-# entry lapses, selection returns A with ``skipped == ()`` -- only the stamp
-# can still attribute the window to B.
 SAME_ADAPTER = (
     RoleEntry("devin-shell", "swe-2-high"),
     RoleEntry("devin-shell", "gemini-flash"),
@@ -447,8 +399,6 @@ SAME_ADAPTER = (
 
 
 def test_stamped_window_from_a_later_entry_is_covered_after_recovery() -> None:
-    """B's stamped window is covered by B's own ledger restriction even though
-    selection skipped nothing -- the primary launched on A, not through B."""
     b_until = NOW + timedelta(hours=2)
     selection = role_selection.build_selection(SAME_ADAPTER, {SAME_ADAPTER[1].key: b_until}, NOW)
     assert selection.entry == SAME_ADAPTER[0]
@@ -465,8 +415,6 @@ def test_stamped_window_from_a_later_entry_is_covered_after_recovery() -> None:
 
 
 def test_stamped_window_with_the_selected_entry_itself_still_blocks() -> None:
-    """An entry's own death window keeps blocking it even after its ledger
-    entry lapsed -- the stamp equal to the selected entry explains nothing."""
     until = NOW + timedelta(hours=2)
     selection = role_selection.build_selection(SAME_ADAPTER, {}, NOW)
     assert not role_selection.window_covered(
@@ -482,21 +430,15 @@ def test_stamped_window_with_the_selected_entry_itself_still_blocks() -> None:
 @pytest.mark.parametrize(
     ("ledger", "window_delta", "stamp"),
     [
-        # The stamp names an entry the ledger does not restrict -- nothing
-        # explains the hold.
         pytest.param(
             {}, timedelta(hours=1), ("devin-shell", "gemini-flash"), id="no-ledger-entry"
         ),
-        # The ledger explains only the first hour; the rest of the window is
-        # unexplained and still blocks (same rule as skipped attribution).
         pytest.param(
             {SAME_ADAPTER[1].key: NOW + timedelta(hours=1)},
             timedelta(hours=2),
             ("devin-shell", "gemini-flash"),
             id="outlasts-the-stamped-restriction",
         ),
-        # B's stamp with B's restriction already lapsed: the ledger explains
-        # nothing of a still-running window once the entry freed up.
         pytest.param(
             {SAME_ADAPTER[1].key: NOW - timedelta(minutes=1)},
             timedelta(hours=1),
@@ -520,12 +462,8 @@ def test_stamped_window_still_blocks_when_the_ledger_cannot_explain_it(
 
 
 def test_window_stamp_on_a_different_adapter_still_blocks() -> None:
-    """The stamp must agree with the window's adapter_kind provenance -- a
-    mismatched pair is never attributable."""
     until = NOW + timedelta(hours=2)
     selection = role_selection.build_selection(CHAIN, {CHAIN[2].key: until}, NOW)
-    # CHAIN[2] is devin-shell/swe-1-6 (adapter "devin"); stamp it on a window
-    # recorded against "claude-code" and the attribution refuses.
     assert not role_selection.window_covered(
         _z(until - timedelta(hours=1)),
         selection,
@@ -545,8 +483,6 @@ def test_window_stamp_on_a_different_adapter_still_blocks() -> None:
     ],
 )
 def test_an_incomplete_role_key_stamp_keeps_the_window_blocking(stamp: dict) -> None:
-    """Both halves of the stamp or none: an untagged window is the legacy
-    shape and blocks exactly as before."""
     until = NOW + timedelta(hours=2)
     selection = role_selection.build_selection(SAME_ADAPTER, {SAME_ADAPTER[1].key: until}, NOW)
     assert not role_selection.window_covered(
@@ -559,7 +495,6 @@ def test_an_incomplete_role_key_stamp_keeps_the_window_blocking(stamp: dict) -> 
 
 
 def test_reviewer_window_covered_reads_the_role_key_stamp() -> None:
-    """``reviewer_quota`` carries the same stamp under ``harness``/``model``."""
     until = NOW + timedelta(hours=2)
     selection = role_selection.build_selection(SAME_ADAPTER, {SAME_ADAPTER[1].key: until}, NOW)
     quota = {
@@ -571,15 +506,11 @@ def test_reviewer_window_covered_reads_the_role_key_stamp() -> None:
     }
     assert role_selection.reviewer_window_covered({"reviewer_quota": quota}, selection)
     quota["harness"] = "devin-shell"
-    quota["model"] = "swe-2-high"  # the selected entry's own death: still blocks
+    quota["model"] = "swe-2-high"
     assert not role_selection.reviewer_window_covered({"reviewer_quota": quota}, selection)
 
 
-# --- ledger ---------------------------------------------------------------------
-
-
 def test_ledger_path_is_in_the_fleet_dir(tmp_path: Path) -> None:
-    # conftest points CHARLIE_WORK_FLEET_DIR at tmp_path / "fleet".
     assert role_quota_ledger.ledger_path() == tmp_path / "fleet" / "role_quota_ledger.json"
 
 
@@ -609,9 +540,6 @@ def test_ledger_tolerates_a_corrupt_file() -> None:
 
 
 def test_ledger_escalates_backoff_on_consecutive_post_expiry_restrictions() -> None:
-    """A (harness, model) that fails again right after its window expired gets
-    a doubled base window each consecutive hit, until the 2h reset window
-    lapses and the backoff returns to 1x."""
     key = ("opencode", "glm-free")
     restrictions = role_quota_ledger.load_restrictions
 
@@ -621,19 +549,19 @@ def test_ledger_escalates_backoff_on_consecutive_post_expiry_restrictions() -> N
     )
     assert restrictions()[key] == t0 + timedelta(minutes=15)
 
-    t1 = t0 + timedelta(minutes=20)  # 5m past expiry, inside the 2h reset window
+    t1 = t0 + timedelta(minutes=20)
     assert role_quota_ledger.record_restriction(
         *key, t1 + timedelta(minutes=15), reason="rate_limited", source="t", now=t1
     )
     assert restrictions()[key] == t1 + timedelta(minutes=30)
 
-    t2 = t1 + timedelta(minutes=35)  # 5m past the doubled window's expiry
+    t2 = t1 + timedelta(minutes=35)
     assert role_quota_ledger.record_restriction(
         *key, t2 + timedelta(minutes=15), reason="rate_limited", source="t", now=t2
     )
     assert restrictions()[key] == t2 + timedelta(minutes=60)
 
-    t3 = t2 + timedelta(hours=4)  # 3h past the third expiry: reset window lapsed
+    t3 = t2 + timedelta(hours=4)
     assert role_quota_ledger.record_restriction(
         *key, t3 + timedelta(minutes=15), reason="rate_limited", source="t", now=t3
     )

@@ -1,5 +1,3 @@
-"""Append-only logs: journal, inbox, signals (issue #3117)."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -59,15 +57,12 @@ def test_signals_unread_since(tmp_path: Path) -> None:
 def test_signal_payload_cap_refuses_oversized_and_accepts_at_cap(
     tmp_path: Path,
 ) -> None:
-    """The 16 KB cap is on the serialized ``data`` payload (issue #3121): over
-    is a refusal that appends nothing, at is accepted."""
     fdir = _foreman(tmp_path)
     oversized = {"blob": "x" * SIGNAL_MAX_PAYLOAD_BYTES}
     refused = append_signal(fdir, "ci", oversized)
     assert not refused.ok
     assert str(SIGNAL_MAX_PAYLOAD_BYTES) in refused.error
     assert read_signals(fdir) == ()
-    # Largest payload still under the cap: encoded size exactly at the limit.
     fit = "y" * (SIGNAL_MAX_PAYLOAD_BYTES - len('{"blob": ""}'))
     accepted = append_signal(fdir, "ci", {"blob": fit})
     assert accepted.ok, accepted.error
@@ -75,7 +70,6 @@ def test_signal_payload_cap_refuses_oversized_and_accepts_at_cap(
 
 
 def test_signal_unserializable_payload_is_an_error_value(tmp_path: Path) -> None:
-    """A payload ``json.dumps`` cannot encode refuses instead of raising."""
     fdir = _foreman(tmp_path)
     refused = append_signal(fdir, "ci", {"when": object()})
     assert not refused.ok and "serializable" in refused.error
@@ -89,14 +83,11 @@ def test_torn_final_line_is_skipped(tmp_path: Path) -> None:
     with inbox.open("a", encoding="utf-8") as handle:
         handle.write('{"id": 2, "ts": "x", "text": "torn')
     assert [m.text for m in read_inbox(fdir)] == ["kept"]
-    # A torn write does not reset the id sequence.
     appended = append_inbox(fdir, "next")
     assert appended.ok and appended.value.id == 2
 
 
 def test_append_after_torn_line_is_readable(tmp_path: Path) -> None:
-    """A torn final line cannot swallow the next append: the new record lands
-    on its own line (a leading ``\\n`` is written first) and reads back."""
     fdir = _foreman(tmp_path)
     journal = fdir / "journal.jsonl"
     append_journal(fdir, "kept")
@@ -110,12 +101,6 @@ def test_append_after_torn_line_is_readable(tmp_path: Path) -> None:
 
 
 def test_undecodable_middle_line_is_skipped(tmp_path: Path) -> None:
-    """Decoding is per line: one invalid byte costs its line, not the stream.
-
-    A whole-file strict decode would read the log as empty, let the next
-    append report ``ok`` with a duplicate id 1, and strand every
-    ``after_id >= 1`` cursor forever.
-    """
     fdir = _foreman(tmp_path)
     append_inbox(fdir, "first")
     append_inbox(fdir, "second")
@@ -128,8 +113,6 @@ def test_undecodable_middle_line_is_skipped(tmp_path: Path) -> None:
 
 
 def test_unreadable_log_is_an_error_not_an_id_reset(tmp_path: Path, monkeypatch) -> None:
-    """An OSError reading an existing log is an error value — the append must
-    not restart ids at 1 and must not write."""
     fdir = _foreman(tmp_path)
     assert append_inbox(fdir, "kept").ok
     inbox = fdir / "inbox.jsonl"
@@ -147,9 +130,6 @@ def test_unreadable_log_is_an_error_not_an_id_reset(tmp_path: Path, monkeypatch)
 
 
 def test_append_to_missing_foreman_dir_is_an_error(tmp_path: Path) -> None:
-    """The lock acquire mkdirs the log's parent — appending to a removed or
-    never-created foreman must refuse first, not silently re-materialize a
-    charterless ``foremen/<name>/`` that ``gang list`` would then show."""
     fdir = paths.foreman_dir(tmp_path, "ghost")
     assert not append_journal(fdir, "x").ok
     assert not append_inbox(fdir, "x").ok
@@ -158,7 +138,6 @@ def test_append_to_missing_foreman_dir_is_an_error(tmp_path: Path) -> None:
 
 
 def test_append_lock_busy_is_an_error_value(tmp_path: Path, monkeypatch) -> None:
-    """A held log lock makes the append a bounded error — never a hang."""
     from charlie_work.file_lock import try_acquire_byte_range_lock
     from charlie_work.foreman import journal as journal_mod
 
@@ -174,7 +153,6 @@ def test_append_lock_busy_is_an_error_value(tmp_path: Path, monkeypatch) -> None
 
 
 def test_concurrent_appends_get_unique_ids(tmp_path: Path) -> None:
-    """``_next_id`` + ``_append`` run under the lock: no interleaved allocation."""
     import threading
 
     fdir = _foreman(tmp_path)

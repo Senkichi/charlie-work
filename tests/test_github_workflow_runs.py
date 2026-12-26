@@ -1,5 +1,3 @@
-"""Contract tests for the WorkflowRuns capability."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -33,7 +31,6 @@ def _capability_script(script: list[Outcome]) -> tuple[FakeAdapter, list[str | N
 
 
 def test_shim_serves_run_list_over_rest(tmp_path: Path) -> None:
-    """A workflow name is resolved, then its own runs route is read with the filters."""
     workflows = {
         "workflows": [{"id": 5, "name": "CI", "state": "active"}, {"id": 6, "name": "Other"}]
     }

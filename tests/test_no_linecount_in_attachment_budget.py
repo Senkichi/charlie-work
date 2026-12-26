@@ -1,22 +1,3 @@
-"""Static guard for issue #1460: zero line-count logic in the attachment-
-budget dispatch clause / review-packet codepath.
-
-This package's binding operator constraint (``model.py``'s module docstring)
-is member counts on attachment points, never line counts. This test scans
-the SOURCE TEXT of ``review_delta.py`` in full, plus the exact source of the
-new #1460 symbols in ``baseline.py`` and ``workflow.py`` (via
-``inspect.getsource``, not the whole file -- ``workflow.py`` legitimately
-carries #1445's line-count-based over-cap probe elsewhere, which is a
-different, unrelated feature this guard must not false-positive on).
-
-Forbidden tokens are line-count-metric IDENTIFIERS (``line_count``,
-``cap_lines``, ``LOC``, ``lines_added``, ``added_lines``, ``line_threshold``,
-``line_cap``) -- not ``splitlines()`` or ``len()`` themselves, both of which
-are legitimately used by ``reconstruct_baseline_head_text`` for diff-hunk
-text manipulation (array indexing/bounds, not a size metric fed to a cap
-decision).
-"""
-
 from __future__ import annotations
 
 import inspect
@@ -64,8 +45,6 @@ def test_workflow_new_symbols_have_no_line_count_tokens() -> None:
 
 
 def test_review_delta_never_imports_ast_or_scan_tree() -> None:
-    """No AST inspection, no full-tree scan -- pure text/data on already-
-    fetched diff/baseline text, per the module's own docstring contract."""
     text = _REVIEW_DELTA_PATH.read_text(encoding="utf-8")
     assert "import ast" not in text
     assert "scan_tree" not in text

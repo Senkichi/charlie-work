@@ -1,9 +1,3 @@
-"""Merge-ready conflict rework-dispatch bookkeeping.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1550, Track-1
-wave 4/8).
-"""
-
 from __future__ import annotations
 
 import json
@@ -24,7 +18,6 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_merge_ready_conflict_alarm_message_is_honest(tmp_path: Path) -> None:
-    """Issue #371: a persistent merge conflict deferral produces an honest alarm."""
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -82,14 +75,6 @@ def test_merge_ready_conflict_alarm_message_is_honest(tmp_path: Path) -> None:
 
 
 def test_merge_ready_conflict_rework_routes_past_threshold(tmp_path: Path) -> None:
-    """Regression: a PR that exceeded the failed_attempt_alarm threshold must
-    still be routed to rework, not silently stuck.
-
-    If the initial rework dispatch at the threshold failed to transition the
-    issue (e.g. label transition error), the counter keeps incrementing past
-    the threshold.  With ``==`` the rework condition never matches again,
-    permanently orphaning the PR.  ``>=`` ensures it retries.
-    """
     from charlie_work.config import AutoMergeConfig, DevinConfig
 
     config = OrchestratorConfig(
@@ -122,8 +107,6 @@ def test_merge_ready_conflict_rework_routes_past_threshold(tmp_path: Path) -> No
 
     app.record_review(456, "approved", summary="lgtm", verdict_provenance="fresh_llm_review")
 
-    # Pre-seed the state with attempt count *past* the threshold (simulates
-    # a prior rework dispatch that failed to transition the issue).
     with state_lock(paths.state_file):
         state = load_state(paths.state_file)
         state["prs"]["456"]["consecutive_failed_merge_attempts"] = 5
@@ -141,11 +124,6 @@ def test_merge_ready_conflict_rework_routes_past_threshold(tmp_path: Path) -> No
 
 
 def test_merge_ready_conflict_no_linked_issue_alarm_is_honest(tmp_path: Path) -> None:
-    """Issue #379: an approved conflicting PR with no linked issue cannot be routed.
-
-    The alarm must be honest about the inability to dispatch rework, not claim
-    a rework worker was dispatched.
-    """
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -196,11 +174,6 @@ def test_merge_ready_conflict_no_linked_issue_alarm_is_honest(tmp_path: Path) ->
 
 
 def test_merge_ready_conflict_label_failure_is_recorded(tmp_path: Path) -> None:
-    """Issue #379: a merge-conflict rework routing label failure is not swallowed.
-
-    The rework label error must be returned in data['label_error'] and reflected
-    in the alarm message.
-    """
     from charlie_work.config import AutoMergeConfig
     from charlie_work.labels import TransitionOutcome
 
@@ -261,20 +234,6 @@ def test_merge_ready_conflict_label_failure_is_recorded(tmp_path: Path) -> None:
 def test_merge_ready_conflict_rework_dispatch_bounded_by_cap_across_repeated_evaluation(
     tmp_path: Path,
 ) -> None:
-    """Issue #777: merge_ready()'s conflict-rework trigger must never dispatch
-    more rework workers than config.review.max_conflict_rework_attempts, no
-    matter how many times merge_ready() re-evaluates the same conflicting PR
-    -- including across issue-status resets that mimic an external lane
-    (e.g. a dead-session reaper) putting the issue back into a re-dispatchable
-    state between passes.
-
-    Before this fix, merge_ready()'s dispatch trigger called
-    _request_merge_conflict_rework directly with no attempts_key bookkeeping
-    at all, so nothing bounded the number of real dispatches across such
-    cycles (real corpus: PR #679/issue #602, where the diagnostic-only
-    consecutive_failed_merge_attempts counter climbed past 11 while the
-    functional cap sat at 0 the entire time).
-    """
     from charlie_work.config import AutoMergeConfig, DevinConfig, ReviewConfig
 
     config = OrchestratorConfig(
@@ -329,22 +288,11 @@ def test_merge_ready_conflict_rework_dispatch_bounded_by_cap_across_repeated_eva
                 state["issues"]["123"]["escalation_reason"]
                 == "conflict_rework_attempts_cap_exceeded"
             )
-            # Once escalated for this lane's own exhausted cap, stop
-            # artificially re-arming: no real production path resets an
-            # escalated issue's status back to "approved" (only
-            # `charlie unescalate` does, and it also clears
-            # escalation_reason) -- the loop's reset is only a harness
-            # device to reach the cap boundary, not a realistic post-
-            # escalation event. Break here and verify stability below
-            # instead of feeding the wrapper a state no real caller would
-            # ever produce.
             break
         assert state["issues"]["123"]["status"] == "rework_requested"
-        # Never more real dispatches than the cap, no matter how many passes.
         assert dispatch_events_total <= config.review.max_conflict_rework_attempts
         _reset_issue_to_fresh()
 
-    # The cap was actually reached and enforced, not merely never approached.
     assert escalated_seen_at is not None
     assert dispatch_events_total == config.review.max_conflict_rework_attempts
     escalated_events_after_first = sum(
@@ -352,13 +300,6 @@ def test_merge_ready_conflict_rework_dispatch_bounded_by_cap_across_repeated_eva
     )
     assert escalated_events_after_first == 1
 
-    # Issue #776: once escalated for THIS lane's own exhausted cap, a FURTHER
-    # evaluation of the same still-conflicting PR must not dispatch yet
-    # another worker, must not burn the counter past what it already is, and
-    # must not re-fire a duplicate escalation event on every pass ("X blocks
-    # retry of X"). Issue #2900 narrows that further for the merge lane: the
-    # escalation stamps the escalation-time head, and the branch gate stops
-    # evaluating the unchanged-head PR outright instead of re-logging it.
     for _ in range(3):
         result = app.merge_ready(456, merge=False)
         assert result.ok is True
@@ -368,8 +309,6 @@ def test_merge_ready_conflict_rework_dispatch_bounded_by_cap_across_repeated_eva
     state = load_state(paths.state_file)
     assert state["issues"]["123"]["status"] == "escalated"
     assert state["issues"]["123"]["escalation_reason"] == "conflict_rework_attempts_cap_exceeded"
-    # Issue #2900: the escalation stamped its anchor -- the live head at the
-    # escalation pass, still the merge lane's skip anchor three passes later.
     assert state["prs"]["456"]["conflict_rework_attempts_escalated_head"] == "sha-abc123"
     expected_final_attempts = config.review.max_conflict_rework_attempts + 1
     assert state["prs"]["456"]["conflict_rework_attempts"] == expected_final_attempts
@@ -386,15 +325,6 @@ def test_merge_ready_conflict_rework_dispatch_bounded_by_cap_across_repeated_eva
 def test_merge_ready_conflict_carry_forward_resets_counter_before_dispatch(
     tmp_path: Path,
 ) -> None:
-    """Issue #456 rework: a verdict carry-forward resets the failed-attempt
-    counter and must not be defeated by the stale dispatch decision.
-
-    A PR whose head moved but whose cumulative diff is unchanged carries the
-    approved verdict forward and resets ``consecutive_failed_merge_attempts``.
-    If the PR is still CONFLICTING after the head move, the dispatch gate must
-    re-read the counter fresh and debounce from the new baseline instead of
-    dispatching based on the pre-reset count.
-    """
     from charlie_work.config import AutoMergeConfig, DevinConfig
     from charlie_work.janitor import _calculate_patch_id
 
@@ -445,7 +375,6 @@ def test_merge_ready_conflict_carry_forward_resets_counter_before_dispatch(
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
     app.record_review(pr_number, "approved", summary="lgtm", verdict_provenance="fresh_llm_review")
 
-    # Two CONFLICTING passes with the original head bring the counter to 2.
     for _ in range(2):
         result = app.merge_ready(pr_number, merge=False)
         assert result.data["merge_conflict"] is True
@@ -455,8 +384,6 @@ def test_merge_ready_conflict_carry_forward_resets_counter_before_dispatch(
     assert state["issues"][str(issue_number)]["status"] == "approved"
     assert state["prs"][str(pr_number)]["consecutive_failed_merge_attempts"] == 2
 
-    # The PR head advances, but the cumulative diff is unchanged, so the
-    # approved verdict carries forward and resets the failed-attempt counter.
     fake_gh.prs[0]["headRefOid"] = new_head
     fake_gh.diffs[pr_number] = diff_text
 
@@ -482,13 +409,6 @@ def test_merge_ready_conflict_carry_forward_resets_counter_before_dispatch(
 def test_merge_ready_conflict_dispatch_rechecks_issue_status_under_lock(
     tmp_path: Path,
 ) -> None:
-    """Issue #456 rework: the conflict-rework dispatch gate re-reads issue
-    status under lock after the network-I/O window.
-
-    If a concurrent pass moves the linked issue into an in-flight state while
-    this pass is fetching checks/diff/containment, dispatch must bail silently
-    and must not clobber the in-flight status or dispatch a duplicate rework.
-    """
     from charlie_work.config import AutoMergeConfig
 
     class RaceGitHub(FakeGitHub):
@@ -497,8 +417,6 @@ def test_merge_ready_conflict_dispatch_rechecks_issue_status_under_lock(
             self.state_file = state_file
 
         def pr_checks(self, number: int):
-            # Simulate a concurrent pass transitioning the issue to 'dispatched'
-            # while this merge_ready pass was blocked on network I/O.
             with state_lock(self.state_file):
                 state = load_state(self.state_file)
                 issue = state.setdefault("issues", {}).get("123")

@@ -1,9 +1,3 @@
-"""Review-queue carry-forward: file-set, binary, and rename edges.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1549, Track-1 wave 3/8):
-the file-set/binary half of the ``test_review_queue_*`` carry-forward seam -- changed-file-set, binary-content, and rename edge cases, plus the carry-forward event payload. Shared fakes and helpers in ``tests/_review_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -18,9 +12,6 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_review_queue_reports_stale_on_changed_file_set(tmp_path: Path) -> None:
-    """Issue #414: an identical line stream but a different set of changed
-    files (a file added/removed) is a real change and must not carry
-    forward via tier 2."""
     from charlie_work.janitor import _calculate_patch_id
 
     reviewed_diff = (
@@ -103,14 +94,9 @@ def test_review_queue_reports_stale_on_changed_file_set(tmp_path: Path) -> None:
 
 
 def test_review_queue_git_failure_in_tier2_falls_back_to_stale(tmp_path: Path) -> None:
-    """Issue #414: if the live diff cannot be fetched at all (gh/git failure),
-    tier 2 must fail closed to stale even when a tier-2 baseline is recorded
-    — never carry forward on uncertainty."""
     from charlie_work.janitor import _calculate_patch_id
 
     class FakeGitHubEmptyDiff(FakeGitHub):
-        """Simulates a gh/git failure: pr_diff always returns empty."""
-
         def pr_diff(self, number: int) -> str:
             return ""
 
@@ -190,11 +176,6 @@ def test_review_queue_git_failure_in_tier2_falls_back_to_stale(tmp_path: Path) -
 
 
 def test_review_queue_reports_stale_on_mixed_binary_content_change(tmp_path: Path) -> None:
-    """Issue #414 (review follow-up): a binary file's payload emits no +/-
-    lines, so a text hunk that's byte-identical alongside a binary asset
-    whose content genuinely changed (different git index blob hashes) must
-    NOT carry forward via tier 2 — the signature can't see binary content
-    and must fail closed instead of silently ignoring it."""
     from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 
     reviewed_diff = (
@@ -226,8 +207,6 @@ def test_review_queue_reports_stale_on_mixed_binary_content_change(tmp_path: Pat
     assert reviewed_patch_id != live_patch_id, "test fixture must have differing patch-ids"
     reviewed_signature = _diff_content_signature(reviewed_diff)
     live_signature = _diff_content_signature(live_diff)
-    # The bug this test guards against: without the has_binary gate, these
-    # signatures compare equal despite genuinely different binary content.
     assert reviewed_signature.changed_lines == live_signature.changed_lines
     assert reviewed_signature.changed_files == live_signature.changed_files
     assert reviewed_signature.has_binary is True
@@ -294,10 +273,6 @@ def test_review_queue_reports_stale_on_mixed_binary_content_change(tmp_path: Pat
 
 
 def test_review_queue_reports_stale_on_binary_only_content_change(tmp_path: Path) -> None:
-    """Issue #414 (review follow-up): a pure binary-only diff (no hunks at
-    all, so patch-id is empty on both sides) whose binary content genuinely
-    changed must still report stale, not silently carry forward through the
-    tier-2 signature fields (which never had any content to compare)."""
     from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 
     reviewed_diff = (
@@ -372,11 +347,6 @@ def test_review_queue_reports_stale_on_binary_only_content_change(tmp_path: Path
 def test_review_queue_carries_forward_identical_mixed_binary_and_text_via_tier1(
     tmp_path: Path,
 ) -> None:
-    """Issue #414 (review follow-up): a byte-identical mixed text+binary diff
-    (same index hash, same text) still carries forward — via tier 1's
-    patch-id match, since tier 2 is never reached when tier 1 already
-    succeeds. Confirms the has_binary gate does not regress the ordinary
-    identical-content case."""
     from charlie_work.janitor import _calculate_patch_id
 
     diff_text = (
@@ -442,18 +412,6 @@ def test_review_queue_carries_forward_identical_mixed_binary_and_text_via_tier1(
 def test_review_queue_stays_stale_with_empty_patch_id_from_rename(
     tmp_path: Path,
 ) -> None:
-    """Issue #414 (review follow-up, deliberately NOT fixed): a pure-rename
-    (100% similarity, no hunk) diff has no patch-id at all, even though it
-    has a valid tier-2 signature on file. Eligibility for both tiers gates
-    on ``reviewed_patch_id`` being recorded (matching #412 exactly) — an
-    earlier attempt to gate on the signature fields' presence instead was
-    reverted because ``record_review`` unconditionally records a signature
-    (possibly trivially empty) for every approved/request_changes decision,
-    which made unrelated no-op/placeholder diffs look like valid tier-2
-    baselines and wrongly carried forward verdicts whose head had actually
-    moved to different content (test_merge_ready_refuses_when_head_moved_
-    after_approval and siblings). This case stays conservatively stale;
-    tracked as a narrow follow-up rather than fixed here."""
     from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 
     rename_diff = (
@@ -528,9 +486,6 @@ def test_review_queue_stays_stale_with_empty_patch_id_from_rename(
 
 
 def test_review_queue_carry_forward_records_event(tmp_path: Path) -> None:
-    """Issue #638: the ``review_queue()`` carry-forward path (one of the three
-    previously-silent call sites) must record a carry-forward event, not just
-    mutate ``review-decision.json`` and ``state.json``."""
     from charlie_work.janitor import _calculate_patch_id
 
     diff_text = (

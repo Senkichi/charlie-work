@@ -1,22 +1,3 @@
-"""``fleet_loop`` health-baseline GC tests against a real on-disk fleet.json.
-
-Issue #1755 round-2: the registry-membership GC in
-``reconcile_fleet_health_baselines`` (fleet_health_baseline.py) is fed by
-``fleet_loop`` with the pass-start registry minus this pass's pruned keys,
-and must FAIL CLOSED -- ``_load_registry`` collapses a missing, corrupt, or
-empty ``fleet.json`` into ``{"repos": {}}``, so an empty derived set is
-indistinguishable from an unreadable registry and is passed as ``None``
-(GC disabled) rather than ``frozenset()`` (delete every repo-shaped key).
-
-Unlike ``test_fleet_dispatch_loop_pass.py``'s GC test, these do NOT mock
-``fleet_dispatch._load_registry`` -- the pass-start registry, the prune's
-own reload, and the derived membership set all go through the real loader,
-so the collapse behavior under test is the production one.
-
-Shared helpers and the autouse hermeticity fixtures live in
-``tests/_fleet_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -51,15 +32,6 @@ def test_fleet_loop_unreadable_or_empty_registry_preserves_health_baseline(
     registry_state: str,
     tmp_path: Path,
 ) -> None:
-    """Issue #1755 round-2 (fail-closed GC): ``_load_registry`` collapses a
-    missing, corrupt, or empty ``fleet.json`` into ``{"repos": {}}``
-    (fleet_registry.py:71-89). ``fleet_loop`` must not hand that to the
-    digest filter as ``frozenset()`` -- an empty registered-repo set read
-    literally would delete every ``/``-shaped baseline key, inverting #817's
-    "absence is not evidence" protection: a registry that cannot be
-    positively read as non-empty is evidence of nothing. With zero positive
-    registry reads the pass must leave every baseline key untouched.
-    """
     from charlie_work.config import NotifyConfig
 
     fleet_dir = tmp_path / "fleet"
@@ -70,8 +42,6 @@ def test_fleet_loop_unreadable_or_empty_registry_preserves_health_baseline(
         (fleet_dir / "fleet.json").write_text(
             json.dumps({"version": 1, "repos": {}}), encoding="utf-8"
         )
-    # "missing" writes no fleet.json at all; all three states collapse
-    # identically through _load_registry.
 
     baseline = {
         "owner/ghost:-1": "ERROR",
@@ -104,13 +74,6 @@ def test_fleet_loop_unreadable_or_empty_registry_preserves_health_baseline(
 def test_fleet_loop_gc_drops_baseline_key_for_repo_pruned_this_pass(
     tmp_path: Path,
 ) -> None:
-    """Issue #1755 round-2: the registered-repo set handed to the digest
-    filter is the pass-start registry minus keys pruned THIS pass (the prune
-    is what removes a stale entry from the membership view). A repo pruned
-    after its grace period has its baseline keys GC'd in the same pass; a
-    repo stale-but-within-grace keeps its keys (registered but unobserved --
-    the #817 protection); a never-registered key is residue and drops.
-    """
     from charlie_work.config import NotifyConfig, RuntimeConfig
 
     fleet_dir = tmp_path / "fleet"
@@ -122,8 +85,6 @@ def test_fleet_loop_gc_drops_baseline_key_for_repo_pruned_this_pass(
     fleet_json = {
         "version": 1,
         "repos": {
-            # repo_root gone AND last_seen past the 7-day grace -> pruned
-            # this pass -> absent from the derived registered set.
             "owner/dead": {
                 "repo_root": str(tmp_path / "dead"),
                 "name_with_owner": "owner/dead",
@@ -132,8 +93,6 @@ def test_fleet_loop_gc_drops_baseline_key_for_repo_pruned_this_pass(
                 "first_seen": old_ts,
                 "last_seen": old_ts,
             },
-            # repo_root gone but last_seen within grace -> skipped, NOT
-            # pruned -> still a registered (unobserved) member.
             "owner/missing": {
                 "repo_root": str(tmp_path / "missing"),
                 "name_with_owner": "owner/missing",

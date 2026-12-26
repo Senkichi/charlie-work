@@ -1,20 +1,3 @@
-"""Tests for issue #1894: reap_loop suppresses the
-``review_packet_template_stale`` WARNING for PR statuses beyond "escalated".
-
-The #1338 suppression names only "escalated", but the WARNING's
-non-convergence is also reachable through statuses that predicate
-deliberately does not cover (state.py documents why ``_escalation_flags``
-stays narrow -- a real policy boundary, not an oversight). The predicate
-itself lives in ``charlie_work.escalation._stale_template_warning_suppressed``
-(extracted out of ``reap_loop._loop_body`` to keep reap_loop.py under the
-800-line module cap); these tests exercise it end to end through
-``app.loop()``.
-
-Helpers shared with ``test_fix_review_packet_template_stale.py`` are
-INLINED here -- tests/test_zero_cross_test_import_guard.py (issue #1284)
-bans test_* -> test_* imports, so each test module is self-contained.
-"""
-
 from __future__ import annotations
 
 import json
@@ -28,12 +11,6 @@ from _fakes_github import FakeGitHub
 from _review_fixtures import _make_loop_app
 
 
-# ---------------------------------------------------------------------------
-# helpers duplicated from test_fix_review_packet_template_stale.py
-# (issue #1284 self-containment -- see module docstring)
-# ---------------------------------------------------------------------------
-
-
 def _pr_dir(tmp_path: Path, pr_number: int) -> Path:
     return tmp_path / ".var" / "charlie-work" / "prs" / f"pr-{pr_number}"
 
@@ -45,7 +22,6 @@ def _plant_packet(
     head_sha: str,
     template_sha: str | None,
 ) -> Path:
-    """Plant a review packet fixture with a stamped template digest."""
     pr_dir = _pr_dir(tmp_path, pr_number)
     pr_dir.mkdir(parents=True, exist_ok=True)
     pr_json: dict = {"number": pr_number, "headRefOid": head_sha}
@@ -74,14 +50,6 @@ def _pr456(head_sha: str) -> dict:
 def _make_loop_app_with_required_checks(
     tmp_path: Path, *, prs: list[dict], required_checks: tuple[str, ...]
 ) -> tuple[OrchestratorApp, FakeGitHub]:
-    """Build a loop() app whose janitor gate enforces ``required_checks``.
-
-    Mirrors ``_make_loop_app`` but configures required checks so the janitor
-    can actually fail (and then heal) on them -- the default
-    ``_approved_automerge`` leaves ``required_checks=()`` and the janitor is
-    vacuously green, which cannot exercise the janitor-diagnostics refresh
-    path the suppression predicate reads.
-    """
     from charlie_work.config import AutoMergeConfig, ReviewConfig
 
     config = OrchestratorConfig(
@@ -107,39 +75,9 @@ def _events_of_kind(state_path: Path, kind: str) -> list[dict]:
     return query_events(state_path, kind=kind)
 
 
-# ---------------------------------------------------------------------------
-# Issue #1894: the #1338 stale-template suppression names only "escalated".
-# This PR extends it to two more shapes, for different reasons:
-#
-# * janitor_blocked + is_missing_checks_only_block: the flag marks the
-#   TRANSIENT "required checks not yet reported" population (janitor.py --
-#   "Required check(s) missing" is the sole failure), durable only alongside
-#   ci_run_never_created_head (adapters.py). While the flag reads true on a
-#   pass, review()'s deterministic janitor gate short-circuits before packet
-#   regen, so the WARNING cannot converge while it holds.
-# * a "blocked" record on the PR or its linked issue (SINK_STATUSES' other
-#   member). Covered per the owner's #1894 amendment / #1897 proposal even
-#   though regen is NOT categorically unreachable: review()'s entry gate
-#   excludes only "escalated", so a blocked record still flows through
-#   review()'s main path -- janitor green regenerates the packet and flips
-#   status to "reviewing" in the same pass; janitor red rewrites status to
-#   "janitor_blocked". The suppression is deliberate one-shot silencing of
-#   a WARNING that carries no automated remediation while a human-owned
-#   record stands.
-#
-# review() is still called for these statuses: the janitor-diagnostics
-# refresh, ci_run_never_created detection, and the stale-checks-retrigger
-# self-heal lane all live inside review()'s main janitor-gate path, so
-# skipping the call would freeze the predicate's own inputs -- the same
-# #1397/#1443 frozen-diagnostics failure mode.
-# ---------------------------------------------------------------------------
-
-
 def _seed_pr_janitor_blocked_missing_checks(
     app: OrchestratorApp, pr_number: int, issue_number: int
 ) -> None:
-    """Mark a PR janitor_blocked on a missing-checks-only janitor failure --
-    the shape review()'s janitor-gate bookkeeping persists each pass."""
     from charlie_work.state import load_state, save_state, state_lock
 
     with state_lock(app.paths.state_file):
@@ -156,11 +94,6 @@ def _seed_pr_janitor_blocked_missing_checks(
 
 
 def _seed_pr_blocked(app: OrchestratorApp, pr_number: int, issue_number: int) -> None:
-    """Mark only the PR record as "blocked" in state.json -- the shape
-    record_review's blocked path persists (the other SINK_STATUSES member, a
-    judgment verdict parked on agent:human-needed). No issue record is
-    seeded, so a suppression here can only come from the PR-record sink
-    arm -- co-seeding the issue would mask which clause fired."""
     from charlie_work.state import load_state, save_state, state_lock
 
     with state_lock(app.paths.state_file):
@@ -174,8 +107,6 @@ def _seed_pr_blocked(app: OrchestratorApp, pr_number: int, issue_number: int) ->
 
 
 def _seed_issue_blocked(app: OrchestratorApp, issue_number: int) -> None:
-    """Mark only the linked issue as "blocked" (PR record left absent or
-    seeded separately) -- isolates the issue-record sink arm."""
     from charlie_work.state import load_state, save_state, state_lock
 
     with state_lock(app.paths.state_file):
@@ -190,25 +121,12 @@ def _seed_issue_blocked(app: OrchestratorApp, issue_number: int) -> None:
 def test_loop_skips_template_stale_warning_for_janitor_blocked_missing_checks(
     tmp_path: Path,
 ) -> None:
-    """A janitor_blocked PR whose sole janitor failure is required checks
-    not yet reported (is_missing_checks_only_block=True) cannot reach
-    packet regen while the flag holds -- review() short-circuits in the
-    deterministic janitor gate -- so the stale-template WARNING must not
-    re-fire every pass (issue #1894; the swole PR #298 shape). The flag
-    marks the TRANSIENT population (janitor.py): it is durable only
-    alongside ci_run_never_created_head, and review()'s per-pass refresh
-    lifts the suppression as soon as the checks report (proven by the
-    heal test below). review() is still called each pass -- the
-    janitor-diagnostics refresh and the ci_run_never_created /
-    stale-checks-retrigger lanes live inside it."""
     pr = _pr456("sha-same")
     app, fake_gh = _make_loop_app_with_required_checks(
         tmp_path, prs=[pr], required_checks=("Tests passed",)
     )
     current_sha = app._review_template_sha()
 
-    # The required check never reports -> the janitor keeps failing
-    # missing-checks-only and refresh-stamps is_missing_checks_only_block.
     fake_gh.pr_checks = lambda _number: []  # type: ignore[method-assign]
 
     _plant_packet(tmp_path, 456, head_sha="sha-same", template_sha="stale-digest")
@@ -224,17 +142,10 @@ def test_loop_skips_template_stale_warning_for_janitor_blocked_missing_checks(
 
     app.review = tracking_review  # type: ignore[method-assign]
 
-    # Run two passes -- the bug fired the WARNING every pass.
     app.loop(limit=0)
     app.loop(limit=0)
 
-    # review() WAS invoked each pass -- it re-runs the janitor gate (which
-    # refreshes janitor_ok/janitor_failures/is_missing_checks_only_block
-    # and owns the stale-checks retrigger lane), then short-circuits before
-    # packet regen.
     assert review_calls.count(456) == 2
-    # No staleness WARNING -- the regen is unreachable while the check stays
-    # missing, so the WARNING would spam identically without converging.
     events = _events_of_kind(paths_from_app(app), "review_packet_template_stale")
     assert not any(e.get("pr_number") == 456 for e in events)
 
@@ -242,14 +153,6 @@ def test_loop_skips_template_stale_warning_for_janitor_blocked_missing_checks(
 def test_loop_skips_template_stale_warning_for_blocked_pr_record(
     tmp_path: Path,
 ) -> None:
-    """Isolates the PR-record sink arm: status="blocked" on the PR record
-    ALONE (no issue record seeded, so neither the issue-sink nor the
-    escalated clause can fire, and the record is not janitor_blocked) must
-    suppress the WARNING. Single pass -- review() still runs and is
-    expected to move the PR record off "blocked" itself (this fixture's
-    body is janitor-red, so the janitor gate rewrites the status to
-    janitor_blocked), which is exactly why the blocked arm is one-shot
-    silencing rather than a claim that regen is unreachable."""
     from charlie_work.state import load_state
 
     pr = _pr456("sha-same")
@@ -274,20 +177,12 @@ def test_loop_skips_template_stale_warning_for_blocked_pr_record(
     assert review_calls.count(456) == 1
     events = _events_of_kind(paths_from_app(app), "review_packet_template_stale")
     assert not any(e.get("pr_number") == 456 for e in events)
-    # review()'s janitor gate moved the record off "blocked" within the
-    # same pass (janitor red -> janitor_blocked): the suppressed state is
-    # not parked-forever, and the predicate must be re-evaluated against
-    # whatever status the record carries next pass.
     assert load_state(app.paths.state_file)["prs"]["456"]["status"] != "blocked"
 
 
 def test_loop_skips_template_stale_warning_for_blocked_issue_no_pr_record(
     tmp_path: Path,
 ) -> None:
-    """Isolates the issue-record sink arm: status="blocked" on the linked
-    ISSUE alone, with NO PR record at all (so neither the PR-sink nor the
-    janitor_blocked+flag clause can fire), suppresses the WARNING on the
-    pass where the issue record reads blocked."""
     pr = _pr456("sha-same")
     app, _ = _make_loop_app(tmp_path, prs=[pr])
 
@@ -313,10 +208,6 @@ def test_loop_skips_template_stale_warning_for_blocked_issue_no_pr_record(
 def test_loop_skips_template_stale_warning_for_blocked_issue_nonsink_pr(
     tmp_path: Path,
 ) -> None:
-    """Same isolation as the no-PR-record case but with a live PR record
-    in a non-sink, non-janitor_blocked status ("reviewing", no
-    is_missing_checks_only_block): the issue record's "blocked" is the
-    only clause that can suppress."""
     from charlie_work.state import load_state, save_state, state_lock
 
     pr = _pr456("sha-same")
@@ -342,21 +233,9 @@ def test_loop_skips_template_stale_warning_for_blocked_issue_nonsink_pr(
 def test_loop_blocked_pr_green_janitor_converges_without_warning(
     tmp_path: Path,
 ) -> None:
-    """Pins the blocked arm's actual semantics for a janitor-GREEN PR
-    (body carries a tests/verification mention, so the gate passes):
-    review() is NOT gated by the suppression -- it regenerates the packet
-    with the current template in the same pass and stamps janitor_ok=True
-    (the status->"reviewing" flip lives in the same write, gated on
-    review_dispatch.enabled which defaults off here -- issue #868). The
-    WARNING is silenced for that one pass and the packet still converges:
-    deliberate one-shot silencing, not a regen-unreachable claim. The
-    pre-existing blocked tests use _pr456's bare 'Closes #123' body,
-    which is janitor-red, so only a green fixture proves this."""
     from charlie_work.state import load_state
 
     pr = _pr456("sha-same")
-    # Janitor-green body: linked issue via "Closes #" plus a tests
-    # mention satisfies _check_body's require_tests_or_rationale gate.
     pr["body"] = "Closes #123\n\nTests: regression coverage added."
     app, _ = _make_loop_app(tmp_path, prs=[pr])
     current_sha = app._review_template_sha()
@@ -367,12 +246,8 @@ def test_loop_blocked_pr_green_janitor_converges_without_warning(
     app.loop(limit=0)
     app.loop(limit=0)
 
-    # The WARNING never fired -- the one shot it would have produced on
-    # pass 1 was suppressed.
     events = _events_of_kind(paths_from_app(app), "review_packet_template_stale")
     assert not any(e.get("pr_number") == 456 for e in events)
-    # ...and the packet still converged: review() regenerated it with the
-    # current template digest and re-stamped the janitor verdict green.
     pr_json = json.loads((_pr_dir(tmp_path, 456) / "pr.json").read_text(encoding="utf-8"))
     assert pr_json["prompt_template_sha"] == current_sha
     pr_state = load_state(app.paths.state_file)["prs"]["456"]
@@ -383,12 +258,6 @@ def test_loop_blocked_pr_green_janitor_converges_without_warning(
 def test_loop_skips_template_stale_warning_for_swole_blocked_shape(
     tmp_path: Path,
 ) -> None:
-    """The production evidence shape (swole #196/PR #298): the linked
-    ISSUE carries status="blocked" while the PR record is janitor_blocked
-    on unreported required checks. Deliberately NOT an isolation test --
-    both the issue-sink and the janitor_blocked+flag clauses can fire here
-    (the per-clause isolation lives in the tests above); this pins the
-    combined shape the issue was filed on, across two passes."""
     pr = _pr456("sha-same")
     app, fake_gh = _make_loop_app_with_required_checks(
         tmp_path, prs=[pr], required_checks=("Tests passed",)
@@ -420,11 +289,6 @@ def test_loop_skips_template_stale_warning_for_swole_blocked_shape(
 def test_loop_fires_template_stale_warning_for_janitor_blocked_without_flag(
     tmp_path: Path,
 ) -> None:
-    """janitor_blocked alone is NOT enough for suppression -- a record that
-    lacks is_missing_checks_only_block (a different janitor failure class,
-    or a record persisted before the flag existed) still has live
-    remediation lanes, so the WARNING keeps firing. The suppression is
-    scoped to the non-convergent missing-checks-only shape only."""
     pr = _pr456("sha-same")
     app, fake_gh = _make_loop_app_with_required_checks(
         tmp_path, prs=[pr], required_checks=("Tests passed",)
@@ -435,10 +299,6 @@ def test_loop_fires_template_stale_warning_for_janitor_blocked_without_flag(
 
     _plant_packet(tmp_path, 456, head_sha="sha-same", template_sha="stale-digest")
 
-    # Seed janitor_blocked WITHOUT the flag (e.g. a record persisted by an
-    # older version): pass 1 must still fire the WARNING. review() then
-    # refreshes the real missing-checks shape, so pass 2 is suppressed --
-    # the flag flip across passes is itself the refresh staying live.
     from charlie_work.state import load_state, save_state, state_lock
 
     with state_lock(app.paths.state_file):
@@ -463,11 +323,6 @@ def test_loop_fires_template_stale_warning_for_janitor_blocked_without_flag(
 def test_loop_janitor_blocked_missing_checks_heals_when_check_appears(
     tmp_path: Path,
 ) -> None:
-    """Keeping review() on the call path is what lets the suppression lift:
-    once the missing check reports, the janitor gate passes and the packet
-    regenerates with the current template -- the PR converges instead of
-    wedging inside its own suppressed state. This is the property the
-    issue's "keep the janitor-diagnostics-refresh behavior" clause pins."""
     pr = _pr456("sha-same")
     app, fake_gh = _make_loop_app_with_required_checks(
         tmp_path, prs=[pr], required_checks=("Tests passed",)
@@ -475,8 +330,8 @@ def test_loop_janitor_blocked_missing_checks_heals_when_check_appears(
     current_sha = app._review_template_sha()
 
     checks_sequence: list[list[dict]] = [
-        [],  # pass 1: required check still missing
-        [{"name": "Tests passed", "state": "SUCCESS"}],  # pass 2: it reports
+        [],
+        [{"name": "Tests passed", "state": "SUCCESS"}],
     ]
     checks_calls: list[int] = []
 
@@ -492,8 +347,6 @@ def test_loop_janitor_blocked_missing_checks_heals_when_check_appears(
     app.loop(limit=0)
     app.loop(limit=0)
 
-    # review() regenerated the packet with the current template digest --
-    # the suppressed state converged instead of spamming.
     pr_json_path = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456" / "pr.json"
     pr_json = json.loads(pr_json_path.read_text(encoding="utf-8"))
     assert pr_json["prompt_template_sha"] == current_sha

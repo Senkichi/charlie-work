@@ -1,35 +1,3 @@
-"""Test impact selection for the worker loop and the local merge gate.
-
-charlie-work never selects tests itself. It wraps the repository's own runner in
-``ci-fleet test``, which picks the tests a change can affect, runs the full suite
-whenever it cannot be sure, and exits with the runner's exit code. This module is
-the one place that derives what the wrapper needs: its executable, the repo slug
-and the base ref.
-
-The executable is the ``ci-fleet`` console script beside this interpreter:
-``ci-fleet`` is a charlie-work dependency, so the two share a venv
-(``Scripts/ci-fleet.exe`` on Windows, ``bin/ci-fleet`` elsewhere). Nothing here
-imports ``ci_fleet.selection``; the wrapper is only ever a subprocess.
-
-Everything fails soft. When the wrapper cannot be used -- no executable,
-``enabled = false`` in the repo's ``ci-fleet.toml``, no slug or no base --
-``resolve_selection`` says why, the callers keep today's commands, and the
-reason is recorded as an event.
-
-A usable wrapper can still be useless: when the repo's selection map is stale
-(or missing) ``ci-fleet test`` runs the whole suite, which for a worker is a serial
-run that outlasts its foreground limit. ``probe_selection`` asks the selector
-itself whether it can narrow anything; when it can only answer ``full`` the prompt
-keeps the hand-picked targeted command (reason ``selection-full``) and returns to
-the wrapper by itself once the map is fresh again. The merge gate is not probed: a
-full run there is the correct fail-open.
-
-The answer belongs to the repo, not to the prompt (issue #2921). ``worker_selection``
-resolves it, probe included, once per pass per repo and reuses it for every prompt
-the pass renders, and it writes its fallback event when the answer changes, not for
-every prompt. Both halves live in ``selection_answer``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -49,22 +17,15 @@ from .subprocess_runner import run_captured
 CI_FLEET_EXE_NAME = "ci-fleet.exe" if os.name == "nt" else "ci-fleet"
 CI_FLEET_CONFIG = "ci-fleet.toml"
 GIT_TIMEOUT_SECONDS = 30
-# ``shadow-status`` is one ledger read; the bound only stops a wedged process
-# from holding the merge gate. A timeout reads as "window not met" (shadow).
 SHADOW_STATUS_TIMEOUT_SECONDS = 60
-# ``select`` reads the selection map and diffs two refs (about 2 seconds live); the
-# bound only stops a wedged process from holding up a prompt render.
 SELECT_PROBE_TIMEOUT_SECONDS = 60
 
-# Why the wrapper is not used. ``disabled`` is the repo's own choice; the rest are faults.
-# ``selection-full`` is a usable wrapper that can only run everything (see ``probe_selection``).
 NO_EXECUTABLE = "no-executable"
 DISABLED = "disabled"
 NO_REPO = "no-repo"
 NO_BASE = "no-base"
 SELECTION_FULL = "selection-full"
 
-# The gate's two wrapped modes. ``shadow`` records the selection and runs everything.
 SHADOW = "shadow"
 ENFORCED = "enforced"
 
@@ -73,8 +34,6 @@ _GITHUB_REMOTE = re.compile(r"github\.com[:/]+([^/\s]+)/([^/\s]+?)(?:\.git)?/*$"
 
 @dataclass(frozen=True)
 class SelectionTarget:
-    """What ``ci-fleet test`` needs: its executable, the repo slug and the base ref."""
-
     exe: Path
     repo: str
     base: str
@@ -82,34 +41,23 @@ class SelectionTarget:
 
 @dataclass(frozen=True)
 class SelectionUnavailable:
-    """Why the wrapper cannot be used; the caller keeps today's command."""
-
     reason: str
     detail: str = ""
 
 
 @dataclass(frozen=True)
 class GateSelection:
-    """The merge gate's suite argv, and whether (and how) it was wrapped."""
-
     argv: tuple[str, ...]
     mode: str
     detail: str = ""
 
 
 def ci_fleet_executable() -> Path | None:
-    """The ``ci-fleet`` console script beside this interpreter, else None."""
     exe = Path(sys.executable).parent / CI_FLEET_EXE_NAME
     return exe if exe.is_file() else None
 
 
 def selection_disabled(repo_root: Path) -> bool:
-    """True only for an explicit ``[test_selection] enabled = false``.
-
-    A missing or malformed file is not a reason to skip the wrapper: ``ci-fleet
-    test`` reads the same file, and on a config error it runs the full suite and
-    records why.
-    """
     try:
         data = tomllib.loads((repo_root / CI_FLEET_CONFIG).read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError):
@@ -119,12 +67,6 @@ def selection_disabled(repo_root: Path) -> bool:
 
 
 def repo_slug(repo_root: Path) -> str | None:
-    """``owner/name`` from a GitHub ``origin``; ``local/<directory>`` with no ``origin``.
-
-    ``local/<directory>`` is the identity the local backend reports for a repo with
-    no remote (``LocalFileGitHub.name_with_owner``), so selections are recorded
-    under the name the nightly uses. An ``origin`` that is not GitHub yields None.
-    """
     remotes = run_captured(["git", "remote"], cwd=repo_root, timeout_seconds=GIT_TIMEOUT_SECONDS)
     if not remotes.ok:
         return None
@@ -140,12 +82,6 @@ def repo_slug(repo_root: Path) -> str | None:
 
 
 def selection_base(repo_root: Path, configured_base_ref: str) -> str | None:
-    """The ref worker branches start from: ``dispatch.base_ref``, else ``origin/<default>``.
-
-    A repo with no ``origin`` bases workers on local ``HEAD``. Inside a worker's
-    worktree that would name the worker's own commit, so the main worktree's branch
-    is used instead. None when neither resolves.
-    """
     from .local_lane import local_base_branch
     from .worktree import _resolve_default_branch_ref
 
@@ -163,10 +99,6 @@ def selection_base(repo_root: Path, configured_base_ref: str) -> str | None:
 def resolve_selection(
     repo_root: Path | None, *, configured_base_ref: str = "", base: str | None = None
 ) -> SelectionTarget | SelectionUnavailable:
-    """Everything ``ci-fleet test`` needs, or why it cannot be used.
-
-    ``base`` (the gate's resolved base sha) replaces the base derivation.
-    """
     if repo_root is None:
         return SelectionUnavailable(NO_REPO, "no repository root")
     exe = ci_fleet_executable()
@@ -186,15 +118,6 @@ def resolve_selection(
 
 
 def probe_selection(target: SelectionTarget, repo_root: Path) -> SelectionUnavailable | None:
-    """Ask ``ci-fleet select`` whether it can narrow anything; unavailable when it can only say full.
-
-    The probe diffs the base against itself. An empty diff cannot trigger any
-    diff-dependent reason, so a ``full`` verdict there (``map-stale``, ``no-map``,
-    ``map-project-dir``) holds for every change the worker will make. Every other
-    outcome -- ``selected``, a non-zero exit, a timeout, output that is not one JSON
-    object, a missing ``mode`` -- returns None, so the prompt keeps ``ci-fleet test``
-    exactly as it did before the probe existed.
-    """
     result = run_captured(
         [
             str(target.exe),
@@ -236,22 +159,6 @@ def worker_selection(
     payload: Mapping[str, object],
     probe: bool = True,
 ) -> SelectionTarget | None:
-    """``resolve_selection`` for a worker or rework prompt, recording why it fell back.
-
-    With ``probe`` (``dispatch.worker_selection_probe``) a usable target is also
-    checked by ``probe_selection``; a selector that can only answer ``full`` falls
-    back like any other unavailable wrapper, through the same event.
-
-    Issue #2921: the answer is resolved once per pass per repo (``once_per_pass``),
-    so rendering N prompts in a pass runs ``ci-fleet select`` at most once; and the
-    event is written when the repo's answer or its reason changes
-    (``settle_answer``), not for every prompt. ``payload`` therefore names the
-    prompt that happened to observe the change.
-
-    ``log_event`` (not ``_record_event``): prompts are rendered outside the state
-    lock, like ``_build_module_map_value``. With no repo root (test callers only)
-    there is nothing to report.
-    """
     if repo_root is None:
         return None
     key = (str(repo_root), configured_base_ref, probe, str(state_file))
@@ -271,7 +178,6 @@ def _resolve_and_report(
     payload: Mapping[str, object],
     probe: bool,
 ) -> SelectionTarget | None:
-    """The uncached body of ``worker_selection``: resolve, probe, and report a change."""
     from .instrumentation import log_event
 
     baseline = worker_selection_answer_path(state_file.parent)
@@ -279,7 +185,6 @@ def _resolve_and_report(
     if isinstance(selection, SelectionTarget):
         unavailable = probe_selection(selection, repo_root) if probe else None
         if unavailable is None:
-            # A usable wrapper clears the baseline, so a later fallback reports afresh.
             settle_answer(baseline, None)
             return selection
         selection = unavailable
@@ -306,10 +211,6 @@ def _resolve_and_report(
 
 
 def worker_command(target: SelectionTarget, runner: str, flags: str) -> str:
-    """The worker's one test command: ``ci-fleet test`` around the repo's runner.
-
-    Forward slashes and shell quoting keep the line valid in bash and PowerShell.
-    """
     return " ".join(
         [
             shlex.quote(target.exe.as_posix()),
@@ -328,11 +229,6 @@ def worker_command(target: SelectionTarget, runner: str, flags: str) -> str:
 
 
 def shadow_window_met(exe: Path, repo: str, *, cwd: Path) -> bool:
-    """``ci-fleet nightly shadow-status --repo`` exited 0: the shadow window is met.
-
-    Any other outcome (exit 1, a timeout, a missing subcommand) keeps the gate in
-    shadow, which runs the full suite.
-    """
     result = run_captured(
         [str(exe), "nightly", "shadow-status", "--repo", repo],
         cwd=cwd,
@@ -344,10 +240,6 @@ def shadow_window_met(exe: Path, repo: str, *, cwd: Path) -> bool:
 def gate_argv(
     target: SelectionTarget, suite_argv: Sequence[str], *, head: str, shadow: bool
 ) -> list[str]:
-    """The gate's suite argv inside ``ci-fleet test --context gate``.
-
-    The wrapper runs the suite itself; its selection is never spliced into argv.
-    """
     return [
         str(target.exe),
         "test",
@@ -368,12 +260,6 @@ def gate_argv(
 def gate_selection(
     repo_root: Path, suite_argv: Sequence[str], *, head: str | None, base: str | None
 ) -> GateSelection:
-    """Wrap the merge gate's suite, in shadow until the repo's shadow window is met.
-
-    The switch to enforcement is read from the ledger on every launch, so it
-    needs no follow-up change. Fails open: the argv is returned unchanged with
-    the reason as ``mode``.
-    """
     if not head or not base:
         return GateSelection(tuple(suite_argv), NO_BASE, "gate head or base unresolved")
     selection = resolve_selection(repo_root, base=base)

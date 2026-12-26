@@ -1,14 +1,3 @@
-"""Issue #2086: worker role chain, app level, through the real launch gate.
-
-Two repos share one fleet directory (conftest's ``CHARLIE_WORK_FLEET_DIR``).
-A quota death classified on repo A's primary-entry session restricts that
-``(harness, model)`` fleet-wide, so repo B's next launch -- fresh dispatch or
-remote rework -- selects the next chain entry and carries the fallback fields;
-when the restriction expires the next launch is back on the primary; with every
-entry restricted the lane defers with no launch. The fallback session is then
-classified with its own recorded harness and restricts its own key.
-"""
-
 from __future__ import annotations
 
 import json
@@ -81,7 +70,6 @@ def _app(
 
 
 def _spy(fake_host, log_text: str = QUOTA_LOG) -> list[tuple[AdapterSettings, SessionRequest]]:
-    """Fake ``dispatch_sessions`` that writes the sidecar a real launch would."""
     calls: list[tuple[AdapterSettings, SessionRequest]] = []
 
     def _fake(_repo_root, _manifest, _results, settings, requests):
@@ -102,8 +90,6 @@ def _spy(fake_host, log_text: str = QUOTA_LOG) -> list[tuple[AdapterSettings, Se
                         "log_path": str(log_path),
                         "branch": request.branch_name,
                         "started_at": "2026-09-30T00:00:00Z",
-                        # A cloud launch records its own adapter kind; the reader
-                        # defaults a record without one to claude-code.
                         **(
                             {"adapter_kind": settings.adapter}
                             if settings.adapter == "claude-cloud"
@@ -136,14 +122,12 @@ def _run(app: OrchestratorApp, lane: str) -> Any:
 
 
 def _launched_entry(settings: AdapterSettings) -> tuple[str, str]:
-    """The (harness, model) a launch actually pins, read from the adapter carriers."""
     if settings.adapter == "claude-code":
         return (settings.adapter, settings.config.worker.model)
     return (settings.adapter, settings.worker_model)
 
 
 def _classify_dead(app: OrchestratorApp) -> list[tuple[str, str | None, str | None]]:
-    """Run the real reap classification over every sidecar (sidecar-typed harness)."""
     out = []
     for view in iter_workers(app._layout.sessions_dir):
         profile = profile_for(view.adapter_kind)
@@ -167,7 +151,6 @@ def test_quota_death_on_primary_moves_other_repo_to_fallback_and_back(
     repo_a = _app(tmp_path / "a", lane)
     repo_b = _app(tmp_path / "b", lane)
 
-    # Repo A launches on the primary; its session is stamped with entry 0.
     _run(repo_a, lane)
     assert [_launched_entry(s) for s, _ in calls] == [PRIMARY.key]
     assert _stamp(repo_a, PRIMARY.harness) == {
@@ -177,12 +160,10 @@ def test_quota_death_on_primary_moves_other_repo_to_fallback_and_back(
         "chain_index": 0,
     }
 
-    # Its death is classified quota_exhausted -> the primary is restricted fleet-wide.
     [(adapter_kind, kind, until)] = _classify_dead(repo_a)
     assert (adapter_kind, kind) == ("claude-code", "quota_exhausted")
     assert set(role_quota_ledger.load_restrictions()) == {PRIMARY.key}
 
-    # Repo B (no per-repo throttle of its own) launches on the fallback.
     calls.clear()
     result = _run(repo_b, lane)
     assert [_launched_entry(s) for s, _ in calls] == [FALLBACK.key], result.message
@@ -194,8 +175,6 @@ def test_quota_death_on_primary_moves_other_repo_to_fallback_and_back(
     assert (payload["harness"], payload["model"]) == FALLBACK.key
     assert payload["skipped"] == [{**PRIMARY.to_payload(), "index": 0, "until": until}]
 
-    # The fallback session dies too; it is classified with ITS OWN harness and
-    # restricts its own key, not the primary's.
     classified = _classify_dead(repo_b)
     assert [(k, fk) for k, fk, _ in classified] == [("devin", "quota_exhausted")]
     assert set(role_quota_ledger.load_restrictions()) == {PRIMARY.key, FALLBACK.key}
@@ -245,7 +224,6 @@ def test_expired_restriction_returns_to_primary(tmp_path: Path, fake_host, lane:
 def test_per_repo_window_the_ledger_does_not_explain_still_blocks(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """An operator hold / pre-ledger throttle outlasting every ledger entry blocks."""
     calls = _spy(fake_host)
     role_quota_ledger.record_restriction(
         PRIMARY.harness,
@@ -266,8 +244,6 @@ def test_per_repo_window_the_ledger_does_not_explain_still_blocks(
 
 @LANES
 def test_length_one_chain_is_unchanged_by_the_ledger(tmp_path: Path, fake_host, lane: str) -> None:
-    """Existing behavior: no fallbacks -> the primary launches regardless of the
-    ledger, and a per-repo throttle blocks exactly as before."""
     calls = _spy(fake_host)
     role_quota_ledger.record_restriction(
         PRIMARY.harness,
@@ -299,8 +275,6 @@ def test_length_one_chain_is_unchanged_by_the_ledger(tmp_path: Path, fake_host, 
 def test_same_repo_throttle_explained_by_the_ledger_is_covered(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """The dying repo's own per-repo window (same ``until`` as the ledger entry,
-    written by ``persist_failure``) does not stop it launching the fallback."""
     calls = _spy(fake_host)
     until = (datetime.now(UTC) + timedelta(hours=2)).replace(microsecond=0)
     until_z = until.isoformat().replace("+00:00", "Z")
@@ -319,7 +293,6 @@ def test_same_repo_throttle_explained_by_the_ledger_is_covered(
 
 
 def _hold(app: OrchestratorApp, until: datetime, **provenance: str | None) -> None:
-    """Write a per-repo throttle window; ``provenance`` is reason/adapter_kind."""
     until_z = until.replace(microsecond=0).isoformat().replace("+00:00", "Z")
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -338,8 +311,6 @@ def _restrict(entry: RoleEntry, until: datetime) -> None:
 def test_unstamped_hold_ending_before_a_skipped_entrys_restriction_still_blocks(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """An operator hold (no provenance) that is SHORTER than the primary's ledger
-    restriction used to be waved through as "explained"; it must still block."""
     calls = _spy(fake_host)
     _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", lane)
@@ -353,8 +324,6 @@ def test_unstamped_hold_ending_before_a_skipped_entrys_restriction_still_blocks(
 def test_hold_is_not_explained_by_a_restriction_on_an_unselected_later_entry(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """Primary free, only the FALLBACK restricted: selection skipped nothing, so
-    even a fully stamped quota window on the primary's adapter blocks."""
     calls = _spy(fake_host)
     _restrict(FALLBACK, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", lane)
@@ -374,7 +343,7 @@ def test_stamped_window_on_an_adapter_no_skipped_entry_uses_still_blocks(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
     calls = _spy(fake_host)
-    _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=3))  # claude-code skipped
+    _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", lane)
     _hold(
         app,
@@ -390,8 +359,6 @@ def test_stamped_window_on_an_adapter_no_skipped_entry_uses_still_blocks(
 def test_under_lock_throttle_read_applies_the_same_attribution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stamped: bool
 ) -> None:
-    """The window lands AFTER the lock-free pre-check (written from inside the
-    governor call), so only the authoritative under-lock read can see it."""
     _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", FRESH)
     real_governor = app._apply_concurrency_governor
@@ -412,21 +379,13 @@ def test_under_lock_throttle_read_applies_the_same_attribution(
     else:
         assert isinstance(outcome, WorkerLaunchDeferral), outcome
         assert outcome.reason == REASON_PROVIDER_THROTTLED
-        assert outcome.governor is not None  # came from the under-lock gate, not the pre-check
-
-
-# ---------------------------------------------------------------------------
-# Issue #2279: the per-repo window's own (harness, model) stamp
-# ---------------------------------------------------------------------------
+        assert outcome.governor is not None
 
 
 @LANES
 def test_fallback_stamped_window_is_covered_once_the_primary_recovers(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """B's quota death armed a window stamped (devin-shell, swe-2). The primary
-    is free, so selection skipped nothing -- only the stamp attributes the
-    window to the still-restricted fallback, and the launch proceeds on A."""
     calls = _spy(fake_host)
     _restrict(FALLBACK, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", lane)
@@ -446,8 +405,6 @@ def test_fallback_stamped_window_is_covered_once_the_primary_recovers(
 def test_window_stamped_with_the_selected_entry_itself_still_blocks(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """An entry's own death window is never covered -- the stamp equal to the
-    selected entry is the one attribution the rule must refuse."""
     calls = _spy(fake_host)
     app = _app(tmp_path / "b", lane)
     _hold(
@@ -467,8 +424,6 @@ def test_window_stamped_with_the_selected_entry_itself_still_blocks(
 def test_fallback_stamped_window_still_blocks_when_its_ledger_entry_is_shorter(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
-    """The ledger explains the window only through the stamped entry's
-    restriction; a window outliving it is part unexplained and blocks."""
     calls = _spy(fake_host)
     _restrict(FALLBACK, datetime.now(UTC) + timedelta(hours=1))
     app = _app(tmp_path / "b", lane)
@@ -488,8 +443,6 @@ def test_fallback_stamped_window_still_blocks_when_its_ledger_entry_is_shorter(
 def test_under_lock_throttle_read_applies_the_stamped_entry_attribution(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """#2279 under-lock arm: the stamped window lands after the lock-free
-    pre-check; the authoritative read applies the same coverage."""
     _restrict(FALLBACK, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", FRESH)
     real_governor = app._apply_concurrency_governor

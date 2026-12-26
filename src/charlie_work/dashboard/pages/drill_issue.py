@@ -1,11 +1,3 @@
-"""Issue and PR drill-down page: current state, stage lanes, lead time, full timeline.
-
-The lane chart and the stage-time column beside it are drawn from the same visits
-(``IssueDrill.spans``), and the takeaway is computed from those bands. Reconstructed (approx.)
-times are drawn hollow and dashed and say so in words; the exact path replaces them once
-``lifecycle_transition`` events exist (issue #2226).
-"""
-
 from __future__ import annotations
 
 from datetime import datetime, tzinfo

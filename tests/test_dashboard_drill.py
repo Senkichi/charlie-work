@@ -1,5 +1,4 @@
 # ruff: noqa: F811  (the imported fixtures are re-bound as test parameters)
-"""Drill-down read models (``dashboard/drill``) over DBs built by the real writers."""
 
 from __future__ import annotations
 
@@ -41,7 +40,6 @@ def _emit_pass_events(f) -> None:
 
 @pytest.fixture
 def built(fleet):
-    """Rolled-up dashboard.db plus alpha events carrying the loop pass's correlation id."""
     _emit_pass_events(fleet)
     result = rollup.run_rollup(fleet.sources(), NOW)
     assert result.errors == ()
@@ -50,12 +48,6 @@ def built(fleet):
 
 @pytest.fixture(scope="module")
 def built_module(fleet_module):
-    """Module-scoped twin of ``built`` for read-only drill consumers.
-
-    Tests that ``emit`` or write into the shared events.db/dashboard.db still
-    take the function-scoped ``built``; the fleet + rollup previously rebuilt
-    for every reader (ledger #3381 flagged the shard carrying this file).
-    """
     _emit_pass_events(fleet_module)
     result = rollup.run_rollup(fleet_module.sources(), NOW)
     assert result.errors == ()
@@ -78,19 +70,18 @@ def test_issue_timeline_stage_times_and_approx(built_module) -> None:
         ("Merged", "reconcile"),
     ]
     assert got.timeline[0].ts == "2026-10-01T08:06:00Z"
-    assert got.timeline[0].ts_local == "2026-10-01T01:06:00-07:00"  # local, not UTC
-    assert got.timeline[1].approx is True  # reconcile-detected merge
+    assert got.timeline[0].ts_local == "2026-10-01T01:06:00-07:00"
+    assert got.timeline[1].approx is True
     assert got.known and got.history_from is not None
 
 
 def test_issue_with_dispatch_open_stage_and_worker_exit(built_module) -> None:
-    now = NOW + timedelta(hours=1)  # 2h after the 08:00 dispatch... 09:xx later
+    now = NOW + timedelta(hours=1)
     got = drill.issue_drill(ALPHA, 2195, built_module.sources().db_path, None, now)
     assert isinstance(got, drill.IssueDrill)
     kinds = [e.event_kind for e in got.timeline]
     assert kinds == ["dispatch_rework", "session_exited"]
     assert got.timeline[1].detail == "stalled, DEAD"
-    # no PR-opened/dispatched pair for 2195: nothing to time, and it is flagged approx
     assert got.stage_times == () and got.lead_seconds is None and got.approx
 
 
@@ -121,13 +112,10 @@ def test_stage_time_accumulates_across_revisits_and_counts_open_visit(built) -> 
     got = drill.issue_drill(ALPHA, 900, built.sources().db_path, None, now)
     assert isinstance(got, drill.IssueDrill)
     by = {s.stage: s for s in got.stage_times}
-    # the in_progress span closes at the first PR-opened signal; the later pr_opened row is a
-    # revisit only for pr_open (08:10 -> claim 08:50, then 08:40 start has no prior close).
     assert by["in_progress"].seconds == 600 and by["in_progress"].visits == 1
-    assert by["reviewing"].open_now and by["reviewing"].seconds == 600  # claimed 08:50, now 09:00
+    assert by["reviewing"].open_now and by["reviewing"].seconds == 600
     assert by["needs_rework"].visits == 1 and by["needs_rework"].seconds == 600
     assert got.approx is True
-    # PR view of the same item maps to the issue and sees its PR-less dispatch row
     pr = drill.pr_drill(ALPHA, 901, built.sources().db_path, None, now)
     assert isinstance(pr, drill.IssueDrill)
     assert pr.kind == "pr" and pr.issue == 900
@@ -147,7 +135,7 @@ def test_exact_path_once_lifecycle_transitions_exist(built) -> None:
     assert isinstance(got, drill.IssueDrill)
     assert got.approx is False
     ip = next(s for s in got.stage_times if s.stage == "in_progress")
-    assert ip.visits == 2 and ip.seconds == 1800 + 600  # accumulated across revisits
+    assert ip.visits == 2 and ip.seconds == 1800 + 600
 
 
 def test_escalations_show_reason_and_current_state_from_snapshot(built_module) -> None:
@@ -168,15 +156,11 @@ def test_escalations_show_reason_and_current_state_from_snapshot(built_module) -
         70,
         True,
     )
-    # snapshot-only item: unknown to history, still known via the snapshot
     only = drill.pr_drill(ALPHA, 70, built_module.sources().db_path, snap, NOW)
     assert isinstance(only, drill.IssueDrill) and only.issue == 2060 and only.known
 
 
 def test_verdict_missed_entry_prefers_detail_then_reason(built_module) -> None:
-    """Issue #2476: the timeline's missed-verdict entry shows the
-    human-readable ``detail`` when present -- ``reason`` is now a stable
-    token -- and falls back to ``reason`` for rows with no detail."""
     got = drill.issue_drill(ALPHA, 2084, built_module.sources().db_path, None, NOW)
     assert isinstance(got, drill.IssueDrill)
     missed = [e for e in got.timeline if e.event_kind == "review_verdict_missed"]
@@ -197,26 +181,17 @@ def test_unknown_item_is_a_value_not_an_error(built_module) -> None:
     assert isinstance(got, drill.IssueDrill) and not got.known and got.timeline == ()
 
 
-# Issue #3316 ci-fleet dedupe: the report scored the four owner/alpha
-# candidates "equal" to the kept [owner/alpha--3] leaf because every row runs
-# identical line coverage through check_number (dashboard/drill/types.py) --
-# coverage-equal is not assertion-equal. check_number rejects via one
-# compound guard with four independent arms (bool, non-int, 0 < n, n <=
-# MAX_NUMBER), and each flagged row asserts a distinct arm or boundary the
-# -3 row cannot reach. All rows are kept per the issue's justify option:
-# removing a leaf id would fail the collect-only gate (#1538), whose only
-# waiver is the operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize(
     ("repo", "number"),
     [
         ("../etc", 1),
         ("owner/alpha/x", 1),
         ("owner/..", 1),
-        ("owner/alpha", -3),  # kept leaf: the 0 < n lower-bound arm, interior value
-        ("owner/alpha", 0),  # lower-bound boundary: a `n < 0` or `0 <= n` slip accepts it, -3 cannot tell
-        ("owner/alpha", True),  # bool arm: True is an int in range -- only the isinstance(bool) guard rejects it
-        ("owner/alpha", "7"),  # non-int arm: pins DrillError-as-value, not a TypeError escaping the guard
-        ("owner/alpha", 10**12),  # n <= MAX_NUMBER upper-bound arm -- -3 never reaches it
+        ("owner/alpha", -3),
+        ("owner/alpha", 0),
+        ("owner/alpha", True),
+        ("owner/alpha", "7"),
+        ("owner/alpha", 10**12),
     ],
 )  # fmt: skip
 def test_invalid_input_returns_error_before_touching_db(tmp_path, repo, number) -> None:
@@ -224,7 +199,7 @@ def test_invalid_input_returns_error_before_touching_db(tmp_path, repo, number) 
     for fn in (drill.issue_drill, drill.pr_drill):
         got = fn(repo, number, missing, None, NOW)
         assert got == drill.DrillError("invalid", got.message)  # type: ignore[union-attr]
-    assert not missing.exists()  # a read never creates the database
+    assert not missing.exists()
 
 
 def test_missing_dashboard_db_is_unavailable(tmp_path) -> None:
@@ -235,9 +210,6 @@ def test_missing_dashboard_db_is_unavailable(tmp_path) -> None:
 def test_naive_now_rejected(built_module) -> None:
     got = drill.issue_drill(ALPHA, 1, built_module.sources().db_path, None, datetime(2026, 10, 1))
     assert isinstance(got, drill.DrillError) and got.code == "invalid"
-
-
-# --- repo -----------------------------------------------------------------------------------
 
 
 def _model(*keys: str):
@@ -274,11 +246,10 @@ def test_repo_drill_live_and_history(built_module) -> None:
         CID, True, 0, 2, 3
     )  # fmt: skip
     assert p.started_local == "2026-10-01T01:00:00-07:00"
-    assert [m.issue for m in got.merges] == [2199]  # reconcile-detected merge, flagged
+    assert [m.issue for m in got.merges] == [2199]
     assert got.merges[0].approx is True
     assert {e.issue for e in got.escalations} == {2060, 2200}
     assert got.history_error is None and got.history_from is not None
-    # per-repo scoping: beta's escalations/merges never leak into alpha's page
     beta = drill.repo_drill(BETA, model, built_module.sources().db_path)
     assert isinstance(beta, drill.RepoDrill) and beta.passes == () and beta.merges == ()
 
@@ -303,7 +274,6 @@ def test_repo_drill_errors(built_module) -> None:
 
 
 def test_a_fresh_dashboard_db_carries_the_merge_scan_index(fleet) -> None:
-    """merges_for's firsts scan is backed by issue_milestones (source, milestone)."""
     assert rollup.run_rollup(fleet.sources(), NOW).errors == ()
     conn = fleet.db()
     names = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'index'")}
@@ -311,7 +281,6 @@ def test_a_fresh_dashboard_db_carries_the_merge_scan_index(fleet) -> None:
 
 
 def test_merges_for_dedups_a_pr_only_row_onto_its_linked_issue(fleet) -> None:
-    """A PR-only milestone shares its linked issue's key: two rows, one merge, first wins."""
     fleet.emit(
         fleet.beta, "2026-10-01T09:10:00Z", "finalize_externally_merged", {"pr_numbers": [555]}
     )
@@ -323,8 +292,6 @@ def test_merges_for_dedups_a_pr_only_row_onto_its_linked_issue(fleet) -> None:
     )
     assert rollup.run_rollup(fleet.sources(), NOW).errors == ()
     got = merges_for(fleet.db(), BETA, 20, TZ)
-    # without the linked-issue key both rows would survive; instead the earlier
-    # PR-only row is the item's first signal
     assert [(m.ts, m.issue, m.pr) for m in got] == [("2026-10-01T09:10:00Z", None, 555)]
 
 
@@ -340,7 +307,6 @@ def test_merges_for_keeps_a_pr_with_no_linked_issue(fleet) -> None:
 
 
 def test_merges_for_drops_a_reconcile_backfill_burst(fleet) -> None:
-    """BACKFILL_BURST reconcile-detected merges in one repo-hour are a catch-up pass."""
     for i in range(BACKFILL_BURST):
         fleet.emit(
             fleet.beta,
@@ -357,7 +323,6 @@ def test_merges_for_drops_a_reconcile_backfill_burst(fleet) -> None:
 
 
 def test_merges_for_applies_limit_after_the_backfill_drop(fleet) -> None:
-    """limit cuts what survives the drop — a burst newer than a real merge cannot starve it."""
     fleet.emit(
         fleet.beta,
         "2026-10-01T08:30:00Z",
@@ -377,14 +342,11 @@ def test_merges_for_applies_limit_after_the_backfill_drop(fleet) -> None:
         )
     assert rollup.run_rollup(fleet.sources(), NOW).errors == ()
     got = merges_for(fleet.db(), BETA, 1, TZ)
-    # newest-first with limit=1: if the drop ran after the limit the only returned row
-    # would be a burst reconcile, leaving nothing
     assert [(m.issue, m.pr, m.evidence) for m in got] == [(7, 8, "merge_succeeded")]
 
 
 def test_history_drill_down_and_now_agree_on_a_repos_merges(fleet) -> None:
-    """One dedup: History's merge count, the drill-down's list and Now's 24h count match."""
-    fleet.emit(  # merge reported by two kinds: one issue, one merge
+    fleet.emit(
         fleet.beta, "2026-10-01T06:00:00Z", "merge_succeeded", {"issue_number": 1, "pr_number": 10}
     )
     fleet.emit(
@@ -393,7 +355,7 @@ def test_history_drill_down_and_now_agree_on_a_repos_merges(fleet) -> None:
         "reconcile",
         {"kind": "merged_outside_orchestrator", "issue_number": 1, "pr_number": 10},
     )
-    fleet.emit(  # PR-only row later linked to its issue by a second row
+    fleet.emit(
         fleet.beta, "2026-10-01T07:00:00Z", "finalize_externally_merged", {"pr_numbers": [20]}
     )
     fleet.emit(
@@ -402,7 +364,7 @@ def test_history_drill_down_and_now_agree_on_a_repos_merges(fleet) -> None:
         "reconcile",
         {"kind": "merged_outside_orchestrator", "issue_number": 2, "pr_number": 20},
     )
-    fleet.emit(  # PR with no linked issue
+    fleet.emit(
         fleet.beta, "2026-10-01T08:00:00Z", "finalize_externally_merged", {"pr_numbers": [30]}
     )
     assert rollup.run_rollup(fleet.sources(), NOW).errors == ()
@@ -416,9 +378,6 @@ def test_history_drill_down_and_now_agree_on_a_repos_merges(fleet) -> None:
     fleet_wide = sum(len(rows) for rows in listed.values())
     assert fleet_wide == sum(v for _, v in history.points)
     assert merged_24h(NOW, str(fleet.dir), 10**9) == fleet_wide
-
-
-# --- loop pass ------------------------------------------------------------------------------
 
 
 def test_pass_drill_full_ordered_sequence_read_only(built_module) -> None:
@@ -443,7 +402,7 @@ def test_pass_drill_full_ordered_sequence_read_only(built_module) -> None:
     )
     failed = got.events[2].preview
     assert len(failed) <= 200 and "\x1b" not in failed and "\n" not in failed
-    assert "x" * 100 not in failed  # a long value is cut, never the whole blob
+    assert "x" * 100 not in failed
 
 
 def test_pass_drill_does_not_write(built_module) -> None:

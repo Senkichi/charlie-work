@@ -1,11 +1,3 @@
-"""``load_config`` placeholder validation for shell-command templates:
-unknown/empty/positional placeholders, bare/unclosed/stray braces, and
-the claude-code and dispatch command templates.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1552, Track-1
-wave 6/8).
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,7 +6,6 @@ from charlie_work.config import load_config
 
 
 def test_load_config_rejects_unknown_shell_command_placeholder(tmp_path: Path) -> None:
-    """Issue #4: unknown placeholder in shell_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -35,7 +26,6 @@ def test_load_config_rejects_unknown_shell_command_placeholder(tmp_path: Path) -
 
 
 def test_load_config_rejects_empty_placeholder_in_shell_command(tmp_path: Path) -> None:
-    """Issue #4: empty placeholder {} in shell_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -56,7 +46,6 @@ def test_load_config_rejects_empty_placeholder_in_shell_command(tmp_path: Path) 
 
 
 def test_load_config_rejects_unknown_claude_code_command_placeholder(tmp_path: Path) -> None:
-    """Issue #4: unknown placeholder in claude_code.command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -77,7 +66,6 @@ def test_load_config_rejects_unknown_claude_code_command_placeholder(tmp_path: P
 
 
 def test_load_config_accepts_valid_placeholders(tmp_path: Path) -> None:
-    """Issue #4: valid placeholders in command templates are accepted."""
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text(
         """devin:
@@ -100,7 +88,6 @@ claude_code:
 
 
 def test_load_config_rejects_bare_brace_in_shell_command(tmp_path: Path) -> None:
-    """Issue #4: bare { in shell_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -121,7 +108,6 @@ def test_load_config_rejects_bare_brace_in_shell_command(tmp_path: Path) -> None
 
 
 def test_load_config_rejects_unclosed_brace_in_shell_command(tmp_path: Path) -> None:
-    """Issue #4: unclosed {prompt_path in shell_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -142,7 +128,6 @@ def test_load_config_rejects_unclosed_brace_in_shell_command(tmp_path: Path) -> 
 
 
 def test_load_config_rejects_stray_closing_brace_in_shell_command(tmp_path: Path) -> None:
-    """Issue #4: stray } in shell_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -163,7 +148,6 @@ def test_load_config_rejects_stray_closing_brace_in_shell_command(tmp_path: Path
 
 
 def test_load_config_rejects_positional_placeholder_in_shell_command(tmp_path: Path) -> None:
-    """Issue #4: positional {0} in shell_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -180,12 +164,10 @@ def test_load_config_rejects_positional_placeholder_in_shell_command(tmp_path: P
         raise AssertionError("expected ConfigError for positional placeholder")
 
     assert "devin.shell_command" in message
-    # Positional placeholders are caught as unknown (not in allowed set) or malformed
     assert "unknown placeholder" in message or "malformed placeholder" in message
 
 
 def test_load_config_rejects_unknown_placeholder_in_dispatch_command(tmp_path: Path) -> None:
-    """Issue #4: unknown placeholder in dispatch_command is rejected at load."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"

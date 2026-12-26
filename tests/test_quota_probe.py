@@ -1,5 +1,3 @@
-"""Tests for OrchestratorApp._maybe_probe_quota_recovery, carved out of test_charlie_work.py (#1284) -- named for the quota_probe domain the lane wires around (charlie_work.claude_code's run_quota_probe is the stubbed dependency the lane exercises, supplying the filename), not a literal 1:1 extraction of claude_code.py itself."""
-
 from __future__ import annotations
 
 from datetime import timedelta
@@ -49,9 +47,6 @@ def test_maybe_probe_quota_recovery_noop_when_nothing_throttled(tmp_path: Path) 
 def test_maybe_probe_quota_recovery_disarms_stale_schedule_when_throttle_cleared(
     tmp_path: Path,
 ) -> None:
-    """A cooldown can expire naturally (root throttled_until passes) between
-    passes, before the flat-interval probe schedule fires. The next pass
-    must disarm the now-stale schedule rather than probing needlessly."""
     from charlie_work.state import arm_quota_probe, save_state
 
     app = _quota_probe_app(tmp_path)
@@ -86,11 +81,6 @@ def test_maybe_probe_quota_recovery_arms_on_first_pass_without_probing(tmp_path:
     def _fail_if_called(**_kwargs: object) -> bool:
         raise AssertionError("first pass after onset must arm, not probe")
 
-    # frozen_now (issue #828) is injected so the schedule assertion below is
-    # exact instead of racing wall-clock time under CI runner contention --
-    # no downstream real-clock-dependent step follows in this test, so no
-    # offset is needed (contrast test_loop_classifies_dead_sessions_...,
-    # which offsets +1h because a later dispatch() reads real wall clock).
     frozen_now = datetime.now(UTC)
     monkeypatch = pytest.MonkeyPatch()
     monkeypatch.setattr(workflow_module, "run_quota_probe", _fail_if_called)
@@ -239,13 +229,10 @@ def test_maybe_probe_quota_recovery_red_reschedules_flat_interval_and_keeps_thro
 
     monkeypatch.setattr(workflow_module, "run_quota_probe", lambda **_kwargs: False)
 
-    # frozen_now (issue #828) injected for an exact schedule assertion; no
-    # downstream real-clock dependency follows, so no offset is needed.
     frozen_now = datetime.now(UTC)
     app._maybe_probe_quota_recovery(now=frozen_now)
 
     state = load_state(app.paths.state_file)
-    # Flat interval: rescheduled ~15 minutes out again, not a growing backoff.
     next_probe_at = state["quota_probe"]["next_probe_at"]
     expected = (
         (frozen_now + timedelta(minutes=15))
@@ -261,10 +248,6 @@ def test_maybe_probe_quota_recovery_red_reschedules_flat_interval_and_keeps_thro
 def test_maybe_probe_quota_recovery_red_also_defers_reviewer_probe(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A red flat probe must also bump reviewer_quota.probe_after so
-    dispatch_reviews's probe_mode gate defers instead of independently
-    launching a real reviewer session into the same still-closed window
-    (issue #663)."""
     from datetime import UTC, datetime
 
     from charlie_work import workflow as workflow_module
@@ -286,7 +269,6 @@ def test_maybe_probe_quota_recovery_red_also_defers_reviewer_probe(
     state = set_throttled_until(
         load_state(app.paths.state_file), future, source="test", reason="rate_limited"
     )
-    # Reviewer quota exhausted with probe_after in the past (ready to probe).
     state = set_reviewer_quota_exhausted(
         state, throttled_until=future, probe_after="2020-01-01T00:00:00Z"
     )
@@ -305,20 +287,14 @@ def test_maybe_probe_quota_recovery_red_also_defers_reviewer_probe(
 
     state = load_state(app.paths.state_file)
     next_probe_at = state["quota_probe"]["next_probe_at"]
-    # probe_after must now be bumped to the flat probe's next attempt, so
-    # dispatch_reviews's is_reviewer_probe_ready returns False.
     assert state["reviewer_quota"]["probe_after"] == next_probe_at
     assert is_reviewer_probe_ready(state) is False
-    # consecutive_probe_failures is not touched by the flat probe.
     assert state["reviewer_quota"].get("consecutive_probe_failures", 0) == 0
 
 
 def test_maybe_probe_quota_recovery_red_does_not_shorten_existing_backoff(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """If the reviewer quota's own exponential backoff already pushed
-    probe_after further out than the flat probe's interval, a red flat
-    probe must not shorten it (issue #663)."""
     from datetime import UTC, datetime
 
     from charlie_work import workflow as workflow_module
@@ -360,16 +336,12 @@ def test_maybe_probe_quota_recovery_red_does_not_shorten_existing_backoff(
     app._maybe_probe_quota_recovery()
 
     state = load_state(app.paths.state_file)
-    # probe_after stays at the existing (further-out) backoff target.
     assert state["reviewer_quota"]["probe_after"] == far_future
 
 
 def test_maybe_probe_quota_recovery_red_skips_reviewer_probe_when_only_root_throttled(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A red flat probe must not write reviewer_quota.probe_after when the
-    reviewer quota is not exhausted -- only the root throttle is active
-    (issue #663)."""
     from datetime import UTC, datetime
 
     from charlie_work import workflow as workflow_module
@@ -403,7 +375,6 @@ def test_maybe_probe_quota_recovery_red_skips_reviewer_probe_when_only_root_thro
     app._maybe_probe_quota_recovery()
 
     state = load_state(app.paths.state_file)
-    # No reviewer_quota.probe_after written -- reviewer quota was not exhausted.
     assert "probe_after" not in state.get("reviewer_quota", {})
 
 
@@ -442,12 +413,6 @@ def test_maybe_probe_quota_recovery_disabled_config_never_probes(tmp_path: Path)
 def test_maybe_probe_quota_recovery_never_arms_for_provider_auth_throttle(
     tmp_path: Path,
 ) -> None:
-    """A dead key does not self-heal within minutes, and ``clear_quota_throttles``
-    deliberately leaves a provider_auth-reasoned root throttle untouched even
-    on a green probe. The probe must therefore never arm for one in the first
-    place -- arming/probing a throttle that can never be cleared would just
-    burn a Haiku session every ``interval_minutes`` for the whole cooldown
-    window with no possible benefit."""
     from datetime import UTC, datetime
 
     from charlie_work import workflow as workflow_module
@@ -488,9 +453,6 @@ def test_maybe_probe_quota_recovery_never_arms_for_provider_auth_throttle(
 def test_maybe_probe_quota_recovery_never_arms_for_non_claude_code_adapter_throttle(
     tmp_path: Path,
 ) -> None:
-    """A devin/api-adapter throttle is not cleared by a claude-code ambient
-    probe (different tool/credential entirely -- see
-    ``clear_quota_throttles``), so the probe must never arm for one."""
     from datetime import UTC, datetime
 
     from charlie_work import workflow as workflow_module

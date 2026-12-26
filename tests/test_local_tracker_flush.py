@@ -1,14 +1,3 @@
-"""Pass-end tracker-write flush wiring (issue #2434).
-
-The orchestrator drains ``local_issue_commits``'s queue exactly once per
-loop pass, at the end of ``_loop_body`` (``_flush_pass_tracker_writes`` --
-the same batch-after-the-work shape the #1967 patch-equivalence drain uses).
-These tests pin the wiring: the flush commits a local pass's writes and
-stays a no-op on the remote ``gh`` backend and under ``dry_run``; the
-deferred-flush event the doctor check reads lands when the flush cannot
-commit and stays silent for a benign skip (the kill switch).
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -47,8 +36,6 @@ def _event_kinds(state_file: Path) -> set[str]:
 
 
 def test_pass_flush_commits_tracker_writes(tmp_path: Path) -> None:
-    """End to end through ``app.loop()``: a close issued to the client before
-    the pass is committed once, at the pass end, and the tree is clean."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -70,7 +57,6 @@ def test_pass_flush_commits_tracker_writes(tmp_path: Path) -> None:
 def test_pass_flush_is_a_noop_on_a_publishing_backend(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The remote ``gh`` backend has no ``issues_dir``: no flush call at all."""
     spy = Mock(wraps=flush_module.flush_tracker_writes)
     monkeypatch.setattr(flush_module, "flush_tracker_writes", spy)
     repo_root = tmp_path / "repo"
@@ -90,10 +76,6 @@ def test_pass_flush_is_a_noop_on_a_publishing_backend(
 def test_pass_flush_skips_under_dry_run_and_self_heals_on_a_real_pass(
     tmp_path: Path,
 ) -> None:
-    """Dry-run: the zero-writes invariant holds -- no commit lands from a
-    dry-run pass, and no deferred event fires (the delegate returns first).
-    The dirt is still swept up by the first real pass, because the flush
-    rescan reads the working tree."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -124,9 +106,6 @@ def test_pass_flush_skips_under_dry_run_and_self_heals_on_a_real_pass(
 
 
 def test_pass_flush_records_deferred_event_on_detached_head(tmp_path: Path) -> None:
-    """HEAD detached: no commit, and the pass records
-    ``local_tracker_writes_deferred`` so the doctor's accumulation warning
-    can see the deferral."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"
@@ -154,9 +133,6 @@ def test_pass_flush_records_deferred_event_on_detached_head(tmp_path: Path) -> N
 
 
 def test_kill_switch_leaves_writes_uncommitted_without_an_event(tmp_path: Path) -> None:
-    """``local_issues.commit_writes: false``: the delegate's flush is a silent
-    benign skip -- dirt stays, no deferred event fires (config is honored,
-    not a failure), and doctor downgrades to a note on the same condition."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     issues_dir = repo_root / "docs" / "issues"

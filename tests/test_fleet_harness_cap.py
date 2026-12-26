@@ -1,13 +1,3 @@
-"""Issue #2757: ``fleet.max_concurrent_sessions_by_harness`` scopes a ceiling to one harness.
-
-``fleet.global_max_concurrent_sessions`` counts every live worker session, but a
-provider quota binds only the sessions that draw on it. The per-harness map caps
-one harness (e.g. a shared Devin account) without taxing a repo whose worker
-chain leads with another. Covered here: config validation, the governor's report
-fields, the permit gate (fall-through, clamp, total cap), tier groups, and the
-unset-map no-op.
-"""
-
 from __future__ import annotations
 
 import os
@@ -48,9 +38,6 @@ OPENCODE = RoleEntry("opencode", "big-pickle")
 CLAUDE = RoleEntry("claude-code", "claude-sonnet-5-5")
 
 
-# --- config ------------------------------------------------------------------
-
-
 def test_map_defaults_to_empty_immutable_view() -> None:
     fleet = build_config_from_data({}).fleet
     assert dict(fleet.max_concurrent_sessions_by_harness) == {}
@@ -68,7 +55,7 @@ def test_map_parses_and_freezes() -> None:
 @pytest.mark.parametrize(
     ("value", "needle"),
     [
-        ({"devin": 3}, "registered harness"),  # adapter_kind spelling, not a harness name
+        ({"devin": 3}, "registered harness"),
         ({"not-a-harness": 1}, "registered harness"),
         ({"devin-shell": -1}, "devin-shell"),
         ({"devin-shell": True}, "devin-shell"),
@@ -89,9 +76,6 @@ def test_hand_built_fleet_config_is_held_to_the_same_rules() -> None:
         FleetConfig(max_concurrent_sessions_by_harness={"nope": 1})
     built = FleetConfig(max_concurrent_sessions_by_harness={"devin-shell": 2})
     assert isinstance(built.max_concurrent_sessions_by_harness, MappingProxyType)
-
-
-# --- governor report fields ----------------------------------------------------
 
 
 def _gov(**kw: Any) -> ConcurrencyGovernorResult:
@@ -134,9 +118,6 @@ def test_harness_available_never_negative() -> None:
     assert gov.harness_available("devin-shell") == 0
 
 
-# --- pure reselection ----------------------------------------------------------
-
-
 def _selection(*chain: RoleEntry) -> RoleSelection:
     return RoleSelection(chain=chain, entry=chain[0], index=0, skipped=())
 
@@ -170,9 +151,6 @@ def test_reselect_exhausted_when_every_entry_is_full() -> None:
     assert moved.entry is None
 
 
-# --- the permit gate -------------------------------------------------------------
-
-
 def _app(
     tmp_path: Path,
     *chain: RoleEntry,
@@ -186,9 +164,6 @@ def _app(
         worker=WorkerRoleConfig(
             harness=primary.harness, model=primary.model, fallbacks=tuple(fallbacks)
         ),
-        # The tree-headroom term ships ON (default cpu_count//2) and would clamp a
-        # 5-wide request on small hosts -- pin both host-load knobs to 0 so these
-        # tests exercise the harness ceilings alone.
         dispatch=DispatchConfig(
             default_limit=5,
             host_load_max_pytest_processes=0,
@@ -214,9 +189,6 @@ def _live(
     live_total = devin + opencode if total is None else total
     counter = FakeSessionCounter(
         fleet_workers=(live_total, []),
-        # The combined one-walk tuple is scripted explicitly: the fake's default
-        # derives it from fleet_workers alone (empty kinds), and the governor
-        # now reads only this one surface (issue #2764).
         fleet_workers_with_adapter_kinds=(live_total, by_kind, []),
     )
     fake_host(sessions=counter)
@@ -240,19 +212,10 @@ def test_unset_map_changes_nothing(tmp_path: Path, fake_host) -> None:
         assert not permit.governor.harness_enabled
         assert "harness_concurrency_limits" not in permit.governor.report_fields()
         assert permit._ledger.harness_free == {}
-    # The combined one-walk port is engaged exactly once by the total cap; the
-    # unset map only suppresses the per-harness report fields.
     assert sum(name == "fleet_live_workers_with_adapter_kinds" for name, _ in counter.calls) == 1
 
 
 def test_no_total_cap_and_no_map_never_walks_the_fleet(tmp_path: Path, fake_host) -> None:
-    """Issue #2764 mutation gate: with ``fleet.global_max_concurrent_sessions = 0``
-    and no harness map, the governor has no fleet reason to measure and the
-    combined one-walk port method is NOT called.
-
-    Mutating the guard ``if fleet_max > 0 or harness_caps:`` to a blind
-    ``if True:`` (orchestration/reap_dispatch.py) calls it and fails this test.
-    """
     counter = _live(fake_host, devin=1)
     app = _app(tmp_path, DEVIN)
     with _permit(app) as permit:
@@ -268,7 +231,7 @@ def test_devin_selected_launch_is_clamped_at_the_harness_cap(tmp_path: Path, fak
         assert permit.max_launches == 0
         assert permit.clamped
         assert permit.governor.clamped_by == CLAMPED_BY_HARNESS_MAX
-        assert permit.role_selection.entry == DEVIN  # a deferral, not a reselection
+        assert permit.role_selection.entry == DEVIN
         fields = permit.governor.report_fields()
         assert fields["harness_concurrency_limits"] == {"devin-shell": 3}
         assert fields["harness_live_session_counts"] == {"devin-shell": 3}
@@ -276,7 +239,6 @@ def test_devin_selected_launch_is_clamped_at_the_harness_cap(tmp_path: Path, fak
 
 
 def test_harness_cap_works_without_a_total_cap(tmp_path: Path, fake_host) -> None:
-    """The per-harness map alone is enough: the lock and the governor both engage."""
     _live(fake_host, devin=1)
     app = _app(tmp_path, DEVIN, caps={"devin-shell": 1})
     with _permit(app) as permit:
@@ -327,7 +289,7 @@ def test_every_entry_full_defers_with_the_distinct_reason(tmp_path: Path, fake_h
     with _permit(app) as permit:
         assert permit.max_launches == 0
         assert permit.governor.clamped_by == CLAMPED_BY_HARNESS_MAX
-        assert not isinstance(permit, WorkerLaunchDeferral)  # never a provider throttle
+        assert not isinstance(permit, WorkerLaunchDeferral)
 
 
 def test_zero_cap_blocks_the_harness_outright(tmp_path: Path, fake_host) -> None:
@@ -335,9 +297,6 @@ def test_zero_cap_blocks_the_harness_outright(tmp_path: Path, fake_host) -> None
     app = _app(tmp_path, DEVIN, caps={"devin-shell": 0})
     with _permit(app) as permit:
         assert permit.max_launches == 0
-
-
-# --- tier groups -------------------------------------------------------------------
 
 
 def _spy_launch(fake_host) -> list[tuple[str, int]]:
@@ -387,8 +346,6 @@ def _tier_fallbacks(app: OrchestratorApp) -> list[dict[str, Any]]:
 def test_tier_group_on_a_full_capped_harness_falls_back_to_the_permit_selection(
     tmp_path: Path, fake_host
 ) -> None:
-    """Permit selects the uncapped primary, so its clamp says nothing about devin-shell;
-    a ``model:swe-2`` group routed onto the full devin entry must still be bounded."""
     _live(fake_host, devin=3, total=3)
     calls = _spy_launch(fake_host)
     app = _app(tmp_path, CLAUDE, DEVIN, caps={"devin-shell": 3}, total_cap=10)
@@ -416,7 +373,6 @@ def test_tier_group_that_fits_the_capped_harness_launches_and_draws_it_down(
             _settings(app),
             [_request(1, "model:swe-2"), _request(2, "model:swe-2"), _request(3)],
         )
-        # One free slot: the two-issue tier group does not fit and falls back whole.
         assert permit._ledger.harness_free == {"devin-shell": 1}
     assert all(r.ok for r in results)
     assert {adapter for adapter, _ in calls} == {"claude-code"}
@@ -436,9 +392,6 @@ def test_tier_routing_is_untouched_when_the_map_is_unset(tmp_path: Path, fake_ho
         _launch_workers(app, permit, _settings(app), [_request(1, "model:swe-2")])
     assert calls == [("devin-shell", 1)]
     assert _tier_fallbacks(app) == []
-
-
-# --- per-harness live counts -------------------------------------------------------
 
 
 class _View:
@@ -461,7 +414,7 @@ def test_live_counts_by_adapter_kind_count_only_live_sidecars(
     total, counts = live_session_count.count_live_sessions_with_adapter_kinds(
         tmp_path, None, live_session_count.WORKER_LANE
     )
-    assert total == 3  # dead sidecar counted against the total, not any kind
+    assert total == 3
     assert counts == {
         "devin": 2,
         "opencode": 1,
@@ -511,22 +464,12 @@ def test_fleet_live_counts_by_adapter_kind_sum_across_repos(
     assert skipped == []
 
 
-# --- one registry walk per governor call (issue #2764) -------------------------
-
-
 def _register_repo(
     tmp_path: Path,
     fleet_dir: Path,
     *,
     ghost_issue: int | None = None,
 ) -> None:
-    """Register one repo in ``fleet_dir``'s fleet.json, optionally with a ghost.
-
-    The repo is a bare ``.git``-rooted tree whose ``state.json`` may record a
-    dispatched issue with a live ``worker_pid`` (this test process, with a
-    ``None`` start time that fails open) but no session sidecar -- the ghost
-    shape ``test_count_fleet_live_sessions_corroborates_ghost_worker`` uses.
-    """
     import json
 
     from charlie_work import layout
@@ -569,7 +512,6 @@ def _register_repo(
 def _count_registry_walks(
     monkeypatch: pytest.MonkeyPatch,
 ) -> list[int]:
-    """Wrap ``fleet_registry._iter_registered_repo_contexts`` with an invocation counter."""
     import charlie_work.fleet_registry as fleet_registry
 
     walks = [0]
@@ -586,19 +528,6 @@ def _count_registry_walks(
 def test_governor_walks_the_registry_once_with_the_map_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #2764: with the harness map set, ONE registry walk per governor call.
-
-    The pre-fix governor walked the fleet registry twice under the fleet launch
-    lock -- once via ``count_fleet_live_sessions`` for the total, once for the
-    per-``adapter_kind`` breakdown -- and each
-    walk loads every registered repo's config and reads its sessions dir, so
-    the doubled walk lengthens a lock other repos wait on
-    (``fleet_lock_held`` deferrals of 15-111s when several launch together).
-
-    MUTATION GATE: reverting ``_apply_concurrency_governor`` (in
-    ``orchestration/reap_dispatch.py``) to the two-call pre-fix body makes this
-    test fail -- the walk count reverts to 2.
-    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True)
     _register_repo(tmp_path, fleet_dir, ghost_issue=7)
@@ -612,13 +541,10 @@ def test_governor_walks_the_registry_once_with_the_map_set(
     monkeypatch.setattr("charlie_work.worker.iter_workers", lambda _dir: views)
     walks = _count_registry_walks(monkeypatch)
 
-    # No fake host: the Real session counter resolves the combined walker, so
-    # the governor walks the live fleet registry.
     app = _app(tmp_path, DEVIN, caps={"devin-shell": 3}, total_cap=10)
     gov = app._apply_concurrency_governor(5)
 
     assert walks == [1], f"expected exactly one registry walk, got {walks[0]}"
-    # Total: 3 live sidecars + the state.json ghost; kinds: sidecars only.
     assert gov.fleet_live_count == 4
     assert dict(gov.harness_live_counts) == {"devin-shell": 2}
-    assert not gov.clamped  # 10-4 = 6 free slots, 3 asked for
+    assert not gov.clamped

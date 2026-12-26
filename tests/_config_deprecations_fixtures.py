@@ -1,15 +1,3 @@
-"""Shared fakes/helpers for the config-deprecation test modules (issue #1976).
-
-Hoisted verbatim out of ``tests/test_config_deprecations.py`` when that module
-grew past the 800-line file-size-ratchet cap and was split into seam-named
-siblings -- ``test_config_deprecations.py`` keeps the registry, read-time
-signal, retirement-sweep, and label-edge tests, while
-``test_config_deprecations_wiring.py`` carries the loader<->sweep
-layer-pairing contract and ``fleet_loop`` wiring tests. The ``tests/_*.py``
-hoisted-fixture convention is the sanctioned import target for shared test
-helpers (see ``tests/test_zero_cross_test_import_guard.py``).
-"""
-
 from __future__ import annotations
 
 import json
@@ -70,10 +58,6 @@ def _fake_gh_with_issue(issue_number: int, *, state: str = "OPEN") -> FakeGitHub
     return gh
 
 
-# Derived from the real clock (never a hardcoded calendar date) — the sweep
-# only ever compares ``now`` against timestamps it recorded itself, but a
-# literal date in a test seed can still rot if a future edit compares it
-# against the wall clock.
 _NOW = datetime.now(UTC).replace(microsecond=0)
 
 
@@ -86,10 +70,6 @@ def _run_sweep(
     dry_run: bool = False,
     run_git=run_captured,
 ) -> dict:
-    # ``registry`` alone is not enough: the sweep's layer scanner calls
-    # ``deprecated_keys_in``, which reads the module-level
-    # ``DEPRECATED_CONFIG_KEYS`` -- patch it for the duration of the call so
-    # detection and processing see the same synthetic entry.
     with patch.object(config_deprecations_module, "DEPRECATED_CONFIG_KEYS", (_SWEEP_ENTRY,)):
         return run_config_retirement_sweep(
             fleet_dir_override=str(tmp_path / "fleet"),
@@ -110,13 +90,6 @@ def _sidecar(tmp_path: Path) -> dict:
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-# Synthetic registry entry injected into every sweep test through
-# ``run_config_retirement_sweep(registry=...)`` -- deliberately NOT a live
-# config key. Issue #1977 removed ``dispatch.require_worker_github_token``,
-# the last non-``supervisor.*`` entry, and #1979 retires that family too, so
-# pinning the sweep fixture to a real key just re-breaks the suite on the
-# next removal. The issue number is a fixture value -- FakeGitHub fabricates
-# the issue view -- not a claim about a real ticket.
 _SWEEP_ENTRY = DeprecatedConfigKey(
     section="dispatch",
     key="synthetic_retired_key",

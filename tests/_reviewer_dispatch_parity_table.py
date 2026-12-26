@@ -1,10 +1,3 @@
-"""The scenario table and declared-differences list for ``test_reviewer_dispatch_parity.py``.
-
-Kept apart from the tests so each file stays under the file-size cap. The rows
-are the issue's table verbatim; later issues in the series refer to them by
-name and flip them to matching one at a time.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -22,12 +15,6 @@ from _reviewer_dispatch_parity_driver import (
     SlotSpec,
 )
 
-# A failed-at seed that is stale under the 5-minute wait but deliberately not
-# in ``SEED_INSTANTS``: in ``turn_limit_miss_block`` the PR path re-stamps
-# ``review_dispatch_failed_at`` through ``pr_extra`` while the Local path
-# carries the seed forward, and both values normalise to ``"<now>"`` -- the
-# pin there is the converged escalation, not the re-stamp (the write itself
-# is the ``Cap Escalation bookkeeping`` row, exercised in ``cap_escalation``).
 INSTANT_FAILED_RESTAMPED = "2026-02-03T11:53:00Z"
 
 TURN_LIMIT_REASON = "max_consecutive_turn_limit_misses_exceeded"
@@ -80,7 +67,6 @@ def _failed(at: str | None) -> dict[str, Any]:
 
 
 SCENARIOS: tuple[Scenario, ...] = (
-    # -- converged (MATCHING) -------------------------------------------------
     Scenario(
         "fresh_clean_launch",
         slots=(("a", SlotSpec()),),
@@ -96,7 +82,6 @@ SCENARIOS: tuple[Scenario, ...] = (
         expect=(("launched", ()),),
     ),
     Scenario(
-        # Issue #3362: the clamp is min(both caps) - in-flight on both paths.
         "process_cap",
         slots=(("a", SlotSpec()), ("b", SlotSpec())),
         config=(("max_local_review_processes", 1),),
@@ -106,10 +91,6 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
     ),
     Scenario(
-        # Issue #3361: at the consecutive-turn-limit cap both paths escalate
-        # with the turn-limit reason. The seeds put the record in the converged
-        # end state of the claim fields so the escalation write itself -- a
-        # declared difference -- does not fire here.
         "turn_limit_miss_block",
         slots=(
             (
@@ -132,7 +113,6 @@ SCENARIOS: tuple[Scenario, ...] = (
             ("slots.a.issue.escalation_reason", TURN_LIMIT_REASON),
         ),
     ),
-    # -- rows ------------------------------------------------------------------
     Scenario(
         "stale_pending_claim",
         slots=(("a", _slot(**_pending(INSTANT_STALE))),),
@@ -271,9 +251,6 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
     ),
     Scenario(
-        # At the attempts cap with a fresh failed claim: the PR path
-        # escalates any candidate without a live Reviewer; the Local scan
-        # holds the record inside the failed-claim wait and never escalates.
         "cap_preconditions",
         slots=(
             (
@@ -292,8 +269,6 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
     ),
     Scenario(
-        # Seeded without issue_number: the PR path stamps it from the candidate
-        # at the pending claim and at settle; the Local path never writes it.
         "issue_number_stamp",
         slots=(("a", _slot(drop=("issue_number",))),),
         expect=(("launched", ("a",)),),
@@ -326,14 +301,6 @@ MATCHING_SCENARIOS: tuple[str, ...] = (
 
 @dataclass(frozen=True)
 class DeclaredDifference:
-    """One known difference, as narrow as the row names it.
-
-    ``paths`` are the outcome paths the row may exempt: an exact path, or a
-    prefix ending in ``.``. ``when`` further limits it by scenario and values.
-    Rows with ``observable=False`` name no paths and are exempt from the
-    exercised-path test (the two entry points cannot show the difference).
-    """
-
     name: str
     reason: str
     paths: tuple[str, ...]

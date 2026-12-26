@@ -1,17 +1,6 @@
-"""AST literal-resolution helpers for the event-kind extraction scan."""
-
 from __future__ import annotations
 
 import ast
-
-# ---------------------------------------------------------------------------
-# AST scope/assignment helpers -- mirrors the proven approach in
-# tests/_instrumentation_kind_scanner.py's _resolve_literal (a different concern,
-# registry completeness, built to solve the identical "reduce this
-# expression to a finite literal string set, or admit failure" problem).
-# Kept as an independent copy here rather than a cross-module import so this
-# test's correctness never depends on that file's private internals.
-# ---------------------------------------------------------------------------
 
 
 def _is_scope_boundary(node: ast.AST) -> bool:
@@ -59,13 +48,6 @@ def _resolve_literal(
     module_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     _depth: int = 0,
 ) -> set[str] | None:
-    """Best-effort reduction of ``node`` to the finite set of strings it can be.
-
-    ``None`` means "cannot prove this is a literal string set" -- callers must
-    check ``is None``, never falsiness (an empty-but-resolved set is never
-    produced by this function; every branch below is non-empty by
-    construction or falls through to ``None``).
-    """
     if _depth > 12:
         return None
     if isinstance(node, ast.Constant):
@@ -109,9 +91,6 @@ def _resolve_literal(
         return combined or None
     if isinstance(node, ast.Name):
         if node.id in local_params:
-            # A function parameter is caller-controlled; some path could
-            # carry the un-reassigned value through, so treat conservatively
-            # as unresolved rather than trusting a partial local shadow.
             return None
         if node.id in local_assigns:
             values: set[str] = set()
@@ -136,11 +115,6 @@ def _resolve_literal(
         and isinstance(node.func, ast.Name)
         and node.func.id in module_funcs
     ):
-        # A call to a locally-defined function: resolve every direct
-        # ``return`` in its body (not descending into nested defs) the same
-        # way -- this is what lets e.g. supervise.py's
-        # ``_self_deploy_event_kind(result)`` resolve to
-        # {self_deploy_failed, self_deploy_succeeded, self_deploy_skipped}.
         func_def = module_funcs[node.func.id]
         returns: list[ast.expr] = []
 
@@ -180,14 +154,6 @@ def _resolve_collection(
     module_funcs: dict[str, ast.FunctionDef | ast.AsyncFunctionDef],
     _depth: int = 0,
 ) -> set[str] | None:
-    """Resolve a collection-valued expression to a finite literal string set.
-
-    Handles the classification-table shape this codebase actually uses:
-    ``frozenset({...})``, ``MappingProxyType({...})`` (keys), and unions of
-    those (``A | B``) referenced by name -- e.g.
-    ``ESCALATION_REASON_CLASS_BY_EVENT_KIND`` and
-    ``DELIBERATELY_UNCLASSIFIED_ESCALATION_EVENT_KINDS`` in ``state.py``.
-    """
     if _depth > 8:
         return None
     if isinstance(node, ast.Dict):
@@ -235,18 +201,6 @@ def _resolve_collection(
 
 
 def _is_kind_field_access(node: ast.expr) -> bool:
-    """True for an expression that reads an *event's* ``kind`` field.
-
-    Deliberately narrower than "any name containing 'kind'": a bare
-    ``ast.Name`` (e.g. the ``kind`` parameter inside ``log_event`` itself, or
-    a classification table's own lookup key at emission time) is emission-side
-    plumbing, not a downstream reader, and must NOT count as a consumer --
-    that would make every kind registered in ``instrumentation._LEVEL_BY_KIND``
-    (i.e. nearly all of them) look "consumed" by the level-classification
-    logic that runs at every single emission, defeating this test's purpose.
-    A genuine read accesses a *field* of some event/record object:
-    ``event["kind"]``, ``evt.kind``, or ``e.get("kind")``.
-    """
     if isinstance(node, ast.Subscript):
         sl = node.slice
         return isinstance(sl, ast.Constant) and sl.value == "kind"

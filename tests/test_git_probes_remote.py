@@ -1,5 +1,3 @@
-"""Remote git probe readings against real repositories and runner faults."""
-
 from __future__ import annotations
 
 from collections.abc import Callable

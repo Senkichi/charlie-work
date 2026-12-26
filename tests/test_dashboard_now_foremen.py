@@ -1,11 +1,3 @@
-"""Foreman items on the Now dashboard (issue #3121).
-
-``now_read_foremen`` decodes open ``decision``/``permission`` items straight
-from ``foremen/*/items.json`` — read-only, no ``charlie_work.foreman`` import
-(the import-direction guard covers the seam structurally). ``now_needs_me``
-folds them into the "Foremen" group and the page draws the fourth tile.
-"""
-
 from __future__ import annotations
 
 import json
@@ -45,7 +37,6 @@ def _items_file(fleet: Path, foreman: str, records: list[dict]) -> Path:
 
 
 def _tree(path: Path) -> dict[str, str]:
-    """A fingerprint of everything under ``path`` (names + file bytes)."""
     if not path.exists():
         return {}
     return {
@@ -84,8 +75,8 @@ def test_read_foreman_items_validates_recommended_and_commands(tmp_path: Path) -
         tmp_path,
         "g1",
         [
-            _record("it-1", recommended=9, command="charlie requeue"),  # out of range
-            _record("it-2", recommended="x"),  # not an int
+            _record("it-1", recommended=9, command="charlie requeue"),
+            _record("it-2", recommended="x"),
         ],
     )
     reads = {r.item_id: r for r in read_foreman_items(tmp_path, NOW_DT)}
@@ -100,11 +91,10 @@ def test_read_foreman_items_tolerates_missing_and_corrupt(tmp_path: Path) -> Non
     bad = tmp_path / "foremen" / "g2"
     bad.mkdir()
     (bad / "items.json").write_text("not json", encoding="utf-8")
-    (tmp_path / "foremen" / "_shared").mkdir()  # never a foreman
+    (tmp_path / "foremen" / "_shared").mkdir()
     stray = tmp_path / "foremen" / "README.md"
     stray.write_text("hi", encoding="utf-8")
     assert [r.foreman for r in read_foreman_items(tmp_path, NOW_DT)] == ["g1"]
-    # A malformed record cannot hide the decodable one beside it.
     _items_file(tmp_path, "g3", [_record("it-9"), "garbage", {"no": "id"}])
     assert [r.item_id for r in read_foreman_items(tmp_path, NOW_DT) if r.foreman == "g3"] == [
         "it-9"
@@ -112,7 +102,6 @@ def test_read_foreman_items_tolerates_missing_and_corrupt(tmp_path: Path) -> Non
 
 
 def test_read_foreman_items_is_read_only(tmp_path: Path) -> None:
-    """The read must never write: the directory tree is byte-identical after."""
     _items_file(tmp_path, "g1", [_record("it-1")])
     before = _tree(tmp_path)
     assert read_foreman_items(tmp_path, NOW_DT)
@@ -138,10 +127,7 @@ def test_needs_me_folds_foreman_items_into_their_group() -> None:
     assert [i.kind for i in items] == ["foreman_item", "foreman_item"]
     assert {i.group for i in items} == {"Foremen"}
     by_repo = {i.repo: i for i in items}
-    # The item's own command is the suggested remedy.
     assert by_repo["g1"].command == "charlie requeue"
-    # Without one the remedy is to answer the item, prefilled with the
-    # recommended option index.
     assert by_repo["g2"].command == "charlie gang intervene g2 it-3 --choose 1", by_repo[
         "g2"
     ].command

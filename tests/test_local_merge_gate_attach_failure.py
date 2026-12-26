@@ -1,18 +1,3 @@
-"""A merge-gate relaunch whose worktree attach fails must end the gate episode.
-
-The orphan, resync and infra relaunches clear the claim before they launch.
-If the launch then cannot attach the branch worktree and only reports an
-error, the next pass sees an approved, unclaimed record and launches it with
-``reason="new"``, which writes every relaunch counter back to 0. The Operator
-decided that such a relaunch escalates as ``local_merge_error`` instead. A
-first launch (``reason="new"``) whose attach fails stays a per-pass retry.
-
-``launch_suite_gate`` is replaced by a fake that scrubs the result, pid file
-and runner stderr log exactly as the real launch does and returns a pid no operating system
-can allocate, so no real suite ever runs and every next pass reads the runner
-as dead.
-"""
-
 from __future__ import annotations
 
 import tempfile
@@ -38,8 +23,6 @@ from _local_gate_journal import install_fake_launch
 
 @pytest.fixture
 def lane_repo() -> Path:
-    """Real git repo under the system temp dir (``$GIT_DIR`` path headroom,
-    see ``test_local_issues_merge_gate.lane_repo``)."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-attach-"))
 
 
@@ -65,7 +48,6 @@ def test_relaunch_attach_failure_escalates(
     assert gate._local_merge_approved()[0]["reason"] == "orphaned_gate"
     assert _record(gate)["local_suite_orphan_count"] == 1
 
-    # Second orphan; its relaunch cannot attach the worktree this pass.
     real_attach = local_merge_gate.ensure_branch_worktree
     monkeypatch.setattr(local_merge_gate, "ensure_branch_worktree", lambda *a, **k: None)
     entry = gate._local_merge_approved()[0]
@@ -82,7 +64,6 @@ def test_relaunch_attach_failure_escalates(
     assert len(failed) == 1
     assert "orphaned_gate relaunch" in failed[0]["payload"]["detail"]
 
-    # The episode is over: the next pass launches nothing.
     gate._local_merge_approved()
     assert len(_events_of_kind(gate, "local_suite_launched")) == 2
 

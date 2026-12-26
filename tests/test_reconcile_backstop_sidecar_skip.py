@@ -1,13 +1,3 @@
-"""The ``issue_active_label_no_open_pr`` backstop in ``reconcile.detect_drift``
-skips an issue whose Worker Sidecar still exists, alive or not.
-
-The dead-worker sweep owns the disposition of a Worker that is no longer
-alive (failure classification, Restart intensity, Park or Salvage, Sidecar
-reap). While that Worker's Sidecar is still on disk, Reconcile's label-keyed
-backstop must not return the issue to Ready behind the sweep's back. Once the
-Sidecar is gone, the backstop fires as before.
-"""
-
 from __future__ import annotations
 
 import json
@@ -99,7 +89,6 @@ def test_backstop_fires_once_the_sidecar_is_reaped(
     )
     assert _backstop_items(first) == []
 
-    # The dead-worker sweep reaps the Sidecar; the next round sees no Sidecar.
     sidecar.unlink()
     second = detect_drift(
         gh,
@@ -121,8 +110,6 @@ def test_open_pr_arm_is_unchanged_by_a_dead_worker_sidecar(
     monkeypatch: pytest.MonkeyPatch,
     sweep_mode: str,
 ) -> None:
-    """Only the no-open-PR backstop respects Sidecars; the open-PR self-heal
-    (``issue_active_label_with_open_pr``) still fires for a dead Worker."""
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_a, **_k: False)
     config = OrchestratorConfig()
     gh = FakeGitHub(

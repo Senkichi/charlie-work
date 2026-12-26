@@ -1,12 +1,3 @@
-"""Orphan-review-checkout reap across the relocated checkout root (issue #3224).
-
-``_reap_orphaned_review_checkouts`` scans both ``review_checkouts`` (the host
-I/O volume root) and ``legacy_review_checkouts`` (``reviews_dir``, where
-pre-switch checkouts remain); the liveness bookkeeping half stays in
-``reviews_dir`` only. Split out of ``test_review_checkout_reap.py``, which is
-over the file-size cap.
-"""
-
 from __future__ import annotations
 
 import json
@@ -45,10 +36,6 @@ def _merged_pr_gh() -> FakeGitHub:
 
 
 def test_reap_orphaned_review_checkouts_scans_the_legacy_root(monkeypatch, tmp_path: Path) -> None:
-    """Issue #3224: a ``pr-<N>`` checkout left under ``reviews_dir`` from
-    before the checkout root moved to the host I/O volume is still found and
-    reaped -- the orphan scan covers both roots, and the teardown forwards
-    them both."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     reviews_dir = tmp_path / "reviews"
@@ -96,10 +83,6 @@ def test_reap_orphaned_review_checkouts_scans_the_legacy_root(monkeypatch, tmp_p
 def test_reap_orphaned_review_checkouts_liveness_reads_only_reviews_dir(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """The relocated checkout root holds no bookkeeping: a sidecar under it
-    is not a liveness signal (only ``reviews_dir`` is), so a ``pr-<N>``
-    checkout on the volume is reaped for a merged PR despite the stray
-    sidecar."""
     from charlie_work.claude_code import _get_process_start_time
 
     repo_root = tmp_path / "repo"
@@ -113,8 +96,6 @@ def test_reap_orphaned_review_checkouts_liveness_reads_only_reviews_dir(
     config = OrchestratorConfig()
     save_state(state_file, empty_state())
 
-    # A live-pid sidecar under the checkouts root must NOT defer the reap:
-    # liveness bookkeeping lives in reviews_dir only.
     sidecar = {
         "issue_number": 100,
         "branch": "agent/issue-1-fix",
@@ -155,33 +136,19 @@ def test_reap_orphaned_review_checkouts_liveness_reads_only_reviews_dir(
     assert removed_calls == [100]
 
 
-# -- kwargs forwarding and scan-root edge coverage (review rework findings) ----
-
-
 def test_review_checkout_kwargs_filters_no_op_roots(tmp_path: Path) -> None:
-    """``review_checkout_kwargs`` emits a key only when the value changes the
-    outcome -- the historical ``reviews_dir=``-only call shape survives
-    whenever the resolved roots coincide, which is what test doubles with a
-    narrow signature on the checkout seams accept.
-    """
     from charlie_work.worktree import review_checkout_kwargs
 
     reviews_dir = tmp_path / "reviews"
     checkouts = tmp_path / "volume" / "repo" / "reviews"
 
-    # Nothing resolved differently: empty dict, the bare reviews_dir call.
     assert review_checkout_kwargs(reviews_dir) == {}
-    # An active root equal to reviews_dir is the parameter's own fallback.
     assert review_checkout_kwargs(reviews_dir, reviews_dir) == {}
-    # A relocated active root forwards; a legacy root equal to the active one
-    # adds nothing (remove already covers it as candidate zero).
     assert review_checkout_kwargs(reviews_dir, checkouts) == {"review_checkouts": checkouts}
     assert review_checkout_kwargs(reviews_dir, checkouts, checkouts) == {
         "review_checkouts": checkouts
     }
-    # A legacy root that IS the fallback adds nothing either.
     assert review_checkout_kwargs(reviews_dir, None, reviews_dir) == {}
-    # Both genuinely different roots forward.
     assert review_checkout_kwargs(reviews_dir, checkouts, reviews_dir) == {
         "review_checkouts": checkouts,
         "legacy_review_checkouts": reviews_dir,
@@ -189,10 +156,6 @@ def test_review_checkout_kwargs_filters_no_op_roots(tmp_path: Path) -> None:
 
 
 def test_review_checkout_scan_roots_still_scan_both_when_nested(tmp_path: Path) -> None:
-    """The ``pr-*`` match is a direct-children scan, so one root nested inside
-    the other can never make its own ``pr-<N>`` children visible from the
-    parent's listing: nested roots must scan both, not silently narrow to the
-    active root (review rework finding)."""
     from charlie_work.paths import review_checkout_scan_roots
 
     active = tmp_path / "root" / "active"
@@ -215,10 +178,6 @@ def test_review_checkout_scan_roots_still_scan_both_when_nested(tmp_path: Path) 
 
 
 def test_review_checkout_pr_numbers_dedupes_across_roots(tmp_path: Path) -> None:
-    """The extracted dir scan: ``pr-<N>`` dirs from every scan root, deduped
-    (a checkout can transiently sit under both roots mid-move), skipping
-    non-``pr-`` entries, non-numeric suffixes and missing roots.
-    """
     from charlie_work.paths import review_checkout_pr_numbers
 
     active = tmp_path / "volume" / "reviews"
@@ -237,10 +196,6 @@ def test_review_checkout_pr_numbers_dedupes_across_roots(tmp_path: Path) -> None
 
 
 def test_orphaned_reap_honours_an_explicit_scan_roots_tuple(monkeypatch, tmp_path: Path) -> None:
-    """``checkout_scan_roots`` is the layout-derived scan set; when given it
-    wins over the roots derivable from the bare path pair -- a ``pr-<N>``
-    dir left under ``reviews_dir`` is invisible to a scan restricted to the
-    volume root."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     reviews_dir = tmp_path / "reviews"
@@ -269,16 +224,11 @@ def test_orphaned_reap_honours_an_explicit_scan_roots_tuple(monkeypatch, tmp_pat
         checkout_scan_roots=(checkouts,),
     )
 
-    # The explicit tuple excludes the legacy root, so the pr-100 dir there is
-    # never a candidate -- nothing is reaped despite the merged PR.
     assert reaped == []
     assert removed_calls == []
 
 
 def test_completed_reap_forwards_the_resolved_roots(monkeypatch, tmp_path: Path) -> None:
-    """The completed-verdict sweep is another ``remove_review_checkout`` call
-    site: it must forward the resolved root pair, or a checkout on the volume
-    survives a PR whose verdict already landed."""
     from charlie_work.workflow import _reap_completed_review_checkouts
 
     repo_root = tmp_path / "repo"
@@ -319,9 +269,6 @@ def test_completed_reap_forwards_the_resolved_roots(monkeypatch, tmp_path: Path)
 
 
 def test_stalled_sweep_forwards_the_resolved_roots(monkeypatch, tmp_path: Path) -> None:
-    """The stalled-claim sweep's dead-reviewer teardown (the dispatched-claim
-    branch of ``_detect_and_handle_stalled_reviews``) forwards the resolved
-    root pair through ``_remove_review_checkout_with_warning``."""
     from datetime import timedelta
 
     from charlie_work.workflow import _detect_and_handle_stalled_reviews
@@ -338,7 +285,7 @@ def test_stalled_sweep_forwards_the_resolved_roots(monkeypatch, tmp_path: Path) 
         "number": 100,
         "review_dispatch_status": "review_dispatch_dispatched",
         "review_dispatched_at": old_dispatched,
-        "reviewer_pid": 999999999,  # not a real live pid
+        "reviewer_pid": 999999999,
         "reviewer_process_start_time": 1.0,
     }
     save_state(state_file, state)

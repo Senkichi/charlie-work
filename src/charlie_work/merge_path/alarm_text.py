@@ -1,11 +1,3 @@
-"""Alarm text for the merge path's accounting stage (moved out of ``decide.py``).
-
-``decide.py`` is held under the repo's 800-line module cap
-(``tests/test_file_size_ratchet.py``); these two helpers are pure string
-builders over the accounting facts, so they live beside it rather than in the
-stage file. The bodies are unchanged from where they were defined.
-"""
-
 from __future__ import annotations
 
 from typing import Any, Mapping
@@ -43,7 +35,6 @@ def alarm_warning(
     attempts: int,
     handoff_failed: bool,
 ) -> str:
-    """Alarm text; priority: conflict > cross-PR revert > hand-off > failed checks > generic."""
     summary = readiness.summary
     pr_number = facts.pr_number
     issue_number = facts.issue_number

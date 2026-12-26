@@ -1,5 +1,3 @@
-"""Tests for the verbatim review turn-cap helper relocation (issue #3570)."""
-
 from __future__ import annotations
 
 import ast

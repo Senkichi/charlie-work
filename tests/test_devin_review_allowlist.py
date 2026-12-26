@@ -1,6 +1,3 @@
-"""Issue #2011: read-only exec allow-list for headless devin-shell reviewers,
-and distinct classification of an exec-rejected session."""
-
 from __future__ import annotations
 
 import json
@@ -84,7 +81,6 @@ def test_review_launch_writes_allowlist_atomically(
     assert json.loads(cfg.read_text(encoding="utf-8")) == {
         "permissions": {"allow": list(_REVIEW_EXEC_ALLOWLIST)}
     }
-    # Atomic temp-file + replace: no leftover temp file.
     assert not list(cfg.parent.glob("*.tmp"))
 
 
@@ -149,8 +145,6 @@ _FORBIDDEN = re.compile(
     r"|rg|sort|uniq|api|grep -O|git grep|git diff|git log|git show)\b"
 )
 
-# Exact read-only gh subcommands; anything else under ``gh`` is forbidden
-# (``gh api`` can write, ``gh pr merge``/``edit``/``comment`` mutate).
 _ALLOWED_GH = {
     "Exec(gh issue view)",
     "Exec(gh pr view)",
@@ -173,8 +167,6 @@ def test_allowlist_entries_are_readonly_exec_rules() -> None:
 
 
 def test_allowlist_covers_the_commands_that_ended_2011_sessions() -> None:
-    # Regression anchor: these were the prompted-then-rejected commands that
-    # ended the missed #2011 reviews (Devin sessions.db, 2026-09-29).
     for rule in ("Exec(gh issue view)", "Exec(gh pr view)"):
         assert rule in _REVIEW_EXEC_ALLOWLIST
 
@@ -184,9 +176,6 @@ def test_sanitizer_still_strips_dangerous() -> None:
         ("devin", "--permission-mode", "dangerous", "--print")
     )
     assert "dangerous" not in out and "--permission-mode" not in out
-
-
-# --- classification --------------------------------------------------------
 
 
 def test_cause_exec_rejected(tmp_path: Path) -> None:
@@ -215,7 +204,6 @@ def test_exec_rejected_summary_is_truthful(tmp_path: Path) -> None:
     log.write_text(REJECTION_LINE + "\n", encoding="utf-8")
     outcome = _extract_review_session_summary(tmp_path / "missing.jsonl", log, max_turns=0)
     assert outcome is not None
-    # reason unchanged (feeds the rollback guard); comment + cause are truthful.
     assert outcome.reason == REVIEW_MISS_LAUNCH_FAILED
     assert outcome.terminating_cause["cause"] == "reviewer_exec_rejected"
     assert REVIEW_SESSION_FAILED_HEADING not in outcome.text
@@ -230,9 +218,6 @@ def test_plain_launch_failure_keeps_failed_heading(tmp_path: Path) -> None:
     outcome = _extract_review_session_summary(tmp_path / "missing.jsonl", log, max_turns=0)
     assert outcome is not None
     assert outcome.text.startswith(REVIEW_SESSION_FAILED_HEADING)
-
-
-# --- issue #2024: the prompt states the allow-list ---------------------------
 
 
 def _argv_prompt(popen_calls: list[dict[str, Any]]) -> Path:
@@ -255,17 +240,10 @@ def test_review_prompt_states_every_allowlisted_command(
     for entry in _REVIEW_EXEC_ALLOWLIST:
         assert f"`{entry[len('Exec(') : -1]}`" in text, entry
     assert "pytest" in text and "Do NOT run tests" in text
-    # The shared packet prompt other harnesses read is untouched.
     assert (tmp_path / "prompt.md").read_text(encoding="utf-8") == "go\n"
 
 
 def test_review_prompt_permits_exactly_the_allowlist() -> None:
-    """Issue #2032: the runnable set the prompt states is the allow-list, no more.
-
-    Advertising anything beyond it (the first cut called read-only git
-    "normally allowed") sends the reviewer into commands Devin refuses at
-    random, and a refusal can end the session with no verdict.
-    """
     section = devin_shell._review_exec_prompt_section()
     match = re.search(r"The ONLY shell commands you may run: (.*?)\. Run nothing else", section)
     assert match is not None, section
@@ -295,10 +273,6 @@ def test_review_prompt_write_failure_falls_back_to_original(
     real_replace = Path.replace
 
     def boom(self: Path, *args: Any, **kwargs: Any) -> Path:
-        # The derived prompt is staged via atomic_write's unique tmp file
-        # (``prompt.devin.<rand>.md.tmp`` -- ``Path.stem`` keeps ``.devin``)
-        # and landed by an atomic rename, so the failure is injected at the
-        # rename rather than at Path.write_text.
         if ".devin." in self.name:
             raise OSError("disk full")
         return real_replace(self, *args, **kwargs)

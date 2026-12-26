@@ -27,12 +27,6 @@ def pr_lane_verdict(
     config: OrchestratorConfig,
     gh: WorktreeCleanGH,
 ) -> PrLaneVerdict:
-    # Deferred: worktree.py imports this module at top level, so its
-    # helpers are reached only after it has finished initializing -- the
-    # same cycle break ``worktree_closed_reclaim.py`` uses. Resolving them
-    # through the worktree module object (rather than importing the
-    # subprocess_runner originals directly) also preserves the
-    # ``worktree.run_captured`` monkeypatch seam the existing suite uses.
     from .worktree import (
         _GIT,
         WorktreeProbeFailedError,
@@ -50,23 +44,9 @@ def pr_lane_verdict(
         gh_pr_state = gh_result.value.get("state")
         gh_merged = gh_pr_state == "MERGED"
         merged_head_sha = gh_result.value.get("headRefOid")
-        # Terminal, not pending: CLOSED-and-never-merged is a decision, not
-        # a not-yet-merged state, so it must not collapse into the
-        # "PR not merged" wait-forever branch below (issue #990). This is
-        # still positive proof from the SAME live `gh pr view` call the
-        # merged path already makes -- no extra quota -- and it is exactly
-        # as fail-closed: an erroring/ambiguous `gh` call still falls
-        # through to the generic "not merged" branch, which skips.
         gh_closed_unmerged = gh_pr_state == "CLOSED" and gh_result.value.get("mergedAt") is None
 
     if not gh_merged and not gh_closed_unmerged:
-        # Fail-closed: only a live `gh pr view` MERGED or CLOSED-unmerged
-        # confirmation may authorize destructive removal. state.json is
-        # corroboration at best -- never sufficient on its own (state.json
-        # reliability history: #285/#309/#310). An unavailable/erroring
-        # `gh` call falls into this branch too and is DISTINGUISHED from a
-        # confirmed-not-merged PR rather than falling back to trusting
-        # state.json.
         if not gh_ok:
             gh_error = gh_result.error if isinstance(gh_result, GitHubRunResult) else "unknown"
             decline_reason = f"gh pr view unavailable; cannot confirm merge status: {gh_error}"
@@ -99,44 +79,6 @@ def pr_lane_verdict(
             return PrLaneVerdict(decline_reason="could not resolve worktree HEAD", terminal=True)
         local_head_sha = head.sha
         if local_head_sha != merged_head_sha:
-            # Containment, NOT equality. The question this gate exists to ask
-            # is "does the worktree hold commits that did not get merged?",
-            # and an equality test cannot tell the two directions apart:
-            #
-            #   local BEHIND merged  -> everything here is reachable from the
-            #       merged head; nothing to lose. This is the ORDINARY shape,
-            #       because the merge path advances the PR branch after the
-            #       worker's last local commit (Aviator merge-queue rebases,
-            #       merge-train updates, base-into-branch merges). 46 of 47
-            #       mismatching worktrees on this host were this shape and were
-            #       all reported as "stray post-merge commit(s)".
-            #   local AHEAD/DIVERGED -> real unmerged work; refuse.
-            #
-            # This is the same class of error the note above records for
-            # `_worktree_refuse_to_reset_reason`: a check whose shape counts
-            # the expected post-merge topology as danger.
-            #
-            # The containment test needs `merged_head_sha` to still be in
-            # the local object store. For a squash-merged PR whose remote
-            # branch was deleted, nothing references that SHA once the
-            # local branch sits behind it, so a `git gc` can prune it (or
-            # this repo may simply never have fetched a branch that ever
-            # pointed at it), and the object-presence gate below starts
-            # refusing every otherwise-reclaimable worktree, permanently
-            # (37 of 63 candidates in one live sweep; root growing without
-            # bound). GitHub still serves the commit via
-            # `refs/pull/<N>/head` even after the head branch is deleted —
-            # unlike a raw-SHA fetch, which most servers (GitHub included)
-            # refuse to advertise — so attempt one bounded, non-interactive
-            # fetch of that ref and re-check before failing closed. The
-            # fetch only adds objects: it never moves a branch, touches a
-            # worktree, or leaves FETCH_HEAD in a state some other call
-            # site depends on, so it is safe to run unconditionally,
-            # including under `--dry-run` — every other eligibility probe
-            # in this function (gh pr view, rev-parse, the ancestor check
-            # below) already runs regardless of `dry_run`, so withholding
-            # just this fetch would make a dry-run preview under-report
-            # what a real run could actually reclaim.
             if not git_probes.commit_exists(
                 repo_root, merged_head_sha, via=_GIT
             ).yes and _has_origin_remote(repo_root):
@@ -169,25 +111,6 @@ def pr_lane_verdict(
         return PrLaneVerdict(decline_reason=None, terminal=True)
 
     if gh_closed_unmerged:
-        # A closed-and-never-merged PR is a terminal decision (issue
-        # #990), not a pending state -- nothing will ever advance it to
-        # MERGED, so the worktree cannot wait on that. There is no
-        # "merged head" to compare against here (the PR never landed), so
-        # eligibility is the ORDINARY "would removing this lose anything"
-        # question instead of the merged path's special
-        # squash-with-deleted-branch containment check: is the working
-        # tree clean, and does the branch have any commits that are not
-        # also on its remote copy? `_worktree_refuse_to_reset_reason`
-        # already answers exactly that (dirty-tree check + remote-ahead
-        # check, positive-proof throughout) for the redispatch lane, and a
-        # closed-unmerged PR's branch is the ordinary case it was built
-        # for -- closing without merging does not *automatically* delete
-        # the remote branch the way GitHub's merge-time auto-delete does
-        # (an operator or Aviator can still delete it by hand), so this is
-        # not the squash-merge special case documented above; the helper's
-        # remote-ahead check already refuses when the remote branch is
-        # gone and the local tip carries commits beyond base. Reused as-is
-        # rather than re-derived.
         try:
             closed_unsafe_reason = _worktree_refuse_to_reset_reason(
                 repo_root,
@@ -209,12 +132,6 @@ def pr_lane_verdict(
             )
         return PrLaneVerdict(decline_reason=None, terminal=True)
 
-    # Unreachable today: the `not gh_merged and not gh_closed_unmerged`
-    # guard above already returns for every state that is neither.
-    # Kept as an explicit fail-closed branch rather than relying on
-    # that guard alone, so a future third eligibility state added
-    # above this `if` cannot silently fall through into either
-    # removal path via a bare `else`.
     return PrLaneVerdict(
         decline_reason=(
             "PR eligibility state not recognized (neither merged nor closed-unmerged)"

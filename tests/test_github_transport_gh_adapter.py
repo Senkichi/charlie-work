@@ -1,9 +1,3 @@
-"""GhAdapter: request rendering and ``gh api --include`` parsing (ADR-0006).
-
-``spawn`` is injected, so no subprocess runs and nothing depends on a
-``gh`` binary being installed (host-independent).
-"""
-
 from __future__ import annotations
 
 import json

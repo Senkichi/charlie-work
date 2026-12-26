@@ -1,14 +1,3 @@
-"""Tests for the private-slug ratchet CI gate (issue #1502).
-
-Covers the pure scanning functions (``find_slug_mentions_in_diff``,
-``count_slug_mentions_in_text``) and the CLI command that wires them
-together for ``charlie private-slug-check --base <ref>``.
-
-The tests use synthetic slug names (``secret-repo``, ``hidden-project``)
-rather than the real configured slugs, so the test file itself does not
-mention the real private slugs and is not counted in the baseline.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -26,9 +15,6 @@ from charlie_work.private_slug_gate import (
 from charlie_work.subprocess_runner import RunResult
 
 _SLUGS = ["secret-repo", "hidden-project"]
-
-
-# --- SlugMentionFinding / SlugMentionDelta: frozen dataclass invariant ---
 
 
 def test_slug_mention_finding_is_frozen() -> None:
@@ -66,16 +52,12 @@ def test_slug_mention_delta_is_frozen() -> None:
         delta.added = []  # type: ignore[misc]
 
 
-# --- find_slug_mentions_in_diff: core scanning ---
-
-
 def _make_diff(
     path: str,
     added_lines: list[str],
     removed_lines: list[str] | None = None,
     context: str = "context line",
 ) -> str:
-    """Build a minimal unified diff with the given added and removed lines."""
     removed_lines = removed_lines or []
     lines = [
         f"diff --git a/{path} b/{path}",
@@ -101,7 +83,7 @@ def test_diff_with_new_slug_mention_is_flagged() -> None:
     f = delta.added[0]
     assert f.path == "src/example.py"
     assert f.slug == "secret-repo"
-    assert f.line_number == 2  # first added line after the context line
+    assert f.line_number == 2
 
 
 def test_diff_with_multiple_new_mentions() -> None:
@@ -125,8 +107,6 @@ def test_clean_diff_has_no_findings() -> None:
 
 
 def test_move_does_not_produce_net_new() -> None:
-    # A refactor that moves a mention: remove from one place, add to another.
-    # Net-new = 0, so the gate does not false-positive on moves.
     diff = _make_diff(
         "src/example.py",
         added_lines=["# moved ref to secret-repo"],
@@ -139,7 +119,6 @@ def test_move_does_not_produce_net_new() -> None:
 
 
 def test_move_across_files_does_not_produce_net_new() -> None:
-    # Move from file A to file B: still net-new = 0 globally.
     diff = (
         "diff --git a/old.py b/old.py\n"
         "--- a/old.py\n"
@@ -169,16 +148,12 @@ def test_removed_mention_counts_as_negative_net_new() -> None:
 
 
 def test_slug_matched_as_whole_word_only() -> None:
-    # "secret-repos" (plural) should NOT match "secret-repo" -- the trailing
-    # 's' is a word character, so \b after 'o' fails.
     diff = _make_diff("src/example.py", ["# see secret-repos for details"])
     delta = find_slug_mentions_in_diff(diff, _SLUGS)
     assert delta.added == []
 
 
 def test_slug_matched_inside_full_repo_path() -> None:
-    # "Owner/secret-repo" should match "secret-repo" -- the '/' is a word
-    # boundary before 's'.
     diff = _make_diff("src/example.py", ["# see Owner/secret-repo for details"])
     delta = find_slug_mentions_in_diff(diff, _SLUGS)
     assert len(delta.added) == 1
@@ -186,14 +161,10 @@ def test_slug_matched_inside_full_repo_path() -> None:
 
 
 def test_underscore_slug_not_matched_inside_longer_identifier() -> None:
-    # Test \b behavior with underscore slugs: '_' is a word character, so
-    # no boundary inside a longer identifier.
     slugs = ["fake_runner"]
-    # "my_fake_runner" should NOT match -- '_' is a word char, no boundary.
     diff = _make_diff("src/example.py", ["my_fake_runner = []"])
     delta = find_slug_mentions_in_diff(diff, slugs)
     assert delta.added == []
-    # "../fake_runner" SHOULD match -- '/' and '.' are non-word.
     diff2 = _make_diff("src/example.py", ["path = ../fake_runner"])
     delta2 = find_slug_mentions_in_diff(diff2, slugs)
     assert len(delta2.added) == 1
@@ -216,7 +187,6 @@ def test_context_lines_are_not_scanned() -> None:
 
 
 def test_exclude_paths_skips_file() -> None:
-    # The baseline file itself should be excluded -- it lists slugs as config.
     diff = _make_diff(".private-slug-baseline.json", ['"slugs": ["secret-repo"]'])
     delta = find_slug_mentions_in_diff(
         diff, _SLUGS, exclude_paths=frozenset({".private-slug-baseline.json"})
@@ -226,8 +196,6 @@ def test_exclude_paths_skips_file() -> None:
 
 
 def test_exclude_paths_skips_directory_prefix() -> None:
-    # A trailing-slash entry excludes every path beneath it (issue #1802 --
-    # the baseline is now a directory of per-entry files).
     diff = _make_diff(".private-slug-baseline/README.md", ["# slugs: secret-repo"])
     delta = find_slug_mentions_in_diff(
         diff, _SLUGS, exclude_paths=frozenset({".private-slug-baseline/"})
@@ -241,9 +209,6 @@ def test_empty_diff_has_no_findings() -> None:
 
 
 def test_deleted_file_removed_mentions_counted() -> None:
-    # When a file is deleted, removed lines should still be counted (they
-    # tighten the ratchet).  +++ /dev/null means new_path is empty, but
-    # --- a/path gives old_path for removed-line attribution.
     diff = (
         "diff --git a/gone.py b/gone.py\n"
         "--- a/gone.py\n"
@@ -259,8 +224,6 @@ def test_deleted_file_removed_mentions_counted() -> None:
 
 
 def test_added_line_starting_with_plus_plus_is_scanned() -> None:
-    # An added line whose content starts with "++" must not be mistaken for
-    # the "+++ b/path" header (same edge case as the mojibake gate).
     diff = (
         "diff --git a/f.py b/f.py\n"
         "--- a/f.py\n"
@@ -276,8 +239,6 @@ def test_added_line_starting_with_plus_plus_is_scanned() -> None:
 
 
 def test_line_number_tracking_with_mixed_add_remove() -> None:
-    # Verify line numbers stay accurate when added and removed lines
-    # interleave in a hunk.
     diff = (
         "diff --git a/f.py b/f.py\n"
         "--- a/f.py\n"
@@ -291,25 +252,11 @@ def test_line_number_tracking_with_mixed_add_remove() -> None:
         " # ctx line 5\n"
     )
     delta = find_slug_mentions_in_diff(diff, _SLUGS)
-    # New file layout (after applying the hunk):
-    #   line 1: "# ctx line 1"     (context)
-    #   line 2: "# ctx line 3"     (context, was old line 3 after removing old line 2)
-    #   line 3: "# new ref secret-repo"   (added)
-    #   line 4: "# also hidden-project"   (added)
-    #   line 5: "# ctx line 5"     (context)
-    # Old file layout:
-    #   line 1: "# ctx line 1"
-    #   line 2: "# old ref secret-repo"  (removed)
-    #   line 3: "# ctx line 3"
-    #   line 4: "# ctx line 5"
     assert len(delta.added) == 2
     assert delta.added[0].line_number == 3
     assert delta.added[1].line_number == 4
     assert len(delta.removed) == 1
     assert delta.removed[0].line_number == 2
-
-
-# --- count_slug_mentions_in_text ---
 
 
 def test_count_slug_mentions_in_text() -> None:
@@ -331,13 +278,8 @@ def test_count_slug_mentions_in_text_no_matches() -> None:
 
 
 def test_count_slug_mentions_one_per_line_even_with_two_slugs() -> None:
-    # A line mentioning two different slugs counts once (first match wins,
-    # consistent with find_slug_mentions_in_diff).
     text = "# secret-repo and hidden-project on the same line\n"
     assert count_slug_mentions_in_text(text, _SLUGS) == 1
-
-
-# --- CLI wiring: charlie private-slug-check ---
 
 
 def _cli_args(
@@ -366,7 +308,6 @@ _BASELINE_DIR = ".private-slug-baseline"
 
 
 def _write_baseline(tmp_path, *, slugs=None, files=None) -> None:
-    """Write a per-entry baseline directory (issue #1802) for testing."""
     slugs_dir = tmp_path / _BASELINE_DIR / "slugs"
     slugs_dir.mkdir(parents=True, exist_ok=True)
     for slug in _SLUGS if slugs is None else slugs:
@@ -378,12 +319,6 @@ def _write_baseline(tmp_path, *, slugs=None, files=None) -> None:
 
 
 def _count_entry_diff(key: str, *, removed: str | None = None, added: str | None = None) -> str:
-    """Build a diff hunk modifying ``files/<key>.count`` under the baseline dir.
-
-    The gate derives the baseline increase from the diff itself (issue #1802),
-    so tests express a "bump" as a change to a ``.count`` entry rather than a
-    stored total read via ``git show``.
-    """
     path = f"{_BASELINE_DIR}/files/{key}.count"
     old_side = f"--- a/{path}\n" if removed is not None else "--- /dev/null\n"
     new_side = f"+++ b/{path}\n" if added is not None else "+++ /dev/null\n"
@@ -402,7 +337,6 @@ def _setup_cli_mocks(
     diff_stdout="",
     diff_ok=True,
 ) -> None:
-    """Wire up the common CLI mocks for private-slug-check tests."""
     monkeypatch.setattr(cli_module, "find_repo_root", lambda repo, explicit, **kw: tmp_path)
     monkeypatch.setattr(cli_module, "load_layered_config", lambda *a, **k: OrchestratorConfig())
 
@@ -431,8 +365,6 @@ def test_cli_check_fails_on_new_mention_without_baseline_bump(monkeypatch, tmp_p
 
 
 def test_cli_check_passes_when_baseline_bumped(monkeypatch, tmp_path) -> None:
-    # Diff raises src/new.py's .count entry by 1 and adds 1 net-new mention.
-    # 1 >= 1 -> pass (tamper-evident bump derived from the diff itself).
     _write_baseline(tmp_path, files={"src/old.py": 10, "src/new.py": 1})
     diff = _make_diff("src/new.py", ["# ref secret-repo here"])
     diff += _count_entry_diff("src/new.py", removed="0", added="1")
@@ -458,7 +390,6 @@ def test_cli_check_passes_on_clean_diff(monkeypatch, tmp_path) -> None:
 
 
 def test_cli_check_passes_on_move(monkeypatch, tmp_path) -> None:
-    # A move: 1 added, 1 removed -> net_new=0 -> pass regardless of baseline.
     _write_baseline(tmp_path, files={"src/old.py": 10})
     diff = _make_diff(
         "src/example.py",
@@ -476,7 +407,6 @@ def test_cli_check_passes_on_move(monkeypatch, tmp_path) -> None:
 
 
 def test_cli_check_passes_on_removal(monkeypatch, tmp_path) -> None:
-    # Removing a mention: net_new=-1 -> pass (ratchet tightens).
     _write_baseline(tmp_path, files={"src/old.py": 10})
     diff = _make_diff("src/example.py", added_lines=[], removed_lines=["# ref secret-repo"])
     _setup_cli_mocks(monkeypatch, tmp_path, diff_stdout=diff)
@@ -488,7 +418,6 @@ def test_cli_check_passes_on_removal(monkeypatch, tmp_path) -> None:
 
 
 def test_cli_check_fails_when_baseline_bump_insufficient(monkeypatch, tmp_path) -> None:
-    # 2 net-new mentions but baseline entries only bumped by 1 -> fail.
     _write_baseline(tmp_path, files={"src/old.py": 10, "src/new.py": 1})
     diff = _make_diff("src/new.py", ["# ref secret-repo", "# ref hidden-project"])
     diff += _count_entry_diff("src/new.py", removed="0", added="1")
@@ -502,9 +431,6 @@ def test_cli_check_fails_when_baseline_bump_insufficient(monkeypatch, tmp_path) 
 
 
 def test_cli_check_passes_when_baseline_file_new_at_head(monkeypatch, tmp_path) -> None:
-    # First PR: baseline dir doesn't exist at base, so its .count entries
-    # show up as new files in the diff. Head entries total 5, diff adds 3
-    # net-new, bump=5 >= 3 -> pass.
     _write_baseline(tmp_path, files={"src/new.py": 5})
     diff = _make_diff(
         "src/new.py", ["# ref secret-repo", "# ref hidden-project", "# ref secret-repo again"]
@@ -520,8 +446,6 @@ def test_cli_check_passes_when_baseline_file_new_at_head(monkeypatch, tmp_path) 
 
 
 def test_cli_check_fails_when_baseline_file_new_but_no_bump(monkeypatch, tmp_path) -> None:
-    # First PR: no baseline entries at HEAD and the diff adds 1 net-new
-    # mention -> baseline_increase=0 -> fail.
     _write_baseline(tmp_path)
     diff = _make_diff("src/new.py", ["# ref secret-repo"])
     _setup_cli_mocks(monkeypatch, tmp_path, diff_stdout=diff)
@@ -567,10 +491,6 @@ def test_cli_check_uses_two_dot_diff(monkeypatch, tmp_path) -> None:
 
 
 def test_cli_check_excludes_baseline_file_from_scan(monkeypatch, tmp_path) -> None:
-    # The baseline directory itself is excluded from the diff scan -- it
-    # lists slugs as config, not as mentions of the private repos. A slug
-    # name inside a baseline-dir file (e.g. README rationale) must not be
-    # counted; the .count entry bump still feeds the ratchet.
     _write_baseline(tmp_path, files={"src/x.py": 10})
     diff = (
         "diff --git a/.private-slug-baseline/README.md b/.private-slug-baseline/README.md\n"
@@ -592,9 +512,6 @@ def test_cli_check_excludes_baseline_file_from_scan(monkeypatch, tmp_path) -> No
 
 
 def test_cli_check_fails_on_missing_baseline_file(monkeypatch, tmp_path) -> None:
-    # No baseline directory at all -> ConfigError, caught by top-level
-    # handler. The command itself raises ConfigError; the test verifies it
-    # propagates.
     from charlie_work.config import ConfigError
 
     monkeypatch.setattr(cli_module, "find_repo_root", lambda repo, explicit, **kw: tmp_path)
@@ -615,8 +532,6 @@ def test_cli_check_fails_on_empty_slugs_list(monkeypatch, tmp_path) -> None:
 
 
 def test_cli_check_fails_on_malformed_count_entry(monkeypatch, tmp_path) -> None:
-    # A malformed .count entry must fail closed (ConfigError), never
-    # silently parse as zero (issue #1802 fail-closed requirement).
     from charlie_work.config import ConfigError
 
     _write_baseline(tmp_path, files={"src/old.py": 10})
@@ -629,7 +544,6 @@ def test_cli_check_fails_on_malformed_count_entry(monkeypatch, tmp_path) -> None
 
 
 def test_cli_check_fails_on_stray_file_in_files_dir(monkeypatch, tmp_path) -> None:
-    # A non-.count file under files/ fails closed too.
     from charlie_work.config import ConfigError
 
     _write_baseline(tmp_path, files={"src/old.py": 10})
@@ -640,13 +554,8 @@ def test_cli_check_fails_on_stray_file_in_files_dir(monkeypatch, tmp_path) -> No
         cli_module.run_private_slug_check_command(_cli_args())
 
 
-# --- CLI: --regenerate mode ---
-
-
 def test_cli_regenerate_with_existing_baseline(monkeypatch, tmp_path) -> None:
     _write_baseline(tmp_path, files={"src/stale.py": 10})
-    # Simulate git ls-files returning a few files, one of which mentions a
-    # slug, plus baseline-dir entries that must be skipped by the scan.
     monkeypatch.setattr(cli_module, "find_repo_root", lambda repo, explicit, **kw: tmp_path)
     monkeypatch.setattr(cli_module, "load_layered_config", lambda *a, **k: OrchestratorConfig())
 
@@ -677,8 +586,6 @@ def test_cli_regenerate_with_existing_baseline(monkeypatch, tmp_path) -> None:
     assert result.data["total"] == 1
     assert result.data["files"] == {"src/a.py": 1}
 
-    # Verify the baseline directory was rewritten: new entry present, stale
-    # entry removed, slug markers match the existing slugs/ set.
     files_dir = tmp_path / _BASELINE_DIR / "files"
     assert (files_dir / "src" / "a.py.count").read_text(encoding="utf-8").splitlines()[0] == "1"
     assert not (files_dir / "src" / "stale.py.count").exists()
@@ -726,19 +633,7 @@ def test_cli_regenerate_without_slugs_and_no_baseline_fails(monkeypatch, tmp_pat
     assert "--slugs" in result.message
 
 
-# --- CLI: linked-worktree redirect opt-out ---
-
-
 def test_cli_check_passes_no_redirect_to_bootstrap(monkeypatch, tmp_path) -> None:
-    """``private-slug-check`` is a read-only diagnostic (check mode) / local
-    regeneration tool (--regenerate).  It must call ``bootstrap_command`` with
-    ``redirect_to_main_worktree=False`` so it inspects the worktree it was
-    invoked from, not the shared main worktree -- the same opt-out
-    ``ast-equivalence-check`` took in issue #1600.  Without it, running the
-    gate from a linked worktree diffs ``base..HEAD`` in the main checkout
-    (always an empty diff) and reports a false clean -- the failure mode that
-    let net-new slug mentions reach CI green locally on PR #1806.
-    """
     _write_baseline(tmp_path, files={"src/old.py": 10})
     captured: dict[str, object] = {}
 

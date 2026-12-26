@@ -1,13 +1,3 @@
-"""Tests for the worktree-specific ``_run_remote_captured`` binding.
-
-The retried remote-read implementation lives in
-``git_retry.run_remote_read`` and is covered in ``tests/test_git_retry.py``.
-What remains here is the worktree seam: the binding must keep looking up
-``worktree.run_captured`` on every call so monkeypatching that module global
-intercepts remote reads, and must pass ``_REMOTE_TIMEOUT_SECONDS`` on every
-attempt.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,9 +8,6 @@ import charlie_work.git_retry as git_retry_module
 import charlie_work.worktree as worktree_module
 from charlie_work.subprocess_runner import RunResult
 
-# A real curl/schannel shape this host's own `git fetch`/`git ls-remote`
-# produces against an unroutable remote (see transient_errors.py's module
-# docstring).
 _TRANSIENT_STDERR = (
     "fatal: unable to access 'https://github.com/x/y.git/': Failed to connect to "
     "github.com port 443 after 2093 ms: Couldn't connect to server"
@@ -30,8 +17,6 @@ _TRANSIENT_STDERR = (
 def test_binding_intercepts_patched_worktree_run_captured(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A patched ``worktree.run_captured`` receives every remote-read attempt
-    with the worktree binding's short remote timeout."""
     remote_command = ["git", "ls-remote", "origin", "refs/heads/agent/x"]
     results = [
         RunResult(
@@ -61,8 +46,6 @@ def test_binding_intercepts_patched_worktree_run_captured(
 def test_binding_extra_env_forwarded_on_every_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The binding's caller-supplied ``extra_env`` reaches ``run_captured`` on
-    the first attempt and every retry."""
     seen_envs: list[dict[str, str] | None] = []
     results = [
         RunResult(

@@ -1,10 +1,3 @@
-"""Decision-table tests for the dead-session lane's pure decisions.
-
-Every function in ``decide_dead_sessions`` is total over already-read facts, so each
-row here is one input and the answer the lane has always given. (Named ``test_dws_*``
-so the dormant module guard does not mistake this for a one-module-one-test file.)
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime

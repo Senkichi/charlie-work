@@ -11,19 +11,11 @@ if TYPE_CHECKING:
     from .config import OrchestratorConfig
     from .worktree import RescueCapture
 
-#: Result buckets matching ``clean_worktrees``'s result lists.
 LaneBucket = Literal["removed", "planned", "skipped", "failed"]
 
 
 @dataclass(frozen=True)
 class ClosedIssueReclaim:
-    """Outcome of ``reclaim_closed_issue_worktree`` for one worktree.
-
-    ``bucket`` names the ``clean_worktrees`` result list the ``entry``
-    belongs in; ``entry`` is the observability record (skip reasons stay
-    human-readable; ``rescue_ref`` is set only when a capture happened).
-    """
-
     bucket: LaneBucket
     entry: dict[str, Any]
 
@@ -52,8 +44,6 @@ def reclaim_closed_issue_worktree(
     *,
     dry_run: bool,
 ) -> ClosedIssueReclaim:
-    # Deferred: worktree.py imports this module at top level, so its
-    # helpers are reached only after it has finished initializing.
     from .worktree import (
         WorktreeProbeFailedError,
         _capture_worktree_work_to_rescue_ref,
@@ -81,8 +71,6 @@ def reclaim_closed_issue_worktree(
             config.dispatch.materialize_dirs,
         )
     except WorktreeProbeFailedError as exc:
-        # Cannot prove the tree clean -- treat it as dirty: a capture attempt
-        # preserves whatever is there, and its failure fails closed.
         dirty_reason = f"worktree status probe failed: {exc}"
     if dry_run:
         return ClosedIssueReclaim("planned", {**entry, "uncommitted_work": dirty_reason or ""})
@@ -121,10 +109,6 @@ def _emit_rescue_event(
     worktree_path: Path,
     reason: str,
 ) -> None:
-    """Best-effort ``worktree_rescue_captured`` event -- same payload the
-    create_worktree redispatch lane emits. The rescue ref is the durable
-    artifact; instrumentation failures are dropped silently.
-    """
     try:
         from .instrumentation import log_event
         from .paths import runtime_paths

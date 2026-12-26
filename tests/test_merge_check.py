@@ -1,5 +1,3 @@
-"""Tests for merge_check, carved out of test_charlie_work.py (#1284)."""
-
 from __future__ import annotations
 
 import contextlib
@@ -17,11 +15,6 @@ from charlie_work import cli
 
 @contextlib.contextmanager
 def _hold_state_lock(lock_path: Path) -> Any:
-    """Hold a real, competing byte-range/exclusive lock on the state lock file.
-
-    This is used to force ``state_lock`` to time out without involving another
-    process, while still exercising the real platform locking primitive.
-    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if not lock_path.exists():
         lock_path.write_bytes(b"\x00")
@@ -52,7 +45,6 @@ def _hold_state_lock(lock_path: Path) -> Any:
 
 
 def test_merge_check_fails_closed_with_no_decision(tmp_path: Path) -> None:
-    """Issue #894. No recorded decision must never read as authorization."""
     app, _, fake_gh = _merge_check_app(tmp_path)
 
     result = app.merge_check(456)
@@ -60,12 +52,10 @@ def test_merge_check_fails_closed_with_no_decision(tmp_path: Path) -> None:
     assert result.ok is False
     assert result.data["authorized"] is False
     assert result.data["reason"] == "no_decision"
-    # A preflight is a pure question: it must not merge as a side effect.
     assert fake_gh.merged == []
 
 
 def test_merge_check_rejects_request_changes(tmp_path: Path) -> None:
-    """The PR #759 shape: a recorded `request_changes` at the live head."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(
         tmp_path, 456, {"decision": "request_changes", "reviewed_head_sha": "sha-abc123"}
@@ -79,9 +69,6 @@ def test_merge_check_rejects_request_changes(tmp_path: Path) -> None:
 
 
 def test_merge_check_rejects_approval_at_stale_head(tmp_path: Path) -> None:
-    """Approved-but-moved is a distinct outcome from never-approved: it routes to
-    re-review, not to review. Collapsing them would make the preflight
-    unactionable."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(tmp_path, 456, {"decision": "approved", "reviewed_head_sha": "sha-old"})
 
@@ -94,14 +81,6 @@ def test_merge_check_rejects_approval_at_stale_head(tmp_path: Path) -> None:
 
 
 def test_merge_check_rejects_malformed_decision(tmp_path: Path) -> None:
-    """Unparseable state fails closed rather than laundering uncertainty.
-
-    Issue #1362 Stage 1: a corrupt flat file with no round-archive fallback
-    now resolves to the same "missing" sentinel as no file at all
-    (review_decision.resolve_decision_payload), so this reports "no_decision"
-    rather than the old distinct "invalid_decision" reason -- the
-    authorization outcome (fails closed) is unchanged.
-    """
     app, _, _ = _merge_check_app(tmp_path)
     decision_dir = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456"
     decision_dir.mkdir(parents=True)
@@ -114,8 +93,6 @@ def test_merge_check_rejects_malformed_decision(tmp_path: Path) -> None:
 
 
 def test_merge_check_authorizes_approved_at_current_head(tmp_path: Path) -> None:
-    """The positive control: without this, every assertion above would also pass
-    against a merge_check that returned False unconditionally."""
     app, _, fake_gh = _merge_check_app(tmp_path)
     _write_decision(tmp_path, 456, {"decision": "approved", "reviewed_head_sha": "sha-abc123"})
 
@@ -141,10 +118,6 @@ def test_merge_check_rejects_already_merged_pr(tmp_path: Path) -> None:
 
 
 def test_merge_check_is_reachable_through_the_cli(tmp_path: Path) -> None:
-    """Wiring check (L3). Every other test here calls merge_check directly and
-    would still pass if the subcommand were never registered or dispatched —
-    which is exactly the failure mode that makes a control inert. A hook shelling
-    out to `charlie merge-check` reaches it through this path only."""
     app, _, _ = _merge_check_app(tmp_path)
     _write_decision(tmp_path, 456, {"decision": "approved", "reviewed_head_sha": "sha-abc123"})
 
@@ -160,19 +133,6 @@ def test_merge_check_is_reachable_through_the_cli(tmp_path: Path) -> None:
 def test_merge_check_does_not_fail_open_when_state_lock_is_held(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """merge_check must not carry @_guard_state_lock.
-
-    That guard's contract (issue #398) is to return a *successful* skip
-    (ok=True, reason='state_lock_busy') so a contended pass is a no-op rather
-    than a crash. Correct for state-writing commands; catastrophic here, because
-    a caller gating a merge on exit status would read "lock was busy" as
-    "authorized". An authorization preflight must answer the question or fail
-    closed — never succeed vacuously.
-
-    This is not hypothetical: adding merge_check directly above merge_ready
-    silently transferred merge_ready's decorator onto it, and only merge_ready's
-    own lock-guard test noticed. Nothing asserted the property from this side.
-    """
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", 0.05)
     app, paths, _ = _merge_check_app(tmp_path)
     _write_decision(

@@ -1,11 +1,4 @@
-"""Emit GitHub ``::error`` annotations for failed junit testcases (DD-4).
-
-The sharded ``Tests`` aggregate runs no tests itself, so without this the
-failing ``Tests`` check would carry no annotations and charlie-work's
-CI-findings path (``ci_findings.py``) would have nothing to read. At most 50
-annotations are emitted (GitHub keeps 50 per step); the full list goes to the
-step summary. Always exits 0: the verdict step decides pass/fail.
-"""
+"""Emit GitHub ``::error`` annotations for failed junit testcases (DD-4)."""
 
 from __future__ import annotations
 

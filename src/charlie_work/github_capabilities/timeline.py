@@ -1,5 +1,3 @@
-"""Issue/PR timeline capability: label-application event inspection."""
-
 from __future__ import annotations
 
 from typing import Any, Protocol, runtime_checkable
@@ -13,22 +11,11 @@ from ._outcome import to_run_result
 
 @runtime_checkable
 class TimelineLike(Protocol):
-    """Structural interface for issue/PR timeline reads."""
-
     def issue_timeline_events(self, number: int) -> list[dict[str, Any]] | None: ...
 
 
 class Timeline(CapabilityCollaborator):
-    """Issue/PR timeline read capability collaborator."""
-
     def issue_timeline_events(self, number: int) -> list[dict[str, Any]] | None:
-        """Every timeline event for an issue or pull request, or ``None`` on failure.
-
-        REST ``GET /repos/{owner}/{repo}/issues/{number}/timeline`` (pull
-        requests are issues for this endpoint), followed through every page.
-        Errors are values, mirroring ``workflow_runs_for_head``: ``None`` means
-        the read failed, never that the timeline is empty.
-        """
         request = RestRequest.of(
             "GET",
             f"repos/{{owner}}/{{repo}}/issues/{number}/timeline",

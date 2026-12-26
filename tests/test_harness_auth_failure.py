@@ -1,13 +1,3 @@
-"""Issue #2810: a harness auth failure is a harness-level fault, not the issue's.
-
-One dead ``devin`` credential failed 31 dispatches in 22 hours because the fleet
-charged each death to its own issue and kept launching. These tests pin the fleet's
-response end to end: the death is classified (``harness_auth_failed``), is charged
-to no cap, blocks the harness fleet-wide through the quota ledger, alerts once per
-episode, and resumes in two stages (a cheap credential check, then exactly one real
-launch). Every negative assertion sits next to a planted positive control.
-"""
-
 from __future__ import annotations
 
 import functools
@@ -64,7 +54,6 @@ UNKNOWN_MODEL_EMPTY = "Error: Unknown model: 'swe-9'\nAvailable:\n"
 
 @pytest.fixture
 def launched(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
-    """Capture ``(issue, adapter)`` of every launch; each succeeds with a live pid."""
     calls: list[tuple[int, str]] = []
     monkeypatch.setattr("charlie_work.adapters.dispatch_sessions", fake_launch(calls))
     return calls
@@ -73,9 +62,6 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
 @pytest.fixture
 def fleet(tmp_path: Path) -> Path:
     return tmp_path / "fleet"
-
-
-# --- classifier -----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -118,8 +104,6 @@ def test_near_misses_do_not_match_but_their_positive_controls_do(
     assert devin_harness_auth_evidence(near_miss) is None
 
 
-# These two leaf names are collect-only-gate wire contracts: renaming one
-# requires the operator exemption.
 def test_only_the_devin_harness_declares_a_matcher() -> None:
     profiles = adapter_fate_profile._build_profiles()
     declaring = sorted(h for h, p in profiles.items() if p.harness_auth_evidence is not None)
@@ -130,8 +114,6 @@ def test_only_the_devin_harness_declares_a_matcher() -> None:
 
 def test_classify_for_is_devin_only_and_unchanged_elsewhere(tmp_path: Path) -> None:
     log = tmp_path / "w.log"
-    # The banner stands for a claude-cloud watcher that ran; a log without one is
-    # classified as a watcher that never started.
     log.write_text(f"{CLOUD_WATCHER_BANNER}\n{NOT_LOGGED_IN}\n", encoding="utf-8")
     assert adapter_fate_profile.classify_for("devin", log) == (HARNESS_AUTH_FAILED_KIND, None)
     claude_log = tmp_path / "claude.log"
@@ -161,7 +143,7 @@ def _death(tmp_path: Path, text: str = NOT_LOGGED_IN + "\n", **kw: Any) -> tuple
 def test_a_dead_devin_session_is_classified_and_blocks_the_harness(tmp_path: Path) -> None:
     (kind, until), _ = _death(tmp_path)
 
-    assert (kind, until) == (HARNESS_AUTH_FAILED_KIND, None)  # no per-repo window is armed
+    assert (kind, until) == (HARNESS_AUTH_FAILED_KIND, None)
     got = block()
     assert got.evidence == NOT_LOGGED_IN
     assert got.affected == (("repo", 123),)
@@ -209,7 +191,7 @@ def test_the_repo_label_is_read_off_each_worktree_layout(
     tmp_path: Path, worktree: Path | None, expected: str | None
 ) -> None:
     payload = {} if worktree is None else {"worktree_path": str(tmp_path / worktree)}
-    unlabelled_sessions = tmp_path / "elsewhere" / "sessions"  # nothing to fall back on
+    unlabelled_sessions = tmp_path / "elsewhere" / "sessions"
 
     assert harness_auth_block.session_repo_label(payload, unlabelled_sessions) == expected
 
@@ -268,10 +250,6 @@ def test_a_wave_dying_together_is_one_hit_charged_to_no_issue(
     prior_age: timedelta | None,
     hits: int,
 ) -> None:
-    """Three workers launched in one pass all die of the auth line: the first death
-    arms the block, the other two land inside its live window -- one hit, three
-    affected issues, and none of the three deaths is charged to a cap. A block whose
-    window had already lapsed is the control: the same wave is then a second hit."""
     app, paths = make_app(tmp_path, "a", fleet)
     register(fleet, paths)
     app.dispatch(limit=3)
@@ -302,9 +280,6 @@ def test_a_wave_dying_together_is_one_hit_charged_to_no_issue(
     assert got.consecutive_hits == hits
     assert got.affected == tuple(("repo", n) for n in ISSUES)
     assert got.evidence == NOT_LOGGED_IN
-
-
-# --- accounting: charged to no cap, in any lane ----------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -342,14 +317,6 @@ def test_the_orphan_redispatch_lane_charges_nothing(kind: str, exceeded: bool) -
         now=datetime.now(UTC),
     )
     assert verdict.exceeded is exceeded
-
-
-# The rework-restore lane, the no-op rework cap and ``worker_death_loop`` run through the
-# real sweep in tests/test_rework_throttle_exemption.py, whose kind parametrization now
-# includes ``harness_auth_failed``.
-
-
-# --- block, fallback and the permit ----------------------------------------------------
 
 
 def test_only_a_harness_auth_death_writes_a_harness_wide_record() -> None:
@@ -392,9 +359,6 @@ def test_length_one_and_exhausted_chains_report_the_block() -> None:
 def test_the_fixture_repo_launches_every_issue_whatever_the_hosts_core_count(
     tmp_path: Path, fleet: Path, launched: list, monkeypatch: pytest.MonkeyPatch, cores: int
 ) -> None:
-    """The host-load cap defaults to ``cpu_count // 2``: a 4-vCPU CI runner clamped the
-    three-issue wave to two launches while a 16-core workstation never noticed. 8 cores
-    (cap 4, above the wave) is the control."""
     monkeypatch.setattr(os, "cpu_count", lambda: cores)
     app, _ = make_app(tmp_path, "a", fleet)
 

@@ -1,11 +1,3 @@
-"""Generate dashboard CSS custom properties from the vendored Living Journal tokens.
-
-``tokens.json`` is a verbatim copy of swole's ``docs/design/living-journal/tokens.json``
-including its ``status`` group (swole PR #467), plus a charlie-work-only ``dashboardLocal``
-group (spacing/type scales) that is never compared against swole.
-The CSS is pure and deterministic: same tokens in, same bytes out.
-"""
-
 from __future__ import annotations
 
 import json
@@ -19,8 +11,6 @@ LOCAL_GROUP = "dashboardLocal"
 VENDORED_GROUPS_EXCLUDED = (STATUS_GROUP, LOCAL_GROUP)
 SWOLE_TOKENS_RELPATH = Path("docs/design/living-journal/tokens.json")
 
-# swole token name -> CSS custom property. Dark-only tokens (raised, equipment,
-# dialTrack) have fallbacks in _theme_vars so every property exists in both themes.
 _COLOR_VARS: tuple[tuple[str, str], ...] = (
     ("page", "--lj-page"),
     ("card", "--lj-card"),
@@ -43,13 +33,11 @@ _CHART_VARS: tuple[tuple[str, str], ...] = (
 
 
 def load_tokens() -> dict[str, Any]:
-    """Read the vendored tokens.json via importlib.resources (ships in the wheel)."""
     text = resources.files(__package__).joinpath("tokens.json").read_text(encoding="utf-8")
     return json.loads(text)
 
 
 def base_groups(tokens: Mapping[str, Any]) -> dict[str, Any]:
-    """Groups swole's ``color``-parity base: everything but ``status`` and ``dashboardLocal``."""
     return {k: v for k, v in tokens.items() if k not in VENDORED_GROUPS_EXCLUDED}
 
 
@@ -62,8 +50,6 @@ def _theme_vars(tokens: Mapping[str, Any], mode: str) -> list[tuple[str, str]]:
     status = tokens[STATUS_GROUP][mode]
     chart = tokens[STATUS_GROUP]["chart"][mode]
     out = [(var, _value(color, name)) for name, var in _COLOR_VARS]
-    # Dark-only tokens fall back so a property never goes missing across a theme switch:
-    # raised -> card, equipment -> gray, rule -> dialTrack (dark) / rule (light).
     out.append(("--lj-raised", _value(color, "raised" if "raised" in color else "card")))
     out.append(
         ("--lj-equipment", _value(color, "equipment" if "equipment" in color else "inkSecondary"))
@@ -101,7 +87,6 @@ def _static_vars(tokens: Mapping[str, Any]) -> list[tuple[str, str]]:
 
 
 def sorted_keys(group: Mapping[str, Any]) -> list[str]:
-    """Token names in a group, skipping ``$``-prefixed metadata, in file order."""
     return [k for k in group if not k.startswith("$")]
 
 
@@ -111,7 +96,6 @@ def _block(selector: str, decls: list[tuple[str, str]], indent: str = "") -> str
 
 
 def generate_css(tokens: Mapping[str, Any] | None = None) -> str:
-    """CSS custom properties: light on :root, dark via media query and explicit attribute."""
     tokens = load_tokens() if tokens is None else tokens
     light = _static_vars(tokens) + _theme_vars(tokens, "light")
     dark = _theme_vars(tokens, "dark")
@@ -140,8 +124,6 @@ def _channel(c: int) -> float:
 
 
 def contrast_ratio(fg: str, bg: str) -> float:
-    """WCAG 2.1 contrast ratio of two opaque ``#RRGGBB`` colours."""
-
     def lum(h: str) -> float:
         r, g, b = (int(h.lstrip("#")[i : i + 2], 16) for i in (0, 2, 4))
         return 0.2126 * _channel(r) + 0.7152 * _channel(g) + 0.0722 * _channel(b)
@@ -152,22 +134,12 @@ def contrast_ratio(fg: str, bg: str) -> float:
 
 @dataclass(frozen=True)
 class DriftResult:
-    """Outcome of comparing the vendored base and status groups to a swole checkout.
-
-    ``status`` is ``in_sync``, ``drifted`` (``differing`` names the base groups), or
-    ``unavailable`` (no checkout, or its tokens.json is unreadable; ``detail`` says why).
-    """
-
     status: str
     differing: tuple[str, ...] = ()
     detail: str = ""
 
 
 def swole_drift(swole_root: Path | str | None) -> DriftResult:
-    """Compare base and status groups with ``<swole_root>/docs/design/living-journal/tokens.json``.
-
-    Never raises: a missing/unreadable/malformed checkout yields ``unavailable``.
-    """
     if swole_root is None:
         return DriftResult("unavailable", detail="no swole checkout configured")
     path = Path(swole_root) / SWOLE_TOKENS_RELPATH
@@ -180,8 +152,6 @@ def swole_drift(swole_root: Path | str | None) -> DriftResult:
         return DriftResult("unavailable", detail=f"{path}: {exc}")
     v, u = base_groups(vendored), base_groups(upstream)
     differing = {g for g in v.keys() | u.keys() if v.get(g) != u.get(g)}
-    # The status group is vendored verbatim from swole PR #467; compare it too. Only an
-    # upstream that has it can be compared (a pre-#467 checkout simply lacks the group).
     if STATUS_GROUP in upstream and vendored.get(STATUS_GROUP) != upstream[STATUS_GROUP]:
         differing.add(STATUS_GROUP)
     differing = tuple(sorted(differing))
@@ -189,13 +159,6 @@ def swole_drift(swole_root: Path | str | None) -> DriftResult:
 
 
 def find_swole_root(registry: Mapping[str, Any]) -> Path | None:
-    """The swole checkout registered in the fleet registry, or None.
-
-    ``registry`` is the loaded ``fleet.json`` dict (``{"repos": {nameWithOwner: entry}}``).
-    Picks the repo whose name (the part after ``owner/``) ends with ``swole`` and whose
-    ``repo_root`` is an existing directory. Entries are examined in sorted key order so the
-    choice is deterministic. Never raises on a malformed registry.
-    """
     repos = registry.get("repos") if isinstance(registry, Mapping) else None
     if not isinstance(repos, Mapping):
         return None

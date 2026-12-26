@@ -1,10 +1,3 @@
-"""``scripts/fleet-pass.sh``: the POSIX launcher has ``fleet-pass.ps1``'s semantics.
-
-The script is copied into a temporary repo root (it derives its root from its own
-location), and ``uv`` is a shim on PATH, so no test touches this checkout's log or
-starts a real supervisor. Bash is Git Bash on Windows, never the WSL launcher.
-"""
-
 from __future__ import annotations
 
 import os

@@ -1,11 +1,3 @@
-"""Decision-table tests for the stalled-session lane, through ``decide_stalled``.
-
-``decide_stalled(facts, observed)`` is pure: each row builds one worker's facts,
-answers the requests the plan asks for from a mapping keyed by request type, and
-asserts the commits and the returned entry. (Named ``test_dws_*`` so the dormant
-module guard does not mistake this for a one-module-one-test file.)
-"""
-
 from __future__ import annotations
 
 import copy
@@ -89,7 +81,6 @@ def _answers(
 
 
 def _drive(facts: StalledFacts, answers: dict[type, Any]):
-    """Answer requests until done; returns ``(plan, requests_in_order)``."""
     observed: dict[Any, Any] = {}
     asked: list[Any] = []
     for _ in range(32):
@@ -193,8 +184,6 @@ def test_a_rate_limit_signature_defers_the_kill() -> None:
     assert plan.entry is None
     assert KillTree not in [type(r) for r in asked]
     assert StampSidecar(ISSUE, (("rate_limit_defer_until", until),)) in plan.commits
-    # Issue #2086: the fleet quota ledger restricts the stamped chain entry, right
-    # after the sidecar stamp and before the state txn (the original order).
     quota = RecordRoleQuota(ISSUE, until, "rate_limited", "stalled_sessions_rate_limit_defer")
     assert (
         plan.commits.index(quota)
@@ -242,7 +231,6 @@ def test_dry_run_withholds_sidecar_and_classification_commits() -> None:
     assert all(isinstance(c, StateTxn) for c in plan.commits)
     assert RecordFailure not in [type(r) for r in asked]
     assert plan.commits[-1].stamp is None
-    # Kills and the reap event still go through the gate (which suppresses them itself).
     assert KillTree in [type(r) for r in asked] and _kinds(plan) == ["session_stalled"]
 
 

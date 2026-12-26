@@ -1,21 +1,3 @@
-"""Enforcement test: monkeypatch doubles must use the autospec helper.
-
-Issue #988: ``autospec_patch`` (the ``autospec`` fixture in ``tests/conftest.py``)
-makes a test double conform to the real method's signature, but it is opt-in.
-A structural guard catches the drift-prone hand-rolled form
-
-    monkeypatch.setattr(<target>, "<name>", <plain function / lambda>)
-
-and fails the test that introduces it, rather than letting a narrow double
-surface as a failure in some later unrelated test.
-
-The guard is intentionally scoped, not a blanket ratchet over the ~434 existing
-hand-rolled sites.  The scope is a growing allowlist of test files; within an
-allowed file, every test function that uses the ``monkeypatch`` fixture is
-enforced, whether or not it has also requested ``autospec``.  Both decisions are
-derived at runtime from the source, so no line-number allowlist can rot.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -28,17 +10,6 @@ from _src_ast import parsed, parsed_source
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TESTS_DIR = REPO_ROOT / "tests"
 
-# Initial file allowlist.  A file is checked only once it is added here; within
-# the file, every test function that uses the ``monkeypatch`` fixture is
-# enforced, whether or not it has also requested ``autospec``.
-#
-# test_autospec_patch.py is the helper's own tests and the first live region
-# the guard watches.  test_dry_run_isolation.py is the first file with real
-# hand-rolled doubles converted to the autospec helper in this PR, so the guard
-# has non-vacuous teeth on a file where drift can actually occur.
-# test_charlie_work.py is intentionally not added yet: the new all-test rule
-# surfaces ~219 pre-existing hand-rolled doubles there, so the file will be
-# added back only once that fleet is converted.
 ENFORCED_FILES: frozenset[str] = frozenset(
     {"tests/test_autospec_patch.py", "tests/test_dry_run_isolation.py"}
 )
@@ -46,8 +17,6 @@ ENFORCED_FILES: frozenset[str] = frozenset(
 
 @dataclass(frozen=True)
 class AutospecViolation:
-    """One hand-rolled ``monkeypatch.setattr`` that should use ``autospec``."""
-
     filename: str
     lineno: int
     funcname: str
@@ -68,7 +37,6 @@ def _build_parent_map(tree: ast.AST) -> dict[ast.AST, ast.AST]:
 def _collect_test_nodes(
     tree: ast.AST, parents: dict[ast.AST, ast.AST]
 ) -> set[ast.FunctionDef | ast.AsyncFunctionDef]:
-    """Return every pytest test function or method in ``tree``."""
     test_nodes: set[ast.FunctionDef | ast.AsyncFunctionDef] = set()
     for node in ast.walk(tree):
         if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -82,7 +50,6 @@ def _collect_test_nodes(
 
 
 def _has_autospec_fixture(test_fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return True when the test requests the ``autospec`` fixture."""
     all_args = (
         *test_fn.args.posonlyargs,
         *test_fn.args.args,
@@ -92,7 +59,6 @@ def _has_autospec_fixture(test_fn: ast.FunctionDef | ast.AsyncFunctionDef) -> bo
 
 
 def _monkeypatch_fixture_names(test_fn: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
-    """Names of the ``monkeypatch`` fixture in this test function."""
     names: set[str] = set()
     all_args = (
         *test_fn.args.posonlyargs,
@@ -123,11 +89,6 @@ def _local_double_names(
     parents: dict[ast.AST, ast.AST],
     test_nodes: set[ast.FunctionDef | ast.AsyncFunctionDef],
 ) -> set[str]:
-    """Names bound to a plain function or lambda inside ``test_fn``.
-
-    Module-level helpers and already-autospecced mocks are deliberately left
-    alone; this only identifies doubles defined inline within the test.
-    """
     names: set[str] = set()
 
     for node in ast.walk(test_fn):
@@ -198,19 +159,6 @@ def find_autospec_violations(
     *,
     enforced_files: frozenset[str] | None = ENFORCED_FILES,
 ) -> list[AutospecViolation]:
-    """Scan ``source`` for hand-rolled ``monkeypatch.setattr`` doubles.
-
-    ``enforced_files`` limits which files are checked.  ``None`` checks every
-    test function (used for positive/negative controls).  Within an allowed
-    file, every test function that uses the ``monkeypatch`` fixture is
-    enforced, including nested helper functions defined inside the test.
-
-    A file outside ``enforced_files`` is returned before parsing: the scan
-    walks ~900 real test files and only the allowlist's entries can carry a
-    finding, so parsing every file to emit a no-op was the scan's dominant
-    cost (ledger #3045).  Unlike a skipped file, an unparseable *enforced*
-    file still fails closed as a ``<parse>`` violation below.
-    """
     if enforced_files is not None and filename not in enforced_files:
         return []
     try:
@@ -257,14 +205,6 @@ def _format_violations(violations: list[AutospecViolation]) -> str:
 
 
 def _scan_enforced_test_files() -> list[AutospecViolation]:
-    """Scan only the allowlisted files (ledger #3045).
-
-    The walk still enumerates every top-level ``test_*.py`` so the scan's
-    file universe is derived at runtime, but a non-allowlisted file cannot
-    carry a finding, so it is skipped before its text is read.  An
-    allowlisted path that drifted out of existence is caught by
-    ``test_enforced_files_non_empty_and_real``, not here.
-    """
     violations: list[AutospecViolation] = []
     for path in sorted(TESTS_DIR.glob("test_*.py")):
         rel = path.relative_to(REPO_ROOT).as_posix()
@@ -275,39 +215,18 @@ def _scan_enforced_test_files() -> list[AutospecViolation]:
     return violations
 
 
-# -----------------------------------------------------------------------------
-# Real source-tree enforcement
-# -----------------------------------------------------------------------------
-
-
 def test_no_hand_rolled_doubles_in_enforced_regions() -> None:
-    """No allowed-file test may introduce a hand-rolled double."""
     violations = _scan_enforced_test_files()
     assert not violations, _format_violations(violations)
 
 
 def test_enforced_files_non_empty_and_real() -> None:
-    """``ENFORCED_FILES`` must be non-empty and every entry must be a real file.
-
-    Without this check the scope could silently become empty (guard vacuously
-    passes) or drift to a non-existent path (entry never scanned, so violations
-    there are invisible).  Both failures would make the guard look green while
-    protecting nothing.
-    """
     assert ENFORCED_FILES, "ENFORCED_FILES is empty -- the guard protects nothing"
     missing = [entry for entry in sorted(ENFORCED_FILES) if not (REPO_ROOT / entry).is_file()]
     assert not missing, f"ENFORCED_FILES entries do not exist: {missing}"
 
 
 def test_converted_region_uses_autospec_fixture() -> None:
-    """The fleet-status tests request ``autospec``.
-
-    The guard no longer uses the fixture request as an opt-in gate, but the
-    fleet-status tests remain the converted region that will let
-    test_charlie_work.py enter ``ENFORCED_FILES`` once the rest of the file is
-    converted. They now live in ``test_charlie_work_fleet_status.py`` after
-    the wave-2 split (#1548).
-    """
     tree = parsed(TESTS_DIR / "test_charlie_work_fleet_status.py")
     parents = _build_parent_map(tree)
     test_nodes = _collect_test_nodes(tree, parents)
@@ -318,7 +237,6 @@ def test_converted_region_uses_autospec_fixture() -> None:
 
 
 def test_guard_enforces_all_tests_in_allowed_file() -> None:
-    """Within an allowed file, every ``monkeypatch`` test is checked."""
     source = (
         "def test_converted(monkeypatch, autospec):\n"
         '    monkeypatch.setattr("some.module", "method", lambda x: x)\n'
@@ -333,12 +251,6 @@ def test_guard_enforces_all_tests_in_allowed_file() -> None:
 
 
 def test_guard_catches_verified_test_charlie_work_example() -> None:
-    """The reviewer-verified unconverted example is caught under the new rule.
-
-    tests/test_charlie_work.py:35040 installs a local def and a lambda via
-    ``monkeypatch.setattr`` without requesting the ``autospec`` fixture.  With
-    the file in ``ENFORCED_FILES`` this must produce two violations.
-    """
     source = (
         "def test_fleet_review_queue_aggregates_and_isolates_errors(monkeypatch):\n"
         "    from some.module import GitHub\n"
@@ -358,16 +270,6 @@ def test_guard_catches_verified_test_charlie_work_example() -> None:
     assert {v.funcname for v in violations} == {
         "test_fleet_review_queue_aggregates_and_isolates_errors"
     }
-
-
-# -----------------------------------------------------------------------------
-# Checker teeth: synthetic positive and negative controls
-# -----------------------------------------------------------------------------
-#
-# A guard that asserts an absence is worthless if the detector has silently
-# stopped matching.  These exercise ``find_autospec_violations`` against small
-# in-memory samples, independent of the real source tree, so the enforcement
-# above is proven to have teeth even if every current test happened to be clean.
 
 
 MUST_FLAG: dict[str, str] = {
@@ -440,13 +342,11 @@ MUST_ALLOW: dict[str, str] = {
 
 @pytest.mark.parametrize("name", sorted(MUST_FLAG))
 def test_guard_flags_hand_rolled_double(name: str) -> None:
-    """Each known-bad shape must be reported."""
     violations = find_autospec_violations(MUST_FLAG[name], name, enforced_files=None)
     assert violations, f"guard did not flag the {name!r} shape"
 
 
 @pytest.mark.parametrize("name", sorted(MUST_ALLOW))
 def test_guard_allows_legitimate_shape(name: str) -> None:
-    """Each legitimate shape must stay quiet."""
     violations = find_autospec_violations(MUST_ALLOW[name], name, enforced_files=None)
     assert not violations, _format_violations(violations)

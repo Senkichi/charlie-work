@@ -1,11 +1,3 @@
-"""Host routing (spec C2, interface I-7): ``dispatch.host``, ``dispatch.default_host``
-and the ``host:<name>`` issue label.
-
-An issue labelled ``host:H`` belongs to the orchestrator whose ``dispatch.host`` is
-``H``; an issue with no host label belongs to the default host; with
-``dispatch.host`` unset every issue is local (the kill switch).
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -119,7 +111,6 @@ def test_dispatchable_skips_an_issue_owned_by_another_host(tmp_path: Path) -> No
     app = OrchestratorApp(
         tmp_path, runtime_paths(tmp_path, config.runtime.state_dir), config, None
     )
-    # Positive control: the same ready issue without the host label dispatches.
     assert app._is_dispatchable(_issue(1, {ready}), set()) is True
     assert app._is_dispatchable(_issue(2, {ready, "host:macbook"}), set()) is False
 
@@ -135,8 +126,6 @@ def test_dispatchable_on_the_mac_takes_only_its_own_label(tmp_path: Path) -> Non
 
 
 class _FakeGh:
-    """The GitHubLike surface classify_backlog_reachability reads; no network."""
-
     def __init__(self, issues: list[dict[str, Any]]) -> None:
         self._issues = issues
         self._list_cache: dict[tuple[str, Any], Any] = {}
@@ -202,7 +191,6 @@ def test_non_default_host_with_nothing_local_is_idle_not_stale() -> None:
 
 
 def test_default_host_keeps_the_repo_wide_stall_alarm() -> None:
-    # Positive control: the same inputs on the default host still alarm.
     now = datetime.now(UTC).replace(microsecond=0)
     state, backlog = _stale_inputs(now)
     config = DispatchConfig(dispatch_staleness_minutes=60, host="workstation")
@@ -213,11 +201,6 @@ def test_default_host_keeps_the_repo_wide_stall_alarm() -> None:
 
 
 def test_host_unset_with_default_host_false_keeps_the_stall_alarm() -> None:
-    """The ``config.host is not None`` kill-switch clause in
-    ``check_dispatch_staleness`` (issue #2821 review). With no host
-    configured, routing is off entirely -- every issue is local -- so
-    ``default_host`` alone must not trigger the not_default_host exemption:
-    the repo-wide stall alarm applies exactly as before."""
     now = datetime.now(UTC).replace(microsecond=0)
     state, backlog = _stale_inputs(now)
     config = DispatchConfig(dispatch_staleness_minutes=60, host=None, default_host=False)
@@ -229,10 +212,6 @@ def test_host_unset_with_default_host_false_keeps_the_stall_alarm() -> None:
 
 
 def test_non_default_host_wedged_dependency_chain_still_alarms() -> None:
-    """Issue #2821 review: the not_default_host exemption must not swallow the
-    #1110/#1682 dependency arm. A non-default host whose ready issues are all
-    dependency-blocked on an idle root is wedged, not idle-by-design -- the
-    dependency_root_blocker_idle alarm still raises for its own backlog."""
     now = datetime.now(UTC).replace(microsecond=0)
     old = (now - timedelta(minutes=180)).isoformat().replace("+00:00", "Z")
     state = record_non_empty_dispatch({}, old, [1])
@@ -258,14 +237,7 @@ def test_non_default_host_wedged_dependency_chain_still_alarms() -> None:
     assert [r["issue"] for r in result["dependency_root_blockers"]] == [2]
 
 
-# ---------------------------------------------------------------------------
-# Intake (issue #2906): another host intakes the issues it owns.
-# ---------------------------------------------------------------------------
-
-
 class _ViewRecordingGitHub(FakeGitHub):
-    """FakeGitHub over a given issue list that records every ``issue_view``."""
-
     def __init__(self, issues: list[dict[str, Any]]) -> None:
         super().__init__()
         self.issues = issues
@@ -294,9 +266,7 @@ def _intake_ready_observed(paths: Any, number: int) -> list[dict[str, Any]]:
 @pytest.mark.parametrize(
     ("host", "default_host", "local_extra", "foreign_extra"),
     [
-        # A labelled issue for another host, seen from the default host.
         ("workstation", True, set(), {"host:macbook"}),
-        # An unlabelled issue belongs to the default host, so a non-default host skips it.
         ("macbook", False, {"host:macbook"}, set()),
     ],
 )
@@ -322,13 +292,11 @@ def test_intake_skips_a_ready_issue_another_host_owns(
     result = app.intake()
 
     assert result.ok is True
-    # Positive control: the issue this host owns is taken in end to end...
     assert gh.viewed == [local]
     assert [entry["issue"] for entry in result.data["issues"]] == [local]
     assert (paths.issues / f"issue-{local}" / "issue.json").is_file()
     assert (paths.issues / f"issue-{local}" / "worker-prompt.md").is_file()
     assert len(_intake_ready_observed(paths, local)) == 1
-    # ...while the foreign one costs no read, no folder, no prompt, no episode.
     assert not (paths.issues / f"issue-{foreign}").exists()
     assert _intake_ready_observed(paths, foreign) == []
     state = load_state(paths.state_file)
@@ -355,7 +323,6 @@ def test_intake_skips_every_issue_when_this_host_owns_none(tmp_path: Path) -> No
 
 
 def test_intake_takes_in_the_same_issue_when_dispatch_host_is_unset(tmp_path: Path) -> None:
-    """The kill switch: with ``dispatch.host`` unset a ``host:<name>`` label is inert."""
     config = _config(None, default_host=False)
     ready = config.labels.ready
     gh = _ViewRecordingGitHub([_intake_issue(2, {ready, "host:macbook"})])

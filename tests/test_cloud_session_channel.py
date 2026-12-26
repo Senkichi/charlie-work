@@ -1,5 +1,3 @@
-"""Tests for the three provider-agnostic cloud-session modules."""
-
 from __future__ import annotations
 
 import json
@@ -23,7 +21,6 @@ def _git(cwd: Path, *args: str) -> str:
 
 @pytest.fixture
 def clone(tmp_path: Path) -> Path:
-    """A clone whose ``origin`` is a local bare repo with one commit on main."""
     origin = tmp_path / "origin.git"
     _git(tmp_path, "init", "--quiet", "--bare", "--initial-branch=main", str(origin))
     work = tmp_path / "work"
@@ -47,7 +44,6 @@ def test_file_branch_round_trip(clone: Path) -> None:
         aux_branch.read_file_branch(clone, "fleet-prompt/issue-7-a1", "worker-prompt.md")
         == "do it"
     )
-    # Parentless: the branch carries the one file and none of the repo's history.
     assert _git(clone, "rev-list", "--count", commit) == "1"
     assert _git(clone, "ls-tree", "--name-only", commit) == "worker-prompt.md"
 
@@ -84,7 +80,6 @@ def test_delete_branch(clone: Path) -> None:
     aux_branch.push_file_branch(clone, "fleet-prompt/issue-7-a1", "worker-prompt.md", "x")
     assert aux_branch.delete_branch(clone, "fleet-prompt/issue-7-a1") is True
     assert aux_branch.remote_heads(clone, ["fleet-prompt/issue-7-a1"]) == {}
-    # Deleting a branch that is already gone is not a failure.
     assert aux_branch.delete_branch(clone, "fleet-prompt/issue-7-a1") is True
 
 
@@ -187,7 +182,6 @@ def test_unusable_outcome_rejected(text: str) -> None:
     assert outcome.outcome_problem(text) is not None
 
 
-# The shape the rework brief asks for: no title, and a body only when it replaces one.
 _REWORK = {"push_succeeded": True, "pr_created": False, "head_sha": _HEAD}
 
 
@@ -249,7 +243,6 @@ def test_subscription_env_drops_only_billing_keys() -> None:
     assert driver.subscription_env(env) == {"PATH": "p", "HOME": "h"}
 
 
-# The shape the fire endpoint returned in the spike, with the id replaced.
 _FIRE_OK = (
     '{"claude_code_session_id":"cse_01AbCdEfGhIjKlMnOpQrStUv",'
     '"claude_code_session_url":"https://claude.ai/code/cse_01AbCdEfGhIjKlMnOpQrStUv",'

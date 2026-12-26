@@ -1,26 +1,3 @@
-"""Issue #2814: the stream-json tee is the default for claude-code sessions.
-
-Shipped default ON with ``tee_stream_json: false`` in config as the kill
-switch, so the watchdog has a live activity signal while a worker's first
-minutes are spent reading and planning (a plain ``claude -p`` worker log
-stays 0 bytes until the session ends).
-
-The module covers:
-
-* the defaults on the config section, the adapter settings, and the lambda
-  launch command they build through the real dispatch path;
-* ``classify_worker_health`` distinguishing a 30-minute-old default-tee
-  worker (fresh ``tool_use`` event, untouched worktree) from the same
-  worker with the tee off, which IS stalled;
-* every log reader of a claude-code worker log being stream-json-aware on a
-  tee'd stream-json log (issue #2814 rework): signal 2's terminal-marker
-  scan, failure classification, the post-mortem log-tail fallback — a
-  ``tool_result`` merely *quoting* a signature never matches, while a real
-  CLI death (an error ``result`` event or a merged-stderr line) still
-  classifies the same as the equivalent plain-text log — and completion
-  detection.
-"""
-
 from __future__ import annotations
 
 import json
@@ -64,9 +41,6 @@ def _dumps(value: object) -> str:
 
 
 def _tool_result_event(text: str) -> str:
-    """A real-shape stream-json ``user`` event carrying a ``tool_result`` block
-    (``claude --output-format stream-json`` tool output; see
-    ``tests/test_claude_loop_check_schema.py`` for the same real schema)."""
     return _dumps(
         {
             "type": "user",
@@ -79,7 +53,6 @@ def _tool_result_event(text: str) -> str:
 
 
 def _assistant_tool_use_event(minutes_ago: int) -> str:
-    """A real-shape stream-json ``assistant`` event carrying a ``tool_use`` block."""
     timestamp = (datetime.now(UTC) - timedelta(minutes=minutes_ago)).isoformat()
     return _dumps(
         {
@@ -97,9 +70,6 @@ def _assistant_tool_use_event(minutes_ago: int) -> str:
 
 def _backdate(path: Path, when: datetime) -> None:
     os.utime(path, (when.timestamp(), when.timestamp()))
-
-
-# --- defaults and the launch command ----------------------------------------
 
 
 def test_claude_code_settings_default_tee_on() -> None:
@@ -122,9 +92,6 @@ claude_code:
 def test_default_settings_launch_command_carry_stream_json_flags(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Dispatching through the real claude-code adapter lane with default
-    ``AdapterSettings``: the launch argv carries --output-format stream-json
-    and --verbose, and the events sidecar opens at launch time."""
     result, _, events_path = _dispatch_claude(tmp_path, monkeypatch, tee_stream_json=True)
 
     assert result.ok, result.error
@@ -136,9 +103,6 @@ def test_default_settings_launch_command_carry_stream_json_flags(
 
 
 def test_tee_off_config_launches_without_stream_json_flags(tmp_path: Path, monkeypatch) -> None:
-    """Control: settings built from a config with ``tee_stream_json: false``
-    build a command with neither flag and write no events.jsonl — the exact
-    pre-#2814 behaviour."""
     config_file = tmp_path / "orchestrator.config.yaml"
     config_file.write_text(
         """
@@ -163,10 +127,6 @@ claude_code:
 
 
 def _await_events_sidecar(events_path: Path, timeout_seconds: float = 10.0) -> bool:
-    """Poll until the events sidecar exists. The launcher pre-creates both
-    tee destinations synchronously (round 3), so the path appears at launch
-    itself; the poll just absorbs any concurrency between the launch call
-    returning and the file being observable on this host."""
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
         if events_path.exists():
@@ -178,9 +138,6 @@ def _await_events_sidecar(events_path: Path, timeout_seconds: float = 10.0) -> b
 def _dispatch_claude(
     tmp_path: Path, monkeypatch, *, tee_stream_json: bool
 ) -> tuple[object, Path | None, Path]:
-    """One real ``_dispatch_claude_code`` dispatch with the default worker
-    command template resolved to a test-double binary (a stdin-echoing python
-    script), so ``result.command`` is the exact argv the default settings build."""
     script_path = tmp_path / "fake_claude.py"
     script_path.write_text("import sys\nsys.stdin.read()\nprint('ok')\n", encoding="utf-8")
     script_argv = (sys.executable, str(script_path))
@@ -194,8 +151,6 @@ def _dispatch_claude(
         return WorktreeInfo(path=worktree_path, branch=branch, venv_junction=None)
 
     monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
-    # Default command template, resolved to the test double: launch never sees
-    # a "is claude installed here" question — only what argv it builds.
     monkeypatch.setattr(claude_code, "_WORKER_COMMAND_TEMPLATE", script_argv)
 
     prompt_path = tmp_path / "prompt.md"
@@ -218,17 +173,7 @@ def _dispatch_claude(
     return results[0], sessions_dir, events_path
 
 
-# --- the watchdog: a default-tee worker is not reaped while it plans ---------
-
-
 def _thirty_minute_worker(tmp_path: Path, *, tee_on: bool) -> WorkerView:
-    """A 30-minute-old claude-code worker: no file in the worktree changed
-    after its start (checked-out files backdated before start), and log set up
-    per tee. With tee ON the log and events.jsonl carry a ``tool_use`` event 2
-    minutes old while both files' mtimes are deliberately frozen at launch so
-    signal 3 fires and has to be vetoed by the events source. With tee OFF the
-    log stays 0 bytes since launch (``claude -p`` prints only its final
-    result) and no events.jsonl exists — the pre-#2814 shape."""
     now = datetime.now(UTC)
     started_at = now - timedelta(minutes=30)
 
@@ -275,9 +220,6 @@ def _probe_config(tmp_path: Path) -> OrchestratorConfig:
 
 
 def test_default_tee_worker_with_fresh_tool_use_not_stalled(tmp_path: Path) -> None:
-    """Acceptance: 30 minutes after start, no post-start worktree writes, but
-    the tee'd log and events.jsonl got a tool_use event 2 minutes ago — not
-    STALLED (the events source vetoes signal 3)."""
     view, config, now = (
         _thirty_minute_worker(tmp_path, tee_on=True),
         _probe_config(tmp_path),
@@ -291,8 +233,6 @@ def test_default_tee_worker_with_fresh_tool_use_not_stalled(tmp_path: Path) -> N
 
 
 def test_tee_off_same_worker_is_stalled(tmp_path: Path) -> None:
-    """Control: the same 30-minute worker with tee OFF (0-byte launch-time
-    log, no events.jsonl, untouched worktree) IS STALLED."""
     view, config, now = (
         _thirty_minute_worker(tmp_path, tee_on=False),
         _probe_config(tmp_path),
@@ -303,9 +243,6 @@ def test_tee_off_same_worker_is_stalled(tmp_path: Path) -> None:
         probe = real_activity_probe_for(view, config, now)
         health = classify_worker_health(view, config, now, probe)
     assert health == WorkerHealth.STALLED
-
-
-# --- signal 2: stream-json event lines never quote terminal errors ------------
 
 
 MARKER = "Error: A tool was rejected"
@@ -332,9 +269,6 @@ def _marker_view(tmp_path: Path, log_text: str) -> WorkerView:
 
 
 def test_signal2_streamjson_tool_result_quote_not_terminal(tmp_path: Path) -> None:
-    """Acceptance: a stream-json log whose last line is a ``tool_result`` that
-    quotes a terminal marker is not a terminal error — the worker observed an
-    error, the CLI did not die mid-session."""
     log_text = (
         _dumps({"type": "system", "subtype": "init"})
         + "\n"
@@ -349,8 +283,6 @@ def test_signal2_streamjson_tool_result_quote_not_terminal(tmp_path: Path) -> No
 
 
 def test_signal2_plain_text_last_line_marker_is_dead(tmp_path: Path) -> None:
-    """The equivalent plain-text log (the marker is the CLI's own last line)
-    stays terminal: signal 2 keeps killing a wedged --print session."""
     log_text = f"passed shim\n{MARKER}\n"
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         health = classify_worker_health(
@@ -360,8 +292,6 @@ def test_signal2_plain_text_last_line_marker_is_dead(tmp_path: Path) -> None:
 
 
 def test_signal2_streamjson_trailing_stderr_marker_is_dead(tmp_path: Path) -> None:
-    """stderr=STDOUT: a stream-json log routinely ends on a plain stderr line;
-    a real fatal marker there still kills exactly as in plain text."""
     log_text = _dumps({"type": "system", "subtype": "init"}) + f"\n{MARKER}\n"
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         health = classify_worker_health(
@@ -371,7 +301,6 @@ def test_signal2_streamjson_trailing_stderr_marker_is_dead(tmp_path: Path) -> No
 
 
 def test_signal2_plain_text_clean_log_stays_healthy(tmp_path: Path) -> None:
-    """Parity guard: a clean plain log was healthy before and stays healthy."""
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         health = classify_worker_health(
             _marker_view(tmp_path, "Working...\nStill working\n"),
@@ -381,18 +310,7 @@ def test_signal2_plain_text_clean_log_stays_healthy(tmp_path: Path) -> None:
     assert health == WorkerHealth.HEALTHY
 
 
-# --- failure classification: stream-json parity -------------------------------
-
-
 def test_failure_classification_stream_json_matches_plain_text(tmp_path: Path) -> None:
-    """``classify_failure`` is stream-json-aware (issue #2814 rework): a
-    tee'd stream-json log where a ``tool_result`` merely *quotes* a throttle
-    signature classifies as no failure — the worker observed an error, the
-    CLI did not die (the issue's acceptance example). The equivalent plain
-    text when the CLI itself dies is still classified, in either shape: the
-    merged-stderr last line in the plain-text log and a real CLI error
-    (``result`` event with ``is_error``) in the stream-json log answer with
-    the same ``rate_limited`` kind."""
     throttle_markers = OrchestratorConfig().runtime.throttle_error_markers
     signature = "Rate limit exceeded. Resets in 15 minutes."
 
@@ -434,9 +352,6 @@ def test_failure_classification_stream_json_matches_plain_text(tmp_path: Path) -
 
 
 def test_failure_classification_clean_stream_json_log_not_failure(tmp_path: Path) -> None:
-    """A tee'd worker log ending in a successful ``result`` event classifies
-    as no failure — the same answer as the equivalent plain-text log (a
-    completed session still counts as completed, nowhere a failure)."""
     markers = OrchestratorConfig().runtime.throttle_error_markers
 
     stream = tmp_path / "done.log"
@@ -456,17 +371,7 @@ def test_failure_classification_clean_stream_json_log_not_failure(tmp_path: Path
     assert classify_failure(stream, markers) == classify_failure(plain, markers)
 
 
-# --- post-mortem log-tail fallback: stream-json parity -------------------------
-
-
 def test_post_mortem_log_tail_worker_blocked_stream_json_parity(tmp_path: Path) -> None:
-    """``_classify_worker_blocked_from_log_tail`` is stream-json-aware (issue
-    #2814 rework): a tee'd stream-json log where a ``tool_result`` merely
-    *quotes* a block signature is NOT worker_blocked (the issue's acceptance
-    example) — the worker observed a block, the CLI did not surface one. A
-    real CLI surfacing of the block is still classified in either shape: a
-    plain (non-event) line in the stream-json log (its own prose) and the
-    equivalent plain-text log answer with the same True."""
     rules = (SignatureRule(pattern=r"Tool blocked:", kind="worker_blocked"),)
 
     plain_hit = tmp_path / "hit-plain.log"
@@ -500,9 +405,6 @@ def test_post_mortem_log_tail_worker_blocked_stream_json_parity(tmp_path: Path) 
     )
 
 
-# --- completion detection -----------------------------------------------------
-
-
 STREAM_COMPLETED_LOG = (
     _dumps({"type": "system", "subtype": "init"})
     + "\n"
@@ -533,11 +435,6 @@ def _sidecar(tmp_path: Path, sessions_dir: Path, log_path: Path) -> Path:
 
 
 def test_completed_session_stream_json_log_records_no_failure(tmp_path: Path) -> None:
-    """Completion detection: a tee'd stream-json log whose last line is a
-    successful ``result`` event — the terminal record proves this exact pid
-    exited 0 with an outcome, so the log tail (which here carries a throttle
-    phrase inside the result prose) is never failure-classified. The
-    equivalent plain-text completed log answers identically."""
     config = OrchestratorConfig()
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
@@ -545,8 +442,6 @@ def test_completed_session_stream_json_log_records_no_failure(tmp_path: Path) ->
     record_path = worker_terminal_status_path(sessions_dir, 9, "claude")
 
     for log_text in (STREAM_COMPLETED_LOG, PLAIN_COMPLETED_LOG):
-        # A throttle phrase even sits inside the result prose — completion
-        # detection must skip the tail classification all the same.
         marker_log = log_text.replace("All done.", "Rate limit: all done.")
         log_path.write_text(marker_log, encoding="utf-8")
         sidecar = _sidecar(tmp_path, sessions_dir, log_path)
@@ -569,29 +464,10 @@ def test_completed_session_stream_json_log_records_no_failure(tmp_path: Path) ->
         assert (kind, throttled) == (None, None)
         payload = json.loads(sidecar.read_text(encoding="utf-8"))
         assert payload.get("failure_kind") is None
-        # Reset for the second log shape.
         record_path.unlink(missing_ok=True)
 
 
-# --- the tee survives the launching supervisor exiting ------------------------
-#
-# Recorded experiment (issue #2814 rework): the old tee drained a
-# ``subprocess.PIPE`` with a daemon thread INSIDE the launching supervisor.
-# Killing the launcher after 0.4s while the worker printed every 50ms ended
-# the worker's 7th line with ``OSError: [Errno 22] Invalid argument``
-# (Windows broken pipe; POSIX would raise BrokenPipeError). Both the
-# positive and the negative control below reproduce that experiment as
-# tests: launcher-thread mode loses output and errors the worker;
-# splitter-child mode (what ``launch_claude_worker`` now runs) keeps the
-# worker alive and both files complete.
-
-
-# --- the tee splitter child itself ---------------------------------------------
-
-
 def test_tee_splitter_script_writes_all_lines_to_both_files(tmp_path: Path) -> None:
-    """Unit contract for ``tee_splitter.py`` standalone: every stdin line is
-    flushed to both destinations, byte-for-byte."""
     log = tmp_path / "log.txt"
     events = tmp_path / "events.txt"
     subprocess.run(
@@ -611,10 +487,6 @@ def test_tee_splitter_script_writes_all_lines_to_both_files(tmp_path: Path) -> N
 
 
 def _run_tee_survival_experiment(tmp_path: Path, *, mode: str) -> tuple[str, str]:
-    """One launcher child process that spawns the worker (and, in splitter
-    mode, the tee splitter), then exits 0.4s in. The worker prints a line
-    every 50ms for 3s and records every stdout failure to a status file.
-    Returns (worker status text, launcher log text)."""
     launcher = tmp_path / "exp_launcher.py"
     worker = tmp_path / "exp_worker.py"
     splitter_path = Path(tee_splitter.__file__)
@@ -717,26 +589,14 @@ def _run_tee_survival_experiment(tmp_path: Path, *, mode: str) -> tuple[str, str
 
 
 def test_tee_splitter_child_worker_survives_launcher_exit(tmp_path: Path) -> None:
-    """Mitigation (issue #2814 rework): with the tee running as a splitter
-    CHILD process, a tee'd worker survives the launching supervisor exiting —
-    it keeps printing for its whole window with no stdout error, and both the
-    log and the events sidecar carry every line."""
     status_text, log = _run_tee_survival_experiment(tmp_path, mode="splitter")
 
     assert "ERROR" not in status_text, status_text
     assert "final lines" in status_text, status_text
-    # Contract-level threshold (round 3 review): the launcher exits at 0.4s
-    # (≈8 lines printed by then) while the worker keeps running to 3s
-    # (≈59 lines max) — asserting close to the max flakes under -n auto
-    # scheduler jitter, so pin well above the pre-exit count but below max.
     assert log.count("line ") >= 20, log
 
 
 def test_tee_launcher_thread_pipe_worker_dies_on_launcher_exit(tmp_path: Path) -> None:
-    """Negative control / recorded experiment: with the tee drained by a
-    daemon thread holding ``subprocess.PIPE`` in the launcher (the pre-rework
-    shape), the launching supervisor's exit breaks the pipe and the tee'd
-    worker's stdout errors out within the same window."""
     status_text, _ = _run_tee_survival_experiment(tmp_path, mode="thread")
 
     assert "ERROR" in status_text, status_text

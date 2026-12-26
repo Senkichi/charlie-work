@@ -1,14 +1,3 @@
-"""Per-pass scan that removes Claude cloud-session footers (issue #3609).
-
-The pass's ordinary open-issue/open-PR lists are the change detector: both
-are already read by a normal pass and cached per pass by the ``GitHub``
-facade, so an idle strip scan adds no remote list read. Only an item whose
-``updatedAt`` differs from the durable per-item cursor is read in full; that
-view carries the body, its conversation comments, and GitHub's
-``viewerDidAuthor`` booleans, so no separate authenticated-login lookup is
-needed and text by any other account is never edited.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -181,7 +170,6 @@ def _scan_item(gh: Any, state_file: Path, candidate: _Candidate) -> _ItemResult:
 
 
 def scan_cloud_session_footers(app: Any, *, state_file: Path) -> None:
-    """Scan open issues/PRs whose cursor moved and strip matching footer tails."""
     candidates, complete = _candidates(app.gh)
     with state_lock(state_file):
         state = load_state(state_file)

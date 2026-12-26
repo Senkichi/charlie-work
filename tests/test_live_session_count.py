@@ -1,14 +1,3 @@
-"""Direct unit tests for ``live_session_count.count_live_sessions`` (issue #2230).
-
-The shared counter is exercised end-to-end elsewhere (the worker lane through
-``fleet_registry.count_fleet_live_sessions`` in
-``test_fleet_registry_ghost_corroboration.py``); these tests pin the per-lane
-contract at the function itself: a ``LiveSessionKind`` drives which state map,
-status predicate and pid fields the ghost corroboration consults, a counted
-ghost prints a ``[reconcile]`` line, and a sidecar-alive session is never
-double-counted.
-"""
-
 from __future__ import annotations
 
 import json
@@ -27,12 +16,6 @@ from charlie_work.live_session_count import (
 
 
 class _SidecarStub:
-    """Minimal ``iter_workers`` record: an issue number plus a liveness flag.
-
-    Carries ``adapter_kind`` because the single-pass counter behind
-    ``count_live_sessions`` now reads it too (issue #2764).
-    """
-
     def __init__(
         self, issue_number: int, alive: bool = True, adapter_kind: str = "claude-code"
     ) -> None:
@@ -61,8 +44,6 @@ def test_worker_lane_counts_ghost_and_reports_reconcile(
     fake_host: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """WORKER_LANE: a ``dispatched`` issue whose ``worker_pid`` is alive but has
-    no live sidecar counts once and prints the ``[reconcile]`` ghost line."""
     _no_sidecars(monkeypatch)
     fake_host(probe=FakeProcessProbe({os.getpid(): None}))
     state_file = tmp_path / "state.json"
@@ -89,8 +70,6 @@ def test_worker_lane_ignores_non_dispatched_and_dead_entries(
     fake_host: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """WORKER_LANE: entries not marked ``dispatched`` and dispatched entries
-    whose recorded pid is dead (or absent) are not counted."""
     _no_sidecars(monkeypatch)
     live_pid = os.getpid()
     fake_host(probe=FakeProcessProbe({live_pid: None}))
@@ -98,17 +77,17 @@ def test_worker_lane_ignores_non_dispatched_and_dead_entries(
     _write_state(
         state_file,
         issues={
-            "8": {  # not dispatched
+            "8": {
                 "status": "in-progress",
                 "worker_pid": live_pid,
                 "worker_process_start_time": None,
             },
-            "9": {  # dispatched but pid is dead (not in the probe map)
+            "9": {
                 "status": "dispatched",
                 "worker_pid": 424242,
                 "worker_process_start_time": None,
             },
-            "10": {  # dispatched but no pid recorded at all
+            "10": {
                 "status": "dispatched",
             },
         },
@@ -124,8 +103,6 @@ def test_worker_lane_sidecar_alive_session_not_double_counted(
     fake_host: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """WORKER_LANE: a session with both a live sidecar and a dispatched state
-    record counts once -- the corroboration pass skips sidecar-live numbers."""
     monkeypatch.setattr(
         "charlie_work.worker.iter_workers",
         lambda _dir, **_kw: [_SidecarStub(7)],
@@ -153,8 +130,6 @@ def test_review_lane_counts_ghost_and_reports_reconcile(
     fake_host: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """REVIEW_LANE: a ``review_dispatch_dispatched`` PR whose ``reviewer_pid``
-    is alive but has no live sidecar counts once, with the PR-shaped line."""
     _no_sidecars(monkeypatch)
     fake_host(probe=FakeProcessProbe({os.getpid(): None}))
     state_file = tmp_path / "state.json"
@@ -181,8 +156,6 @@ def test_review_lane_ignores_non_dispatched_and_dead_entries(
     fake_host: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """REVIEW_LANE: entries not marked ``review_dispatch_dispatched`` and
-    dispatched entries whose recorded pid is dead are not counted."""
     _no_sidecars(monkeypatch)
     fake_host(probe=FakeProcessProbe({os.getpid(): None}))
     state_file = tmp_path / "state.json"
@@ -212,8 +185,6 @@ def test_review_lane_sidecar_alive_session_not_double_counted(
     fake_host: Any,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """REVIEW_LANE: the sidecar pass keys on ``issue_number`` regardless of
-    lane, so a live review sidecar plus its dispatch record still counts once."""
     monkeypatch.setattr(
         "charlie_work.worker.iter_workers",
         lambda _dir, **_kw: [_SidecarStub(11)],
@@ -239,8 +210,6 @@ def test_no_state_file_counts_sidecars_only(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """With ``state_file=None`` the corroboration pass is skipped entirely:
-    only sidecar liveness counts."""
     monkeypatch.setattr(
         "charlie_work.worker.iter_workers",
         lambda _dir, **_kw: [_SidecarStub(1), _SidecarStub(2, alive=False)],

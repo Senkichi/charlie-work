@@ -1,14 +1,3 @@
-"""The Now page's progress chart data: merges and escalations over four ranges.
-
-One cached read of ``dashboard.db`` yields every (metric, range) the chart toggles between,
-so the page can switch metric or range client-side with no further request. The series come
-from the same History metric functions (``metrics.TABS``: Flow ``merges_per_day`` and
-Quality ``escalations``), over windows ending at the last whole bucket (``bucket_end``), and
-each is compared with the equal prior window through ``takeaways.assess`` -- the one place
-that decides whether a trend claim is supportable. A missing or unreadable ``dashboard.db``
-comes back as :class:`ProgressUnavailable` (the panel says so in one line), never as zeros.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -27,7 +16,6 @@ from .takeaways import FLAT_BELOW, assess
 
 log = logging.getLogger("charlie_work.dashboard")
 
-# range key -> (window, bucket, bucket noun, window phrase)
 RANGES: dict[str, tuple[timedelta, timedelta, str, str]] = {
     "24h": (timedelta(hours=24), timedelta(hours=1), "hour", "last 24 hours"),
     "7d": (timedelta(days=7), timedelta(hours=6), "6 hours", "last 7 days"),
@@ -36,7 +24,6 @@ RANGES: dict[str, tuple[timedelta, timedelta, str, str]] = {
 }
 DEFAULT_RANGE = "7d"
 
-# metric key -> (History tab, metric id, toggle label)
 METRICS: dict[str, tuple[str, str, str]] = {
     "merged": ("Flow", "merges_per_day", "Merged"),
     "escalated": ("Quality", "escalations", "Escalated"),
@@ -47,13 +34,11 @@ ERROR_TTL_SECONDS = 15.0
 
 @dataclass(frozen=True)
 class ProgressSeries:
-    """One (metric, range) chart: whole-bucket points plus the per-repo split."""
-
     metric: str
     range_key: str
-    points: tuple[tuple[str, float], ...]  # (bucket start ISO UTC, count)
-    per_repo: dict[str, tuple[tuple[int, float], ...]]  # repo -> (index into points, count)
-    delta: float | None  # fractional change vs the prior window; None: no claim supportable
+    points: tuple[tuple[str, float], ...]
+    per_repo: dict[str, tuple[tuple[int, float], ...]]
+    delta: float | None
     approx: bool
     not_instrumented: bool
 
@@ -89,10 +74,9 @@ ProgressResult = ProgressData | ProgressUnavailable
 
 
 def _delta(cur: Series, pri: Series) -> float | None:
-    """Fractional change the takeaway rule supports (None when it claims no comparison)."""
     try:
         _, compared = assess(cur, pri)
-    except ValueError:  # windows not adjacent: a programming error, never a page error
+    except ValueError:
         log.exception("progress takeaway failed: %s", cur.name)
         return None
     if compared is None or compared[1] <= 0:
@@ -110,7 +94,7 @@ def _series(db: sqlite3.Connection, metric: str, range_key: str, now: datetime) 
 
     def head(q: MetricQuery) -> Series:
         got = fn(db, q)
-        return got[0] if isinstance(got, tuple) else got  # the total comes first
+        return got[0] if isinstance(got, tuple) else got
 
     cur, pri = head(query), head(query.prior())
     index = {ts: i for i, (ts, _) in enumerate(cur.points)}
@@ -130,7 +114,6 @@ def _series(db: sqlite3.Connection, metric: str, range_key: str, now: datetime) 
 
 
 def load_progress(db_path: Path | None, now: datetime) -> ProgressResult:
-    """Every (metric, range) series from ``dashboard.db``, or why there is none."""
     if db_path is None:
         return ProgressUnavailable("no dashboard.db is configured for this server")
     db, error = open_dashboard_ro(db_path)
@@ -140,9 +123,9 @@ def load_progress(db_path: Path | None, now: datetime) -> ProgressResult:
         return ProgressData(
             tuple(_series(db, m, r, now) for m in METRICS for r in RANGES),
         )
-    except sqlite3.Error as exc:  # locked / torn mid-rebuild: a value, not a 500
+    except sqlite3.Error as exc:
         return ProgressUnavailable(f"cannot read {db_path}: {exc}")
-    except (ValueError, KeyError, TypeError) as exc:  # a malformed stored row
+    except (ValueError, KeyError, TypeError) as exc:
         log.exception("progress metrics failed")
         return ProgressUnavailable(f"{type(exc).__name__}: {exc}")
     finally:
@@ -150,8 +133,6 @@ def load_progress(db_path: Path | None, now: datetime) -> ProgressResult:
 
 
 class ProgressCache:
-    """The last :class:`ProgressResult`, recomputed after ``ttl`` seconds (errors after 15s)."""
-
     def __init__(
         self,
         db_path: Path | None,
@@ -165,10 +146,10 @@ class ProgressCache:
         self._monotonic = monotonic
         self._lock = threading.Lock()
         self._entry: tuple[float, ProgressResult] | None = None
-        self.misses = 0  # real loads (tests read it to prove a hit did not query)
+        self.misses = 0
 
     def get(self) -> ProgressResult:
-        with self._lock:  # one loader at a time; a concurrent poll waits, then hits
+        with self._lock:
             now_m = self._monotonic()
             if self._entry is not None:
                 stamp, result = self._entry

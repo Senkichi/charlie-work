@@ -1,5 +1,3 @@
-"""Subprocess-shape regression pins for the local merge primitive."""
-
 from __future__ import annotations
 
 import tempfile

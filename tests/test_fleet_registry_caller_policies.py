@@ -1,10 +1,3 @@
-"""Patch-free characterization of caller policies for damaged fleet registry entries.
-
-The live-count walker's retired exclusion is intentionally absent here; it is
-already pinned by
-``tests/test_fleet_repo_retirement.py::test_non_quiescent_retired_repo_is_excluded_from_fleet_caps``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,8 +18,6 @@ from charlie_work.fleet_dispatch import _take_fleet_snapshot, fleet_loop
 from charlie_work.fleet_lanes import _run_fleet_reap_sweep
 from charlie_work.instrumentation import query_events
 
-# The stale-entry arrangement pins this input verbatim; pruning is disabled in
-# these calls, so no date-window filter compares it against the real clock.
 _STALE_LAST_SEEN = "2026-01-01T00:00:00Z"
 
 

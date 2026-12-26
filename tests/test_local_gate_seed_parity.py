@@ -1,5 +1,3 @@
-"""Parity pin for the seeded arrangement used by local merge-gate tests."""
-
 from __future__ import annotations
 
 import json

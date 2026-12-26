@@ -8,36 +8,19 @@ from .git_probes import GitExec
 from .safe_ref import require_valid_ref_name
 from .subprocess_runner import RunResult
 
-# The remote namespace the refuse-to-reset message tells the operator to push
-# to. ``salvage_ref_for_branch`` is the one place that spells it, so the
-# message (in ``worktree._worktree_refuse_to_reset_reason``) and the push this
-# module performs cannot drift apart.
 SALVAGE_REF_PREFIX = "refs/heads/salvage"
 
-# Remote refs whose tip means "this work is on the remote": branches, and PR
-# heads -- which outlive a deleted branch, so a closed PR's commits stay
-# reachable from ``refs/pull/<n>/head``.
 _REMOTE_REF_PATTERNS = ("refs/heads/*", "refs/pull/*/head")
 
 _TRACKING_PREFIX = "refs/remotes/origin/"
 
 
 def salvage_ref_for_branch(branch: str) -> str:
-    """Return the remote salvage ref for ``branch`` (``refs/heads/salvage/<branch>``)."""
     return f"{SALVAGE_REF_PREFIX}/{branch}"
 
 
 @dataclass(frozen=True)
 class StrandedTipOutcome:
-    """Result of preserving a branch tip that has no worktree directory.
-
-    ``ref_name`` is the REMOTE ref that now holds (or already held) the tip --
-    the salvage ref after a push, or whichever branch / PR-head ref already
-    contained it. ``pushed`` tells those apart. ``ref_name`` is None exactly
-    when ``error`` is set; the caller must treat that as a hard refusal.
-    ``commit_sha`` is the tip whenever it resolved, even on failure.
-    """
-
     ref_name: str | None
     commit_sha: str | None
     pushed: bool = False
@@ -92,11 +75,6 @@ def _run_local(argv: list[str], cwd: Path, git: GitExec) -> RunResult:
 
 
 def _advertised_remote_refs(repo_root: Path, git: GitExec) -> dict[str, str] | None:
-    """Return ``{ref: sha}`` for the remote's branches and PR heads, or None.
-
-    None means the probe failed (no origin, network, auth) -- the caller cannot
-    prove anything from it and must not read it as "the remote holds nothing".
-    """
     result = git_retry.run_remote_read(
         ["git", "ls-remote", "origin", *_REMOTE_REF_PATTERNS],
         cwd=repo_root,
@@ -116,20 +94,6 @@ def _advertised_remote_refs(repo_root: Path, git: GitExec) -> dict[str, str] | N
 def _remote_ref_holding_tip(
     repo_root: Path, tip: str, advertised: dict[str, str], git: GitExec
 ) -> str | None:
-    """Name a remote branch or PR head that already contains ``tip``, else None.
-
-    Two sound proofs, both anchored on what the remote advertises *now*:
-
-    - **Exact**: a branch or PR head whose advertised sha IS the tip. This is
-      the closed-PR shape -- the branch was deleted, ``refs/pull/<n>/head``
-      still points at the final tip.
-    - **Containing**: a local remote-tracking ref whose commit contains the
-      tip AND whose remote counterpart still advertises that same commit, so a
-      tracking ref that went stale cannot vouch for a remote that moved on.
-
-    A tip that is only an *ancestor* of a PR head the repo never fetched is not
-    detected; that costs one redundant salvage push, never a lost commit.
-    """
     exact = sorted(
         (ref for ref, sha in advertised.items() if sha == tip),
         key=lambda ref: (not ref.startswith("refs/heads/"), ref),

@@ -1,16 +1,3 @@
-"""``selection_wrapper.probe_selection``: don't tell a worker to run a selector that can only say full.
-
-``ci-fleet test`` runs the whole suite when the repo's selection map is stale or
-missing, and for a worker that is a serial run which outlasts its foreground limit.
-``worker_selection`` therefore asks ``ci-fleet select`` (against an empty diff, where a
-``full`` verdict holds for every change) before the prompt commits to the wrapper, and
-falls back to the hand-picked targeted command when the answer is full. These tests pin
-the probe's argv, the fallback and its single event, the fail-open table, the
-``dispatch.worker_selection_probe`` kill switch through both prompt writers, the
-corrected contract text, and that the merge gate is never probed. The executable is
-always a stand-in file, like ``tests/test_selection_wrapper.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -45,7 +32,6 @@ from charlie_work.selection_wrapper import (
 from charlie_work.subprocess_runner import RunResult
 from charlie_work.workflow import OrchestratorApp
 
-# Captured at import, before any test patches it: git calls must still run for real.
 _REAL_RUN_CAPTURED = selection_wrapper.run_captured
 
 RUNNER = "uv run --extra dev pytest"
@@ -110,12 +96,6 @@ def widget(tmp_path: Path) -> Path:
 
 
 class ExeCalls:
-    """Answers every ``ci-fleet`` subcommand from a script and records each call.
-
-    Anything that is not the stand-in executable (the git calls that derive the slug
-    and base) runs for real, so the resolved target is the one production would build.
-    """
-
     def __init__(self, exe: Path, answers: dict[str, RunResult]) -> None:
         self.exe = str(exe)
         self.answers = answers
@@ -135,8 +115,6 @@ class ExeCalls:
 
 @pytest.fixture
 def answering(fake_exe: Path, monkeypatch: pytest.MonkeyPatch) -> Callable[[RunResult], ExeCalls]:
-    """Install a ``run_captured`` that answers ``ci-fleet select`` with the given result."""
-
     def install(select_result: RunResult) -> ExeCalls:
         runner = ExeCalls(fake_exe, {"select": select_result})
         monkeypatch.setattr(selection_wrapper, "run_captured", runner)
@@ -149,11 +127,6 @@ def _worker_selection(widget: Path, state_file: Path, **kwargs: bool) -> Selecti
     return selection_wrapper.worker_selection(
         widget, "", state_file=state_file, payload={"issue_number": 7}, **kwargs
     )
-
-
-# ---------------------------------------------------------------------------
-# 1. The probe call
-# ---------------------------------------------------------------------------
 
 
 def test_probe_runs_select_against_an_empty_diff_in_the_repo_root(
@@ -199,11 +172,6 @@ def test_worker_selection_probes_once_with_the_resolved_target(
     assert kwargs["cwd"] == widget
 
 
-# ---------------------------------------------------------------------------
-# 2. A full verdict falls back; 3. its positive control
-# ---------------------------------------------------------------------------
-
-
 def test_a_full_verdict_falls_back_to_the_hand_picked_command(
     tmp_path: Path, widget: Path, answering: Callable[[RunResult], ExeCalls]
 ) -> None:
@@ -224,7 +192,6 @@ def test_a_full_verdict_falls_back_to_the_hand_picked_command(
 def test_a_selected_verdict_keeps_the_wrapper(
     tmp_path: Path, widget: Path, fake_exe: Path, answering: Callable[[RunResult], ExeCalls]
 ) -> None:
-    """Positive control for the fallback: the same path, a selector that can narrow."""
     answering(_ok(SELECTED_EMPTY))
     state_file = _state_file(tmp_path)
     target = _worker_selection(widget, state_file)
@@ -252,12 +219,6 @@ def test_a_full_verdict_without_a_reason_still_falls_back(
 def test_the_real_full_payload_is_recognised(
     widget: Path, fake_exe: Path, answering: Callable[[RunResult], ExeCalls]
 ) -> None:
-    """``tests/fixtures/ci_fleet_select_full.json`` is ``ci-fleet select --format json``'s output.
-
-    Captured live against this repository (empty diff, stale selection map); the
-    unit tests above use the two keys the probe reads, this one pins them to the
-    selector's real shape.
-    """
     payload = (Path(__file__).parent / "fixtures" / "ci_fleet_select_full.json").read_text(
         encoding="utf-8"
     )
@@ -270,10 +231,6 @@ def test_the_real_full_payload_is_recognised(
     assert unavailable.reason == SELECTION_FULL
     assert reason in unavailable.detail
 
-
-# ---------------------------------------------------------------------------
-# 4. Everything else fails open
-# ---------------------------------------------------------------------------
 
 _FAIL_OPEN = [
     pytest.param(
@@ -303,18 +260,12 @@ def test_an_unreadable_answer_keeps_the_wrapper(
     answering: Callable[[RunResult], ExeCalls],
     result: RunResult,
 ) -> None:
-    """Each answer here would read as ``full`` if the guard on it were missing."""
     answering(result)
     state_file = _state_file(tmp_path)
     assert _worker_selection(widget, state_file) == SelectionTarget(
         fake_exe, "local/widget", "main"
     )
     assert _events(state_file, UNAVAILABLE) == []
-
-
-# ---------------------------------------------------------------------------
-# 5. The kill switch
-# ---------------------------------------------------------------------------
 
 
 def test_probe_false_never_runs_select(
@@ -326,11 +277,6 @@ def test_probe_false_never_runs_select(
     assert target == SelectionTarget(fake_exe, "local/widget", "main")
     assert runner.calls == []
     assert _events(state_file, UNAVAILABLE) == []
-
-
-# ---------------------------------------------------------------------------
-# 6. Config, and both prompt writers
-# ---------------------------------------------------------------------------
 
 
 def test_the_probe_is_on_by_default() -> None:
@@ -395,7 +341,6 @@ def test_a_writer_with_the_probe_on_falls_back_on_a_full_verdict(
     answering: Callable[[RunResult], ExeCalls],
     render: Callable[[OrchestratorApp], str],
 ) -> None:
-    """Control for the test above: the same writer, probe on, the same full answer."""
     runner = answering(_ok(FULL_MAP_STALE))
     app = _app(tmp_path, probe=True)
     text = render(app)
@@ -405,11 +350,6 @@ def test_a_writer_with_the_probe_on_falls_back_on_a_full_verdict(
     assert runner.subcommands() == ["select"]
     [payload] = _events(app.paths.state_file, UNAVAILABLE)
     assert payload["reason"] == SELECTION_FULL
-
-
-# ---------------------------------------------------------------------------
-# 7. The contract text no longer promises output the console never shows
-# ---------------------------------------------------------------------------
 
 
 def test_the_selected_contract_does_not_promise_console_output() -> None:
@@ -427,11 +367,6 @@ def test_a_selected_prompt_still_passes_the_contract_guard(template: str) -> Non
     assert "it prints" not in prompt
 
 
-# ---------------------------------------------------------------------------
-# 8. The merge gate is never probed
-# ---------------------------------------------------------------------------
-
-
 def test_the_merge_gate_never_runs_select(
     widget: Path, fake_exe: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -444,21 +379,11 @@ def test_the_merge_gate_never_runs_select(
     assert runner.subcommands() == ["nightly"]
 
 
-# ---------------------------------------------------------------------------
-# 9. One probe per pass per repo, one row per change (issue #2921)
-# ---------------------------------------------------------------------------
-#
-# ``worker_selection`` runs for every candidate on every pass, including candidates the
-# concurrency cap defers. A *pass* is the ambient correlation id (``loop()`` wraps each
-# pass in ``correlation_context()``), so each ``with correlation_context():`` block below
-# is one pass.
-
 NO_MAP = json.dumps({"mode": "full", "reason": "no-map"})
 DISABLED_KIND = "worker_test_selection_disabled"
 
 
 def _rows(state_file: Path, kind: str) -> list[tuple[str, dict]]:
-    """``(level, payload)`` of every ``kind`` row, oldest first."""
     db = state_file.parent / "events.db"
     if not db.exists():
         return []
@@ -474,7 +399,6 @@ def _rows(state_file: Path, kind: str) -> list[tuple[str, dict]]:
 
 @pytest.fixture(autouse=True)
 def _empty_pass_memo() -> None:
-    """Tests must not share the module-level once-per-pass memo."""
     from charlie_work import selection_answer
 
     selection_answer._memo.clear()
@@ -502,7 +426,6 @@ def test_n_prompts_in_one_pass_run_select_once(
 def test_every_prompt_writer_shares_the_one_probe_of_a_pass(
     tmp_path: Path, answering: Callable[[RunResult], ExeCalls]
 ) -> None:
-    """The worker and rework writers both reach ``worker_selection``; one pass, one probe."""
     runner = answering(_ok(FULL_MAP_STALE))
     app = _app(tmp_path, probe=True)
     with correlation_context():
@@ -567,7 +490,6 @@ def test_the_probe_kill_switch_is_not_answered_from_a_probed_memo(
     fake_exe: Path,
     answering: Callable[[RunResult], ExeCalls],
 ) -> None:
-    """``probe=False`` is part of the memo key: it still turns the probe off entirely."""
     runner = answering(_ok(FULL_MAP_STALE))
     state_file = _state_file(tmp_path)
     wrapper = SelectionTarget(fake_exe, "local/widget", "main")
@@ -614,7 +536,6 @@ def test_a_disabled_repo_reports_once_across_passes(tmp_path: Path, fake_exe: Pa
 def test_outside_a_pass_every_call_resolves_but_the_row_is_still_written_once(
     tmp_path: Path, widget: Path, answering: Callable[[RunResult], ExeCalls]
 ) -> None:
-    """No correlation id, no memo (today's behaviour); the change baseline still holds."""
     runner = answering(_ok(FULL_MAP_STALE))
     state_file = _state_file(tmp_path)
     for _ in range(3):

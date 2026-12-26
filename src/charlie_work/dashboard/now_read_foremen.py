@@ -1,17 +1,3 @@
-"""Foreman item reads for the Now collector (read-only; issue #3121, ADR-0008).
-
-The needs-me zone lists open ``decision``/``permission`` items for every
-foreman. The dashboard reads only ``<fleet_dir>/foremen/<name>/items.json``
-— never writes, never calls GitHub, and never imports ``charlie_work.foreman``
-(the import-direction guard in ``tests/test_foreman_import_direction.py`` is
-structural, so the file shape is decoded locally and tolerantly here: a
-malformed record is skipped, a missing file is empty).
-
-Open means what the item store means: ``open``, or ``snoozed`` whose
-``snoozed_until`` has passed (an unparseable deadline counts as expired —
-fail-visible, matching the store's reader).
-"""
-
 from __future__ import annotations
 
 import re
@@ -23,14 +9,9 @@ from ..safe_path import contains
 from .now_types import ForemanItemRead
 from .sources import _parse_utc, read_json_file
 
-# Same names as ``foreman/paths.py`` — spelled here for the same reason
-# ``sources.RUNNER_ALLOCATION_FILENAME`` is: the package boundary is a
-# feature, so the read side cannot import the layout constants it shadows.
 FOREMEN_DIRNAME = "foremen"
 ITEMS_FILENAME = "items.json"
 
-#: Same pattern as ``foreman.paths.FOREMAN_NAME_RE`` — and the same reason
-#: ``_shared`` can never be mistaken for a foreman directory.
 _FOREMAN_NAME_RE = re.compile(r"[a-z0-9][a-z0-9-]*")
 
 _NEEDS_KINDS = frozenset({"decision", "permission"})
@@ -40,11 +21,8 @@ _STATUSES = frozenset({"open", "snoozed", "answered", "dismissed"})
 
 
 def _record_open(record: dict[str, Any], now: datetime) -> bool:
-    """The store's open semantics on a raw record: ``open`` always counts;
-    ``snoozed`` counts once its deadline has passed (or cannot be parsed)."""
     status = record.get("status")
     if status not in _STATUSES:
-        # The store reader decodes an unknown or absent status as ``open``.
         status = "open"
     if status == "open":
         return True
@@ -83,12 +61,6 @@ def _decode(foreman: str, record: Any, now: datetime) -> ForemanItemRead | None:
 
 
 def read_foreman_items(fleet_dir: Path, now: datetime) -> tuple[ForemanItemRead, ...]:
-    """Every open decision/permission item across ``<fleet_dir>/foremen/*/``.
-
-    Tolerant end to end: a foreman directory with a missing or corrupt
-    ``items.json`` contributes nothing, and one bad record never hides the
-    items beside it.
-    """
     root = Path(fleet_dir) / FOREMEN_DIRNAME
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name)
@@ -99,7 +71,6 @@ def read_foreman_items(fleet_dir: Path, now: datetime) -> tuple[ForemanItemRead,
         if not entry.is_dir() or not _FOREMAN_NAME_RE.fullmatch(entry.name):
             continue
         if not contains(root, entry):
-            # A reparse point landing outside foremen/ is foreign, not a foreman.
             continue
         read = read_json_file(entry / ITEMS_FILENAME)
         records = read.data.get("items") if read.data is not None else None

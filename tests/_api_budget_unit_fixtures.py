@@ -1,11 +1,3 @@
-"""Shared helpers for the api-budget unit-test siblings (issue #1571).
-
-Hoisted verbatim out of ``tests/test_api_budget.py`` when that module was
-split into seam-named siblings (Track 1 shoulder) -- the ``tests/_*.py``
-hoisted-fixture convention is the sanctioned import target for shared
-test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
-"""
-
 from __future__ import annotations
 
 import json

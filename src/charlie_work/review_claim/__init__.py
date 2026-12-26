@@ -1,5 +1,3 @@
-"""The package that owns Review claim policy."""
-
 from __future__ import annotations
 
 from charlie_work.review_claim.decide import cap_reached, claimable, reap_key, reap_view, step

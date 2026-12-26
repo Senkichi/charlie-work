@@ -1,5 +1,3 @@
-"""Regression tests for the worker-death-loop auto-clear budget reset (issue #3587)."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

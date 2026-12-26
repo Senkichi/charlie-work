@@ -1,5 +1,3 @@
-"""Decision table for ``decide_readiness`` (merge-path stage 3), via its public interface."""
-
 from __future__ import annotations
 
 import itertools
@@ -11,7 +9,7 @@ from charlie_work.merge_path import PlanKind, RevertStatus, decide_readiness
 from charlie_work.merge_path.model import StageKind
 from charlie_work.merge_path.rules import readiness_no_ci_stall
 
-OLD = "2026-01-01T11:00:00Z"  # 60 minutes before mf.NOW
+OLD = "2026-01-01T11:00:00Z"
 STALLED: dict[str, Any] = {
     "checks": mf.summary(passed=(), missing=mf.REQUIRED),
     "check_names_seen": frozenset(),
@@ -22,11 +20,6 @@ INFRA: dict[str, Any] = {"checks": mf.summary(passed=(), infra_failed=("Tests pa
 
 def _branch(**over: Any) -> Any:
     return mf.branch_gate(**over)
-
-
-# --------------------------------------------------------------------------- #
-# Cross-PR revert
-# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize(
@@ -82,11 +75,6 @@ def test_revert_is_ignored_when_the_branch_sync_already_failed() -> None:
     assert r.gate.sync_failed is True
 
 
-# --------------------------------------------------------------------------- #
-# Gate formula
-# --------------------------------------------------------------------------- #
-
-
 @pytest.mark.parametrize(
     ("ready", "approved", "require", "sync_failed"),
     list(itertools.product([True, False], repeat=4)),
@@ -118,11 +106,6 @@ def test_gate_payload_carries_the_four_issue_1060_keys() -> None:
         "require_approved_review": True,
         "sync_failed": False,
     }
-
-
-# --------------------------------------------------------------------------- #
-# Readiness-no-CI stall
-# --------------------------------------------------------------------------- #
 
 
 def test_stall_routes_an_approved_pr_whose_required_checks_never_started() -> None:
@@ -214,11 +197,6 @@ def test_fact_based_stall_predicate(
     )
 
 
-# --------------------------------------------------------------------------- #
-# Infra remediation (sole-blocker predicate)
-# --------------------------------------------------------------------------- #
-
-
 def test_infra_failure_as_sole_blocker_is_eligible() -> None:
     r = decide_readiness(mf.readiness_facts(**INFRA))
     assert (r.infra_eligible, r.kind) == (True, PlanKind.RERUN_OR_ESCALATE)
@@ -296,10 +274,6 @@ def test_stall_takes_precedence_over_infra() -> None:
     r = decide_readiness(mf.readiness_facts(**{**STALLED, "checks": checks}))
     assert r.kind == PlanKind.REQUEST_REWORK
 
-
-# --------------------------------------------------------------------------- #
-# De-escalation and pass-through facts
-# --------------------------------------------------------------------------- #
 
 DEESC: dict[str, Any] = {
     "config": mf.cfg(human_merge_labels=("human-merge",)),

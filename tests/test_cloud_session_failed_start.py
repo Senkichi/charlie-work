@@ -1,5 +1,3 @@
-"""A start that fails takes back the work branch the watcher published, and only that one."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -19,8 +17,6 @@ def rig(tmp_path: Path) -> Rig:
 
 
 class MovesTheBranchThenFails(FakeDriver):
-    """The fire is refused, but not before something else pushed to the work branch."""
-
     def __init__(self, rig: Rig) -> None:
         super().__init__(FAILED)
         self._rig = rig

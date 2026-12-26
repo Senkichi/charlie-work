@@ -1,5 +1,3 @@
-"""Typed fleet-registry reads for the live-count walker (issue #3479)."""
-
 from __future__ import annotations
 
 import json

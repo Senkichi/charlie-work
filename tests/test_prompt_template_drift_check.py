@@ -1,27 +1,3 @@
-"""Tests for issue #713: a startup/CI static check that catches a repo-local
-flat prompt override referencing a placeholder its writer no longer supplies
-*before* it crashes a live dispatch.
-
-The bug class: job-cannon's flat ``.devin/prompts/rework.md`` override kept
-``$review_summary`` after commit 5844c34 (PR #661) renamed the writer's slot
-to ``$dispatch_note`` / ``$required_changes_section``. ``render_prompt``'s
-strict mode raises :class:`PromptTemplateError` at dispatch time, but that
-exception is not caught anywhere in ``src/``, so it propagated uncaught out
-of every rework dispatch call site -- the crash stayed live-armed on a
-running process until the next rework dispatch actually fired. The durable
-fix is a pure static check (``check_prompt_template_drift``) that resolves
-each configured template the way dispatch would, extracts its
-``$placeholder`` set, and asserts it is a subset of the key set the
-corresponding writer supplies. It runs at supervisor startup
-(``OrchestratorApp.__init__``) and in CI.
-
-The subset direction matters: an override legitimately uses fewer
-placeholders than the writer supplies (job-cannon's ``worker.md`` uses 6 of
-the writer's 8 keys), so the check fails only when the template reaches for
-a placeholder the writer never provides -- never when it merely ignores one
-the writer does.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -65,26 +41,13 @@ def _write_override(directory: Path, name: str, text: str) -> Path:
     return path
 
 
-# ---------------------------------------------------------------------------
-# check_prompt_template_drift: the pure static check itself
-# ---------------------------------------------------------------------------
-
-
 def test_default_configured_templates_pass_drift_check() -> None:
-    """The packaged worker/rework templates (and the api-worker defaults) must
-    not trip the drift check -- they are the templates the orchestrator ships,
-    so a failure here means the package itself drifted, not a repo override."""
     assert check_prompt_template_drift(OrchestratorConfig()) == []
 
 
 def test_drift_check_catches_rework_override_with_stale_placeholder(
     tmp_path: Path,
 ) -> None:
-    """The exact #713 shape: a flat ``rework.md`` override still referencing
-    ``$review_summary`` after the writer renamed it to ``$dispatch_note`` /
-    ``$required_changes_section``. The check must report ``review_summary``
-    as unsupplied -- this is the crash that would have fired on the next
-    job-cannon rework dispatch."""
     override = tmp_path / "prompts"
     _write_override(
         override,
@@ -107,8 +70,6 @@ def test_drift_check_catches_rework_override_with_stale_placeholder(
 def test_drift_check_catches_worker_override_with_stale_placeholder(
     tmp_path: Path,
 ) -> None:
-    """Same bug class on the worker side: a flat ``worker.md`` override
-    referencing a placeholder the worker writer never supplies."""
     override = tmp_path / "prompts"
     _write_override(
         override,
@@ -129,12 +90,7 @@ def test_drift_check_catches_worker_override_with_stale_placeholder(
 
 
 def test_drift_check_passes_for_valid_subset_override(tmp_path: Path) -> None:
-    """An override that uses a *subset* of the writer's keys is legitimate
-    (job-cannon's ``worker.md`` uses 6 of 8) and must not be flagged. This is
-    the subset-not-equality direction the issue specifies: equality would
-    produce constant false failures and get the check disabled."""
     override = tmp_path / "prompts"
-    # Uses only 3 of the 9 worker keys -- a valid subset.
     _write_override(
         override,
         "worker.md",
@@ -149,9 +105,6 @@ def test_drift_check_passes_for_valid_subset_override(tmp_path: Path) -> None:
 
 
 def test_drift_check_reports_every_unsupplied_placeholder(tmp_path: Path) -> None:
-    """Reporting one stale placeholder at a time turns a single fix into a
-    guess-and-retry loop -- mirrors ``test_every_orphaned_placeholder_is_reported``
-    in ``test_fix_prompt_template_drift.py`` for the strict-mode path."""
     override = tmp_path / "prompts"
     _write_override(
         override,
@@ -167,9 +120,6 @@ def test_drift_check_reports_every_unsupplied_placeholder(tmp_path: Path) -> Non
 
 
 def test_drift_check_skips_missing_template_file(tmp_path: Path) -> None:
-    """A configured template name that resolves to no file is a separate
-    config error (dispatch surfaces it as FileNotFoundError), not placeholder
-    drift. The check skips it rather than crashing or conflating the two."""
     config = OrchestratorConfig(
         dispatch=DispatchConfig(worker_template="does-not-exist.md"),
     )
@@ -178,9 +128,6 @@ def test_drift_check_skips_missing_template_file(tmp_path: Path) -> None:
 
 
 def test_drift_check_covers_api_worker_template(tmp_path: Path) -> None:
-    """A custom ``api_worker.worker_template`` pointing at an override with a
-    stale placeholder is caught too -- the api-worker dispatch path renders
-    it through the same worker writer, so it is the same crash if it drifts."""
     override = tmp_path / "prompts"
     _write_override(
         override,
@@ -199,19 +146,7 @@ def test_drift_check_covers_api_worker_template(tmp_path: Path) -> None:
     ), f"api_worker.worker_template drift not flagged; got: {errors}"
 
 
-# ---------------------------------------------------------------------------
-# Registry-drift guard: the frozensets in src/ must match the keys the real
-# writers actually pass to render_prompt. Without this, a writer could add or
-# rename a key and leave the registry stale -- re-arming the very crash this
-# check exists to catch. Monkeypatch render_prompt to capture the values dict
-# keys, invoke the real writers, and assert an exact match.
-# ---------------------------------------------------------------------------
-
-
 def test_worker_prompt_keys_match_real_writer(tmp_path: Path, monkeypatch) -> None:
-    """``WORKER_PROMPT_KEYS`` must be exactly the keys
-    ``_write_worker_prompt`` passes to ``render_prompt`` for both shipped
-    worker templates (``worker.md`` and ``worker_claude_code.md``)."""
     import charlie_work.workflow as workflow_mod
 
     real_render = workflow_mod.render_prompt
@@ -229,10 +164,6 @@ def test_worker_prompt_keys_match_real_writer(tmp_path: Path, monkeypatch) -> No
 
     app._write_worker_prompt(_fake_issue())
 
-    # Render the second shipped worker template (worker_claude_code.md) by
-    # setting dispatch.worker_template — the ``template=`` override parameter
-    # was dropped in issue #1515 (dead after Phase 2 Track B deleted per-issue
-    # adapter routing).
     api_config = OrchestratorConfig(
         dispatch=DispatchConfig(worker_template="worker_claude_code.md")
     )
@@ -252,16 +183,6 @@ def test_worker_prompt_keys_match_real_writer(tmp_path: Path, monkeypatch) -> No
 
 
 def test_rework_prompt_keys_match_real_writer(tmp_path: Path, monkeypatch) -> None:
-    """``REWORK_PROMPT_KEYS`` must be exactly the keys
-    ``_render_rework_prompt`` passes to ``render_prompt``.
-
-    Issue #1283 Phase A: ``_render_rework_prompt`` moved to
-    ``charlie_work/rework_prompts.py`` and resolves ``render_prompt`` from
-    that module's own globals (imported there from ``.prompts``), not
-    workflow.py's -- so the capturing patch must target ``rework_prompts``,
-    not ``workflow``. ``REWORK_PROMPT_KEYS`` itself stays in workflow.py
-    (excluded drift-checker cluster); only the patch target moves.
-    """
     import charlie_work.rework_prompts as rework_prompts_mod
 
     real_render = rework_prompts_mod.render_prompt
@@ -288,15 +209,7 @@ def test_rework_prompt_keys_match_real_writer(tmp_path: Path, monkeypatch) -> No
     )
 
 
-# ---------------------------------------------------------------------------
-# Startup hook: OrchestratorApp.__init__ must fail fast on drift
-# ---------------------------------------------------------------------------
-
-
 def test_orchestrator_app_init_raises_on_drift_override(tmp_path: Path) -> None:
-    """The startup hook must refuse to construct an ``OrchestratorApp`` whose
-    configured override references a stale placeholder -- so the crash is
-    caught before any dispatch, not armed on a live process."""
     override = tmp_path / "prompts"
     _write_override(
         override,
@@ -318,9 +231,6 @@ def test_orchestrator_app_init_raises_on_drift_override(tmp_path: Path) -> None:
 
 
 def test_orchestrator_app_init_passes_for_default_config(tmp_path: Path) -> None:
-    """The startup hook must not false-fire on the packaged templates -- a
-    default config constructs cleanly, or every test and supervisor start
-    that uses defaults would break."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
@@ -330,9 +240,6 @@ def test_orchestrator_app_init_passes_for_default_config(tmp_path: Path) -> None
 
 
 def test_orchestrator_app_init_passes_for_valid_subset_override(tmp_path: Path) -> None:
-    """A valid subset override must construct cleanly -- the startup hook
-    fails only on real drift, not on legitimate overrides that use fewer
-    placeholders than the writer supplies."""
     override = tmp_path / "prompts"
     _write_override(
         override,

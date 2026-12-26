@@ -1,5 +1,3 @@
-"""The Local path's review_dispatch Event reports its launches to the rollup."""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -64,10 +62,8 @@ def test_local_path_review_dispatch_event_carries_launch_counts(
     ]
     assert len(events) == 1
     payload = events[0]["payload"]
-    # Existing keys stay as they are.
     assert payload["pr_numbers"] == [7, 8]
     assert payload["local"] is True
-    # New keys, same shapes as the PR path's review_dispatch payload.
     assert payload["launched"] == [7, 8]
     assert payload["failed"] == []
     assert payload["quota_hit"] is False

@@ -1,11 +1,3 @@
-"""Names the decide modules share with the code they replace.
-
-Re-exported from their defining modules (never redeclared) so a rename there
-cannot silently desynchronise the sweep. Kept out of ``decide*.py`` because
-those modules may not import ``state`` (see the AST guard in
-``tests/test_dws_decision_table.py``): a constant is data, not an effect.
-"""
-
 from __future__ import annotations
 
 from .live_handoff import ROUTED_OUTCOME_KEY

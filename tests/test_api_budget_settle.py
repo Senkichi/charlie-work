@@ -1,13 +1,3 @@
-"""settle_session pure-function semantics (issue #480).
-
-Idempotence, distinct-session accumulation, UTC day bucketing, and
-input-ledger immutability.
-
-Split out of ``tests/test_api_budget.py`` (issue #1571, Track 1 shoulder) --
-bodies are verbatim relocations; shared helpers live in
-``tests/_api_budget_unit_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -34,18 +24,15 @@ def test_settle_session_idempotent_double_settle_changes_nothing() -> None:
     entry = _entry()
     once = settle_session(Ledger(), entry)
     twice = settle_session(once, entry)
-    assert twice is once  # no-op returns the same object
+    assert twice is once
     assert twice.sessions == once.sessions
     assert twice.lifetime_usd == once.lifetime_usd
     assert twice.days == once.days
 
 
 def test_settle_session_idempotent_identical_key_different_other_fields() -> None:
-    """Idempotence is by (issue, started_at, session_id) — a second entry with
-    the same key but different cost is still a no-op (the first settlement wins)."""
     first = _entry(usd=6.15, outcome="completed")
     ledger = settle_session(Ledger(), first)
-    # Same identity, different cost/outcome — must NOT double-count.
     duplicate = _entry(usd=99.0, outcome="reaped")
     result = settle_session(ledger, duplicate)
     assert result is ledger
@@ -63,8 +50,6 @@ def test_settle_session_distinct_sessions_accumulate() -> None:
 
 
 def test_settle_session_utc_day_bucketing_no_local_time_drift() -> None:
-    """A session started at 23:30 UTC lands in the UTC day it started, not a
-    local-time-rolled day. A session at 00:15 UTC lands in the new UTC day."""
     late = _entry(session_id="late", started_at="2026-07-22T23:30:00Z", usd=1.0)
     early = _entry(session_id="early", started_at="2026-07-23T00:15:00Z", usd=2.0)
     ledger = settle_session(settle_session(Ledger(), late), early)
@@ -89,7 +74,6 @@ def test_settle_session_does_not_mutate_input_ledger() -> None:
 
 
 def test_settle_session_malformed_started_at_skips_day_bucket() -> None:
-    """A malformed started_at still settles the session + lifetime, just without a day bucket."""
     entry = _entry(session_id="s", started_at="not-a-timestamp", usd=1.5)
     ledger = settle_session(Ledger(), entry)
     assert len(ledger.sessions) == 1

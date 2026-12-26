@@ -1,10 +1,3 @@
-"""The Local merge gate's pure surface.
-
-Nothing in this package imports ``charlie_work.workflow`` or
-``charlie_work.orchestration`` at module top -- the partial-import hazard of
-issue #1798.
-"""
-
 from charlie_work.local_gate.model import (
     ABORT_STREAK_KEYS,
     ABORT_STREAK_LIMIT,

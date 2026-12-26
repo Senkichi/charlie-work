@@ -1,40 +1,3 @@
-"""The Apply engine: the deterministic last step of a Turn (design §8.3, issue #3119).
-
-The caller writes ``turns/<turn_id>/actions.json`` before Apply starts, so a
-crashed Turn resumes from the same document and never asks the model again —
-a resume cannot produce a different plan than the one already half-applied.
-``apply_turn`` validates the whole document against ``TURN_OUTPUT_SCHEMA`` (a
-schema failure fails the Turn output as one error value), then walks the
-actions in blocker order and runs, per action: authority → bounds →
-type-specific checks → effect → exactly one event,
-``foreman_action_applied`` or ``foreman_action_refused`` with the reason.
-
-Per-action discipline:
-
-- **One refused action never stops the others.** Expected failures — charter
-  misses, bounds, lint, guards, dup keys — are ``refused`` outcomes recorded
-  in ``applied.jsonl``. Genuine read/write failures of the kind a resume
-  should retry (a failed ``gh`` read, a torn effect) still propagate: Apply
-  crashing mid-Turn is what ``applied.jsonl`` exists to resume from.
-- **Replay never produces a second issue, comment or item.** Recorded
-  outcomes skip outright; a crash between an effect and its record is
-  repaired by the file-issue marker search, per-action item ids, and exact
-  comment-body dedupe — never by a second issue, comment or item.
-- **Pause is read before each action.** A ``paused`` foreman stops the walk;
-  applied effects are never undone and unprocessed actions stay unrecorded
-  so a later resume applies them.
-
-A refused action is displayed as ``jabroni`` (see ``display_action_outcome``);
-the event kind and stored reason stay semantic.
-
-Module layout (the engine grew past the per-module size cap): this file
-keeps the public surface — ``apply_turn``, the outcome dataclasses, the
-``applied.jsonl`` bookkeeping, the processing order and the per-action
-event emit. ``apply_context.py`` holds the shared run/verdict plumbing,
-``apply_checks.py`` the guard layer every effect passes first, and
-``apply_handlers.py`` the per-type handlers ``_process`` dispatches to.
-"""
-
 from __future__ import annotations
 
 import json
@@ -68,22 +31,12 @@ from .journal import _append, utc_now
 from .paths import actions_path, applied_path, state_path
 from .state import read_state_snapshot
 
-#: Event kinds (registered in ``event_levels/``): one per processed action.
-#: Module-level literals — the kind-registry scanner resolves the ``kind``
-#: name in ``_emit`` against assignments in this file, so they must live here.
 EVENT_ACTION_APPLIED = "foreman_action_applied"
 EVENT_ACTION_REFUSED = "foreman_action_refused"
 
 
 @dataclass(frozen=True)
 class ActionOutcome:
-    """What Apply did with one action: applied, refused, or skipped.
-
-    ``reason`` names why a refusal happened (and which bound); ``detail`` is
-    the human-readable applied effect ("filed #12, armed" / "would file …" in
-    dry-run).
-    """
-
     index: int
     type: str
     key: str | None
@@ -96,8 +49,6 @@ class ActionOutcome:
 
 @dataclass(frozen=True)
 class ApplyResult:
-    """The Turn's apply pass: the parsed output plus one outcome per action."""
-
     turn_id: str
     turn_summary: str
     outcomes: tuple[ActionOutcome, ...]
@@ -105,13 +56,7 @@ class ApplyResult:
     dry_run: bool = False
 
 
-# ---------------------------------------------------------------------------
-# applied.jsonl — one JSON record per processed action, append-only
-# ---------------------------------------------------------------------------
-
-
 def _load_applied(path: Path) -> dict[int, dict[str, Any]]:
-    """Recorded outcomes by action index; torn or corrupt lines are skipped."""
     records: dict[int, dict[str, Any]] = {}
     try:
         text = path.read_text(encoding="utf-8")
@@ -148,13 +93,7 @@ def _append_record(
     return _append(path, record)
 
 
-# ---------------------------------------------------------------------------
-# Ordering: same-Turn key dependencies are filed blockers-first
-# ---------------------------------------------------------------------------
-
-
 def _file_issue_keys(actions: tuple[Action, ...]) -> dict[str, list[int]]:
-    """key -> action indices for every ``file_issue`` (dups kept, refused later)."""
     keys: dict[str, list[int]] = {}
     for i, action in enumerate(actions):
         if isinstance(action, FileIssueAction):
@@ -165,14 +104,6 @@ def _file_issue_keys(actions: tuple[Action, ...]) -> dict[str, list[int]]:
 def _processing_order(
     actions: tuple[Action, ...],
 ) -> tuple[list[int], frozenset[str], frozenset[str], frozenset[str]]:
-    """Stable topological order, plus the cycle/dup/known key sets.
-
-    Only ``file_issue``→``file_issue`` edges exist (``blocked_by`` ``key:``
-    refs). Non-file_issue actions keep their relative order; Kahn's with the
-    original index as tie-break keeps the whole order deterministic. Actions
-    left unordered are in (or behind) a dependency cycle — their keys are
-    returned so dependents can name the refusal.
-    """
     keys = _file_issue_keys(actions)
     indegree: dict[int, int] = {i: 0 for i in range(len(actions))}
     dependents: dict[int, list[int]] = {i: [] for i in range(len(actions))}
@@ -183,8 +114,6 @@ def _processing_order(
             if not ref.startswith("key:"):
                 continue
             for dep in keys.get(ref[4:], []):
-                # A self-edge counts too: it keeps the action cyclic, so the
-                # refusal names a cycle rather than an unapplied dependency.
                 indegree[i] += 1
                 dependents[dep].append(i)
     ready = [i for i in range(len(actions)) if indegree[i] == 0]
@@ -211,11 +140,6 @@ def _processing_order(
             item_keys[a.key] = item_keys.get(a.key, 0) + 1
     dup_item = frozenset(k for k, count in item_keys.items() if count > 1)
     return order, cycle_keys, dup_file, dup_item
-
-
-# ---------------------------------------------------------------------------
-# The public entry point
-# ---------------------------------------------------------------------------
 
 
 def _emit(run: _Run, index: int, raw_action: dict[str, Any], verdict: _Verdict) -> None:
@@ -252,18 +176,6 @@ def apply_turn(
     signal_marked: bool = False,
     dry_run: bool = False,
 ) -> Result[ApplyResult]:
-    """Apply one Turn's ``actions.json``; returns the outcome of every action.
-
-    ``gh`` is the issue client for the charter's single repo (a ``GitHub``
-    adapter or ``LocalFileGitHub`` in tests); ``labels`` is the live
-    ``LabelConfig`` the Ready marker and active/terminal sets are read from;
-    ``signal_marked`` mirrors the briefing flag — a signal-marked Turn files
-    every issue unarmed. ``dry_run`` performs every check and reports what
-    would happen, with no effect, event, or record.
-
-    The whole Turn output fails as one error value when ``actions.json`` is
-    missing, unparseable, or fails the schema.
-    """
     labels = labels or LabelConfig()
     try:
         actions_file = actions_path(foreman_root, turn_id)
@@ -312,8 +224,6 @@ def apply_turn(
         signal_marked=signal_marked,
         dry_run=dry_run,
         open_issues_used=len(open_owned),
-        # ``file_issue`` outcomes already recorded still count toward the
-        # per-Turn bound: resume is the same Turn.
         file_issues_applied=sum(
             1
             for record in recorded.values()
@@ -335,9 +245,6 @@ def apply_turn(
         fingerprint = _fingerprint(raw_actions[index])
         prior = recorded.get(index)
         if prior is not None and prior.get("fingerprint") == fingerprint:
-            # Dependents still resolve against the recorded outcome: an
-            # applied file_issue hands its number to blocked_by refs, a
-            # refused one hands them its refusal.
             if isinstance(action, FileIssueAction):
                 if prior.get("outcome") == OUTCOME_APPLIED and isinstance(
                     prior.get("issue_number"), int
@@ -359,9 +266,6 @@ def apply_turn(
             continue
 
         state = read_state_snapshot(foreman_root)
-        # Pause stops effects, not previews: under ``--dry-run --only`` a
-        # paused foreman still walks every action so the plan it would
-        # apply when resumed is what the operator reviews.
         if state.state == "paused" and not dry_run:
             stopped = True
             break

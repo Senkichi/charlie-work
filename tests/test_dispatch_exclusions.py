@@ -1,5 +1,3 @@
-"""Decision table for the State-cache exclusion scan shared by fresh dispatch."""
-
 from __future__ import annotations
 
 import dataclasses

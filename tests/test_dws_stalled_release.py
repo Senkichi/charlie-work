@@ -1,12 +1,3 @@
-"""The stalled lane's one-shot release of a tool call blocked on a pipe holder (#2794).
-
-``decide_stalled`` is pure, so each row answers the requests the plan asks for and
-reads the trace. The question every row settles is *kill the session or leave it
-running*: a STALLED opencode worker whose pipe holders could be killed is released
-once and left alone; everything else keeps the pre-#2794 reap. (Named ``test_dws_*``
-so the dormant-module guard does not read this as a one-module-one-test file.)
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -150,7 +141,6 @@ def test_a_worker_released_moments_ago_is_left_to_resume() -> None:
 
 
 def test_a_worker_still_stalled_after_the_resume_grace_is_reaped() -> None:
-    """The release did not get it moving: the pre-#2794 reap applies, without a second release."""
     released_at = (NOW - RELEASE_RESUME_GRACE - timedelta(seconds=30)).isoformat()
     plan, asked = _drive(_facts(tool_released_at=released_at), _answers())
 
@@ -188,7 +178,6 @@ def test_only_a_stalled_worker_is_ever_released(health: WorkerHealth) -> None:
 
 
 def test_a_rate_limit_defer_wins_over_a_release() -> None:
-    """A provider throttle explains the silence; nothing is held, nothing is killed."""
     plan, asked = _drive(_facts(), _answers(defer=(NOW + timedelta(hours=1)).isoformat()))
 
     assert plan.entry is None
@@ -197,13 +186,6 @@ def test_a_rate_limit_defer_wins_over_a_release() -> None:
 
 
 def test_dry_run_never_asks_for_a_release_and_previews_the_ordinary_reap() -> None:
-    """Nothing may be killed under dry-run, so the holders cannot even be looked for.
-
-    This is the outcome production reaches: the shell would answer a dry-run
-    release request with ``()`` and the flow would fall through to the reap
-    preview anyway, so the decision says so up front instead of carrying a stamp
-    and an event for a state that cannot occur.
-    """
     plan, asked = _drive(_facts(dry_run=True), _answers())
 
     assert ReleaseBlockedTool not in _asked_types(asked)
@@ -216,7 +198,6 @@ def test_dry_run_never_asks_for_a_release_and_previews_the_ordinary_reap() -> No
 
 
 def test_dry_run_still_leaves_a_worker_inside_an_earlier_releases_grace_alone() -> None:
-    """Reading the stamp is not an effect: the preview matches what a live pass would do."""
     released_at = (NOW - RELEASE_RESUME_GRACE + timedelta(seconds=30)).isoformat()
     plan, asked = _drive(_facts(dry_run=True, tool_released_at=released_at), _answers())
 

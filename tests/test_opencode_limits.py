@@ -1,5 +1,3 @@
-"""OpenCode Go usage-limit reset recovery (opencode_limits, AdapterFateProfile.quota_reset)."""
-
 from __future__ import annotations
 
 import io
@@ -49,8 +47,6 @@ class _Response(io.BytesIO):
 
 
 class _FakeGo:
-    """Serves GET /models, then answers the chat probe with ``chat``."""
-
     def __init__(self, chat: _Response | urllib.error.HTTPError | OSError) -> None:
         self.chat = chat
         self.requests: list[object] = []
@@ -83,9 +79,6 @@ def go(monkeypatch: pytest.MonkeyPatch):
         return fake
 
     return install
-
-
-# --- pure parsing --------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -131,9 +124,6 @@ def test_reset_from_429_ignores_a_plain_rate_limit() -> None:
     assert opencode_limits.reset_from_429(_headers(retry_after="30"), plain) is None
 
 
-# --- the probe -----------------------------------------------------------------
-
-
 def test_probe_limited_returns_retry_after_and_never_leaks_the_key(go) -> None:
     fake = go(_http_429(GO_429_BODY, retry_after="18000"))
     assert opencode_limits.probe_go_reset() == timedelta(hours=5)
@@ -156,7 +146,6 @@ def test_probe_network_error_returns_none(go, caplog: pytest.LogCaptureFixture) 
 
 
 def test_probe_without_credential_makes_no_request() -> None:
-    # conftest's default: no credential, and _open refuses -- reaching it would raise.
     assert opencode_limits.probe_go_reset() is None
 
 
@@ -164,7 +153,7 @@ def test_go_quota_reset_caches_one_probe(go) -> None:
     fake = go(_http_429(GO_429_BODY, retry_after="600"))
     assert opencode_limits.go_quota_reset(PRINT_LOG_QUOTA) == timedelta(minutes=10)
     assert opencode_limits.go_quota_reset(PRINT_LOG_QUOTA) == timedelta(minutes=10)
-    assert len(fake.requests) == 2  # one GET /models + one chat, not two of each
+    assert len(fake.requests) == 2
 
 
 def test_go_quota_reset_skips_probe_for_free_tier_limit(go) -> None:
@@ -174,9 +163,6 @@ def test_go_quota_reset_skips_probe_for_free_tier_limit(go) -> None:
 
 
 def test_go_quota_reset_prefers_the_2x_retry_after_ms_over_a_probe(go) -> None:
-    """opencode 2.x structured errors embed the retry-after the binary
-    itself honours (summarized as retry-after-ms= in the provider_error_digest
-    line): the exact window cools the ledger without any Go API probe."""
     fake = go(_http_429(GO_429_BODY, retry_after="600"))
     digest_line = (
         "opencode error: name=provider.quota status=429 retryable= "
@@ -193,27 +179,13 @@ def test_go_quota_reset_ignores_unparseable_retry_after_ms(go) -> None:
 
 
 def test_go_quota_reset_ignores_transport_scale_retry_after(go) -> None:
-    """A short retry-after is transport backoff, not the quota window.
-
-    The same ``retry-after-ms`` field carries a gateway's "retry in a moment",
-    and using that as ``reset_at`` would open the fleet-wide cooldown seconds
-    later while the subscription window is still closed (the hot-redispatch
-    loop the quota ledger exists to prevent). Values below the window floor
-    must fall through to the probe/default rather than be clamped.
-    """
     fake = go(_http_429(GO_429_BODY, retry_after="600"))
     for too_short in (0, 1000, 30_000, 299_999):
         assert opencode_limits.go_quota_reset(f"retry-after-ms={too_short}") == timedelta(
             minutes=10
         ), too_short
-    # The floor itself is window-scale and IS honoured.
     assert opencode_limits.go_quota_reset("retry-after-ms=300000") == timedelta(minutes=5)
-    # One probe served every short value (the per-process cache is cleared per
-    # test, not per call): 2 requests = GET /models + POST /chat/completions.
     assert len(fake.requests) == 2
-
-
-# --- wired through classify_for --------------------------------------------------
 
 
 def _quota_log(tmp_path: Path) -> Path:
@@ -253,8 +225,6 @@ def test_classify_for_other_harnesses_never_probe(go, tmp_path: Path) -> None:
 def test_classify_for_zen_free_rate_limit_skips_go_probe_and_uses_1h_cooldown(
     go, tmp_path: Path
 ) -> None:
-    """Issue #2767: a Zen free-tier stream rate-limit death classifies
-    quota_exhausted on a fixed 1h cooldown with zero Go API probe calls."""
     fake = go(_http_429(GO_429_BODY, retry_after="60"))
     line = (
         "timestamp=2026-10-07T11:00:00Z level=ERROR "

@@ -1,10 +1,3 @@
-"""Census of every client charlie-work hands to a ci_fleet entry point.
-
-The read-only observation, allocation and start-up hand-offs pass the Edge
-client (``<owner>.ci_fleet_client()``). Only provisioning and scale-down pass
-``ProvisioningGitHubClient(...)``, the one client that can mint runner tokens.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -54,8 +47,6 @@ def _callee(call: ast.Call) -> str | None:
 
 
 def _enclosing_functions(tree: ast.AST) -> dict[ast.AST, ast.FunctionDef | ast.AsyncFunctionDef]:
-    # ast.walk is breadth-first, so a nested function is visited after its
-    # outer one and the innermost owner wins.
     owner: dict[ast.AST, ast.FunctionDef | ast.AsyncFunctionDef] = {}
     for func in ast.walk(tree):
         if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):

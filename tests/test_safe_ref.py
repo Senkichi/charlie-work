@@ -1,12 +1,3 @@
-"""Tests for safe_ref's SHA / ref-name format validators (issue #659).
-
-Covers the defense-in-depth boundary that prevents attacker-influenced or
-hand-edited persisted values from being parsed as git flags when they reach
-a ``subprocess`` argv list. The validators are format-check only — git's own
-ref/SHA naming rules already reject flag-like strings today; these guards
-keep that true after future refactors.
-"""
-
 from __future__ import annotations
 
 import pytest
@@ -16,9 +7,6 @@ from charlie_work.safe_ref import (
     require_valid_rev,
     require_valid_sha,
 )
-
-
-# --- require_valid_sha --------------------------------------------------------
 
 
 class TestRequireValidSha:
@@ -52,7 +40,6 @@ class TestRequireValidSha:
             require_valid_sha("xyz123", context="test")
 
     def test_rejects_flag_like(self) -> None:
-        """A leading ``-`` must be rejected — this is the primary defense."""
         with pytest.raises(ValueError, match="not a valid git object SHA"):
             require_valid_sha("--exec=foo", context="test")
 
@@ -69,9 +56,6 @@ class TestRequireValidSha:
             require_valid_sha("bad", context="my-context")
 
 
-# --- require_valid_ref_name ---------------------------------------------------
-
-
 class TestRequireValidRefName:
     def test_accepts_simple_branch(self) -> None:
         assert require_valid_ref_name("main", context="test") == "main"
@@ -85,26 +69,21 @@ class TestRequireValidRefName:
         assert require_valid_ref_name("origin/main", context="test") == "origin/main"
 
     def test_accepts_plus_in_branch(self) -> None:
-        """Git-legal ref names containing '+' must not be rejected."""
         assert require_valid_ref_name("feature/+hotfix", context="test") == "feature/+hotfix"
 
     def test_accepts_head(self) -> None:
         assert require_valid_ref_name("HEAD", context="test") == "HEAD"
 
     def test_accepts_at_in_branch(self) -> None:
-        """Git-legal ref names containing '@' (outside '@{') must not be rejected."""
         assert require_valid_ref_name("agent/issue@team", context="test") == "agent/issue@team"
 
     def test_accepts_leading_plus(self) -> None:
-        """Git-legal ref names may start with '+'."""
         assert require_valid_ref_name("+feature", context="test") == "+feature"
 
     def test_accepts_unicode_branch(self) -> None:
-        """Git-legal ref names may contain non-ASCII characters."""
         assert require_valid_ref_name("héllo", context="test") == "héllo"
 
     def test_rejects_leading_dash(self) -> None:
-        """Leading ``-`` is flag injection — the primary defense."""
         with pytest.raises(ValueError, match="not a valid git ref name"):
             require_valid_ref_name("--exec=foo", context="test")
 
@@ -137,22 +116,18 @@ class TestRequireValidRefName:
             require_valid_ref_name("foo.", context="test")
 
     def test_rejects_dot_lock_suffix(self) -> None:
-        """A path component ending with '.lock' is not a valid git ref name."""
         with pytest.raises(ValueError, match="not a valid git ref name"):
             require_valid_ref_name("release.lock", context="test")
 
     def test_rejects_double_slash(self) -> None:
-        """Empty path components (consecutive '/') are not valid."""
         with pytest.raises(ValueError, match="not a valid git ref name"):
             require_valid_ref_name("agent//issue", context="test")
 
     def test_rejects_dot_component(self) -> None:
-        """A path component that is '.' or '..' is not valid."""
         with pytest.raises(ValueError, match="not a valid git ref name"):
             require_valid_ref_name("agent/./issue", context="test")
 
     def test_rejects_leading_dot_in_component(self) -> None:
-        """A path component beginning with '.' is not valid."""
         with pytest.raises(ValueError, match="not a valid git ref name"):
             require_valid_ref_name("agent/.hidden", context="test")
 
@@ -181,12 +156,9 @@ class TestRequireValidRefName:
             require_valid_ref_name("foo^", context="my-ctx")
 
 
-# --- require_valid_rev --------------------------------------------------------
-
-
 class TestRequireValidRev:
     def test_accepts_sha(self) -> None:
-        sha = "abcd1234" * 5  # 40 chars
+        sha = "abcd1234" * 5
         assert require_valid_rev(sha, context="test") == sha
 
     def test_accepts_ref_name(self) -> None:

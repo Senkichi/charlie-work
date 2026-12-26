@@ -1,10 +1,3 @@
-"""Restart decision when a deferred dependency sync lands (``run_fleet_supervise``).
-
-Kept apart from ``test_fleet_dispatch_supervise_self_deploy.py``, which is at the
-file-size cap (issue #1442). Shared helpers and the autouse hermeticity fixtures
-live in ``tests/_fleet_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -36,15 +29,7 @@ def test_run_fleet_supervise_restarts_when_deferred_sync_lands_with_unmoved_head
     monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
-    """A deferred ``uv sync`` that lands restarts even though HEAD did not move.
-
-    HEAD moved on an earlier, deferred pass, which already restarted, so this
-    pass reports ``head_changed=False``. But the sync just replaced installed
-    packages that this process imported at startup. Observed 2026-10-01: the
-    sync installed ci-fleet 0.4.0 and the supervisor kept running 0.3.0 until
-    an unrelated commit restarted it. ``synced=True`` must trigger the same
-    restart exit as a HEAD move.
-    """
+    """A deferred ``uv sync`` that lands restarts even though HEAD did not move."""
     from charlie_work.fleet_dispatch import WatchdogProbe
 
     cfg = OrchestratorConfig(
@@ -58,8 +43,6 @@ def test_run_fleet_supervise_restarts_when_deferred_sync_lands_with_unmoved_head
     mock_fleet_loop.return_value = _drained_fleet_result()
     mock_probe.return_value = WatchdogProbe(armed=None, detail="not probed (mocked)")
 
-    # Shape copied from the production self_deploy_succeeded event that exposed
-    # the bug: changed, synced, not deferred, HEAD not moved on this attempt.
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
             ok=True,

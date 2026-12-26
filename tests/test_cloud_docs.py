@@ -1,10 +1,3 @@
-"""The operator docs name what the cloud harness code defines.
-
-Each expectation is derived from the code (the watcher's markers, the config
-dataclass's fields, the harness registry), so a new marker, field or harness
-fails here until the docs name it.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -25,7 +18,6 @@ def _read(relative: str) -> str:
 
 
 def _section(text: str, heading: str) -> str:
-    """The body of the ``## heading`` section of ``text``, up to the next ``## `` heading."""
     match = re.search(rf"^## {re.escape(heading)}\n(.*?)(?=^## |\Z)", text, re.S | re.M)
     assert match, f"no `## {heading}` section"
     return match.group(1)
@@ -42,20 +34,6 @@ def test_the_watcher_defines_six_markers() -> None:
     assert len(_MARKERS) == 6
 
 
-# Issue #3811 ci-fleet dedupe: the report scored the five flagged rows
-# "equal" to [CLOUD_BRANCH_REJECTED] because every generated row executes the
-# same membership predicate against the same runbook section. Coverage-equal
-# is not assertion-equal: each row asserts that the runbook names its own
-# marker, which the kept row never checks:
-# - CLOUD_OUTCOME_INVALID: the outcome-invalid marker spelling.
-# - CLOUD_SESSION_TIMEOUT: the session-timeout marker spelling.
-# - CLOUD_STOP_UNDELIVERED: the stop-undelivered marker spelling.
-# - CLOUD_UNAVAILABLE: the unavailable marker spelling.
-# - CLOUD_WATCHER_ERROR: the watcher-error marker spelling.
-# The rows stay generated from watch.MARK_* so a new marker joins the
-# enumeration automatically. Removing an existing leaf id would fail the
-# collect-only gate (#1538), whose only waiver is the operator-applied
-# collect-gate-exempt label.
 @pytest.mark.parametrize("marker", _MARKERS)
 def test_the_runbook_documents_every_watcher_marker(marker: str) -> None:
     section = _section(_read("docs/RUNBOOK.md"), "Cloud workers (`claude-cloud`)")
@@ -80,46 +58,12 @@ def test_the_runbook_names_every_nonzero_exit_code() -> None:
     assert codes <= documented
 
 
-# Issue #3811 ci-fleet dedupe: the report scored the ten flagged rows
-# "equal" to [allow_public_repo] because every generated row executes the same
-# table-row regex against the same WORKFLOWS section. Coverage-equal is not
-# assertion-equal: each row asserts that the table documents its own field,
-# which the kept row never checks:
-# - command: the executable override field's table row.
-# - enabled: the cloud-enablement field's table row.
-# - fire_token_env: the token-environment-variable field's table row.
-# - launch_prefix: the launch-command-prefix field's table row.
-# - max_concurrent_sessions: the concurrency-cap field's table row.
-# - max_session_minutes: the session-time-cap field's table row.
-# - poll_seconds: the polling-interval field's table row.
-# - strip_session_footer: the footer-stripping field's table row.
-# - trigger_id: the trigger-identifier field's table row.
-# - worker_env: the worker-environment-mapping field's table row.
-# The rows stay generated from dataclasses.fields(CloudConfig) so a new field
-# joins the enumeration automatically. Removing an existing leaf id would
-# fail the collect-only gate (#1538), whose only waiver is the
-# operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize("field", [f.name for f in dataclasses.fields(CloudConfig)])
 def test_workflows_documents_every_cloud_config_field(field: str) -> None:
     section = _section(_read("docs/WORKFLOWS.md"), "(e) claude-cloud worker harness")
     assert re.search(rf"^\| `{field}` \|", section, re.M)
 
 
-# Issue #3811 ci-fleet dedupe: the report scored the six flagged rows
-# "equal" to [api] because every generated row executes the same bullet regex
-# against the same ARCHITECTURE section. Coverage-equal is not
-# assertion-equal: each row asserts that the adapter boundary names its own
-# harness key, which the kept row never checks:
-# - claude-cloud: the claude-cloud harness bullet.
-# - claude-code: the claude-code harness bullet.
-# - command: the command harness bullet.
-# - devin-shell: the devin-shell harness bullet.
-# - manual: the manual harness bullet.
-# - opencode: the opencode harness bullet.
-# The rows stay generated from HARNESS_REGISTRY so a new harness joins the
-# enumeration automatically. Removing an existing leaf id would fail the
-# collect-only gate (#1538), whose only waiver is the operator-applied
-# collect-gate-exempt label.
 @pytest.mark.parametrize("harness", sorted(HARNESS_REGISTRY))
 def test_architecture_lists_every_registered_harness(harness: str) -> None:
     section = _section(_read("docs/ARCHITECTURE.md"), "Adapter boundary")

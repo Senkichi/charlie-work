@@ -1,13 +1,3 @@
-"""Run a ``ci.yml`` step's bash body locally with a fake ``gh`` (tests only).
-
-GitHub Actions YAML cannot be unit-tested by running it, so the structural
-tests extract a step's ``run:`` body from the parsed workflow and execute it
-with bash: Git Bash on Windows (``C:\\Program Files\\Git\\bin\\bash.exe``, the
-same shell ``shell: bash`` uses on windows-latest), else ``bash`` on PATH.
-The System32 ``bash.exe`` (WSL launcher) is never used. No bash -> the test
-fails loudly rather than skipping.
-"""
-
 from __future__ import annotations
 
 import os

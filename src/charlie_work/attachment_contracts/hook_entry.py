@@ -1,30 +1,3 @@
-"""PreToolUse stdin protocol.
-
-stdin JSON: `{"tool_name": "Write|Edit|MultiEdit", "tool_input": {"file_path": ...}}`.
-
-PreToolUse fires BEFORE the write lands, so the on-disk file is still the
-pre-edit version. `_compute_proposed_content` reconstructs what the file will
-read after the edit (full content for Write, old_string/new_string applied
-for Edit/MultiEdit) and passes it to `check_file` as a content override, so
-the verdict is against the edit that is actually about to happen. When the
-proposed content can't be determined (unrecognized tool, malformed payload,
-`old_string` not found, or no on-disk base yet) this falls back to the
-on-disk file, same as before -- so this is best-effort pre-edit feedback, not
-a guarantee; CI's full-tree check remains the real, authoritative gate.
-
-- No `.attachment-budgets/` directory (or legacy `.attachment-budgets.json`)
-  found walking up from the target file -> exit 0 silently (fast no-op
-  outside piloted repos).
-- Unattended (`CHARLIE_FLEET_WORKER=1` or `CLAUDE_CODE_UNATTENDED=1`) -> ALWAYS
-  advisory, never exit 2: print `{"hookSpecificOutput": {"additionalContext": ...}}`
-  to stdout and best-effort append a marker line to
-  `.var/attachment-contracts/advisories.jsonl`.
-- Interactive + mode=enforce -> exit 2 with the redirect message on stderr.
-- Mode source: `ATTACHMENT_CONTRACTS_MODE` env, else the baseline's `mode`
-  key (meta.json under the directory layout, the document itself for the
-  legacy file), else `"advise"`.
-"""
-
 from __future__ import annotations
 
 import json
@@ -43,30 +16,10 @@ from charlie_work.attachment_contracts.model import AdvisoryRecord, Finding
 _ADVISORY_LOG_REL = Path(".var/attachment-contracts/advisories.jsonl")
 _ACTIONABLE_SEVERITIES = frozenset({"block", "error"})
 
-# Issue #1466: the stable first-line marker a worker writes on the PR comment
-# it publishes to surface triggered advisories. The review-packet builder
-# (``OrchestratorApp._build_attachment_budget_section``) scans PR issue-level
-# comments for one whose body starts with this marker (prefix test, matching
-# ``ORCHESTRATOR_COMMENT_MARKER``'s discipline) and parses the fenced JSON
-# block that follows it into ``AdvisoryRecord`` entries via
-# ``parse_advisories_comment``. The ``v1`` suffix is a schema version so a
-# future shape change can coexist with stale comments from an older worker
-# without the builder misparsing either side.
 ADVISORY_COMMENT_MARKER = "<!-- attachment-advisories v1 -->"
 
 
 def _advisory_record_from_raw(raw: object) -> AdvisoryRecord | None:
-    """Build a single ``AdvisoryRecord`` from one decoded JSON value.
-
-    Shared by ``read_advisories`` (JSONL log) and ``parse_advisories_comment``
-    (PR-comment fenced JSON array) so the two channels cannot drift on
-    schema. Returns ``None`` for anything that is not a JSON object or is
-    missing a required field (``severity``/``file``/``identity``/
-    ``message``) -- the caller skips it rather than raising, since both
-    channels feed an advisory-only review section, never a blocking gate.
-    ``redirect``/``timestamp`` are optional so old-shape records written
-    before issue #1460 still parse.
-    """
     if not isinstance(raw, dict):
         return None
     try:
@@ -91,12 +44,6 @@ def _advisory_record_from_raw(raw: object) -> AdvisoryRecord | None:
 
 
 def _find_baseline_root(target: Path) -> Path | None:
-    """Walk upward from `target` looking for a committed baseline.
-
-    Either on-disk layout counts (issue #1839): the per-entry
-    ``.attachment-budgets/`` directory or the legacy
-    ``.attachment-budgets.json`` file.
-    """
     start = target if target.is_dir() else target.parent
     current = start.resolve()
     while True:
@@ -150,13 +97,6 @@ def _append_advisory_log(root: Path, findings: list[Finding]) -> None:
                             "file": f.file,
                             "identity": f.identity,
                             "message": f.message,
-                            # Issue #1460: structural fields for the review
-                            # packet's redirects-not-taken section.
-                            # ``redirect`` comes straight from
-                            # ``Finding.redirect`` -- never parsed back out of
-                            # ``message`` -- and ``timestamp`` is recorded at
-                            # write time so the review packet can reason
-                            # about advisory recency.
                             "redirect": f.redirect,
                             "timestamp": datetime.now(timezone.utc).isoformat(),
                         }
@@ -164,31 +104,14 @@ def _append_advisory_log(root: Path, findings: list[Finding]) -> None:
                     + "\n"
                 )
     except OSError:
-        pass  # best-effort only; never block on log-write failure
+        pass
 
 
 def advisory_log_exists(root: Path) -> bool:
-    """True when the advisories log file exists under ``root`` (issue #1460).
-
-    Distinguishes "log unavailable" (file missing -- the review packet
-    cannot compute redirects-not-taken and must say so) from "log available
-    but empty" (file exists with zero/no matching records -- a legitimate
-    clean-pass case) for callers of ``read_advisories``, whose own return
-    value is ``()`` in both cases.
-    """
     return (root / _ADVISORY_LOG_REL).is_file()
 
 
 def read_advisories(root: Path) -> tuple[AdvisoryRecord, ...]:
-    """Read every advisory record logged under ``root`` (issue #1460).
-
-    Tolerant of old-shape records written before ``redirect``/``timestamp``
-    existed (both default to ``None`` on ``AdvisoryRecord``), and best-effort
-    on malformed lines: a line that isn't valid JSON, isn't an object, or is
-    missing a required field is skipped rather than raising -- this reader
-    feeds an advisory-only review section, never a blocking gate. A missing
-    log file yields an empty tuple (nothing to report, not an error).
-    """
     log_path = root / _ADVISORY_LOG_REL
     try:
         lines = log_path.read_text(encoding="utf-8").splitlines()
@@ -211,49 +134,9 @@ def read_advisories(root: Path) -> tuple[AdvisoryRecord, ...]:
 
 
 def parse_advisories_comment(body: str) -> tuple[AdvisoryRecord, ...] | None:
-    """Parse the worker-published advisories PR comment (issue #1466).
-
-    The comment body MUST start (after leading whitespace) with
-    ``ADVISORY_COMMENT_MARKER``; a body that does not is not an advisories
-    comment and this returns ``None`` -- the caller treats that as "no PR-
-    comment channel present" and falls back to the local advisories log.
-
-    The marker is followed by a fenced JSON block (``\\`\\`\\`json ... \\`\\`\\`\\``)
-    containing a JSON array of records in the same schema
-    ``read_advisories`` parses (one object per advisory, fields
-    ``severity``/``file``/``identity``/``message``/``redirect``/``timestamp``).
-    Returns the parsed ``AdvisoryRecord`` tuple, or ``()`` when the marker is
-    present but the fence is missing/empty/malformed -- a present marker with
-    no parseable records is still a present channel (distinguished from
-    ``None``, which means "no channel at all"), so the caller does NOT fall
-    back to the local log and the review packet renders an empty
-    redirects-not-taken list rather than the "log not available" NOTE.
-
-    Best-effort on malformed content, mirroring ``read_advisories``: a fence
-    whose body is not valid JSON, is not an array, or contains non-object /
-    missing-field elements yields the records that DID parse (possibly
-    ``()``), never raises -- this feeds an advisory-only review section.
-    """
     if not isinstance(body, str) or not body.lstrip().startswith(ADVISORY_COMMENT_MARKER):
         return None
 
-    # Extract the first fenced block after the marker. Fence detection is
-    # ``markdown_fence.scan`` (architecture-deepening candidate 3, "markdown
-    # structure"): CommonMark backtick/tilde fences, a closer that must be
-    # the same character and at least as long as its opener, and an
-    # unclosed fence running to end-of-text -- replacing a prior model that
-    # treated ANY 3+-backtick line as both a valid opener and a valid
-    # closer regardless of length or character, so a decoy 3-backtick line
-    # inside a 4-backtick-opened payload could truncate it early. Tolerant
-    # of ``\\r\\n`` line endings (``markdown_fence.split_lines`` inside
-    # ``scan``) -- ``lines`` below must use the same helper, not
-    # ``str.splitlines()``, or a non-CommonMark separator could desync it
-    # from ``fence.start``/``fence.end``.
-    # Try every fence in order and take the first whose body decodes to a
-    # JSON list, so an unrelated earlier fence (``~~~`` note) or a
-    # tab/list-indented payload fence the strict scan rejects (origin/main's
-    # ``lstrip`` accepted it) cannot mask the payload (md-r3 N2): strict
-    # CommonMark structure first, then the any-indent scan as a fallback.
     decoded = None
     for structure in (markdown_fence.scan(body), markdown_fence.scan(body, max_indent=None)):
         lines = markdown_fence.split_lines(body)
@@ -303,16 +186,6 @@ def _apply_string_edit(content: str, old: str, new: str, replace_all: bool) -> s
 def _compute_proposed_content(
     tool_name: object, tool_input: object, current_text: str | None
 ) -> str | None:
-    """Reconstruct the file's content as it will read AFTER this PreToolUse
-    edit lands, so the hook can evaluate the pending edit instead of the
-    stale pre-edit on-disk file (PreToolUse fires before the write happens).
-
-    Returns None when the proposed content cannot be determined (unknown
-    tool, malformed payload, an `old_string` that doesn't match the current
-    text, or -- for Edit/MultiEdit -- no on-disk base to apply against yet):
-    the caller falls back to the current on-disk check in that case, same as
-    before this fix, rather than guessing.
-    """
     if not isinstance(tool_input, dict):
         return None
     if tool_name == "Write":
@@ -357,7 +230,7 @@ def main(
     try:
         payload = json.load(in_stream)
     except (json.JSONDecodeError, ValueError):
-        return 0  # malformed input -> fast no-op, never block on our own bug
+        return 0
 
     file_path = _extract_file_path(payload)
     if file_path is None:
@@ -366,18 +239,18 @@ def main(
     target = Path(file_path)
     root = _find_baseline_root(target)
     if root is None:
-        return 0  # no piloted repo above this file -> fast no-op
+        return 0
 
     try:
         rel_path = target.resolve().relative_to(root).as_posix()
     except ValueError:
-        return 0  # target somehow outside root
+        return 0
 
     current_text: str | None
     try:
         current_text = (root / rel_path).read_text(encoding="utf-8")
     except (OSError, UnicodeDecodeError):
-        current_text = None  # new file, or unreadable -- fall back gracefully below
+        current_text = None
 
     proposed_text = _compute_proposed_content(
         payload.get("tool_name") if isinstance(payload, dict) else None,
@@ -389,9 +262,6 @@ def main(
     try:
         findings = check_file(rel_path, root, content_overrides=content_overrides)
     except Exception:
-        # Fail-open against ANY unforeseen scan error, not only the decode/OS
-        # cases archetypes.py now guards itself: the hook's contract is
-        # advisory-only and must never crash into a blocking exit code.
         return 0
     actionable = [f for f in findings if f.severity in _ACTIONABLE_SEVERITIES]
     if not actionable:

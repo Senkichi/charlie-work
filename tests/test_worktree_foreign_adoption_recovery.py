@@ -1,19 +1,3 @@
-"""Issue #1476: recovery-mode adoption of a foreign checkout, and teardown.
-
-Split out of ``tests/test_worktree_foreign_adoption.py`` under the #1476
-rework — the file-size ratchet (issue #1442) caps modules at 800 lines, so the
-recovery/teardown/probe half lives here while the ordinary-rework gate stays
-in the original module. Shared remote/clone helpers
-(``_clone_with_pushed_branch``, ``_push_sibling_commit``) moved to
-``tests/_worktree_fixtures.py``.
-
-Recovery semantics presume a leftover worktree is ours — its dirt is a dead
-worker's partial work to continue from. For a foreign checkout that
-presumption only holds when the checkout carries a worker-kind writer marker
-proving prior orchestrator ownership; anything else is refused, and an adopted
-checkout is exempt from every teardown path that would delete it.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -51,9 +35,6 @@ from charlie_work.worktree import (
 
 
 def test_rework_recovery_refuses_foreign_worktree_without_marker(tmp_path: Path) -> None:
-    """Recovery semantics presume the leftover worktree is ours — its dirt is a
-    dead worker's partial work to continue from. With no writer marker proving
-    a prior orchestrator session ran there, that presumption is false."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -98,10 +79,6 @@ def test_rework_recovery_refuses_foreign_worktree_without_marker(tmp_path: Path)
     ],
 )
 def test_rework_recovery_refuses_non_worker_marker(tmp_path: Path, marker_kwargs: dict) -> None:
-    """Only a worker-kind marker proves prior orchestrator ownership. An
-    operator claim marker, an ``operator-*`` session id, and a nonpositive pid
-    each leave the checkout foreign — recovery must refuse rather than treat
-    someone else's dirt as a dead worker's partial work."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -126,9 +103,6 @@ def test_rework_recovery_refuses_non_worker_marker(tmp_path: Path, marker_kwargs
 
 
 def test_rework_recovery_adopts_marked_foreign_worktree(tmp_path: Path) -> None:
-    """A writer marker is the durable proof a prior orchestrator session owned
-    the checkout, so recovery may continue the dead worker's dirt there — the
-    stale marker is cleaned by the ordinary marker guard."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -139,8 +113,6 @@ def test_rework_recovery_adopts_marked_foreign_worktree(tmp_path: Path) -> None:
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
-    # A dead worker's leftover marker: pid no longer alive, session unknown to
-    # the sidecar dir — proof of prior orchestrator occupancy, not a live writer.
     write_worktree_marker(foreign_wt, 99999999, "dead-session")
 
     recovery = {"branch_name": branch}
@@ -161,11 +133,6 @@ def test_rework_recovery_adopts_marked_foreign_worktree(tmp_path: Path) -> None:
 
 
 def test_recovery_dispatch_routes_to_foreign_adoption(tmp_path: Path) -> None:
-    """The load-bearing path: a dead-worker re-dispatch (``rework=False`` +
-    recovery record) that finds the branch checked out foreign must route
-    through the adoption gate — not the `git branch -D` restart path, which
-    always fails on a checked-out branch. With a worker marker proving prior
-    orchestrator ownership, recovery adopts and continues."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -197,9 +164,6 @@ def test_recovery_dispatch_routes_to_foreign_adoption(tmp_path: Path) -> None:
 
 
 def test_recovery_dispatch_refuses_unmarked_foreign(tmp_path: Path) -> None:
-    """Same routing, opposite verdict: without a worker writer marker the
-    foreign checkout cannot be proven to be ours, so the recovery re-dispatch
-    refuses instead of crashing on `git branch -D`."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -225,14 +189,6 @@ def test_recovery_dispatch_refuses_unmarked_foreign(tmp_path: Path) -> None:
 def test_recovery_liveness_probe_targets_foreign_checkout_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The recovery liveness probe must inspect the checkout the prior worker
-    actually ran in. ``real_activity_for_worker`` keys both its sessions.db
-    lookup and its file-mtime check on the worktree path it is given; a branch
-    checked out in a foreign worktree records that activity under the foreign
-    path, so probing the managed slug path reports a permanently-absent worker
-    while the real one is still moving — re-opening the #282
-    dispatch-over-a-live-worker hole on the recovery route this issue added.
-    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -243,11 +199,8 @@ def test_recovery_liveness_probe_targets_foreign_checkout_path(
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
-    # Dead worker's leftover marker — proof of prior orchestrator occupancy.
     write_worktree_marker(foreign_wt, 99999999, "dead-session")
 
-    # Fresh sessions.db activity keyed at the FOREIGN path, where the prior
-    # worker ran — invisible to a probe pointed at the managed slug path.
     db_path = tmp_path / "sessions.db"
     now = datetime.now(UTC).isoformat()
     make_sessions_db(
@@ -290,8 +243,6 @@ def test_recovery_liveness_probe_targets_foreign_checkout_path(
             config=config,
         )
 
-    # The probe was pointed at the foreign checkout — the path the prior
-    # worker actually ran in — and its fresh activity aborted the redispatch.
     assert probed_paths == [str(foreign_wt)]
     assert exc_info.value.probe_result.endswith("_activity")
 
@@ -301,13 +252,6 @@ def test_recovery_liveness_probe_targets_foreign_checkout_path(
 def test_recovery_adoption_keeps_marker_after_post_gate_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The dead worker's writer marker is the only proof a foreign checkout is
-    ours, so it must survive a post-gate failure. The marker guard cleans a
-    dead-pid marker at gate time; if a later step then fails — the rework
-    fetch here, or a launch failure whose teardown skips borrowed checkouts —
-    a markerless retry is refused as "cannot prove prior orchestrator
-    ownership" and the #1476 stuck loop returns. Cleanup is deferred to the
-    post-launch marker overwrite, so the second recovery call still adopts."""
     branch = "agent/issue-1476-marker-durable"
     _remote, repo_root = _clone_with_pushed_branch(tmp_path, branch)
     foreign_wt = tmp_path / "operator-worktree"
@@ -315,11 +259,8 @@ def test_recovery_adoption_keeps_marker_after_post_gate_failure(
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
-    # Dead worker's leftover marker — proof of prior orchestrator occupancy.
     write_worktree_marker(foreign_wt, 99999999, "dead-session")
 
-    # Fail only the rework fetch — a post-gate failure AFTER the marker guard
-    # has already run. ls-remote still works so the branch resolves on origin.
     fetch_fails = {"enabled": True}
     real_run_captured = run_captured
 
@@ -345,7 +286,6 @@ def test_recovery_adoption_keeps_marker_after_post_gate_failure(
             sessions_dir=sessions_dir,
         )
 
-    # The ownership proof survived the failed pass.
     assert read_worktree_marker(foreign_wt) is not None
 
     fetch_fails["enabled"] = False
@@ -367,16 +307,12 @@ def test_recovery_adoption_keeps_marker_after_post_gate_failure(
 def test_recovery_routes_unpushed_branch_at_foreign_path_to_rework(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Recovery with an origin remote where the branch is ABSENT from origin
-    (killed before first push) but checked out at a foreign path is routed to
-    the rework adoption gate — and the rework fetch is skipped because the
-    branch provably has no origin ref to fetch."""
     remote = tmp_path / "remote.git"
     _init_repo(remote, bare=True)
     repo_root = tmp_path / "repo"
     _clone_repo(remote, repo_root)
     branch = "agent/issue-1476-unpushed"
-    _git(repo_root, "branch", branch)  # local-only: never pushed to origin
+    _git(repo_root, "branch", branch)
     foreign_wt = tmp_path / "operator-worktree"
     _git(repo_root, "worktree", "add", str(foreign_wt), branch)
 
@@ -405,9 +341,6 @@ def test_recovery_routes_unpushed_branch_at_foreign_path_to_rework(
     assert info.path == foreign_wt
     assert info.foreign_adopted is True
     assert info.reclaimed == "fetch-fallback"
-    # The ls-remote probe ran (that is how remote_exists became False) but no
-    # fetch was attempted — fetching a branch absent from origin hard-fails
-    # and would re-create the #1476 retry loop for an adopted checkout.
     assert ["git", "ls-remote", "origin", f"refs/heads/{branch}"] in remote_calls
     assert ["git", "fetch", "origin", branch] not in remote_calls
 
@@ -417,16 +350,12 @@ def test_recovery_routes_unpushed_branch_at_foreign_path_to_rework(
 def test_recovery_unpushed_branch_at_foreign_path_refused_unmarked(
     tmp_path: Path,
 ) -> None:
-    """Same routing as the marked case, opposite verdict: with no worker
-    marker the foreign checkout cannot be proven ours, so the remote-absent
-    recovery route refuses instead of falling through to `git branch -D`
-    (which fails on a checked-out branch)."""
     remote = tmp_path / "remote.git"
     _init_repo(remote, bare=True)
     repo_root = tmp_path / "repo"
     _clone_repo(remote, repo_root)
     branch = "agent/issue-1476-unpushed-refuse"
-    _git(repo_root, "branch", branch)  # local-only: never pushed to origin
+    _git(repo_root, "branch", branch)
     foreign_wt = tmp_path / "operator-worktree"
     _git(repo_root, "worktree", "add", str(foreign_wt), branch)
 
@@ -446,19 +375,11 @@ def test_recovery_unpushed_branch_at_foreign_path_refused_unmarked(
 
 
 def test_recovery_resets_diverged_marked_foreign_checkout(tmp_path: Path) -> None:
-    """The one path where a foreign checkout is hard-reset: recovery adoption
-    of a marked checkout whose branch diverged non-FF from origin. Recovery
-    treats the checkout as ours (the worker marker is the ownership proof),
-    snapshots the pre-reset tip, and resets to origin — where the same
-    divergence in a non-recovery adoption refuses
-    (``test_rework_refuses_diverged_foreign_worktree``)."""
     branch = "agent/issue-1476-recovery-diverged"
     remote, repo_root = _clone_with_pushed_branch(tmp_path, branch)
     foreign_wt = tmp_path / "operator-worktree"
     _git(repo_root, "worktree", "add", str(foreign_wt), branch)
 
-    # Diverge: a local commit in the foreign checkout plus a different commit
-    # pushed to the same branch from a second clone.
     (foreign_wt / "local.txt").write_text("dead worker commit\n", encoding="utf-8")
     _git(foreign_wt, "add", "local.txt")
     _git(foreign_wt, "commit", "-m", "dead worker local commit")
@@ -485,7 +406,6 @@ def test_recovery_resets_diverged_marked_foreign_checkout(tmp_path: Path) -> Non
     assert _git(foreign_wt, "rev-parse", "HEAD").stdout.strip() == remote_tip
     assert info.reclaimed is not None
     assert info.reclaimed.startswith("reset-origin:")
-    # The attempt snapshot preserved the diverged local tip before the reset.
     assert info.attempt_snapshot is not None
     assert info.attempt_snapshot.old_tip == local_sha
     assert info.attempt_snapshot.ref_name is not None

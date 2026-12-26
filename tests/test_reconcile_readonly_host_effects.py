@@ -22,8 +22,6 @@ from charlie_work.workflow import OrchestratorApp
 def _launch_stalled_app(
     tmp_path: Path, *, dry_run: bool, unrelated_merged_pr_drift: bool = False
 ) -> tuple[OrchestratorApp, FakeGitHub, Path]:
-    """An app whose sessions directory holds one live Devin Worker frozen at
-    the shim marker for 20 minutes (past the launch-stall grace)."""
     worktree_path = "/tmp/worktree-55"
     now = datetime.now(UTC)
     db_path = tmp_path / "sessions.db"
@@ -103,8 +101,6 @@ def test_read_only_reconcile_never_kills_or_reaps_launch_stalled_worker(
 
     kill_calls = _run_with_fake_kill(lambda: app.reconcile(fix=fix))
 
-    # cli.py --fix help: without the flag Reconcile repairs nothing; a
-    # dry-run app must not touch the host either.
     assert kill_calls == [], "read-only Reconcile killed a Worker process tree"
     assert sidecar_path.exists(), "read-only Reconcile reaped the Sidecar"
     assert sidecar_path.read_text(encoding="utf-8") == sidecar_before

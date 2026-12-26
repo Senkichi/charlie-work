@@ -1,5 +1,3 @@
-"""Shared fault injection for git probe characterization tests."""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -24,7 +22,6 @@ PROBE_ARGV_PREFIXES: dict[str, tuple[str, ...]] = {
 
 
 def matches(operation: str, argv: Sequence[str]) -> bool:
-    """Whether ``argv`` is the named git operation."""
     prefix = PROBE_ARGV_PREFIXES[operation]
     if len(argv) < len(prefix) or tuple(argv[: len(prefix)]) != prefix:
         return False
@@ -60,7 +57,6 @@ def fault_operation(
     operation: str,
     result: RunResult,
 ) -> list[list[str]]:
-    """Return ``result`` for ``operation`` in ``module`` and record every argv seen."""
     PROBE_ARGV_PREFIXES[operation]
     delegate = module.run_captured
     seen: list[list[str]] = []

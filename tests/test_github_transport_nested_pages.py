@@ -1,11 +1,3 @@
-"""Nested connections gh pages to the end, and the two read fixes beside them.
-
-ADR-0006 review r3: F-F (``comments``, ``closingIssuesReferences`` and
-``statusCheckRollup`` contexts were cut at ``first:100``), F-C (``issue view``
-of a PR number), F-E (``--state all`` search). Scripted adapters only; nothing
-touches the network.
-"""
-
 from __future__ import annotations
 
 import json
@@ -63,9 +55,6 @@ def _names(body: Any) -> list[str]:
 
 def _view(fields: str, number: int = 5, resource: str = "pr") -> JsonRead:
     return JsonRead(resource, "view", fields, number=number)  # type: ignore[arg-type]
-
-
-# -- F-F: view ----------------------------------------------------------------
 
 
 def test_pr_view_follows_a_rollup_with_more_than_a_page_of_contexts() -> None:
@@ -137,8 +126,6 @@ def test_a_next_page_without_an_id_is_a_defect() -> None:
 
 
 def test_a_next_page_without_an_end_cursor_is_a_defect() -> None:
-    """``hasNextPage`` with no usable ``endCursor`` is a GitHub contract
-    violation -- an ADAPTER_DEFECT (gh fallback), not a silently short list."""
     node = _pr(_rollup(range(1), more=True, cursor=None))
     guard, _http = _guard(_gql({"repository": {"pullRequest": node}}))
 
@@ -149,8 +136,6 @@ def test_a_next_page_without_an_end_cursor_is_a_defect() -> None:
 
 
 def test_checks_paging_without_an_end_cursor_is_a_defect() -> None:
-    """The ``gh pr checks`` walk has the same contract: a reported next page
-    it cannot follow must not normalize as a short list."""
     node = _pr(_rollup(range(1), more=True, cursor=None))
     guard, _guard_http = _guard(_gql({"repository": {"pullRequest": node}}))
 
@@ -178,9 +163,6 @@ def test_a_complete_connection_costs_no_extra_request() -> None:
 
     assert len(_names(_body(outcome))) == 3
     assert len(http.api_requests) == 1
-
-
-# -- F-F: list shapes ---------------------------------------------------------
 
 
 def test_pr_list_rollup_is_completed_per_row() -> None:
@@ -218,9 +200,6 @@ def test_pending_pages_ignores_nodes_without_page_info() -> None:
     assert pages.pending_pages("pr", "statusCheckRollup", node) == []
 
 
-# -- F-C: issue view of a PR number ---------------------------------------------
-
-
 def test_issue_view_document_reads_issue_or_pull_request() -> None:
     document = g.document_for("issue", "number,state", "view")
 
@@ -235,9 +214,6 @@ def test_issue_view_of_a_pr_number_returns_its_state() -> None:
     outcome = _view("number,state", 2105, "issue").execute(guard, "octo", "hello")
 
     assert _body(outcome) == {"number": 2105, "state": "MERGED"}
-
-
-# -- F-E: --state all ---------------------------------------------------------------
 
 
 def test_search_with_state_all_adds_no_state_qualifier() -> None:
