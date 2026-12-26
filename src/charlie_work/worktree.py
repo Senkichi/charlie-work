@@ -4501,20 +4501,7 @@ def salvage_branch_reachable_from_main(repo_root: Path, branch: str, base_ref: s
     branch_ref = _resolve_salvage_branch_ref(repo_root, branch)
     if branch_ref is None:
         return False
-    # ``--is-ancestor`` exits 0 when branch_ref is an ancestor of base (the
-    # work already landed), 1 when it is not (real unlanded work), and >1 on
-    # git errors (treated as "do not skip" -- fail open).
-    result = _run_remote_captured(
-        ["git", "merge-base", "--is-ancestor", branch_ref, base_ref_resolved],
-        cwd=repo_root,
-    )
-    if not result.ok:
-        # A non-zero exit here covers both "not an ancestor" (exit 1, the
-        # common case -- salvage should proceed) and a genuine git error
-        # (exit >1 -- fail open, salvage should proceed). Either way, do not
-        # skip.
-        return False
-    return True
+    return git_probes.is_ancestor(repo_root, branch_ref, base_ref_resolved, via=_GIT).yes
 
 
 # Cap on commit subjects rendered into a salvage body. A runaway branch should
