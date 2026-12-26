@@ -2857,6 +2857,7 @@ class OrchestratorApp:
                 issue=issue,
                 issue_number=issue_number,
                 verdict=verdict,
+                checks=checks,
             )
             if parked is not None:
                 return _CommandResult(False, parked.message, parked.data)

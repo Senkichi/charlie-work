@@ -219,6 +219,7 @@ class JanitorVerdict:
     # this structured flag, never on the failure-message text -- same rule as
     # is_draft_only_block/is_check_failure_block above.
     is_missing_checks_only_block: bool = False
+    has_failures_besides_missing_checks: bool = False
 
 
 def _calculate_patch_id(diff: str) -> str:
@@ -578,7 +579,7 @@ def run_janitor(
         infra_rerun_run_ids = infra_debounce.rerun_run_ids
         infra_rerun_attempts = infra_debounce.infra_rerun_attempts
         infra_definitive_failed = infra_debounce.definitive_failed
-
+    has_failures_besides_missing_checks = len(failures) > (1 if missing_required_checks else 0)
     if failed_required_checks:
         failures.append(f"Required check(s) failed: {', '.join(failed_required_checks)}")
 
@@ -608,6 +609,7 @@ def run_janitor(
         is_draft_only_block=is_draft_only_block,
         missing_required_checks=missing_required_checks,
         is_missing_checks_only_block=is_missing_checks_only_block,
+        has_failures_besides_missing_checks=has_failures_besides_missing_checks,
     )
 
 
