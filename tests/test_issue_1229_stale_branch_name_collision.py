@@ -677,18 +677,6 @@ def test_detect_mergequeue_wedged_stale_branch_does_not_escalate_wrong_issue(
     """Issue #1229: a stale branch name on a mergequeue-wedged PR must not
     escalate the wrong (closed) issue through ``_escalate_issue``.
 
-    Mirrors ``test_detect_drift_launch_stalled_stale_branch_does_not_mask_relabel``
-    but exercises ``reconcile.detect_mergequeue_wedged`` -- the one
-    ``reconcile.py`` call site whose ``issue_number`` drives an issue-level
-    escalation (``_escalate_issue`` + ``gh.add_issue_label``/
-    ``gh.remove_issue_label`` in ``apply_fixes``'s ``mergequeue_wedged``
-    branch). The PR body claims this site is validator-threaded; this test
-    proves the threading actually rejects a stale binding rather than
-    fail-opening, which the pre-existing wedged tests cannot: they use
-    ``_reconcile_fixtures.FakeGitHub``, which omits ``issue_list``, so
-    ``build_branch_issue_validator`` catches the ``AttributeError`` and
-    returns ``None`` (fail-open) -- the validator never rejects anything.
-
     Scenario: PR #1660 carries ``mergequeue`` + Aviator ``blocked`` with
     ``aviator/checks`` completed FAILURE and a genuinely failing non-aviator
     check (trigger 1). Its branch is ``agent/issue-709-...`` -- a stale name

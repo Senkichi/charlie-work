@@ -40,12 +40,6 @@ def test_classify_dead_sessions_worker_blocked_escalates_and_suppresses_redispat
     into the same push-gate hook and, per attempt_refs.py's motivation,
     destroy the worker's unpushed commits on the next branch reset.
 
-    This is the workflow-level counterpart to
-    reconcile.py's test_detect_drift_session_failed_worker_blocked_escalates_instead_of_relabel
-    and mirrors test_classify_dead_sessions_with_open_pr_suppresses_relabel's
-    style, but the suppressing signal is a worker_blocked post-mortem verdict
-    (no open PR at all) rather than an open PR.
-
     Mutation gate: dropping the `worker_blocked or` clause from the escalation
     condition at workflow.py's `_classify_dead_sessions_and_update_throttle_state`
     (the `if (worker_blocked or len(redispatch_at) > ...)` check) fails this test.
