@@ -47,22 +47,22 @@ from .github_capabilities import (
     DiagnosticsLike,
     GitHubRunResult,
     build_circuit_breaker_state,
-    ISSUE_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
-    ISSUE_VIEW_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
+    ISSUE_LIST_FIELDS,  # noqa: F401
+    ISSUE_VIEW_FIELDS,  # noqa: F401
     IssuesLike,
-    LABEL_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
+    LABEL_LIST_FIELDS,  # noqa: F401
     LabelsLike,
     ListingsLike,
     LookupsLike,
     MERGED_PR_LIST_FIELDS,  # noqa: F401  (deliberate re-export; test_github.py et al.)
     MergeBranchLike,
     MergedPRSearchResult,
-    PR_CHECKS_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
-    PR_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
-    PR_VIEW_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
+    PR_CHECKS_FIELDS,  # noqa: F401
+    PR_LIST_FIELDS,  # noqa: F401
+    PR_VIEW_FIELDS,  # noqa: F401
     PullRequestsLike,
-    RECONCILE_ISSUE_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
-    RECONCILE_PR_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
+    RECONCILE_ISSUE_FIELDS,  # noqa: F401
+    RECONCILE_PR_FIELDS,  # noqa: F401
     RepoMetaLike,
     TimelineLike,
     WorkflowRunsLike,
@@ -185,20 +185,6 @@ CLOSING_KEYWORD_PR_FIELDS = "title,body,headRefName,baseRefName,headRefOid,isCro
 # narrow as `CLOSING_KEYWORD_PR_FIELDS` for the same reason: no CI/review
 # state is needed, so no `statusCheckRollup` token-scope risk.
 PR_CLOSING_ISSUES_FIELDS = "closingIssuesReferences"
-# The single ``number`` field used by doctor.py's probe helpers
-# (``_find_pr_number``/``_find_issue_number``) to discover a real item number
-# for the live field-list validation pass. Kept as a constant rather than an
-# inline literal so the field-list lint (tests/test_doctor.py::
-# test_gh_field_lists_use_constants_no_inline_literals) covers the
-# single-positional-list ``gh.run([...], json_output=True)`` call shape too
-# (issue #1609). Named generically because the same field list serves both the
-# PR and issue probes.
-PROBE_NUMBER_FIELDS = "number"
-# RECONCILE_PR_FIELDS/RECONCILE_ISSUE_FIELDS moved to
-# github_capabilities/transport.py alongside validate_field_lists (Track 2,
-# issue #1593; design doc Section 5, L09), imported above as a pure
-# re-export -- nothing in this module uses them directly anymore, but
-# doctor.py still reads them via `from .github import RECONCILE_PR_FIELDS`.
 # RUN_LIST_FIELDS moved to github_capabilities/_base.py (Track 2, issue
 # #1593; design doc Section 5, L09); workflow_runs.py derives
 # WORKFLOW_RUN_ROW_FIELDS from it there. (MERGED_PR_LIST_FIELDS, once

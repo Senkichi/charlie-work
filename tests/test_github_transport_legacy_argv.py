@@ -18,7 +18,7 @@ from charlie_work.github_transport.legacy_argv import request_for_argv
 
 from _fake_transport import FakeAdapter, failure, gh_kill_switch_runtime, make_github, ok
 
-ROW_COUNT = 2
+ROW_COUNT = 1
 
 
 def test_rest_get_row_translates_to_a_typed_request() -> None:
@@ -71,49 +71,8 @@ def test_kill_switch_forces_passthrough_even_for_a_translatable_shape(tmp_path: 
 
 
 def test_row_count_ratchet() -> None:
-    rows = {
-        type(request_for_argv(argv).request)
-        for argv in (
-            ["api", "repos/o/r/pulls"],
-            ["pr", "view", "1", "--json", "state"],
-        )
-    }
+    rows = {type(request_for_argv(argv).request) for argv in (["api", "repos/o/r/pulls"],)}
     assert len(rows) <= ROW_COUNT
-
-
-@pytest.mark.parametrize(
-    ("argv", "expected"),
-    [
-        (
-            ["pr", "view", "7", "--json", "state"],
-            JsonRead("pr", "view", "state", number=7),
-        ),
-        (
-            ["issue", "view", "7", "--json", "title"],
-            JsonRead("issue", "view", "title", number=7),
-        ),
-        (
-            ["pr", "checks", "7", "--json", "name"],
-            JsonRead("pr", "checks", "name", number=7),
-        ),
-        (
-            ["issue", "list", "--limit", "5", "--state", "closed", "--label", "a",
-             "--json", "number"],
-            JsonRead("issue", "list", "number", state="closed", labels=("a",), limit=5),
-        ),
-        (
-            ["pr", "list", "--head", "agent/x", "--state", "all", "--json", "number"],
-            JsonRead("pr", "list", "number", state="all", head="agent/x"),
-        ),
-        (
-            ["pr", "list", "--state", "merged", "--search", '"#9"', "--limit", "20",
-             "--json", "number"],
-            JsonRead("pr", "search", "number", state="merged", search='"#9"', limit=20),
-        ),
-    ],
-)  # fmt: skip
-def test_json_rows_translate_to_dialect_reads(argv: list[str], expected: object) -> None:
-    assert request_for_argv(argv).request == expected
 
 
 @pytest.mark.parametrize(
@@ -141,7 +100,6 @@ def test_legacy_mutation_classification_is_unchanged() -> None:
     """Mutation-ness is the translated request's own; a mutating shape with no
     row is refused rather than classified."""
     assert request_for_argv(["pr", "merge", "1"]) is None
-    assert request_for_argv(["pr", "view", "1", "--json", "state"]).request.is_mutation is False
     assert request_for_argv(["api", "repos/o/r/pulls"]).request.is_mutation is False
     assert request_for_argv(["api", "repos/o/r/issues", "-f", "a=b"]) is None
     assert request_for_argv(["run", "cancel", "7"]) is None
@@ -201,7 +159,7 @@ def test_shim_dry_run_does_not_suppress_a_dialect_read(tmp_path: Path) -> None:
     gh, http, _ = make_github(tmp_path, dry_run=True, http=FakeAdapter("http", [ok({"data": {
         "repository": {"pullRequest": {"state": "OPEN"}}}})]))  # fmt: skip
 
-    assert gh.run(["pr", "view", "7", "--json", "state"], json_output=True) == {"state": "OPEN"}
+    assert gh.pr_view(7, fields="state") == {"state": "OPEN"}
     assert len(http.api_requests) == 1
 
 

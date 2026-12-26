@@ -601,7 +601,6 @@ def test_cli_requests_are_neither_spend_nor_rate_limit(tmp_path: Path) -> None:
 
 def test_legacy_gh_run_names_the_capability_from_the_argv(tmp_path: Path) -> None:
     gh = _isolated_gh(tmp_path)
-    gh.run(["pr", "view", "7", "--json", "number"], allow_failure=True)
     gh.run(["api", "repos/{owner}/{repo}/issues"], allow_failure=True)
     caps = {e.capability for e in gh._transport_v2.take_spend().entries}
-    assert caps == {"gh.pr_view", "rest.issues"}
+    assert caps == {"rest.issues"}

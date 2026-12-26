@@ -32,13 +32,11 @@ from charlie_work.aggregate_job_heal import _open_prs
 from charlie_work.config import OrchestratorConfig
 from charlie_work.doctor import run_doctor
 from charlie_work.github import (
-    ISSUE_LIST_FIELDS,
-    LABEL_LIST_FIELDS,
-    PR_LIST_FIELDS,
     RECONCILE_ISSUE_FIELDS,
     RECONCILE_PR_FIELDS,
     GitHubError,
 )
+from charlie_work.github_capabilities._field_probes import field_list_probes
 from charlie_work.github_capabilities.issues import get_github_issue_dependencies
 from charlie_work.github_transport import (
     CliCommand,
@@ -48,6 +46,7 @@ from charlie_work.github_transport import (
     RestRequest,
 )
 from charlie_work.github_transport.capability import resolve_capability
+from charlie_work.github_transport.json_read import JsonRead
 from charlie_work.instrumentation import close_db
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.merge_path import gather
@@ -155,6 +154,8 @@ def _doctor_client(tmp_path: Path, graphql_reply: Any) -> tuple[Any, FakeAdapter
     def handler(request: Any) -> Any:
         if isinstance(request, RestRequest) and request.route == f"{_REPO}/labels":
             return ok([{"name": "agent:queued"}])
+        if isinstance(request, RestRequest) and request.route == f"{_REPO}/actions/runs":
+            return ok({"workflow_runs": []})
         if isinstance(request, GraphQLRequest):
             return graphql_reply
         return ok([])
@@ -498,16 +499,11 @@ def test_issue_confirmed_closed_inactive_backends(tmp_path: Path, backend: str) 
 def test_doctor_field_list_probes_pass(tmp_path: Path) -> None:
     gh, _adapter, _labels = _doctor_empty_client(tmp_path)
     rows = _doctor_rows(gh)
-    constants = {
-        "ISSUE_LIST_FIELDS": ISSUE_LIST_FIELDS,
-        "PR_LIST_FIELDS": PR_LIST_FIELDS,
-        "LABEL_LIST_FIELDS": LABEL_LIST_FIELDS,
-        "RECONCILE_PR_FIELDS": RECONCILE_PR_FIELDS,
-        "RECONCILE_ISSUE_FIELDS": RECONCILE_ISSUE_FIELDS,
-    }
+    probes = field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS)
 
-    for name, fields in constants.items():
-        passed, detail, _severity = rows[f"gh field list: {name}"]
+    assert len(rows) == len(probes)
+    for constant, fields, _probe in probes:
+        passed, detail, _severity = rows[f"gh field list: {constant}"]
         assert passed is True
         assert detail == f"valid ({len(fields.split(','))} fields)"
 
@@ -517,16 +513,13 @@ def test_doctor_field_list_field_errors_are_named_invalid(tmp_path: Path) -> Non
     gh, _adapter, _labels = _doctor_client(tmp_path, reply)
     rows = _doctor_rows(gh)
 
-    for name in (
-        "ISSUE_LIST_FIELDS",
-        "PR_LIST_FIELDS",
-        "RECONCILE_PR_FIELDS",
-        "RECONCILE_ISSUE_FIELDS",
-    ):
-        passed, detail, _severity = rows[f"gh field list: {name}"]
-        assert passed is False
-        assert detail.startswith("invalid field(s): ")
-    assert rows["gh field list: LABEL_LIST_FIELDS"][0] is True
+    for constant, _fields, probe in field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS):
+        passed, detail, _severity = rows[f"gh field list: {constant}"]
+        if isinstance(probe, JsonRead):
+            assert passed is False
+            assert detail == "invalid field(s): bogus"
+        else:
+            assert passed is True
 
 
 def test_doctor_field_list_non_field_failure_is_not_a_field_error(tmp_path: Path) -> None:
@@ -535,17 +528,14 @@ def test_doctor_field_list_non_field_failure_is_not_a_field_error(tmp_path: Path
     )
     rows = _doctor_rows(gh)
 
-    for name in (
-        "ISSUE_LIST_FIELDS",
-        "PR_LIST_FIELDS",
-        "RECONCILE_PR_FIELDS",
-        "RECONCILE_ISSUE_FIELDS",
-    ):
-        assert rows[f"gh field list: {name}"][:2] == (
-            False,
-            "probe failed (not a field error): gh: Validation Failed (HTTP 422)",
-        )
-    assert rows["gh field list: LABEL_LIST_FIELDS"][0] is True
+    for constant, _fields, probe in field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS):
+        if isinstance(probe, JsonRead):
+            assert rows[f"gh field list: {constant}"][:2] == (
+                False,
+                "probe failed (not a field error): gh: Validation Failed (HTTP 422)",
+            )
+        else:
+            assert rows[f"gh field list: {constant}"][0] is True
 
 
 @pytest.mark.parametrize("authenticated", [True, False], ids=["authenticated", "failure_text"])
@@ -580,8 +570,8 @@ def test_doctor_auth_status_row(
         ("head_branch", "lookups"),
         ("pr_view", "lookups"),
         ("issue_state", "lookups"),
-        ("doctor_issue_list", "gh.issue_list"),
-        ("doctor_pr_list", "gh.pr_list"),
+        ("doctor_issue_list", "diagnostics"),
+        ("doctor_pr_list", "diagnostics"),
         ("auth_status", "diagnostics"),
     ],
     # why: collect-only leaf identity is the pre-migration id, not the row's current expectation.
@@ -623,6 +613,8 @@ def test_spend_label_today(
             )
         if isinstance(request, RestRequest) and request.route == f"{_REPO}/labels":
             return ok([{"name": "agent:queued"}])
+        if isinstance(request, RestRequest) and request.route == f"{_REPO}/actions/runs":
+            return ok({"workflow_runs": []})
         return ok([])
 
     gh, _adapter, labels = _scripted_github(tmp_path, handler)
@@ -656,11 +648,8 @@ def test_spend_label_today(
     else:
         raise AssertionError(f"unknown read {read}")
 
-    if read == "doctor_issue_list":
-        assert labels[1] == expected_label
-        assert labels.count(expected_label) == 3
-    elif read == "doctor_pr_list":
-        assert labels[0] == expected_label
-        assert labels.count(expected_label) == 3
+    if read.startswith("doctor_"):
+        probe_count = len(field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS))
+        assert labels == [expected_label] * probe_count
     else:
         assert labels == [expected_label]

@@ -24,7 +24,7 @@ from .checks import PR_CHECKS_FIELDS, Checks, ChecksLike, _job_id_from_link
 from .circuit_breaker import CircuitBreakerState, GhFailureClass, classify_gh_failure
 from .circuit_breaker_transport import build_circuit_breaker_state
 from .comments import Comments, CommentsLike
-from .diagnostics import Diagnostics, DiagnosticsLike
+from .diagnostics import Diagnostics, DiagnosticsLike, FieldListCheck
 from .issues import (
     ISSUE_LIST_FIELDS,
     ISSUE_VIEW_FIELDS,
@@ -62,6 +62,7 @@ __all__ = [
     "CommentsLike",
     "Diagnostics",
     "DiagnosticsLike",
+    "FieldListCheck",
     "GhFailureClass",
     "GitHubRunResult",
     "ISSUE_LIST_FIELDS",
