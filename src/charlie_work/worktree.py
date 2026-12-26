@@ -1026,16 +1026,12 @@ def remote_branch_ahead_count(
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     if not base_result.ok:
-        # Try a fetch to refresh the tracking ref before giving up.
-        fetch_result = run_captured(
-            ["git", "fetch", "origin", base_branch],
-            cwd=repo_root,
-            timeout_seconds=_REMOTE_TIMEOUT_SECONDS,
-        )
+        fetch_result = git_probes.fetch_origin(repo_root, base_branch, via=_GIT)
         if not fetch_result.ok:
             return None, (
                 f"base branch {base_branch!r} not resolvable: "
-                f"{base_result.error or base_result.stderr}"
+                f"git fetch origin {base_branch} failed: "
+                f"{fetch_result.error or fetch_result.stderr}"
             )
         base_result = run_captured(
             ["git", "rev-parse", "--verify", base_ref_local],
