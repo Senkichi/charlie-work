@@ -9,7 +9,7 @@ redirect in ``src/charlie_work/attachment_contracts/redirect.py``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 from ci_fleet.github import GitHubError
 
@@ -85,3 +85,13 @@ class NoRemoteLookups:
 
     def issue_state(self, issue_number: int) -> GitHubRunResult:
         return no_remote_result()
+
+
+class NoRemoteListings:
+    def all_pull_requests(
+        self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
+        refuse_no_remote("all_pull_requests")
+
+    def all_issues(self) -> list[dict[str, Any]]:
+        refuse_no_remote("all_issues")

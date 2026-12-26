@@ -7,9 +7,14 @@ FakeGitHub scripting.
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from charlie_work.github_capabilities._base import GitHubRunResult
+from charlie_work.github_capabilities.listings import (
+    _normalize_reconcile_issue,
+    _normalize_reconcile_pr,
+    read_listing_pages,
+)
 from charlie_work.github_capabilities.workflow_runs import (
     RunCommand,
     WORKFLOW_RUN_ROW_FIELDS,
@@ -68,6 +73,9 @@ class NamedOpsFake:
         return ScriptedCiFleetClient(self.ops)
 
     def _legacy_run(self) -> Callable[..., Any] | None:
+        instance_run = self.__dict__.get("run")
+        if instance_run is not None:
+            return instance_run
         for cls in type(self).__mro__:
             if "run" not in cls.__dict__:
                 continue
@@ -145,6 +153,70 @@ class NamedOpsFake:
             return op_failed("unknown")
 
         return self.ops.resolve("issue_state", (issue_number,), {}, default=default)
+
+    def all_pull_requests(
+        self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
+        def default() -> list[dict[str, Any]]:
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+
+                def fetch_page(page: int) -> Any:
+                    return legacy_run(
+                        [
+                            "api",
+                            f"repos/{{owner}}/{{repo}}/pulls?state={state}&per_page=100&page={page}",
+                        ],
+                        json_output=True,
+                    )
+
+                rows = read_listing_pages(
+                    fetch_page,
+                    per_page=100,
+                    max_pages=max_pages,
+                    route=f"gh api pulls?state={state}",
+                )
+                return [_normalize_reconcile_pr(row) for row in rows]
+            if state == "all":
+                return [_normalize_reconcile_pr(row) for row in getattr(self, "prs", [])]
+            return []
+
+        return self.ops.resolve(
+            "all_pull_requests",
+            (),
+            {"state": state, "max_pages": max_pages},
+            default=default,
+        )
+
+    def all_issues(self) -> list[dict[str, Any]]:
+        def default() -> list[dict[str, Any]]:
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+
+                def fetch_page(page: int) -> Any:
+                    return legacy_run(
+                        [
+                            "api",
+                            f"repos/{{owner}}/{{repo}}/issues?state=all&per_page=100&page={page}",
+                        ],
+                        json_output=True,
+                    )
+
+                rows = read_listing_pages(
+                    fetch_page,
+                    per_page=100,
+                    max_pages=None,
+                    route="gh api issues?state=all",
+                )
+            else:
+                rows = getattr(self, "issues", [])
+            return [
+                _normalize_reconcile_issue(issue)
+                for issue in rows
+                if isinstance(issue, dict) and not issue.get("pull_request")
+            ]
+
+        return self.ops.resolve("all_issues", (), {}, default=default)
 
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         def default() -> GitHubRunResult:

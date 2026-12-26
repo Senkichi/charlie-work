@@ -25,11 +25,16 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from _worktree_fixtures import _git
 from charlie_work import github as github_module
 from charlie_work.config import OrchestratorConfig
+from charlie_work.github_capabilities.listings import (
+    _normalize_reconcile_issue,
+    _normalize_reconcile_pr,
+    read_listing_pages,
+)
 from charlie_work.issue_linking import linked_issue_number
 from charlie_work.paths import runtime_paths
 from charlie_work.reconcile import (
@@ -59,6 +64,7 @@ class FakeGitHub:
         self._prs = prs
         self._issues = issues
         self.run_calls: list[list[str]] = []
+        self.listing_calls: list[tuple[Any, ...]] = []
         self.labels_added: list[tuple[int, str]] = []
         self.labels_removed: list[tuple[int, str]] = []
         self.closed_issues: list[int] = []
@@ -106,6 +112,57 @@ class FakeGitHub:
         if args[0] == "api":
             return [] if json_output else ""
         raise AssertionError(f"unexpected gh.run call: {args}")
+
+    def all_pull_requests(
+        self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
+        self.listing_calls.append(("all_pull_requests", state))
+        source = self._prs
+        if state == "open":
+            source = [pr for pr in source if str(pr.get("state") or "OPEN").upper() == "OPEN"]
+
+        def fetch_page(page: int) -> list[dict[str, Any]]:
+            self.run_calls.append(
+                [
+                    "api",
+                    f"repos/{{owner}}/{{repo}}/pulls?state={state}&per_page=100&page={page}",
+                ]
+            )
+            start = (page - 1) * 100
+            return source[start : start + 100]
+
+        rows = read_listing_pages(
+            fetch_page,
+            per_page=100,
+            max_pages=max_pages,
+            route=f"gh api pulls?state={state}",
+        )
+        return [_normalize_reconcile_pr(row) for row in rows]
+
+    def all_issues(self) -> list[dict[str, Any]]:
+        self.listing_calls.append(("all_issues",))
+
+        def fetch_page(page: int) -> list[dict[str, Any]]:
+            self.run_calls.append(
+                [
+                    "api",
+                    f"repos/{{owner}}/{{repo}}/issues?state=all&per_page=100&page={page}",
+                ]
+            )
+            start = (page - 1) * 100
+            return self._issues[start : start + 100]
+
+        rows = read_listing_pages(
+            fetch_page,
+            per_page=100,
+            max_pages=None,
+            route="gh api issues?state=all",
+        )
+        return [
+            _normalize_reconcile_issue(issue)
+            for issue in rows
+            if isinstance(issue, dict) and not issue.get("pull_request")
+        ]
 
     def pr_list(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
         return [pr for pr in self._prs if str(pr.get("state") or "OPEN").upper() == "OPEN"]
@@ -301,6 +358,24 @@ class _EmptyStdoutGitHub:
         allow_failure: bool = False,
     ) -> Any:
         return None
+
+    def all_pull_requests(
+        self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
+        return read_listing_pages(
+            lambda _page: None,
+            per_page=100,
+            max_pages=max_pages,
+            route=f"gh api pulls?state={state}",
+        )
+
+    def all_issues(self) -> list[dict[str, Any]]:
+        return read_listing_pages(
+            lambda _page: None,
+            per_page=100,
+            max_pages=None,
+            route="gh api issues?state=all",
+        )
 
     def check_graphql_rate_limit(self, threshold: int) -> tuple[bool, int, int]:
         return True, 10000, 0

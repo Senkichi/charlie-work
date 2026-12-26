@@ -40,10 +40,8 @@ _COUNTED_CLASS_NAMES = frozenset({"GitHub", "LocalFileGitHub"})
 _RUN_ATTRIBUTE_PREFILTER = re.compile(r"\.\s*(?:#[^\n]*\n\s*)*run\b")
 
 EXPECTED_RUN_CALL_SITES: dict[str, int] = {
-    "aggregate_job_heal.py": 1,
     "doctor.py": 4,
     "merge_path/gather.py": 1,
-    "reconcile.py": 2,
     "workflow.py": 1,
 }
 

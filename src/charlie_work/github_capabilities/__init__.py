@@ -32,6 +32,7 @@ from .issues import (
     get_github_issue_dependencies,
 )
 from .labels import LABEL_LIST_FIELDS, Labels, LabelsLike
+from .listings import Listings, ListingsLike
 from .lookups import Lookups, LookupsLike
 from .merge_branch import _ADMIN_FLAG, _STRATEGY_FLAGS, MergeBranch, MergeBranchLike
 from .pull_requests import (
@@ -67,6 +68,8 @@ __all__ = [
     "LABEL_LIST_FIELDS",
     "Labels",
     "LabelsLike",
+    "Listings",
+    "ListingsLike",
     "Lookups",
     "LookupsLike",
     "MERGED_PR_LIST_FIELDS",

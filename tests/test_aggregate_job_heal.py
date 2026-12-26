@@ -38,6 +38,7 @@ from charlie_work.aggregate_job_heal import (
 from charlie_work.command_result import CommandResult
 from charlie_work.config import build_config_from_data
 from charlie_work.github import GitHubError, GitHubRunResult
+from charlie_work.github_capabilities.listings import _normalize_reconcile_pr
 from charlie_work.instrumentation import query_events
 from charlie_work.pass_deadline import PassDeadline, run_deadline_guarded_maintenance
 from charlie_work.paths import runtime_paths
@@ -262,7 +263,7 @@ def test_a_cancelled_check_that_is_not_required_is_ignored() -> None:
 def test_queue_prs_selects_labelled_prs_and_bot_drafts_only() -> None:
     config = _config()
     prs = [
-        heal._normalize_reconcile_pr(p)
+        _normalize_reconcile_pr(p)
         for p in (
             _pull(1, labels=("mergequeue",)),
             _pull(2, login=BOT, draft=True),
@@ -281,7 +282,7 @@ def test_queue_prs_selects_labelled_prs_and_bot_drafts_only() -> None:
 
 def test_queue_prs_with_neither_label_nor_bot_configured_selects_nothing() -> None:
     config = build_config_from_data({"auto_merge": {"required_checks": ["Tests"]}})
-    prs = [heal._normalize_reconcile_pr(_pull(1, labels=("mergequeue",), login=BOT))]
+    prs = [_normalize_reconcile_pr(_pull(1, labels=("mergequeue",), login=BOT))]
     assert queue_prs(prs, config) == ()
 
 
