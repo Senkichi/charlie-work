@@ -32,6 +32,7 @@ from typing import TYPE_CHECKING, Any
 from .github_capabilities import (
     Checks,
     Comments,
+    Diagnostics,
     Issues,
     Labels,
     Listings,
@@ -54,6 +55,7 @@ if TYPE_CHECKING:
 # introspecting the collaborator classes, never hand-typed per member.
 _COLLABORATORS: tuple[tuple[str, type], ...] = (
     ("_comments", Comments),
+    ("_diagnostics", Diagnostics),
     ("_labels", Labels),
     ("_checks", Checks),
     ("_repo_meta", RepoMeta),
