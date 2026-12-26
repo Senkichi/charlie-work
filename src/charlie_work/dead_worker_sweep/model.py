@@ -376,6 +376,7 @@ class SalvagePushResult:
     commit_count: int | None = None
     skip_reason: str | None = None
     error: str | None = None
+    push_transient: bool | None = None
 
 
 @dataclass(frozen=True)

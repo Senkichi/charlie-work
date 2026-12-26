@@ -8,13 +8,15 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
 # ``ci_fleet.github.GitHubError`` is imported directly here -- the same
 # external, identity-sensitive source ``github.py`` re-exports from -- so the
 # refusal below lands in the exception type every caller already catches.
 from ci_fleet.github import GitHubError
 
+from ..github_transport.capability import capability_name, capability_scope
+from ..github_transport.pagination import paginate_rest
 from ..github_transport.request import GraphQLRequest, RestRequest
 from ..outbound_body_guard import (
     OutboundBodyGuardError,
@@ -42,6 +44,12 @@ class CommentsLike(Protocol):
     def pr_comment(self, number: int, body_file: Path) -> None: ...
 
     def edit_issue_comment(self, comment_id: str, body: str) -> bool: ...
+
+    def pr_discussion(
+        self,
+        pr_number: int,
+        surface: Literal["issue_comments", "reviews", "review_comments"] = "issue_comments",
+    ) -> list[dict[str, Any]] | None: ...
 
 
 class Comments(CapabilityCollaborator):
@@ -105,6 +113,34 @@ class Comments(CapabilityCollaborator):
 
     def pr_comment(self, number: int, body_file: Path) -> None:
         self._post_comment(number, self._guard_comment_body("pr_comment", number, body_file))
+
+    def pr_discussion(
+        self,
+        pr_number: int,
+        surface: Literal["issue_comments", "reviews", "review_comments"] = "issue_comments",
+    ) -> list[dict[str, Any]] | None:
+        routes = {
+            "issue_comments": f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments",
+            "reviews": f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews",
+            "review_comments": f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/comments",
+        }
+        try:
+            with capability_scope(capability_name(self)):
+                outcome = paginate_rest(
+                    self._transport_v2,
+                    RestRequest.of("GET", routes[surface], query={"per_page": 100}),
+                )
+        except GitHubError:
+            return None
+        if not is_success(outcome):
+            return None
+        try:
+            items = outcome.json()
+        except ValueError:
+            return None
+        if not isinstance(items, list):
+            return None
+        return [item for item in items if isinstance(item, dict)]
 
     def edit_issue_comment(self, comment_id: str, body: str) -> bool:
         """Replace one issue/PR conversation comment. Returns True on success.

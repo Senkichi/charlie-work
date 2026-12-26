@@ -18,9 +18,7 @@ from charlie_work.github_transport.legacy_argv import request_for_argv
 
 from _fake_transport import FakeAdapter, failure, gh_kill_switch_runtime, make_github, ok
 
-# Translated shapes: the REST GET row, the ``--json`` issue/pr dialect row
-# and the gh-local CLI row.
-ROW_COUNT = 3
+ROW_COUNT = 2
 
 
 def test_rest_get_row_translates_to_a_typed_request() -> None:
@@ -53,6 +51,8 @@ def test_job_log_route_translates_with_redirect_following() -> None:
         ["run", "rerun", "7"],
         ["run", "rerun", "7", "--failed"],
         [],
+        ["auth", "status"],
+        ["auth", "token"],
     ],
 )
 def test_everything_else_is_a_verbatim_passthrough(argv: list[str]) -> None:
@@ -76,7 +76,6 @@ def test_row_count_ratchet() -> None:
         for argv in (
             ["api", "repos/o/r/pulls"],
             ["pr", "view", "1", "--json", "state"],
-            ["auth", "status"],
         )
     }
     assert len(rows) <= ROW_COUNT
@@ -155,12 +154,13 @@ def test_shim_serves_a_rest_get_over_http_and_parses_json(tmp_path: Path) -> Non
 
 
 def test_shim_routes_passthrough_to_gh_even_in_http_mode(tmp_path: Path) -> None:
-    """A ``CliRequest`` row (gh-local, no REST equivalent) goes to the gh adapter."""
     gh_adapter = FakeAdapter(
         "gh", [Response(200, (), "hello\n", "gh", returncode=0)], token="tok-1"
     )
     gh, http, gh_adapter = make_github(tmp_path, gh=gh_adapter)
-    assert gh.run(["auth", "status"]) == "hello"
+    result = gh.auth_status()
+    assert result.ok is True
+    assert result.value == "hello"
     assert http.calls == []
     assert len(gh_adapter.calls) == 1
 

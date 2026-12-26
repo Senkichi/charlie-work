@@ -611,12 +611,8 @@ def test_reconcile_deferred_when_graphql_rate_limit_below_threshold(
     assert result.data["graphql_remaining"] == 100
     assert result.data["graphql_reset"] == 1234567890
     # No list calls were made because the guard stopped the sweep.
-    assert not any(
-        c[0] == "api" and ("pulls?state=all" in c[1] or "issues?state=all" in c[1])
-        for c in gh.run_calls
-    )
-    assert not any(c[:2] == ["pr", "list"] for c in gh.run_calls)
-    assert not any(c[:2] == ["issue", "list"] for c in gh.run_calls)
+    assert ("all_pull_requests", "all") not in gh.listing_calls
+    assert ("all_issues",) not in gh.listing_calls
     # A deferred event was persisted to state.json.
     state = load_state(paths.state_file)
     events = [e for e in state.get("events", []) if e["kind"] == "graphql_rate_limit_deferred"]
@@ -655,9 +651,7 @@ def test_reconcile_defensive_graphql_budget_error_emits_event(tmp_path: Path) ->
     assert result.data["deferred_reason"] == "graphql_rate_limit"
     assert result.data["graphql_remaining"] == 50
     assert result.data["graphql_reset"] == 1234567890
-    # No list calls were made because the budget guard raised before the sweep.
-    assert not any(c[:2] == ["pr", "list"] for c in gh.run_calls)
-    assert not any(c[:2] == ["issue", "list"] for c in gh.run_calls)
+    assert gh.listing_calls == [("all_pull_requests", "all"), ("all_issues",)]
     # The defensive exception path must leave a durable event.
     state = load_state(paths.state_file)
     events = [e for e in state.get("events", []) if e["kind"] == "reconcile_pass_deferred"]

@@ -7,9 +7,6 @@ then permanently disagree with reality — e.g. ``agent:in-progress`` /
 ``agent:reviewing`` never clears because the label edge that would clear it
 (``labels.transition(..., "merged")``) never ran.
 
-``detect_drift`` is read-only: it compares the round's PR and issue
-snapshots, fetching them through ``gh.run`` when no snapshot is passed, and
-never calls a mutating GitHub method.
 ``apply_fixes`` is the only function in this module that mutates GitHub, and
 it is never invoked implicitly — callers gate it behind an explicit
 ``--fix`` flag. It reuses ``labels.transition`` for the one drift
@@ -41,12 +38,15 @@ from .escalation import (
     _repair_reason_class,
 )
 from .github import (
-    GitHubError,
     GitHubLike,
     GraphQLBudgetError,
     _LIST_LIMIT,  # noqa: F401 (re-export: tests import it from here)
     build_branch_issue_validator_from_issues,
     label_names,
+)
+from .github_capabilities.listings import (  # noqa: F401
+    _normalize_reconcile_issue,
+    _normalize_reconcile_pr,
 )
 from .issue_linking import fleet_owns_pr, linked_issue_number
 from .instrumentation import query_events
@@ -256,61 +256,6 @@ def _issue_state(issue: dict[str, Any] | None) -> str:
     return str(issue.get("state") or "OPEN").upper()
 
 
-def _normalize_reconcile_pr(pr: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a REST ``pulls`` response to the ``gh pr list --json`` shape.
-
-    Existing ``FakeGitHub`` test doubles already return the normalized
-    ``RECONCILE_PR_FIELDS`` shape, so this function is idempotent: if the input
-    already carries ``headRefName`` it is returned unchanged.
-    """
-    if isinstance(pr.get("head"), dict) and pr.get("headRefName") is None:
-        head = pr.get("head") or {}
-        base = pr.get("base") or {}
-        head_repo = (head.get("repo") or {}).get("full_name")
-        base_repo = (base.get("repo") or {}).get("full_name")
-        is_cross_repository = (
-            None if head_repo is None or base_repo is None else head_repo != base_repo
-        )
-
-        raw_state = str(pr.get("state") or "open").lower()
-        if pr.get("merged") or pr.get("merged_at"):
-            state = "MERGED"
-        elif raw_state == "closed":
-            state = "CLOSED"
-        else:
-            state = "OPEN"
-
-        # REST ``user`` -> ``author`` normalization: the REST ``pulls`` endpoint
-        # names the author object ``user``; ``gh pr list --json`` names it
-        # ``author``. Queue-bot filtering (Aviator parallel mode) reads
-        # ``author.login`` to skip bot-created draft PRs fleet-wide.
-        raw_user = pr.get("user")
-        author = {"login": raw_user.get("login")} if isinstance(raw_user, dict) else None
-        return {
-            "number": pr.get("number"),
-            "title": pr.get("title"),
-            "url": pr.get("html_url") or pr.get("url"),
-            "headRefName": head.get("ref"),
-            "baseRefName": base.get("ref"),
-            "body": pr.get("body"),
-            "state": state,
-            "labels": pr.get("labels", []),
-            "author": author,
-            "isDraft": bool(pr.get("draft")),
-            "isCrossRepository": is_cross_repository,
-            "headRefOid": head.get("sha"),
-            # Issue #1398: the REST ``pulls`` endpoint names this ``closed_at``
-            # (snake_case); normalize to the ``gh pr list --json`` camelCase
-            # ``closedAt`` so the closed-unmerged convergence rules can ask
-            # whether the issue's active session postdates the PR close (the
-            # redispatch shape the un-gate sweep produces). ``None`` for
-            # OPEN/merged-by-state PRs and for any payload that omits it.
-            "closedAt": pr.get("closed_at"),
-        }
-
-    return pr
-
-
 def _fetch_prs(gh: GitHubLike) -> list[dict[str, Any]]:
     """Fetch every PR via the REST ``pulls`` endpoint, paging to exhaustion.
 
@@ -321,41 +266,9 @@ def _fetch_prs(gh: GitHubLike) -> list[dict[str, Any]]:
     The REST ``pulls`` endpoint is paged and has no hard cap, so we walk it
     until a page comes back with fewer items than requested.
     """
-    # Issue #1969: a backend that cannot host pull requests
-    # (``publishes_pull_requests`` False -- ``LocalFileGitHub``) has an empty
-    # PR set *by definition*, so ``[]`` is the truthful snapshot rather than
-    # a degraded read. ``gh.run`` raises ``GitHubError`` there; this one
-    # check covers ``detect_aviator_stale_blocked``,
-    # ``detect_mergequeue_not_approved``, and ``detect_mergequeue_wedged`` --
-    # every detector whose contract is "scan the PR surface" -- and keeps
-    # the loop's reconcile pass (and ``charlie mop-up``) from failing
-    # structurally on a local-issue repository.
     if not publishes_pull_requests(gh):
         return []
-    per_page = 100
-    all_prs: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        result = gh.run(
-            [
-                "api",
-                f"repos/{{owner}}/{{repo}}/pulls?state=all&per_page={per_page}&page={page}",
-            ],
-            json_output=True,
-        )
-        if not isinstance(result, list):
-            raise GitHubError(
-                f"reconcile: `gh api pulls?state=all` returned {type(result).__name__}, not a list; "
-                f"refusing to treat an unreadable PR snapshot as an empty one "
-                "(that reading would drop every tracked PR from state.json)"
-            )
-        if not result:
-            break
-        all_prs.extend(_normalize_reconcile_pr(pr) for pr in result)
-        if len(result) < per_page:
-            break
-        page += 1
-    return all_prs
+    return gh.all_pull_requests()
 
 
 def _repo_slug(gh: GitHubLike) -> str:
@@ -368,20 +281,6 @@ def _repo_slug(gh: GitHubLike) -> str:
         return gh.name_with_owner()
     except Exception:
         return "?"
-
-
-def _normalize_reconcile_issue(issue: dict[str, Any]) -> dict[str, Any]:
-    """Normalize a REST ``issues`` response to the ``gh issue list --json`` shape.
-
-    ``gh issue list --json`` names the web URL ``url``; the REST endpoint names
-    the same URL ``html_url``. This function is idempotent: if the input
-    already carries ``url`` and no ``html_url`` it is returned unchanged.
-    """
-    if isinstance(issue, dict) and "html_url" in issue:
-        normalized = dict(issue)
-        normalized["url"] = normalized.pop("html_url")
-        return normalized
-    return issue
 
 
 def _fetch_issues(gh: GitHubLike) -> list[dict[str, Any]]:
@@ -397,38 +296,7 @@ def _fetch_issues(gh: GitHubLike) -> list[dict[str, Any]]:
     issues and PRs; we drop PR-shaped entries so the issue snapshot contains
     only real issues.
     """
-    per_page = 100
-    all_issues: list[dict[str, Any]] = []
-    page = 1
-    while True:
-        result = gh.run(
-            [
-                "api",
-                f"repos/{{owner}}/{{repo}}/issues?state=all&per_page={per_page}&page={page}",
-            ],
-            json_output=True,
-        )
-        if not isinstance(result, list):
-            raise GitHubError(
-                f"reconcile: `gh api issues?state=all` returned {type(result).__name__}, not a list; "
-                f"refusing to treat an unreadable issue snapshot as an empty one "
-                "(that reading would drop every tracked issue from state.json)"
-            )
-        if not result:
-            break
-        for issue in result:
-            if not isinstance(issue, dict):
-                continue
-            # The REST ``issues`` endpoint returns both issues and PRs; ``gh
-            # issue list`` filters PRs client-side. Skip PR-shaped rows so they
-            # do not pollute the issue snapshot and duplicate the PR snapshot.
-            if issue.get("pull_request"):
-                continue
-            all_issues.append(_normalize_reconcile_issue(issue))
-        if len(result) < per_page:
-            break
-        page += 1
-    return all_issues
+    return gh.all_issues()
 
 
 def _fetch_issue_list(gh: GitHubLike) -> list[dict[str, Any]]:
@@ -1337,25 +1205,6 @@ def detect_drift(
     # ``pr_number`` mismatch against real linked PRs rather than trusting a
     # stale ``state.json`` reference (see the function's signal-1 docstring).
     linked_pr_numbers_by_issue: dict[int, set[int]] = {}
-    # Issue #1229: validate branch-name-derived issue numbers against the
-    # open-issue set so a stale branch name (e.g. ``agent/issue-709-…`` left
-    # over from a merged PR #709, reused by an unrelated issue-less PR) cannot
-    # populate ``open_prs_by_issue``/``prs_linking_issue``/
-    # ``linked_pr_numbers_by_issue`` under a closed/nonexistent issue number
-    # and mask the launch_stalled / dead-session relabel guards (``w.issue_number
-    # not in open_prs_by_issue``) or contaminate
-    # ``_closed_pr_superseded_by_newer_session``'s corroboration set. This
-    # mirrors the validator already threaded through the structurally identical
-    # ``pr_by_issue`` constructions in workflow.py and dead_worker_reap.py.
-    #
-    # ``detect_drift``'s no-snapshot contract is exactly two ``gh.run`` list
-    # queries (all PRs, all issues), so the validator is built from the
-    # *already-fetched* ``issues`` snapshot
-    # (state=all, filtered to OPEN) via
-    # ``build_branch_issue_validator_from_issues`` rather than re-fetching via
-    # ``build_branch_issue_validator`` (which would issue a third
-    # ``issue_list(state="open")`` call). The snapshot is in hand, so there is
-    # no fetch-outage fail-open path -- validation always runs.
     branch_validator = build_branch_issue_validator_from_issues(
         i for i in issues if _issue_state(i) == "OPEN"
     )

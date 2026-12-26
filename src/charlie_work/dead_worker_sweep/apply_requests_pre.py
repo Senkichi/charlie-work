@@ -369,6 +369,7 @@ def salvage_push(ctx: SweepContext, req: SalvagePush) -> SalvagePushResult:
         commit_count=result.commit_count,
         skip_reason=result.skip_reason,
         error=result.error,
+        push_transient=result.push_transient,
     )
 
 

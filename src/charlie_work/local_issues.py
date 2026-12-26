@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from .config import DispatchConfig, OrchestratorConfig
 from .github import GitHubError, GitHubLike, GitHubRunResult
@@ -41,6 +41,8 @@ from .github_capabilities.pull_requests import MergedPRSearchResult
 from .local_no_remote import (
     NO_REMOTE as _NO_REMOTE,
     NoRemoteCiFleet,
+    NoRemoteDiagnostics,
+    NoRemoteListings,
     NoRemoteLookups,
     NoRemoteTimeline,
     NoRemoteWorkflowRuns,
@@ -154,7 +156,14 @@ _UNLIMITED_REMAINING = 5000
 
 
 @dataclass(frozen=True)
-class LocalFileGitHub(NoRemoteCiFleet, NoRemoteLookups, NoRemoteTimeline, NoRemoteWorkflowRuns):
+class LocalFileGitHub(
+    NoRemoteCiFleet,
+    NoRemoteDiagnostics,
+    NoRemoteListings,
+    NoRemoteLookups,
+    NoRemoteTimeline,
+    NoRemoteWorkflowRuns,
+):
     """``GitHubLike`` over a directory of markdown issue files."""
 
     # Capability flag, probed with ``getattr(gh, "publishes_pull_requests",
@@ -566,6 +575,13 @@ class LocalFileGitHub(NoRemoteCiFleet, NoRemoteLookups, NoRemoteTimeline, NoRemo
         # strip lane never runs on this backend (it publishes no PRs), so the
         # unsupported edit is a value rather than an exception.
         return False
+
+    def pr_discussion(
+        self,
+        pr_number: int,
+        surface: Literal["issue_comments", "reviews", "review_comments"] = "issue_comments",
+    ) -> list[dict[str, Any]] | None:
+        return None
 
     def pr_comment(self, number: int, body_file: Path) -> None:
         raise GitHubError(_NO_REMOTE)

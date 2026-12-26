@@ -44,6 +44,7 @@ from .github_body_scan import (  # noqa: F401  (deliberate re-export)
 from .github_capabilities import (
     ChecksLike,
     CommentsLike,
+    DiagnosticsLike,
     GitHubRunResult,
     build_circuit_breaker_state,
     ISSUE_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
@@ -51,6 +52,7 @@ from .github_capabilities import (
     IssuesLike,
     LABEL_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
     LabelsLike,
+    ListingsLike,
     LookupsLike,
     MERGED_PR_LIST_FIELDS,  # noqa: F401  (deliberate re-export; test_github.py et al.)
     MergeBranchLike,
@@ -136,20 +138,6 @@ _JITTER_FRACTION = 0.25
 # Module-level constants for gh --json field lists.
 # These are the single source of truth for all JSON field queries to GitHub.
 # All call sites must use these constants — no inline field-list literals.
-PR_VIEW_MERGED_FIELDS = "state,mergedAt,headRefOid"
-# Field list for the worktree-GC fallback PR lookup (issue #1713): when
-# state.json carries no linked PR for a dispatch-prefixed worktree branch,
-# ``clean_worktrees`` runs ``gh pr list --head <branch> --state all`` and
-# needs only the PR number -- the resolved number feeds the existing live
-# ``gh pr view`` confirmation above, which re-fetches merge state rather
-# than trusting the list row.
-WORKTREE_PR_HEAD_FIELDS = "number"
-# Field list for the worktree-GC closed-issue probe (issue #2487): the
-# sweep asks only whether a worktree's linked GitHub issue is CLOSED, so
-# the query is exactly ``state`` -- the general-purpose ISSUE_VIEW_FIELDS
-# would drag title/body/comments into a per-candidate sweep call it never
-# reads.
-WORKTREE_ISSUE_STATE_FIELDS = "state"
 # MERGED_PR_LIST_FIELDS (the field contract for every merged-PR listing) moved
 # to github_capabilities/pull_requests.py (Track 2, issue #1613; design doc
 # Section 5, L06b), imported above -- it is a bare global in both
@@ -382,6 +370,8 @@ class GitHubLike(
     TimelineLike,
     WorkflowRunsLike,
     LookupsLike,
+    ListingsLike,
+    DiagnosticsLike,
     Protocol,
 ):
     """Structural interface for the GitHub surface the orchestrator calls.

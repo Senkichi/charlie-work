@@ -54,7 +54,7 @@ from charlie_work.merge_path import gather
 from charlie_work.paths import runtime_paths
 from charlie_work.reconcile import _fetch_issues, _fetch_prs
 from charlie_work.supervise import _self_deploy_state_path
-from charlie_work.workflow import _collect_external_findings, _gh_api_list
+from charlie_work.workflow import _collect_external_findings
 from charlie_work.worktree_closed_reclaim import issue_confirmed_closed
 from charlie_work.worktree_pr_lanes import pr_lane_verdict
 from charlie_work.worktree_pr_lookup import _pr_number_for_head_branch
@@ -312,10 +312,10 @@ def test_collect_external_findings_reads_pages_and_a_failed_surface_as_empty(
 
     assert _collect_external_findings(gh, 5) == ["first", "second", "review body"]
     assert _rest_wire(adapter) == [
-        ("GET", f"{_WIRE_REPO}/issues/5/comments", {}),
+        ("GET", f"{_WIRE_REPO}/issues/5/comments", {"per_page": "100"}),
         ("GET", f"{_WIRE_REPO}/issues/5/comments", {"page": "2"}),
-        ("GET", f"{_WIRE_REPO}/pulls/5/reviews", {}),
-        ("GET", f"{_WIRE_REPO}/pulls/5/comments", {}),
+        ("GET", f"{_WIRE_REPO}/pulls/5/reviews", {"per_page": "100"}),
+        ("GET", f"{_WIRE_REPO}/pulls/5/comments", {"per_page": "100"}),
     ]
 
 
@@ -570,19 +570,19 @@ def test_doctor_auth_status_row(
 @pytest.mark.parametrize(
     ("read", "expected_label"),
     [
-        ("fetch_prs", "rest.pulls"),
-        ("open_prs", "rest.pulls"),
-        ("fetch_issues", "rest.issues"),
-        ("issue_comments", "rest.issues"),
-        ("review_bodies", "rest.pulls"),
-        ("inline_comments", "rest.pulls"),
+        ("fetch_prs", "listings"),
+        ("open_prs", "listings"),
+        ("fetch_issues", "listings"),
+        ("issue_comments", "comments"),
+        ("review_bodies", "comments"),
+        ("inline_comments", "comments"),
         ("blocked_by", "lookups"),
-        ("head_branch", "gh.pr_list"),
-        ("pr_view", "gh.pr_view"),
-        ("issue_state", "gh.issue_view"),
+        ("head_branch", "lookups"),
+        ("pr_view", "lookups"),
+        ("issue_state", "lookups"),
         ("doctor_issue_list", "gh.issue_list"),
         ("doctor_pr_list", "gh.pr_list"),
-        ("auth_status", "gh.auth_status"),
+        ("auth_status", "diagnostics"),
     ],
     # why: collect-only leaf identity is the pre-migration id, not the row's current expectation.
     ids=(
@@ -633,11 +633,11 @@ def test_spend_label_today(
     elif read == "fetch_issues":
         _fetch_issues(gh)
     elif read == "issue_comments":
-        _gh_api_list(gh, "repos/{owner}/{repo}/issues/5/comments")
+        gh.pr_discussion(5)
     elif read == "review_bodies":
-        _gh_api_list(gh, "repos/{owner}/{repo}/pulls/5/reviews")
+        gh.pr_discussion(5, "reviews")
     elif read == "inline_comments":
-        _gh_api_list(gh, "repos/{owner}/{repo}/pulls/5/comments")
+        gh.pr_discussion(5, "review_comments")
     elif read == "blocked_by":
         get_github_issue_dependencies(gh, 3)
     elif read == "head_branch":

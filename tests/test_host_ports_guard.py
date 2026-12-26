@@ -67,6 +67,8 @@ _RETIRED_LIVENESS_MODULES = (
     "dashboard/charts/strip.py",
     "devin_terminal_record.py",
     "orchestration/local_gate_infra_relaunch.py",
+    "reconcile_salvage.py",
+    "reconcile_worker_sweep.py",
 )
 
 # POSIX paths relative to ``src/charlie_work``, one per deleted module, kept

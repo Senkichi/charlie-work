@@ -55,6 +55,7 @@ from .worktree_closed_reclaim import issue_confirmed_closed, reclaim_closed_issu
 from .worktree_pr_lanes import pr_lane_verdict
 from .worktree_pr_lookup import WorktreeCleanGH, _pr_number_for_head_branch
 from .worktree_stranded_tip import preserve_stranded_branch_tip, salvage_ref_for_branch
+from . import salvage_retry
 from .salvage_retry import retry_failed_salvage_push
 from .rescue_capture_exclusions import (  # noqa: F401  (deliberate re-export)
     _build_rescue_capture_exclusions,
@@ -1025,16 +1026,12 @@ def remote_branch_ahead_count(
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     if not base_result.ok:
-        # Try a fetch to refresh the tracking ref before giving up.
-        fetch_result = run_captured(
-            ["git", "fetch", "origin", base_branch],
-            cwd=repo_root,
-            timeout_seconds=_REMOTE_TIMEOUT_SECONDS,
-        )
+        fetch_result = git_probes.fetch_origin(repo_root, base_branch, via=_GIT)
         if not fetch_result.ok:
             return None, (
                 f"base branch {base_branch!r} not resolvable: "
-                f"{base_result.error or base_result.stderr}"
+                f"git fetch origin {base_branch} failed: "
+                f"{fetch_result.error or fetch_result.stderr}"
             )
         base_result = run_captured(
             ["git", "rev-parse", "--verify", base_ref_local],
@@ -1098,6 +1095,7 @@ class SalvagePushResult:
     old_remote_sha: str | None = None
     new_remote_sha: str | None = None
     commit_count: int | None = None
+    push_transient: bool | None = None
 
 
 def salvage_push_stranded_commits(
@@ -1166,15 +1164,12 @@ def salvage_push_stranded_commits(
         return SalvagePushResult(pushed=False, skip_reason="branch_ref_missing")
     local_sha = local_result.stdout.strip()
 
-    remote_exists = _remote_branch_exists(worktree_path, branch)
-    if remote_exists is None:
+    remote = git_probes.remote_branch_tip(worktree_path, branch, via=_GIT)
+    if remote.inconclusive:
         return SalvagePushResult(pushed=False, skip_reason="remote_probe_failed")
 
-    old_remote_sha: str | None = None
-    if remote_exists:
-        old_remote_sha = _remote_branch_head_sha(worktree_path, branch)
-        if old_remote_sha is None:
-            return SalvagePushResult(pushed=False, skip_reason="remote_probe_failed")
+    old_remote_sha = remote.sha
+    if remote.present:
         if old_remote_sha == local_sha:
             return SalvagePushResult(
                 pushed=False, skip_reason="up_to_date", old_remote_sha=old_remote_sha
@@ -1229,13 +1224,20 @@ def salvage_push_stranded_commits(
             return SalvagePushResult(pushed=False, skip_reason="no_commits_beyond_base")
         commit_count = ahead.count
 
-    ok, push_error = push_branch(repo_root, branch, worktree_path, dry_run=dry_run)
+    ok, push_error, push_status = _push_branch_with_status(
+        repo_root, branch, worktree_path, dry_run=dry_run
+    )
     if not ok:
         return SalvagePushResult(
             pushed=False,
             error=f"push_failed: {push_error}",
             old_remote_sha=old_remote_sha,
             commit_count=commit_count,
+            push_transient=(
+                salvage_retry.is_transient_push_status(push_status)
+                if push_status is not None
+                else None
+            ),
         )
     return SalvagePushResult(
         pushed=True,
@@ -3353,11 +3355,6 @@ def create_worktree(
     # redispatch path; anything else (budget spent, rejection, a remote that
     # moved) falls through to the guards unchanged. The push itself refuses a
     # live or operator writer marker and only ever fast-forwards.
-    #
-    # The result is handled by cause: work on origin (pushed now, or already
-    # there) attaches; a push timeout or an unanswered probe defers while
-    # attempts remain; everything else -- a refusal, a moved remote, a live or
-    # operator writer -- falls through to the guards unchanged.
     if config is not None and state_file is not None and issue_number is not None:
         salvage_retry = retry_failed_salvage_push(
             state_file,
@@ -4375,22 +4372,35 @@ def push_branch(
     remain gated by ``WriteGate``; the ``gh pr create`` that follows in
     ``_attempt_salvage`` is gated at the ``GitHub`` client sink level.
     """
+    ok, error, _status = _push_branch_with_status(
+        repo_root, branch, worktree_path, dry_run=dry_run
+    )
+    return ok, error
+
+
+def _push_branch_with_status(
+    repo_root: Path,
+    branch: str,
+    worktree_path: Path | None = None,
+    *,
+    dry_run: bool = False,
+) -> tuple[bool, str | None, git_probes.PushStatus | None]:
     try:
         branch = require_valid_ref_name(branch, context="push_branch branch")
     except ValueError as exc:
-        return False, str(exc)
+        return False, str(exc), None
 
     if dry_run:
-        return True, None
+        return True, None, None
 
     cwd = worktree_path if worktree_path else repo_root
     outcome = git_probes.push_to_origin(cwd, branch, f"refs/heads/{branch}", via=_GIT)
     if outcome.status in {git_probes.PushStatus.REJECTED, git_probes.PushStatus.PUSH_TIMED_OUT}:
-        return False, outcome.failure.error_text or "git push failed"
+        return False, outcome.failure.error_text or "git push failed", outcome.status
     if outcome.status is git_probes.PushStatus.READBACK_FAILED:
-        return False, outcome.failure.error_text or "git ls-remote failed"
+        return False, outcome.failure.error_text or "git ls-remote failed", outcome.status
     if outcome.status is git_probes.PushStatus.NOT_ADVERTISED:
-        return False, f"remote branch {branch} not found after push"
+        return False, f"remote branch {branch} not found after push", outcome.status
 
     remote_sha = outcome.remote_sha
     local_sha_result = run_captured(
@@ -4399,11 +4409,15 @@ def push_branch(
         timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
     )
     if not local_sha_result.ok:
-        return False, local_sha_result.error or local_sha_result.stderr or "git rev-parse failed"
+        return (
+            False,
+            local_sha_result.error or local_sha_result.stderr or "git rev-parse failed",
+            outcome.status,
+        )
 
     if local_sha_result.stdout.strip() == remote_sha:
-        return True, None
-    return False, f"remote branch {branch} does not match local tip after push"
+        return True, None, outcome.status
+    return False, f"remote branch {branch} does not match local tip after push", outcome.status
 
 
 def salvage_branch_empty_diff(repo_root: Path, branch: str, base_ref: str) -> bool:
@@ -4487,20 +4501,7 @@ def salvage_branch_reachable_from_main(repo_root: Path, branch: str, base_ref: s
     branch_ref = _resolve_salvage_branch_ref(repo_root, branch)
     if branch_ref is None:
         return False
-    # ``--is-ancestor`` exits 0 when branch_ref is an ancestor of base (the
-    # work already landed), 1 when it is not (real unlanded work), and >1 on
-    # git errors (treated as "do not skip" -- fail open).
-    result = _run_remote_captured(
-        ["git", "merge-base", "--is-ancestor", branch_ref, base_ref_resolved],
-        cwd=repo_root,
-    )
-    if not result.ok:
-        # A non-zero exit here covers both "not an ancestor" (exit 1, the
-        # common case -- salvage should proceed) and a genuine git error
-        # (exit >1 -- fail open, salvage should proceed). Either way, do not
-        # skip.
-        return False
-    return True
+    return git_probes.is_ancestor(repo_root, branch_ref, base_ref_resolved, via=_GIT).yes
 
 
 # Cap on commit subjects rendered into a salvage body. A runaway branch should
