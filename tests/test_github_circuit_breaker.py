@@ -14,11 +14,11 @@ from pathlib import Path
 
 import pytest
 
-from _fake_transport import FakeAdapter, failure, make_github, ok
+from _fake_transport import FakeAdapter, failure, make_github, ok, send_via_guard
 from charlie_work import github as github_module
 from charlie_work.config import GhCircuitBreakerConfig, RuntimeConfig
 from charlie_work.github_capabilities.circuit_breaker import CircuitBreakerState
-from charlie_work.github_transport import FailureKind
+from charlie_work.github_transport import FailureKind, RestRequest
 from charlie_work.instrumentation import query_events
 
 
@@ -26,7 +26,7 @@ def _state_path(tmp_path: Path) -> Path:
     return tmp_path / ".var" / "charlie-work" / "state.json"
 
 
-_READ = ["api", "repos/{owner}/{repo}/issues"]  # a modelled REST read
+_READ = RestRequest.of("GET", "repos/{owner}/{repo}/issues")
 
 
 def _refused():
@@ -65,7 +65,7 @@ def test_breaker_trips_after_threshold_consecutive_transport_failures(tmp_path: 
     gh, http = _gh(tmp_path, _refused(), failure_threshold=3)
 
     for _ in range(3):
-        result = gh.run(_READ, json_output=True, allow_failure=True)
+        result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
         assert result.ok is False
 
     assert len(http.api_requests) == 3
@@ -77,11 +77,11 @@ def test_open_breaker_fails_fast_without_spawning_gh_and_returns_a_value(
 ) -> None:
     gh, http = _gh(tmp_path, _refused(), failure_threshold=2)
 
-    gh.run(_READ, json_output=True, allow_failure=True)
-    gh.run(_READ, json_output=True, allow_failure=True)
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
     assert len(http.api_requests) == 2
 
-    result = gh.run(_READ, json_output=True, allow_failure=True)
+    result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
 
     # Errors-as-values: no new request, and the caller gets a structured
     # failure rather than an exception.
@@ -95,11 +95,11 @@ def test_open_breaker_raises_githuberror_when_allow_failure_false(tmp_path: Path
     gh, http = _gh(tmp_path, _refused(), failure_threshold=1)
 
     with pytest.raises(github_module.GitHubError):
-        gh.run(_READ, json_output=True)  # trips it
+        send_via_guard(gh, _READ, json_output=True)
     assert len(http.api_requests) == 1
 
     with pytest.raises(github_module.GitHubError, match="circuit breaker open"):
-        gh.run(_READ, json_output=True)  # fails fast, nothing sent
+        send_via_guard(gh, _READ, json_output=True)
     assert len(http.api_requests) == 1
 
 
@@ -107,7 +107,7 @@ def test_semantic_failures_never_count_toward_the_breaker(tmp_path: Path) -> Non
     gh, http = _gh(tmp_path, ok({"message": "Validation Failed"}, status=422), failure_threshold=2)
 
     for _ in range(5):
-        result = gh.run(_READ, json_output=True, allow_failure=True)
+        result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
         assert result.ok is False
 
     assert len(http.api_requests) == 5
@@ -123,10 +123,10 @@ def test_timeout_and_file_not_found_count_as_transport_failures(tmp_path: Path) 
         failure_threshold=2,
     )
 
-    gh.run(_READ, json_output=True, allow_failure=True)
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
     assert gh._transport._circuit_breaker_state.consecutive_failures == 1
 
-    gh.run(_READ, json_output=True, allow_failure=True)
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
     assert gh._transport._circuit_breaker_state.phase == "open"
 
 
@@ -134,14 +134,14 @@ def test_reset_circuit_breaker_rearms_without_waiting_for_cooldown(tmp_path: Pat
     # A long cooldown -- reset_circuit_breaker() must not need to wait it out.
     gh, http = _gh(tmp_path, _refused(), failure_threshold=1, cooldown_seconds=3600.0)
 
-    gh.run(_READ, json_output=True, allow_failure=True)
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
     assert gh._transport._circuit_breaker_state.phase == "open"
     assert len(http.api_requests) == 1
 
     gh.reset_circuit_breaker()
 
     assert gh._transport._circuit_breaker_state.phase == "closed"
-    result = gh.run(_READ, json_output=True, allow_failure=True)
+    result = send_via_guard(gh, _READ, json_output=True, allow_failure=True)
     assert len(http.api_requests) == 2  # sent again, not fast-failed
     assert result.ok is False  # still fails (same fake), but as a fresh attempt
 
@@ -149,8 +149,8 @@ def test_reset_circuit_breaker_rearms_without_waiting_for_cooldown(tmp_path: Pat
 def test_breaker_trip_emits_github_circuit_opened_event(tmp_path: Path) -> None:
     gh, _http = _gh(tmp_path, _refused(), failure_threshold=2, cooldown_seconds=45.0)
 
-    gh.run(_READ, json_output=True, allow_failure=True)
-    gh.run(_READ, json_output=True, allow_failure=True)  # trips here
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
+    send_via_guard(gh, _READ, json_output=True, allow_failure=True)
 
     events = query_events(_state_path(tmp_path), kind="github_circuit_opened")
 
@@ -178,7 +178,7 @@ def test_breaker_recovery_emits_github_circuit_closed_event(tmp_path: Path) -> N
     assert probe_breaker.phase == "half_open"
     object.__setattr__(gh, "_circuit_breaker_state", probe_breaker)
 
-    result = gh.run(_READ, json_output=True)
+    result = send_via_guard(gh, _READ, json_output=True)
 
     assert result == [{"number": 1}]
     assert gh._transport._circuit_breaker_state.phase == "closed"

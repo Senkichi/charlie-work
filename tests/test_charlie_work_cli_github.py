@@ -20,6 +20,7 @@ from _fake_transport import (
     merge_adapter,
     rest_sent,
     ok,
+    send_via_guard,
     sent,
 )
 from _fakes_github import FakeGitHub
@@ -234,8 +235,11 @@ def test_github_run_parses_allow_failure_json_stdout(tmp_path: Path) -> None:
 def test_github_run_allow_failure_returns_result_for_success(tmp_path: Path) -> None:
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok({"number": 123})]))
 
-    result = gh.run(
-        ["api", "repos/{owner}/{repo}/pulls/123"], json_output=True, allow_failure=True
+    result = send_via_guard(
+        gh,
+        RestRequest.of("GET", "repos/{owner}/{repo}/pulls/123"),
+        json_output=True,
+        allow_failure=True,
     )
 
     assert isinstance(result, github_module.GitHubRunResult)
@@ -247,8 +251,13 @@ def test_github_run_allow_failure_returns_result_for_success(tmp_path: Path) -> 
 def test_github_run_allow_failure_text_value_on_success(tmp_path: Path) -> None:
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok("diff text")]))
 
-    result = gh.run(
-        ["api", "-H", "Accept: application/vnd.github.v3.diff", "repos/{owner}/{repo}/pulls/123"],
+    result = send_via_guard(
+        gh,
+        RestRequest.of(
+            "GET",
+            "repos/{owner}/{repo}/pulls/123",
+            accept="application/vnd.github.v3.diff",
+        ),
         allow_failure=True,
     )
 

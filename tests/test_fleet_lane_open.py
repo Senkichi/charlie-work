@@ -12,7 +12,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from _fake_transport import make_github
+from _fake_transport import make_github, send_via_guard
 from _fleet_dispatch_fixtures import scripted_lanes
 from _local_lane_fixtures import _init_repo
 from charlie_work import layout
@@ -29,6 +29,7 @@ from charlie_work.fleet_lanes import (
 )
 from charlie_work.fleet_stop import apply_fleet_drain_config
 from charlie_work.github import GitHub
+from charlie_work.github_transport import RestRequest
 from charlie_work.instrumentation import close_db, query_events
 from charlie_work.registered_repos import RegisteredRepo, UnresolvedReason, parse_registry
 from charlie_work.supervise import try_acquire_supervisor_lock
@@ -225,7 +226,7 @@ def test_lane_close_records_one_lane_budget_row_then_releases(
     ) as opened:
         assert isinstance(opened, Lane)
         assert opened.gh is lane_github
-        lane_github.run(["api", "repos/{owner}/{repo}/issues"])
+        send_via_guard(lane_github, RestRequest.of("GET", "repos/{owner}/{repo}/issues"))
 
     try:
         events = query_events(state_path, kind="github_budget_pass")
