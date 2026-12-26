@@ -227,7 +227,7 @@ def test_consumer_reference_scan_finds_the_known_anchors() -> None:
     assert referenced["_write_text_atomic"] == "tests/test_review_event_payload.py"
 
     assert "_write_rework_prompt" in referenced
-    assert referenced["_write_rework_prompt"] == "tests/test_charlie_work_classify_dead_rework.py"
+    assert referenced["_write_rework_prompt"] == "tests/test_markdown_fence.py"
 
 
 @pytest.mark.parametrize(
