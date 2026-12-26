@@ -50,10 +50,7 @@ from .safe_path import contains
 from .safe_ref import require_valid_ref_name, require_valid_rev
 from .subprocess_runner import RunResult, command_failure_message, run_captured
 from . import state as _state
-from .worktree_archive import (
-    _archive_unreachable_tip_if_applicable,
-    _is_confirmed_missing_ref,  # noqa: F401  (deliberate re-export)
-)
+from .worktree_archive import _archive_unreachable_tip_if_applicable
 from .worktree_closed_reclaim import issue_confirmed_closed, reclaim_closed_issue_worktree
 from .worktree_pr_lanes import pr_lane_verdict
 from .worktree_pr_lookup import WorktreeCleanGH, _pr_number_for_head_branch
@@ -2257,10 +2254,7 @@ def _is_pristine_orchestrator_worktree(
     # live origin tip rather than a stale local remote-tracking ref.
     if base_ref.startswith("origin/") and _has_origin_remote(repo_root):
         remote_branch = base_ref[len("origin/") :]
-        fetch_result = _run_remote_captured(
-            ["git", "fetch", "origin", remote_branch],
-            cwd=repo_root,
-        )
+        fetch_result = git_probes.fetch_origin(repo_root, remote_branch, via=_GIT)
         if not fetch_result.ok:
             # Cannot verify base freshness; refuse to reuse a potentially stale worktree.
             return False
@@ -3712,10 +3706,7 @@ def create_worktree(
             # would re-create the #1476 retry loop for an adopted checkout.
             if _has_origin_remote(repo_root) and remote_exists is not False:
                 # Fetch the remote-tracking ref only (branch:<branch> fails when branch is checked out)
-                fetch_result = _run_remote_captured(
-                    ["git", "fetch", "origin", branch],
-                    cwd=repo_root,
-                )
+                fetch_result = git_probes.fetch_origin(repo_root, branch, via=_GIT)
                 # Fast-forward inside the worktree if fetch succeeded
                 if fetch_result.ok:
                     ff_result = run_captured(
@@ -3756,10 +3747,7 @@ def create_worktree(
                             else None
                         )
                         if base_branch and base_branch != branch:
-                            _run_remote_captured(
-                                ["git", "fetch", "origin", base_branch],
-                                cwd=repo_root,
-                            )
+                            git_probes.fetch_origin(repo_root, base_branch, via=_GIT)
                         reset_reason = _rework_reset_reason(repo_root, branch, resolved_base_ref)
                         reset_result = run_captured(
                             ["git", "reset", "--hard", f"origin/{branch}"],
@@ -3842,10 +3830,7 @@ def create_worktree(
             # No existing worktree: attach to existing branch (no -b flag)
             # Fetch first to ensure we materialize at the origin tip, but only if origin exists
             if _has_origin_remote(repo_root):
-                fetch_result = _run_remote_captured(
-                    ["git", "fetch", "origin", branch],
-                    cwd=repo_root,
-                )
+                fetch_result = git_probes.fetch_origin(repo_root, branch, via=_GIT)
                 # If fetch failed with origin present, raise (real network/error failure)
                 if not fetch_result.ok:
                     raise RuntimeError(
@@ -3877,10 +3862,7 @@ def create_worktree(
                         else None
                     )
                     if base_branch and base_branch != branch:
-                        _run_remote_captured(
-                            ["git", "fetch", "origin", base_branch],
-                            cwd=repo_root,
-                        )
+                        git_probes.fetch_origin(repo_root, base_branch, via=_GIT)
                     reclaimed = (
                         "fetch-origin:local-absent"
                         if local_absent
@@ -3991,10 +3973,7 @@ def create_worktree(
 
             if resolved_base_ref.startswith("origin/"):
                 remote_branch = resolved_base_ref[len("origin/") :]
-                fetch_result = _run_remote_captured(
-                    ["git", "fetch", "origin", remote_branch],
-                    cwd=repo_root,
-                )
+                fetch_result = git_probes.fetch_origin(repo_root, remote_branch, via=_GIT)
                 if not fetch_result.ok:
                     raise RuntimeError(
                         f"[git fetch origin {remote_branch}] Failed to fetch base ref "
@@ -4449,10 +4428,7 @@ def salvage_branch_empty_diff(repo_root: Path, branch: str, base_ref: str) -> bo
     for the same rationale).
     """
     base_branch = resolve_base_branch_name(repo_root, base_ref)
-    fetch = _run_remote_captured(
-        ["git", "fetch", "origin", base_branch],
-        cwd=repo_root,
-    )
+    fetch = git_probes.fetch_origin(repo_root, base_branch, via=_GIT)
     if not fetch.ok:
         return False
     base_ref_resolved = f"origin/{base_branch}"
@@ -4504,10 +4480,7 @@ def salvage_branch_reachable_from_main(repo_root: Path, branch: str, base_ref: s
     to run against a checkout a supervisor is actively using.
     """
     base_branch = resolve_base_branch_name(repo_root, base_ref)
-    fetch = _run_remote_captured(
-        ["git", "fetch", "origin", base_branch],
-        cwd=repo_root,
-    )
+    fetch = git_probes.fetch_origin(repo_root, base_branch, via=_GIT)
     if not fetch.ok:
         return False
     base_ref_resolved = f"origin/{base_branch}"

@@ -99,6 +99,73 @@ def test_ref_tip_reading(arrangement: str, tmp_path: Path) -> None:
             assert reading.failure.error_text == "command timed out after 60s"
 
 
+def test_is_confirmed_missing_ref_true_for_quiet_verify_miss(tmp_path: Path) -> None:
+    result = RunResult(returncode=1, stdout="", stderr="", error="command exited 1")
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.absent is True
+
+
+def test_is_confirmed_missing_ref_false_for_git_error_exit_128(tmp_path: Path) -> None:
+    result = RunResult(
+        returncode=128,
+        stdout="",
+        stderr="fatal: not a git repository (or any of the parent directories): .git",
+        error="command exited 128",
+    )
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.absent is False
+
+
+def test_is_confirmed_missing_ref_false_for_timeout(tmp_path: Path) -> None:
+    result = RunResult(
+        returncode=None,
+        stdout="",
+        stderr="",
+        timed_out=True,
+        error="command timed out after 60s",
+    )
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.absent is False
+
+
+def test_is_confirmed_missing_ref_false_for_missing_git_binary(tmp_path: Path) -> None:
+    result = RunResult(
+        returncode=None,
+        stdout="",
+        stderr="",
+        error="[WinError 2] The system cannot find the file specified",
+    )
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.absent is False
+
+
 @pytest.mark.parametrize("ref", ["a" * 40, "bad..ref"], ids=["40_hex", "bad_ref"])
 def test_ref_tip_validation(ref: str, tmp_path: Path) -> None:
     repo = tmp_path / "repo"
