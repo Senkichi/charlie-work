@@ -19,34 +19,7 @@ from charlie_work.workflow_delegation import as_staticmethod
 
 
 def _read_advisories_from_pr_comment(self, pr_number: int) -> tuple[AdvisoryRecord, ...] | None:
-    """Read worker-published advisories from the PR-comment channel (#1466).
-
-    Scans the PR's issue-level comments (a PR is also an issue, so its
-    top-level comments live at ``repos/{owner}/{repo}/issues/<n>/comments``)
-    for the most recent one whose body starts with
-    ``ADVISORY_COMMENT_MARKER`` and parses it via
-    ``attachment_hook_entry.parse_advisories_comment``.
-
-    Returns ``None`` when no marker comment is present (the caller falls
-    back to the local advisories log), or a tuple (possibly ``()``) when
-    one is -- a present marker with no parseable records is still a
-    present channel, so the caller does NOT fall back and the review
-    packet renders an empty redirects-not-taken list rather than the
-    "log not available" NOTE.
-
-    The most-recent marker comment wins: a worker re-posts the comment on
-    each push, so the latest one reflects the current head's advisories
-    and any older marker comment is stale. ``_gh_api_list`` returns
-    comments in chronological order (GitHub's default for that endpoint),
-    so the last match in the list is the newest.
-
-    Fail-soft: any GitHub API error (``_gh_api_list`` swallows them and
-    returns ``[]``) yields ``None`` -- a transient API failure degrades to
-    the local-log fallback rather than blocking packet generation, since
-    this section is advisory-only.
-    """
-    owner_repo = "{owner}/{repo}"
-    comments = _wf._gh_api_list(self.gh, f"repos/{owner_repo}/issues/{pr_number}/comments")
+    comments = self.gh.pr_discussion(pr_number) or []
     marker_body: str | None = None
     for item in comments:
         body = item.get("body")

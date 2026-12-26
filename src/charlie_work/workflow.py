@@ -4,7 +4,7 @@ import functools
 import re
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from . import role_selection
 from .adapters import (
@@ -1580,22 +1580,6 @@ def _is_bot_comment(item: dict[str, Any]) -> bool:
     return False
 
 
-def _gh_api_list(gh: GitHubLike, path: str) -> list[dict[str, Any]]:
-    """Call ``gh api --paginate <path>`` and return a list, swallowing errors."""
-    result = gh.run(
-        ["api", "--paginate", path],
-        json_output=True,
-        allow_failure=True,
-    )
-    if isinstance(result, GitHubRunResult):
-        if not result.ok or not isinstance(result.value, list):
-            return []
-        return result.value
-    if isinstance(result, list):
-        return [item for item in result if isinstance(item, dict)]
-    return []
-
-
 def _actions_job_log_text(gh: GitHubLike, job_id: int) -> str | None:
     """Fetch an Actions job's plaintext log (issue #1686).
 
@@ -1752,22 +1736,17 @@ def _collect_external_findings(
     share a substring must stay distinct.
     """
     bodies: list[str] = []
-    owner_repo = "{owner}/{repo}"
-
-    surfaces = (
-        # A PR is also an issue, so issue-level comments live here.
-        f"repos/{owner_repo}/issues/{pr_number}/comments",
-        # Top-level PR review bodies.
-        f"repos/{owner_repo}/pulls/{pr_number}/reviews",
-        # Inline review comments on specific diff lines.
-        f"repos/{owner_repo}/pulls/{pr_number}/comments",
+    surfaces: tuple[Literal["issue_comments", "reviews", "review_comments"], ...] = (
+        "issue_comments",
+        "reviews",
+        "review_comments",
     )
 
     since_dt = _parse_iso_timestamp(since) if since else None
     before_dt = _parse_iso_timestamp(before) if before else None
 
-    for path in surfaces:
-        for item in _gh_api_list(gh, path):
+    for surface in surfaces:
+        for item in gh.pr_discussion(pr_number, surface) or []:
             if _is_bot_comment(item) or _is_orchestrator_comment(item):
                 continue
             item_dt = _parse_iso_timestamp(item.get("created_at") or item.get("submitted_at"))
