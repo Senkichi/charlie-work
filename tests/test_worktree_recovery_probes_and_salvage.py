@@ -1,7 +1,3 @@
-"""Recovery when a probe fails (transient fetch, dirty-probe, local-tip probe,
-``_is_confirmed_missing_ref``) and salvage of a worktree whose origin default
-branch is not ``main`` or that has no origin."""
-
 from __future__ import annotations
 
 import subprocess
@@ -17,7 +13,6 @@ from charlie_work.worktree import (
     WorktreeUnsafeError,
     _default_worktrees_dir,
     _has_origin_remote,
-    _is_confirmed_missing_ref,
     _worktree_refuse_to_reset_reason,
     create_worktree,
     remove_worktree,
@@ -183,61 +178,6 @@ def test_dirty_probe_failure_refuses_to_reset(tmp_path: Path) -> None:
         assert (info1.path / "dirty.txt").read_text(encoding="utf-8") == "uncommitted\n"
     finally:
         charlie_work.worktree.run_captured = original_run_captured
-
-
-def test_is_confirmed_missing_ref_true_for_quiet_verify_miss() -> None:
-    """Issue #1011: with ``-q``, ``git rev-parse --verify`` reserves exit code
-    1 exclusively for "the given ref does not resolve" (confirmed against git
-    2.45 for both an unborn ``HEAD`` in an empty repo and a missing branch
-    name -- both produce ``returncode=1`` with empty stdout/stderr). This is
-    the one shape the discriminator must treat as "nothing to lose".
-    """
-    result = RunResult(returncode=1, stdout="", stderr="", error="command exited 1")
-    assert _is_confirmed_missing_ref(result) is True
-
-
-def test_is_confirmed_missing_ref_false_for_git_error_exit_128() -> None:
-    """A broken probe -- not a git repository, corrupted refs, permissions --
-    exits 128, not 1. Before this fix, ANY non-ok `rev-parse --verify` result
-    (including this one) fell through to "nothing to lose"; this pins that
-    the discriminator refuses instead of misreading a broken probe as a
-    confirmed-absent ref.
-    """
-    result = RunResult(
-        returncode=128,
-        stdout="",
-        stderr="fatal: not a git repository (or any of the parent directories): .git",
-        error="command exited 128",
-    )
-    assert _is_confirmed_missing_ref(result) is False
-
-
-def test_is_confirmed_missing_ref_false_for_timeout() -> None:
-    """A timed-out probe must never be read as a confirmed-absent ref."""
-    result = RunResult(
-        returncode=None,
-        stdout="",
-        stderr="",
-        timed_out=True,
-        error="command timed out after 60s",
-    )
-    assert _is_confirmed_missing_ref(result) is False
-
-
-def test_is_confirmed_missing_ref_false_for_missing_git_binary() -> None:
-    """An ``OSError`` from a git binary that is not on PATH at all comes back
-    as ``returncode=None`` with ``error`` set (not a timeout). This must
-    refuse too, not be misread as a confirmed-absent ref -- the discriminator
-    must survive the case where git cannot be found at all, not just where it
-    runs and errors.
-    """
-    result = RunResult(
-        returncode=None,
-        stdout="",
-        stderr="",
-        error="[WinError 2] The system cannot find the file specified",
-    )
-    assert _is_confirmed_missing_ref(result) is False
 
 
 def test_local_tip_probe_failure_refuses_to_reset(tmp_path: Path) -> None:

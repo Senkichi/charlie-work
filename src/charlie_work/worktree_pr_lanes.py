@@ -27,6 +27,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import git_probes
 from .github import GitHubRunResult, PR_VIEW_MERGED_FIELDS
 from .worktree_pr_lookup import WorktreeCleanGH
 
@@ -84,15 +85,11 @@ def pr_lane_verdict(
     # subprocess_runner originals directly) also preserves the
     # ``worktree.run_captured`` monkeypatch seam the existing suite uses.
     from .worktree import (
-        _DEFAULT_TIMEOUT_SECONDS,
+        _GIT,
         WorktreeProbeFailedError,
         _has_origin_remote,
-        _is_ancestor,
-        _object_exists,
-        _run_remote_captured,
         _worktree_dirty_reason,
         _worktree_refuse_to_reset_reason,
-        run_captured,
     )
 
     # `allow_failure=True` means this never raises (see GitHub.run): errors
@@ -154,14 +151,10 @@ def pr_lane_verdict(
                 decline_reason="gh pr view did not return headRefOid for the merged PR",
                 terminal=True,
             )
-        head_result = run_captured(
-            ["git", "rev-parse", "--verify", "HEAD"],
-            cwd=wt_path,
-            timeout_seconds=_DEFAULT_TIMEOUT_SECONDS,
-        )
-        if not head_result.ok or not head_result.stdout.strip():
+        head = git_probes.ref_tip(wt_path, "HEAD", via=_GIT)
+        if not head.present:
             return PrLaneVerdict(decline_reason="could not resolve worktree HEAD", terminal=True)
-        local_head_sha = head_result.stdout.strip()
+        local_head_sha = head.sha
         if local_head_sha != merged_head_sha:
             # Containment, NOT equality. The question this gate exists to ask
             # is "does the worktree hold commits that did not get merged?",
@@ -201,18 +194,16 @@ def pr_lane_verdict(
             # below) already runs regardless of `dry_run`, so withholding
             # just this fetch would make a dry-run preview under-report
             # what a real run could actually reclaim.
-            if not _object_exists(repo_root, merged_head_sha) and _has_origin_remote(repo_root):
-                _run_remote_captured(
-                    ["git", "fetch", "origin", f"refs/pull/{pr_number}/head"],
-                    cwd=repo_root,
+            if not git_probes.commit_exists(
+                repo_root, merged_head_sha, via=_GIT
+            ).yes and _has_origin_remote(repo_root):
+                git_probes.fetch_origin(
+                    repo_root,
+                    f"refs/pull/{pr_number}/head",
                     extra_env={"GIT_TERMINAL_PROMPT": "0"},
+                    via=_GIT,
                 )
-            if not _object_exists(repo_root, merged_head_sha):
-                # Still absent -- no origin remote, no such PR ref on the
-                # remote, or the fetch itself failed/timed out.
-                # `_run_remote_captured` never raises, so a network
-                # failure here degrades to this same fail-closed skip
-                # rather than aborting the sweep.
+            if not git_probes.commit_exists(repo_root, merged_head_sha, via=_GIT).yes:
                 return PrLaneVerdict(
                     decline_reason=(
                         f"merged PR head ({merged_head_sha[:8]}) is not present in the "
@@ -221,7 +212,9 @@ def pr_lane_verdict(
                     ),
                     terminal=True,
                 )
-            if not _is_ancestor(repo_root, local_head_sha, merged_head_sha):
+            if not git_probes.is_ancestor(
+                repo_root, local_head_sha, merged_head_sha, via=_GIT
+            ).yes:
                 return PrLaneVerdict(
                     decline_reason=(
                         f"worktree HEAD ({local_head_sha[:8]}) is not contained in "
