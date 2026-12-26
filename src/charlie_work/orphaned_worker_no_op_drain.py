@@ -60,7 +60,11 @@ from .escalation import _record_issue_label_error
 from .github import GitHubError
 from .markdown_fence import fenced_block
 from . import worker_fate
-from .operator_gated_route import route_collect_gate_exemption_needed_pr
+from .operator_gated_route import (
+    CollectGateExemptionRouteDecision,
+    decide_collect_gate_exemption_route,
+    route_collect_gate_exemption_needed_pr,
+)
 from .rework_attempt_exemption import exempt_provider_throttle_rework_death
 from .rework_outcome import _read_rework_outcome
 
@@ -285,20 +289,46 @@ def _drain_one(
             failed = tuple(summary.failed)
             if set(failed) == {COLLECT_ONLY_GATE_CHECK_NAME}:
                 issue_payload, pr_payload = _issue_and_pr_payloads(gh, issue_number, pr_number)
-                parked = route_collect_gate_exemption_needed_pr(
-                    state_file=state_file,
-                    write_gate=write_gate,
-                    gh=gh,
+                decision = decide_collect_gate_exemption_route(
                     labels=config.labels,
-                    pr_number=pr_number,
-                    issue_number=issue_number,
+                    required_checks=required,
                     failed_checks=failed,
-                    head_sha=head,
+                    missing_required_checks=summary.missing,
+                    has_other_janitor_failures=bool(
+                        summary.unavailable or summary.infra_failed or summary.infra_blocked
+                    ),
+                    checks=checks,
                     issue=issue_payload,
                     pr=pr_payload,
                 )
-                if parked is not None:
+                if decision is CollectGateExemptionRouteDecision.WAIT:
+                    _defer_no_op(
+                        state_file,
+                        write_gate,
+                        route,
+                        ci_state="unsettled",
+                        unsettled={
+                            bucket: sorted(getattr(summary, bucket))
+                            for bucket in ("pending", "missing")
+                            if getattr(summary, bucket)
+                        },
+                    )
                     return
+                if decision is CollectGateExemptionRouteDecision.PARK:
+                    parked = route_collect_gate_exemption_needed_pr(
+                        state_file=state_file,
+                        write_gate=write_gate,
+                        gh=gh,
+                        labels=config.labels,
+                        pr_number=pr_number,
+                        issue_number=issue_number,
+                        failed_checks=failed,
+                        head_sha=head,
+                        issue=issue_payload,
+                        pr=pr_payload,
+                    )
+                    if parked is not None:
+                        return
             if record_review_callback is not None:
                 required_changes = _failing_step_entries(
                     gh, checks, frozenset(failed)

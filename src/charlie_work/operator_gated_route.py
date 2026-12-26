@@ -48,9 +48,11 @@ from __future__ import annotations
 
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .checks import summarize_checks
 from .collect_only_gate import COLLECT_ONLY_GATE_CHECK_NAME
 from .escalation import _escalate_issue, _escalation_edge, _record_issue_label_error
 from .github import label_names
@@ -121,6 +123,45 @@ def is_collect_gate_exemption_needed(
     if not isinstance(pr, dict) or "labels" not in pr:
         return False
     return exempt_label in body and exempt_label not in label_names(pr)
+
+
+class CollectGateExemptionRouteDecision(Enum):
+    NOT_APPLICABLE = "not_applicable"
+    WAIT = "wait"
+    PARK = "park"
+    EXISTING_PATH = "existing_path"
+
+
+def decide_collect_gate_exemption_route(
+    *,
+    labels: LabelConfig,
+    required_checks: Iterable[str],
+    failed_checks: Iterable[str],
+    missing_required_checks: Iterable[str],
+    has_other_janitor_failures: bool,
+    checks: list[dict[str, Any]] | None,
+    issue: Any,
+    pr: Any,
+) -> CollectGateExemptionRouteDecision:
+    failed = tuple(failed_checks)
+    if not is_collect_gate_exemption_needed(labels, failed, issue, pr):
+        return CollectGateExemptionRouteDecision.NOT_APPLICABLE
+    if has_other_janitor_failures:
+        return CollectGateExemptionRouteDecision.EXISTING_PATH
+    required = tuple(required_checks)
+    summary = summarize_checks(checks, required)
+    others_passed = all(
+        name in summary.passed for name in required if name != COLLECT_ONLY_GATE_CHECK_NAME
+    )
+    if others_passed:
+        return CollectGateExemptionRouteDecision.PARK
+    active_run = any(
+        str(check.get("state") or "").upper() in {"QUEUED", "IN_PROGRESS"}
+        for check in checks or ()
+    )
+    if active_run and (tuple(missing_required_checks) or summary.pending):
+        return CollectGateExemptionRouteDecision.WAIT
+    return CollectGateExemptionRouteDecision.EXISTING_PATH
 
 
 def route_collect_gate_exemption_needed_pr(
@@ -250,11 +291,12 @@ def park_operator_gated_review(
     issue: Any,
     issue_number: int | None,
     verdict: JanitorVerdict,
+    checks: list[dict[str, Any]] | None = None,
 ) -> OperatorGatedReviewExit | None:
-    if issue_number is None or not verdict.is_check_failure_block:
+    if issue_number is None:
         return None
     issue_labels = label_names(issue) if isinstance(issue, dict) and "labels" in issue else None
-    operator_gated = is_operator_gated_failure(
+    operator_gated = verdict.is_check_failure_block and is_operator_gated_failure(
         config.dispatch, verdict.failed_required_checks, issue_labels
     )
     collect_gate_exemption_needed = False
@@ -270,6 +312,35 @@ def park_operator_gated_review(
             head_sha=pr.get("headRefOid"),
         )
     else:
+        decision = decide_collect_gate_exemption_route(
+            labels=config.labels,
+            required_checks=config.auto_merge.required_checks,
+            failed_checks=verdict.failed_required_checks,
+            missing_required_checks=verdict.missing_required_checks,
+            has_other_janitor_failures=(verdict.has_failures_besides_missing_checks),
+            checks=checks,
+            issue=issue,
+            pr=pr,
+        )
+        if decision is CollectGateExemptionRouteDecision.WAIT:
+            return OperatorGatedReviewExit(
+                message=(
+                    f"PR #{pr_number} waits for required checks to settle before "
+                    f"parking for operator-applied label {config.labels.collect_gate_exempt}"
+                ),
+                data={
+                    "pr": pr_number,
+                    "issue": issue_number,
+                    "operator_gated": False,
+                    "collect_gate_exemption_needed": True,
+                    "collect_gate_exemption_wait": True,
+                    "escalated": False,
+                    "label_error": None,
+                    "checks_unavailable": checks is None,
+                },
+            )
+        if decision is not CollectGateExemptionRouteDecision.PARK:
+            return None
         collect_routed = route_collect_gate_exemption_needed_pr(
             state_file=state_file,
             write_gate=write_gate,
@@ -286,7 +357,7 @@ def park_operator_gated_review(
             return None
         collect_gate_exemption_needed = True
         routed = collect_routed
-    checks = ", ".join(verdict.failed_required_checks)
+    failed_names = ", ".join(verdict.failed_required_checks)
     outcome = "issue parked on the operator queue" if routed.routed else "already escalated"
     if collect_gate_exemption_needed:
         message = (
@@ -294,7 +365,7 @@ def park_operator_gated_review(
             f"{config.labels.collect_gate_exempt}; {outcome}"
         )
     else:
-        message = f"PR #{pr_number} held by operator-gated check(s) {checks}; {outcome}"
+        message = f"PR #{pr_number} held by operator-gated check(s) {failed_names}; {outcome}"
     return OperatorGatedReviewExit(
         message=message,
         data={
@@ -302,6 +373,7 @@ def park_operator_gated_review(
             "issue": issue_number,
             "operator_gated": True,
             "collect_gate_exemption_needed": collect_gate_exemption_needed,
+            "collect_gate_exemption_wait": False,
             "escalated": routed.routed,
             "label_error": routed.label_error,
             "checks_unavailable": False,
