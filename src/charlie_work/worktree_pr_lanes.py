@@ -1,26 +1,3 @@
-"""Resolved-PR lane verdicts for ``clean_worktrees`` (issue #2487 rework).
-
-Extracted from ``worktree.py`` under the file-size ratchet (issue #1442):
-new code must not land in the over-cap monolith, and the #2487 lane-order
-fix needs the resolved-PR eligibility check as a *value* -- a verdict the
-caller can decline on -- rather than the inline ``skipped.append`` +
-``continue`` it used to be, so the whole block moved here. Same shape
-``worktree_pr_lookup.py`` took for the #1713 fallback lookup and
-``worktree_closed_reclaim.py`` for the closed-issue lane itself.
-
-Lane order is the load-bearing property the extraction serves: a closing
-keyword auto-closes an issue when its PR merges, so issue-CLOSED +
-merged-PR is the COMMON merged shape, not an edge. ``clean_worktrees``
-must let the resolved-PR lanes evaluate every candidate first -- the
-merged lane is the one that deletes the branch -- and hand the
-closed-issue lane only the candidates the PR lanes declined. This module
-is the PR side of that dispatch: :func:`pr_lane_verdict` returns the
-decline reason ``clean_worktrees`` would previously have appended to
-``skipped`` directly (``None`` when the candidate is eligible for the
-shared liveness/dry-run/removal tail), plus whether the live
-``gh pr view`` confirmed a terminal PR state.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -28,7 +5,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from . import git_probes
-from .github import GitHubRunResult, PR_VIEW_MERGED_FIELDS
+from .github import GitHubRunResult
 from .worktree_pr_lookup import WorktreeCleanGH
 
 if TYPE_CHECKING:
@@ -37,20 +14,6 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class PrLaneVerdict:
-    """Outcome of the resolved-PR eligibility check for one worktree.
-
-    ``decline_reason`` is ``None`` when the worktree is eligible for the
-    shared liveness/dry-run/removal tail of ``clean_worktrees``; otherwise
-    it is the human-readable reason the PR lanes produced for skipping it.
-
-    ``terminal`` records whether the live ``gh pr view`` confirmed a
-    terminal PR state (``MERGED``, or ``CLOSED``-and-never-merged). The
-    closed-issue lane may only reclaim a declined worktree whose resolved
-    PR is terminal -- a still-open or unconfirmable PR keeps the wait even
-    when the linked issue is closed, because an issue can be closed by
-    hand while its PR is still under review.
-    """
-
     decline_reason: str | None
     terminal: bool
 
@@ -64,20 +27,6 @@ def pr_lane_verdict(
     config: OrchestratorConfig,
     gh: WorktreeCleanGH,
 ) -> PrLaneVerdict:
-    """Evaluate the merged / closed-unmerged PR lanes for one candidate.
-
-    Runs the live ``gh pr view`` confirmation and, for a confirmed
-    ``MERGED`` PR, the dirty-tree + merged-head-containment gates; for a
-    confirmed closed-never-merged PR, the ``_worktree_refuse_to_reset_reason``
-    nothing-would-be-lost gate. Returns ``PrLaneVerdict(None, True)`` when
-    the candidate is eligible for removal by the caller's shared tail;
-    otherwise the decline reason and whether the PR itself is terminal.
-
-    Every gate here is fail-closed exactly as it was inline in
-    ``clean_worktrees``: an erroring or ambiguous ``gh`` call, a failed
-    probe, or an unrecognized eligibility state all produce a decline,
-    never an eligible verdict.
-    """
     # Deferred: worktree.py imports this module at top level, so its
     # helpers are reached only after it has finished initializing -- the
     # same cycle break ``worktree_closed_reclaim.py`` uses. Resolving them
@@ -92,13 +41,7 @@ def pr_lane_verdict(
         _worktree_refuse_to_reset_reason,
     )
 
-    # `allow_failure=True` means this never raises (see GitHub.run): errors
-    # come back as GitHubRunResult(ok=False, error=...), not exceptions.
-    gh_result = gh.run(
-        ["pr", "view", str(pr_number), "--json", PR_VIEW_MERGED_FIELDS],
-        json_output=True,
-        allow_failure=True,
-    )
+    gh_result = gh.pr_merge_state(pr_number)
     gh_ok = isinstance(gh_result, GitHubRunResult) and gh_result.ok
     gh_merged = False
     gh_closed_unmerged = False

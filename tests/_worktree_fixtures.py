@@ -476,29 +476,6 @@ def _setup_completed_worktree(
 
 
 class _FakeGH(WorktreeCleanGH):
-    """Fake ``GitHub`` for ``clean_worktrees`` tests.
-
-    Implements the ``WorktreeCleanGH`` protocol (the slice of ``GitHub`` the
-    cleanup lane depends on) so it is statically assignable to
-    ``clean_worktrees(..., gh=...)`` without ``cast`` (issue #641).
-
-    ``available=False`` simulates ``gh`` itself failing/being unreachable
-    (``GitHubRunResult(ok=False, ...)``), distinct from ``gh`` succeeding but
-    reporting a PR state other than ``MERGED``.
-
-    ``head_branch_prs`` maps a head-branch name to the PR numbers a
-    ``gh pr list --head <branch> --state all`` call should report -- the
-    issue-#1713 fallback lookup ``clean_worktrees`` makes when state.json
-    has no linked PR. Every invocation is recorded in ``calls`` so tests
-    can assert whether the fallback ran at all.
-
-    ``issue_states`` maps an issue number to the ``state`` a
-    ``gh issue view <n> --json state`` call should report -- the
-    issue-#2487 closed-issue check ``clean_worktrees`` makes per
-    candidate. Issues absent from the map report ``OPEN`` so the
-    closed-issue lane stays inactive unless a test opts in.
-    """
-
     def __init__(
         self,
         pr_state: str = "MERGED",
@@ -519,78 +496,66 @@ class _FakeGH(WorktreeCleanGH):
         self.issue_states = issue_states or {}
         self.calls: list[list[str]] = []
 
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> GitHubRunResult:
-        self.calls.append(list(args))
-        if args[:2] == ["pr", "list"] and "--head" in args and json_output and allow_failure:
-            if not self.available:
-                return GitHubRunResult(
-                    ok=False,
-                    returncode=1,
-                    stdout="",
-                    stderr=self.error,
-                    value=None,
-                    error=self.error,
-                )
-            head = args[args.index("--head") + 1]
+    def pr_numbers_for_head(self, branch: str) -> GitHubRunResult:
+        self.calls.append(["pr", "list", "--head", branch, "--state", "all", "--json", "number"])
+        if not self.available:
             return GitHubRunResult(
-                ok=True,
-                returncode=0,
+                ok=False,
+                returncode=1,
                 stdout="",
-                stderr="",
-                value=[{"number": number} for number in self.head_branch_prs.get(head, [])],
-                error=None,
-            )
-        if args[:2] == ["pr", "view"] and json_output and allow_failure:
-            if not self.available:
-                return GitHubRunResult(
-                    ok=False,
-                    returncode=1,
-                    stdout="",
-                    stderr=self.error,
-                    value=None,
-                    error=self.error,
-                )
-            return GitHubRunResult(
-                ok=True,
-                returncode=0,
-                stdout="",
-                stderr="",
-                value={
-                    "state": self.pr_state,
-                    "mergedAt": self.merged_at,
-                    "headRefOid": self.head_sha,
-                },
-                error=None,
-            )
-        if args[:2] == ["issue", "view"] and json_output and allow_failure:
-            if not self.available:
-                return GitHubRunResult(
-                    ok=False,
-                    returncode=1,
-                    stdout="",
-                    stderr=self.error,
-                    value=None,
-                    error=self.error,
-                )
-            try:
-                issue_number = int(args[2])
-            except (IndexError, ValueError):
-                issue_number = -1
-            return GitHubRunResult(
-                ok=True,
-                returncode=0,
-                stdout="",
-                stderr="",
-                value={"state": self.issue_states.get(issue_number, "OPEN")},
-                error=None,
+                stderr=self.error,
+                value=None,
+                error=self.error,
             )
         return GitHubRunResult(
-            ok=False,
-            returncode=1,
+            ok=True,
+            returncode=0,
             stdout="",
             stderr="",
-            value=None,
-            error="unexpected fake gh command",
+            value=[{"number": number} for number in self.head_branch_prs.get(branch, [])],
+            error=None,
+        )
+
+    def pr_merge_state(self, pr_number: int) -> GitHubRunResult:
+        self.calls.append(["pr", "view", str(pr_number), "--json", "state,mergedAt,headRefOid"])
+        if not self.available:
+            return GitHubRunResult(
+                ok=False,
+                returncode=1,
+                stdout="",
+                stderr=self.error,
+                value=None,
+                error=self.error,
+            )
+        return GitHubRunResult(
+            ok=True,
+            returncode=0,
+            stdout="",
+            stderr="",
+            value={
+                "state": self.pr_state,
+                "mergedAt": self.merged_at,
+                "headRefOid": self.head_sha,
+            },
+            error=None,
+        )
+
+    def issue_state(self, issue_number: int) -> GitHubRunResult:
+        self.calls.append(["issue", "view", str(issue_number), "--json", "state"])
+        if not self.available:
+            return GitHubRunResult(
+                ok=False,
+                returncode=1,
+                stdout="",
+                stderr=self.error,
+                value=None,
+                error=self.error,
+            )
+        return GitHubRunResult(
+            ok=True,
+            returncode=0,
+            stdout="",
+            stderr="",
+            value={"state": self.issue_states.get(issue_number, "OPEN")},
+            error=None,
         )
