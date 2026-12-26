@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import dataclasses
 import json
 import pytest
 from datetime import (
@@ -54,6 +55,62 @@ from charlie_work.workflow import OrchestratorApp
 # Module-level default label config for parametrize decorators that need
 # label strings at collection time (before any test creates an OrchestratorConfig).
 _config_labels = LabelConfig()
+
+
+def test_drift_item_carries_no_worker_only_fields() -> None:
+    fields = dataclasses.fields(DriftItem)
+    assert [field.name for field in fields] == [
+        "kind",
+        "issue_number",
+        "pr_number",
+        "detail",
+        "fix_actions",
+        "remove_labels",
+        "add_labels",
+        "new_status",
+        "mergequeue_revoked_reason",
+    ]
+    assert {field.name for field in fields} == {
+        "kind",
+        "issue_number",
+        "pr_number",
+        "detail",
+        "fix_actions",
+        "remove_labels",
+        "add_labels",
+        "new_status",
+        "mergequeue_revoked_reason",
+    }
+    assert DriftItem.__dataclass_params__.frozen is True
+
+
+def test_reconcile_event_payload_has_no_reason_or_failure_kind(tmp_path: Path) -> None:
+    config = OrchestratorConfig()
+    item = DriftItem(
+        kind="issue_active_label_no_open_pr",
+        issue_number=17,
+        pr_number=None,
+        detail="issue #17 carries active labels but no PR links to it",
+        fix_actions=(f"remove label '{config.labels.in_progress}' from issue #17",),
+        remove_labels=(config.labels.in_progress,),
+        add_labels=(config.labels.ready,),
+    )
+    object.__setattr__(item, "reason", "dead_session_no_open_pr")
+    object.__setattr__(item, "failure_kind", "provider_throttle")
+    gh = FakeGitHub(prs=[], issues=[_issue(17, [config.labels.in_progress])])
+    state_path = tmp_path / "state.json"
+
+    apply_fixes(gh, empty_state(), [item], config, state_path=state_path)
+
+    events = [event for event in read_event_log(state_path) if event["kind"] == "reconcile"]
+    assert len(events) == 1
+    assert set(events[0]["payload"]) == {
+        "kind",
+        "issue_number",
+        "pr_number",
+        "fix_actions",
+        "detail",
+    }
 
 
 def _raw_rest_pr(

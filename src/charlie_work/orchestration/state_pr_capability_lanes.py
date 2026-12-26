@@ -215,20 +215,6 @@ def _maybe_reconcile_drift(self, *, now: datetime | None = None) -> None:
     any other, but no escalated issue is ever re-entered into the
     machine. This method does not touch ``status``.
 
-    Calls with ``skip_dead_session_sweep=True``: this pass already ran
-    the loop's own stall/dead lanes (``_detect_and_handle_stalled_sessions``
-    / ``_classify_dead_sessions_and_update_throttle_state``) earlier in
-    ``_loop_body``, with grace-period semantics
-    (``max_inconclusive_probe_deferrals``) that reconcile.py's own
-    dead-session sweep predates and does not implement. Without this,
-    reconcile would re-scan the same sessions a few calls later and
-    unconditionally reap any not-alive one, silently defeating that
-    grace period every time this pass runs. See ``detect_drift``'s
-    docstring in ``reconcile.py`` for the full rationale. Launch-stalled
-    detection and live-session tracking (the other two things gated on
-    ``repo_root`` in ``detect_drift``) are unaffected -- they have no
-    counterpart in the loop's own lanes and keep running.
-
     Calls ``_reconcile_locked`` directly, NOT ``reconcile()`` -- this is
     the whole point of the D-8a split and reverting it silently disables
     this entire method. ``reconcile()`` acquires ``supervisor.lock``
@@ -316,7 +302,6 @@ def _maybe_reconcile_drift(self, *, now: datetime | None = None) -> None:
     try:
         result = self._reconcile_locked(
             fix=True,
-            skip_dead_session_sweep=True,
             dry_run=self.dry_run,
         )
     except Exception as exc:  # noqa: BLE001 - containment is deliberate; see docstring

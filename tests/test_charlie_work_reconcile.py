@@ -552,6 +552,6 @@ def test_the_periodic_path_never_runs_the_sweep(
     _write_worker_sidecar(app)
     sweep_calls = _patch_dead_worker_sweep(monkeypatch)
 
-    app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=False)
+    app._reconcile_locked(fix=True, dry_run=False)
 
     assert sweep_calls == []
