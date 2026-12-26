@@ -4,13 +4,33 @@ from __future__ import annotations
 
 import dataclasses
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
+import _git_templates
+import charlie_work.local_lane as local_lane
+import charlie_work.main_ci_reclaim as main_ci_reclaim
+import charlie_work.main_sync_git as main_sync_git
 import charlie_work.subprocess_runner as subprocess_runner
-from _git_probe_faults import EXIT_128, SPAWN_ERROR, TIMEOUT, matches
-from _worktree_fixtures import _git, _init_repo, _seed_diverged_branch
+import charlie_work.worktree as worktree
+from _git_probe_arrangements import (
+    _ANCESTRY_ARRANGEMENTS,
+    _ancestry_arrangement,
+    _clone_with_diverged_tip,
+)
+from _git_probe_faults import (
+    EXIT_128,
+    PROBE_ARGV_PREFIXES,
+    SPAWN_ERROR,
+    TIMEOUT,
+    fault_operation,
+    matches,
+)
+from _worktree_fixtures import _clone_repo, _git, _init_repo, _seed_diverged_branch
 from charlie_work import git_probes
 from charlie_work.git_probes import Answer, CommitCount, DirtyPaths, ProbeFailure, RefTip, Tri
 from charlie_work.subprocess_runner import RunResult, run_captured
@@ -530,3 +550,104 @@ def test_probe_argv_matches_fault_table(tmp_path: Path) -> None:
     assert matches("merge_base", calls[3])
     assert matches("rev_list_count", calls[4])
     assert matches("rev_list_count", calls[5])
+
+
+@dataclass(frozen=True)
+class _AncestrySite:
+    module: ModuleType
+    ask: Callable[[Path, str, str], bool]
+
+
+_ANCESTRY_SITES = (
+    _AncestrySite(worktree, worktree._is_ancestor),
+    _AncestrySite(local_lane, local_lane.is_ancestor),
+    _AncestrySite(main_sync_git, main_sync_git.is_ancestor),
+    _AncestrySite(main_ci_reclaim, main_ci_reclaim._is_strict_ancestor),
+)
+
+_ANCESTRY_SITE_IDS = [
+    "worktree_is_ancestor",
+    "local_lane_is_ancestor",
+    "main_sync_git_is_ancestor",
+    "main_ci_reclaim_is_strict_ancestor",
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_bare_clone_git_templates(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> _git_templates.EnvKey | None:
+    if not _git_templates.reuse_enabled():
+        return None
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in _git_templates.GIT_CONFIG_ENV.items():
+            mp.setenv(key, value)
+        root = tmp_path_factory.mktemp("bare-clone-template-warmup")
+        remote = root / "remote.git"
+        _init_repo(remote, bare=True)
+        _clone_repo(remote, root / "repo")
+        if _git_templates._REGISTRY.lookup("bare") is None:
+            return None
+        if _git_templates._REGISTRY.lookup("clone-of-bare") is None:
+            return None
+        return _git_templates.env_fingerprint()
+
+
+@pytest.mark.skipif(
+    not _git_templates.reuse_enabled(),
+    reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
+)
+def test_bare_clone_templates_stay_warm_in_probe_arrangement(
+    _warm_bare_clone_git_templates: _git_templates.EnvKey | None, tmp_path: Path
+) -> None:
+    warmed_env = _warm_bare_clone_git_templates
+    assert warmed_env is not None, (
+        "module setup did not leave the bare/clone templates registered "
+        "(warm-up missing or its build fell back to the fresh path)"
+    )
+    assert warmed_env == _git_templates.env_fingerprint(), (
+        "module warm-up ran under a different env fingerprint than the call "
+        "phase; its templates can never be looked up"
+    )
+    registry = _git_templates._REGISTRY
+    keys_before = set(registry._templates)
+    bare_before = registry.materialized["bare"]
+    clone_before = registry.materialized["clone-of-bare"]
+
+    remote = tmp_path / "remote.git"
+    _init_repo(remote, bare=True)
+    repo = tmp_path / "repo"
+    _clone_repo(remote, repo)
+
+    assert registry.materialized["bare"] == bare_before + 1
+    assert registry.materialized["clone-of-bare"] == clone_before + 1
+    assert set(registry._templates) == keys_before
+
+
+@pytest.mark.parametrize("arrangement", _ANCESTRY_ARRANGEMENTS, ids=_ANCESTRY_ARRANGEMENTS)
+@pytest.mark.parametrize("site", _ANCESTRY_SITES, ids=_ANCESTRY_SITE_IDS)
+def test_ancestry_helper_reading(
+    site: _AncestrySite,
+    arrangement: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base, tip = _clone_with_diverged_tip(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    if arrangement == "timeout":
+        fault_operation(monkeypatch, site.module, "is_ancestor", TIMEOUT)
+    cwd, ancestor, descendant = _ancestry_arrangement(arrangement, repo, base, tip, empty)
+
+    reading = site.ask(cwd, ancestor, descendant)
+
+    if arrangement == "base_then_tip":
+        assert reading is True
+    else:
+        assert reading is False
+
+
+def test_fault_table_prefixes() -> None:
+    assert matches("merge_base", ["git", "merge-base", "--is-ancestor", "a", "b"]) is False
+    assert matches("merge_base", ["git", "merge-base", "a", "b"]) is True
+    assert all(prefix[0] == "git" for prefix in PROBE_ARGV_PREFIXES.values())

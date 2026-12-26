@@ -39,9 +39,7 @@ _COUNTED_CLASS_NAMES = frozenset({"GitHub", "LocalFileGitHub"})
 # attribute name: ``(obj.  # note\nrun())`` is valid Python.
 _RUN_ATTRIBUTE_PREFILTER = re.compile(r"\.\s*(?:#[^\n]*\n\s*)*run\b")
 
-EXPECTED_RUN_CALL_SITES: dict[str, int] = {
-    "doctor.py": 3,
-}
+EXPECTED_RUN_CALL_SITES: dict[str, int] = {}
 
 
 def _base_leaf(base: ast.expr) -> str | None:

@@ -168,7 +168,7 @@ def test_loop_pass_skips_pr_shaped_lanes_on_non_publishing_backend(
 
     result = app.loop()
 
-    reconcile_locked.assert_called_once_with(fix=True, skip_dead_session_sweep=True, dry_run=False)
+    reconcile_locked.assert_called_once_with(fix=True, dry_run=False)
     reclaim.assert_not_called()
 
     assert result.ok is True

@@ -67,13 +67,11 @@ def test_maybe_reconcile_drift_runs_and_arms_schedule_when_due(tmp_path: Path) -
     def _counting_reconcile_locked(
         *,
         fix: bool = False,
-        skip_dead_session_sweep: bool = False,
         dry_run: bool = False,
     ) -> CommandResult:
-        calls.append((fix, skip_dead_session_sweep))
+        calls.append((fix, dry_run))
         return original_reconcile_locked(
             fix=fix,
-            skip_dead_session_sweep=skip_dead_session_sweep,
             dry_run=dry_run,
         )
 
@@ -89,14 +87,8 @@ def test_maybe_reconcile_drift_runs_and_arms_schedule_when_due(tmp_path: Path) -
     finally:
         monkeypatch.undo()
 
-    # merge-lane-recovery §6-B follow-up: the in-loop caller must skip
-    # reconcile's own dead-session sweep -- the loop's stall/dead lanes
-    # (_detect_and_handle_stalled_sessions /
-    # _classify_dead_sessions_and_update_throttle_state) already ran this
-    # exact pass, immediately before this call, with grace-period semantics
-    # (max_inconclusive_probe_deferrals) that reconcile.py's sweep does not
-    # implement.
-    assert calls == [(True, True)]
+    # why: the in-loop caller repairs (fix=True) under the app's own dry-run setting.
+    assert calls == [(True, False)]
 
     state = load_state(app.paths.state_file)
     next_at = state["reconcile_pass"]["next_reconcile_at"]

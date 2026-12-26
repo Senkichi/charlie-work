@@ -31,19 +31,7 @@ from .fleet_paths import fleet_dir, fleet_dir_virtualization
 from .fleet_registry import read_fleet_registry
 from . import layout
 from .instrumentation import _db_path, query_events
-from .github import (
-    GitHubError,
-    GitHubLike,
-    ISSUE_LIST_FIELDS,
-    ISSUE_VIEW_FIELDS,
-    LABEL_LIST_FIELDS,
-    PR_CHECKS_FIELDS,
-    PR_LIST_FIELDS,
-    PR_VIEW_FIELDS,
-    PROBE_NUMBER_FIELDS,
-    RECONCILE_ISSUE_FIELDS,
-    RECONCILE_PR_FIELDS,
-)
+from .github import GitHubError, GitHubLike
 from .local_work_park import publishes_pull_requests
 from .paths import RuntimePaths, prompt_override_dirs, resolved_layout
 from .prompts import resolve_template
@@ -1154,150 +1142,14 @@ def _check_foremen(add: Any, fleet_dir_override: str | None = None) -> None:
 
 
 def _validate_gh_field_lists(add: Any, gh: GitHubLike) -> None:
-    """Validate gh --json field lists against the live gh CLI.
-
-    Executes each field list as a read-only query with --limit 1 and reports
-    any invalid/unknown fields with the gh error text. This catches contract
-    drift between the hardcoded field lists and the actual gh CLI schema.
-    """
-
-    # Discover probe targets dynamically instead of hardcoding item #1
-    def _find_pr_number() -> tuple[int | None, str | None]:
-        """Find a real PR number to probe as ``(number, error)``.
-
-        ``(None, None)`` means the list succeeded and was empty; a non-None
-        error means the lookup itself failed.
-        """
-        try:
-            result = gh.run(
-                ["pr", "list", "--state", "all", "--limit", "1", "--json", PROBE_NUMBER_FIELDS],
-                json_output=True,
-            )
-            if result and isinstance(result, list) and result:
-                return result[0].get("number"), None
-        except GitHubError as exc:
-            return None, str(exc)
-        return None, None
-
-    def _find_issue_number() -> tuple[int | None, str | None]:
-        """Find a real issue number to probe as ``(number, error)``.
-
-        ``(None, None)`` means the list succeeded and was empty; a non-None
-        error means the lookup itself failed.
-        """
-        try:
-            result = gh.run(
-                ["issue", "list", "--state", "all", "--limit", "1", "--json", PROBE_NUMBER_FIELDS],
-                json_output=True,
-            )
-            if result and isinstance(result, list) and result:
-                return result[0].get("number"), None
-        except GitHubError as exc:
-            return None, str(exc)
-        return None, None
-
-    pr_number, pr_lookup_error = _find_pr_number()
-    issue_number, issue_lookup_error = _find_issue_number()
-
-    # Map of field list name to (command, fields) tuples
-    # Commands that need specific item numbers use placeholders
-    field_lists = {
-        "ISSUE_LIST_FIELDS": (
-            ["issue", "list", "--state", "open", "--limit", "1"],
-            ISSUE_LIST_FIELDS,
-        ),
-        "ISSUE_VIEW_FIELDS": (
-            ["issue", "view", str(issue_number)] if issue_number else None,
-            ISSUE_VIEW_FIELDS,
-        ),
-        "PR_LIST_FIELDS": (["pr", "list", "--state", "open", "--limit", "1"], PR_LIST_FIELDS),
-        "PR_VIEW_FIELDS": (
-            ["pr", "view", str(pr_number)] if pr_number else None,
-            PR_VIEW_FIELDS,
-        ),
-        "PR_CHECKS_FIELDS": (
-            ["pr", "checks", str(pr_number)] if pr_number else None,
-            PR_CHECKS_FIELDS,
-        ),
-        # `label list` is a REST read with no `gh ... --json` argv row, so this
-        # probe goes through `label_list()` instead of `gh.run` (see below).
-        "LABEL_LIST_FIELDS": (["label", "list", "--limit", "1"], LABEL_LIST_FIELDS),
-        "RECONCILE_PR_FIELDS": (
-            ["pr", "list", "--state", "all", "--limit", "1"],
-            RECONCILE_PR_FIELDS,
-        ),
-        "RECONCILE_ISSUE_FIELDS": (
-            ["issue", "list", "--state", "open", "--limit", "1"],
-            RECONCILE_ISSUE_FIELDS,
-        ),
-    }
-
-    for list_name, (base_cmd, fields) in field_lists.items():
-        # No probe target: a failed lookup is a failing row; only a
-        # successful, empty list is "nothing to probe".
-        if base_cmd is None:
-            lookup_error = (
-                issue_lookup_error if list_name == "ISSUE_VIEW_FIELDS" else pr_lookup_error
-            )
-            if lookup_error is not None:
-                add(
-                    f"gh field list: {list_name}",
-                    False,
-                    f"probe failed (could not find a target to probe): {lookup_error}",
-                )
-            elif list_name in ("ISSUE_VIEW_FIELDS",):
-                add(
-                    f"gh field list: {list_name}",
-                    True,
-                    "skipped (no issue available to probe)",
-                    severity="warning",
-                )
-            elif list_name in ("PR_VIEW_FIELDS", "PR_CHECKS_FIELDS"):
-                add(
-                    f"gh field list: {list_name}",
-                    True,
-                    "skipped (no PR available to probe)",
-                    severity="warning",
-                )
-            continue
-
-        cmd = [*base_cmd, "--json", fields]
-        try:
-            if list_name == "LABEL_LIST_FIELDS":
-                gh.label_list()  # raises GitHubError on any failed read (#756)
-            else:
-                gh.run(cmd, json_output=True)
-            add(f"gh field list: {list_name}", True, f"valid ({len(fields.split(','))} fields)")
-        except GitHubError as exc:
-            error_msg = str(exc)
-            # Classify errors: only actual field errors get the "invalid field(s)" label.
-            # The probes are GraphQL reads (B13), so a field the schema lacks reads
-            # "Field 'x' doesn't exist on type ..." and one the transport has no
-            # mapping for reads "unknown --json field(s) for ...".
-            is_field_error = any(
-                phrase in error_msg
-                for phrase in (
-                    "doesn't exist on type",
-                    "unknown --json field",
-                    "unknown run field",
-                    "Unknown JSON field:",
-                    "invalid JSON field:",
-                    "invalid field",
-                )
-            )
-
-            if is_field_error:
-                add(
-                    f"gh field list: {list_name}",
-                    False,
-                    f"invalid field(s): {error_msg}",
-                )
-            else:
-                add(
-                    f"gh field list: {list_name}",
-                    False,
-                    f"probe failed (not a field error): {error_msg}",
-                )
+    for check in gh.field_list_report():
+        name = f"gh field list: {check.constant}"
+        if check.rejected:
+            add(name, False, f"invalid field(s): {', '.join(check.rejected)}")
+        elif check.unavailable:
+            add(name, False, f"probe failed (not a field error): {check.unavailable}")
+        else:
+            add(name, True, f"valid ({check.field_count} fields)")
 
 
 def _check_state_dir_split_brain(add: Any, repo_root: Path, paths: RuntimePaths) -> None:

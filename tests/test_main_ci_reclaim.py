@@ -238,6 +238,23 @@ def test_is_strict_ancestor_false_for_unfetched_object(tmp_path: Path) -> None:
     assert _is_strict_ancestor(repo_root, c1, stray) is False
 
 
+def test_is_strict_ancestor_asks_git_once(
+    repo_with_history: tuple[Path, str, str, str, str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_root, c1, _c2, c3, _d1 = repo_with_history
+    calls: list[list[str]] = []
+
+    def recording_run_captured(command: list[str], *args: Any, **kwargs: Any) -> RunResult:
+        calls.append(list(command))
+        return run_captured(command, *args, **kwargs)
+
+    monkeypatch.setattr(main_ci_reclaim_module, "run_captured", recording_run_captured)
+
+    assert _is_strict_ancestor(repo_root, c1, c3) is True
+    assert calls == [["git", "merge-base", "--is-ancestor", c1, c3]]
+
+
 def test_reclaim_cancels_strict_ancestor_queued_run(
     repo_with_history: tuple[Path, str, str, str, str],
 ) -> None:

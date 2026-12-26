@@ -10,8 +10,6 @@ count).
 Every argv maps to exactly one of:
 
 * a ``RestRequest`` for the ``gh api`` REST-GET shape,
-* a ``JsonRead`` for the ``gh issue|pr ... --json`` reads (executed over
-  GraphQL, ``json_read.py``),
 * ``None``: not in the table. ``GitHub.run`` raises ``GitHubError`` for it;
   there is no verbatim ``gh`` passthrough.
 
@@ -112,107 +110,9 @@ def _rest_row(args: list[str], long_call: bool) -> Translated | None:
     return Translated(request, paginate=paginate)
 
 
-_STATES = frozenset({"open", "closed", "merged", "all"})
-
-
-def _flag_values(
-    args: list[str], start: int, allowed: frozenset[str]
-) -> dict[str, list[str]] | None:
-    """``--flag value`` pairs from *start* on; None for anything not in *allowed*
-    (a bare token, a ``--flag=value`` spelling, a missing value)."""
-    found: dict[str, list[str]] = {}
-    i = start
-    while i < len(args):
-        flag = args[i]
-        if flag not in allowed or i + 1 >= len(args):
-            return None
-        found.setdefault(flag, []).append(args[i + 1])
-        i += 2
-    return found
-
-
-def _single(values: dict[str, list[str]], flag: str) -> str | None:
-    seen = values.get(flag)
-    return seen[-1] if seen else None
-
-
-def _limit(values: dict[str, list[str]], default: int) -> int | None:
-    raw = _single(values, "--limit")
-    if raw is None:
-        return default
-    return int(raw) if raw.isdigit() and int(raw) > 0 else None
-
-
-def _json_row(args: list[str], long_call: bool) -> Translated | None:
-    """`gh issue|pr view|list|checks ... --json F`: the dialect reads.
-
-    ``--json F`` must be the last pair. Lists take ``--state/--limit/--label/
-    --head/--search``; anything else is not in the table (fails closed).
-    """
-    from .json_read import JsonRead
-
-    if len(args) < 4 or args[0] not in ("issue", "pr") or args[-2] != "--json":
-        return None
-    resource, verb, fields = args[0], args[1], args[-1]
-    body = args[:-2]
-    if verb in ("view", "checks") and len(body) == 3 and body[2].isdigit():
-        if verb == "checks" and resource != "pr":
-            return None
-        return Translated(
-            JsonRead(resource, verb, fields, number=int(body[2]), long_call=long_call)  # type: ignore[arg-type]
-        )
-    if verb != "list":
-        return None
-    values = _flag_values(
-        body, 2, frozenset({"--state", "--limit", "--label", "--head", "--search"})
-    )
-    if values is None:
-        return None
-    limit = _limit(values, 30)
-    state = _single(values, "--state") or "open"
-    if limit is None or state not in _STATES:
-        return None
-    head, search = _single(values, "--head"), _single(values, "--search")
-    labels = tuple(values.get("--label", ()))
-    if len(labels) > 1:
-        # GraphQL `issues(labels:)` is OR; `gh --label a --label b` is AND. No row
-        # matches, so `run_legacy` raises GitHubError("unsupported argv"); nothing is sent.
-        return None
-    if search is not None:
-        if resource != "pr" or head is not None or labels:
-            return None
-        return Translated(
-            JsonRead(
-                "pr",
-                "search",
-                fields,
-                state=state,
-                search=search,
-                limit=limit,
-                long_call=long_call,
-            )
-        )
-    if head is not None and resource != "pr" or labels and resource != "issue":
-        return None
-    return Translated(
-        JsonRead(
-            resource,  # type: ignore[arg-type]
-            "list",
-            fields,
-            state=state,
-            labels=labels,
-            head=head,
-            limit=limit,
-            long_call=long_call,
-        )
-    )
-
-
 def request_for_argv(args: list[str], *, long_call: bool = False) -> Translated | None:
     """Map gh argv (without the leading ``gh``) onto a request, or ``None``
     when the argv is not in the table."""
-    if args and args[0] in ("issue", "pr"):
-        return _json_row(args, long_call)
     if not args or args[0] != "api":
         return None
     return _rest_row(args, long_call)

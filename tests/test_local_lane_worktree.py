@@ -36,9 +36,16 @@ from pathlib import Path
 
 import pytest
 
+import charlie_work.local_lane as local_lane
 import charlie_work.worktree as worktree_module
-from _worktree_fixtures import _git
+from _git_probe_arrangements import _detached_checkout_with_branch
+from _git_probe_faults import EXIT_128, TIMEOUT, fault_operation
+from _worktree_fixtures import (
+    _git,
+    _wt_scratch as _register_wt_scratch,  # noqa: F401
+)
 from charlie_work.local_lane import ensure_branch_worktree, worktree_for_branch
+from charlie_work.subprocess_runner import RunResult
 
 
 @pytest.fixture
@@ -141,3 +148,37 @@ class TestLocalLanePrimitives:
         assert wt is not None and wt.is_dir()
         assert wt == worktree_for_branch(repo, "agent/issue-7-x")
         assert ensure_branch_worktree(spelled, "agent/issue-7-x", worktrees_dir) == wt
+
+
+@pytest.mark.parametrize(
+    "faulted",
+    [None, TIMEOUT, EXIT_128],
+    ids=["unfaulted", "is_ancestor_timeout", "is_ancestor_exit_128"],
+)
+def test_local_merge_fast_forward_check(
+    faulted: RunResult | None,
+    wt_scratch: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base, tip = _detached_checkout_with_branch(wt_scratch)
+    worktrees_dir = wt_scratch / "merge-worktrees"
+    worktrees_dir.mkdir()
+    if faulted is not None:
+        fault_operation(monkeypatch, local_lane, "rev_list_left_right_count", faulted)
+
+    outcome = local_lane.merge_branch_into_base(
+        repo,
+        "main",
+        "agent/y",
+        worktrees_dir=worktrees_dir,
+    )
+
+    assert outcome.status == "merged"
+    if faulted is None:
+        assert outcome.fast_forward is True
+        assert outcome.merged_sha == tip
+    else:
+        assert outcome.fast_forward is False
+        assert outcome.detail.endswith("(--no-ff)")
+        parents = _git(repo, "rev-list", "--parents", "-n1", "main").stdout.strip().split()
+        assert parents[1:] == [base, tip]

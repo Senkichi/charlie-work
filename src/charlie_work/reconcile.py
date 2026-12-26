@@ -89,35 +89,12 @@ class DriftItem:
     fix_actions: tuple[str, ...]
     remove_labels: tuple[str, ...] = ()
     add_labels: tuple[str, ...] = ()
-    branch: str | None = None
-    base_branch: str | None = None
     # Target value for a state["issues"/"prs"][n]["status"] rewrite. Only
     # populated by drift kinds whose fix is a pure status recomputation
     # (issue_active_label_with_open_pr, issue_status_normalized,
     # pr_status_normalized) -- None means "clear the status key" for those
     # kinds, and is simply unused (not "clear") for every other kind.
     new_status: str | None = None
-    # set_throttled_until's reason/adapter_kind for a provider_throttle_detected
-    # item -- carried as fields rather than parsed back out of fix_actions so
-    # apply_fixes can thread them through exactly as detect_drift computed them.
-    # Unused by every other kind.
-    throttle_reason: str | None = None
-    throttle_adapter_kind: str | None = None
-    # The dead session's stamped role-chain ``(harness, model)`` (issue
-    # #2279), read off its sidecar while ``detect_drift`` still has it.
-    throttle_harness: str | None = None
-    throttle_model: str | None = None
-    # Issue #978: structured "why" for session_failed_relabeled drift items,
-    # so the machine-readable reason is not buried only in the free-text
-    # ``detail`` string. ``reason`` is the canonical path identifier (e.g.
-    # "dead_session_no_open_pr"); ``failure_kind`` is the classifier's
-    # optional refinement (may be None when classification was inconclusive).
-    # Both are threaded into the ``reconcile`` event payload by apply_fixes.
-    # ``failure_kind`` is also the payload a ``dead_worker_failure_kind``
-    # item (#1917) stamps onto the issue entry. ``reason`` stays unused by
-    # every other kind.
-    reason: str | None = None
-    failure_kind: str | None = None
     # Issue #1402: structured "why" for ``mergequeue_revoked`` drift items, so
     # ``merge_ready`` can distinguish reconcile's own cooperative self-revocation
     # (stale-head approval, pending carry-forward re-validation -- the #819 gap
@@ -396,8 +373,6 @@ def detect_all_drift(
     repo_root: Path | None = None,
     state_path: Path | None = None,
     now: datetime | None = None,
-    host_effects: bool = True,
-    skip_dead_session_sweep: bool = False,
 ) -> list[DriftItem]:
     """Run one snapshot-backed detection round in the detectors' round order."""
     snapshot = gather_drift_snapshot(gh, config, repo_root=repo_root, now=now)
@@ -407,8 +382,6 @@ def detect_all_drift(
             state,
             config,
             repo_root=repo_root,
-            skip_dead_session_sweep=skip_dead_session_sweep,
-            host_effects=host_effects,
             state_path=state_path,
             now=snapshot.now,
             snapshot=snapshot,
@@ -1124,8 +1097,6 @@ def detect_drift(
     config: OrchestratorConfig,
     *,
     repo_root: Path | None = None,
-    skip_dead_session_sweep: bool = False,
-    host_effects: bool = True,
     state_path: Path | None = None,
     now: datetime | None = None,
     snapshot: DriftSnapshot | None = None,
@@ -2781,11 +2752,6 @@ def apply_fixes(
                         add_labels=item.add_labels,
                     )
 
-        # Issue #978: thread the structured ``reason``/``failure_kind`` onto
-        # the reconcile event payload so the machine-readable "why" is not
-        # buried only in the free-text ``detail`` string. Only included when
-        # the drift item carries them (session_failed_relabeled kinds); other
-        # kinds leave the payload shape unchanged.
         reconcile_payload: dict[str, Any] = {
             "kind": item.kind,
             "issue_number": item.issue_number,
@@ -2793,10 +2759,6 @@ def apply_fixes(
             "fix_actions": list(item.fix_actions),
             "detail": item.detail,
         }
-        if item.reason is not None:
-            reconcile_payload["reason"] = item.reason
-        if item.failure_kind is not None:
-            reconcile_payload["failure_kind"] = item.failure_kind
         if item.mergequeue_revoked_reason is not None:
             reconcile_payload["mergequeue_revoked_reason"] = item.mergequeue_revoked_reason
         new_state = append_event(

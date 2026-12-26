@@ -228,6 +228,16 @@ def _run(argv: list[str], cwd: Path, via: GitExec) -> RunResult:
     return run(argv, cwd=cwd, timeout_seconds=via.local_seconds)
 
 
+def has_origin(cwd: Path, *, via: GitExec = DEFAULT_EXEC) -> Answer:
+    argv = ["git", "remote", "get-url", "origin"]
+    result = _run(argv, cwd, via)
+    if result.returncode == 0 and not result.timed_out:
+        return Answer(Tri.YES)
+    if result.returncode == 2 and not result.timed_out:
+        return Answer(Tri.NO)
+    return Answer(Tri.INCONCLUSIVE, failure=_run_failure("get_url", argv, result))
+
+
 def ref_tip(cwd: Path, ref: str, *, via: GitExec = DEFAULT_EXEC) -> RefTip:
     """Answer where ``ref`` points, without peeling it to a commit."""
     try:

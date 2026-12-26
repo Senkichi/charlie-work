@@ -85,12 +85,9 @@ def test_github_dry_run_skips_mutating_command(tmp_path: Path) -> None:
 
 
 def test_github_dry_run_allows_readonly_command(tmp_path: Path) -> None:
-    reply = ok(
-        {"data": {"repository": {"issues": {"nodes": [], "pageInfo": {"hasNextPage": False}}}}}
-    )
-    gh, http, _ = make_github(tmp_path, dry_run=True, http=FakeAdapter("http", [reply]))
+    gh, http, _ = make_github(tmp_path, dry_run=True, http=FakeAdapter("http", [ok([])]))
 
-    gh.run(["issue", "list", "--label", "x", "--json", "number"], json_output=True)
+    gh.issue_list(labels=["x"])
 
     assert len(http.calls) == 1  # read-only command still executes under dry-run
 
@@ -102,12 +99,6 @@ def test_is_mutating_classifies_readonly_and_mutating() -> None:
     a mutating shape has no row at all, so ``GitHub.run`` refuses it rather than
     guessing at a classification.
     """
-    for readonly in (
-        ["issue", "list", "--json", "number"],
-        ["pr", "view", "1", "--json", "state"],
-        ["pr", "checks", "1", "--json", "name"],
-    ):
-        assert request_for_argv(readonly).request.is_mutation is False
     for mutating in (["pr", "merge", "1"], ["issue", "edit", "1"], ["label", "create", "x"]):
         assert request_for_argv(mutating) is None
     assert request_for_argv(["run", "cancel", "7"]) is None
