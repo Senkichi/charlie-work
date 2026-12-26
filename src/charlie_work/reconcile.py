@@ -32,11 +32,8 @@ from pathlib import Path
 from types import MappingProxyType
 from typing import Any
 
-from . import host as _host, host_routing, reconcile_salvage, reconcile_worker_sweep, worker_fate
-from .config import (
-    DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS,
-    OrchestratorConfig,
-)
+from . import host as _host, host_routing
+from .config import OrchestratorConfig
 from .escalation import (
     _escalate_issue,
     _escalation_edge,
@@ -72,7 +69,6 @@ from .state import (
     append_event,
     is_claim_stale,
     load_state_locked,
-    set_throttled_until,
     utc_now,
     without_review_dispatch_claim,
 )
@@ -442,19 +438,38 @@ def _fetch_issue_list(gh: GitHubLike) -> list[dict[str, Any]]:
     return gh.issue_list(state="all")
 
 
+def _worker_issue_sets(
+    config: OrchestratorConfig, repo_root: Path
+) -> tuple[frozenset[int], frozenset[int]]:
+    from .worker import iter_workers
+
+    sessions_dir = resolved_layout(config, repo_root).sessions_dir
+    if not sessions_dir.is_dir():
+        return frozenset(), frozenset()
+    live_issues: set[int] = set()
+    sidecar_issues: set[int] = set()
+    for worker in iter_workers(sessions_dir):
+        sidecar_issues.add(worker.issue_number)
+        if worker.is_alive():
+            live_issues.add(worker.issue_number)
+    return frozenset(live_issues), frozenset(sidecar_issues)
+
+
 @dataclass(frozen=True)
 class DriftSnapshot:
     prs: tuple[dict[str, Any], ...]
     issues: tuple[dict[str, Any], ...]
     now: datetime
     check_runs_by_head: Mapping[str, list[dict[str, Any]] | None] = field(default_factory=dict)
+    live_worker_issues: frozenset[int] = frozenset()
+    sidecar_issues: frozenset[int] = frozenset()
 
 
 def gather_drift_snapshot(
     gh: GitHubLike,
     config: OrchestratorConfig,
     *,
-    repo_root: Path | None = None,  # noqa: ARG001 -- the later Worker read uses it
+    repo_root: Path | None = None,
     now: datetime | None = None,
 ) -> DriftSnapshot:
     """Gather the GitHub facts one Reconcile detection round shares."""
@@ -482,11 +497,18 @@ def gather_drift_snapshot(
         if head_sha not in check_runs_by_head:
             check_runs_by_head[head_sha] = gh.commit_check_runs(head_sha)
 
+    live_worker_issues: frozenset[int] = frozenset()
+    sidecar_issues: frozenset[int] = frozenset()
+    if repo_root is not None:
+        live_worker_issues, sidecar_issues = _worker_issue_sets(config, repo_root)
+
     return DriftSnapshot(
         prs=tuple(prs),
         issues=tuple(issues),
         now=round_now,
         check_runs_by_head=MappingProxyType(check_runs_by_head),
+        live_worker_issues=live_worker_issues,
+        sidecar_issues=sidecar_issues,
     )
 
 
@@ -1240,53 +1262,6 @@ def detect_drift(
     now: datetime | None = None,
     snapshot: DriftSnapshot | None = None,
 ) -> list[DriftItem]:
-    """Read-only comparison of GitHub reality against ``state``.
-
-    Given a snapshot it issues no list query; without one it issues exactly
-    two ``gh.run`` list queries (all PRs, all issues). It performs every
-    drift check against those two in-memory snapshots — no per-item ``gh``
-    calls. ``state_path``, if given, additionally allows the
-    stale-``human_needed`` check (issue #947, below) to fall back to
-    ``events.db`` for issues escalated before that check shipped; passing
-    ``None`` (the default, and what every pre-#947 caller/test still passes)
-    simply narrows that one check to its state.json-only tiers, not a fourth
-    ``gh.run`` call.
-
-    If ``repo_root`` is provided, also checks for dead sessions and classifies
-    their failures to update the provider throttle state.
-
-    ``skip_dead_session_sweep`` (merge-lane-recovery §6-B): when True, the
-    confirmed-dead-session classify+reap block below is skipped entirely,
-    while live-session tracking and launch-stalled detection (both gated on
-    the same ``repo_root is not None`` check, immediately above it) still
-    run. This lane predates issue #343 and never adopted its single
-    enforcement point (``classify_worker_health`` + the
-    ``max_inconclusive_probe_deferrals`` grace cap) — it goes straight from
-    "pid not alive" to classify-and-reap on the very first sighting. That
-    was safe as long as this function was reachable only from manual
-    ``mop-up --fix``, run by an operator who has already independently
-    satisfied themselves the session is really gone. It stops being safe once
-    ``detect_drift`` runs automatically inside the main loop
-    (``_maybe_reconcile_drift``): the loop's own stall/dead lanes
-    (``_detect_and_handle_stalled_sessions`` /
-    ``_classify_dead_sessions_and_update_throttle_state``) already ran this
-    exact same pass, immediately before reconcile, and may have deliberately
-    *deferred* a not-yet-confirmed-dead session to preserve its grace budget.
-    Re-scanning the same ``sessions_dir`` a few calls later with no memory of
-    that decision reaps the sidecar out from under the grace period,
-    silently halving it every 30 minutes. The periodic in-loop caller passes
-    True for this reason; ``mop-up --fix`` (and every existing caller/test)
-    defaults to False and keeps today's full behavior.
-
-    ``host_effects`` (issue #3343): when False, the Worker sweep
-    (``reconcile_worker_sweep.sweep_worker_sessions``) only reads Worker
-    Sidecars, recording live Workers and which issues still have one. No
-    Worker process is signalled and no Sidecar is written, stamped or
-    unlinked, so the launch-stall and confirmed-dead blocks (and the drift
-    items only they emit) are skipped entirely. Read-only and dry-run
-    Reconcile pass False; the default True keeps today's behaviour for
-    every other caller.
-    """
     threshold = config.runtime.graphql_rate_limit_threshold
     sufficient, remaining, reset_at = gh.check_graphql_rate_limit(threshold)
     if not sufficient:
@@ -1398,13 +1373,6 @@ def detect_drift(
         )
         if _issue_num is not None:
             linked_pr_numbers_by_issue.setdefault(_issue_num, set()).add(int(_pr_num))
-    # Track issues already handled by session relabel to avoid double-emission
-    # with issue_active_label_no_open_pr (both fire for dead-session-with-no-PR-ever)
-    issues_handled_by_session_relabel: set[int] = set()
-    # Track issues with live sessions to avoid false-positive drift detection
-    # (issue #214: don't strip labels from workers that are still running)
-    live_session_issue_numbers: set[int] = set()
-    sidecar_issue_numbers: set[int] = set()
     # Track issues whose status was already recomputed by
     # issue_active_label_with_open_pr below, so the status-normalization sweep
     # doesn't also emit a second, duplicate drift item for the same issue in
@@ -1738,25 +1706,14 @@ def detect_drift(
                 )
             )
 
-    # Detect dead sessions and classify failures for provider throttle state
-    # This must happen AFTER the PR loop (to populate open_prs_by_issue) but BEFORE
-    # the issue loop (to populate issues_handled_by_session_relabel for mutual exclusion)
-    if repo_root is not None:
-        # The round keeps the single ``now`` it sampled.
-        reconcile_worker_sweep.sweep_worker_sessions(
-            config=config,
-            repo_root=repo_root,
-            drift=drift,
-            open_prs_by_issue=open_prs_by_issue,
-            issues_by_number=issues_by_number,
-            labels_cfg=labels_cfg,
-            live_session_issue_numbers=live_session_issue_numbers,
-            sidecar_issue_numbers=sidecar_issue_numbers,
-            issues_handled_by_session_relabel=issues_handled_by_session_relabel,
-            host_effects=host_effects,
-            skip_dead_session_sweep=skip_dead_session_sweep,
-            now=now,
-        )
+    if snapshot is not None:
+        live_session_issue_numbers = snapshot.live_worker_issues
+        sidecar_issue_numbers = snapshot.sidecar_issues
+    elif repo_root is not None:
+        live_session_issue_numbers, sidecar_issue_numbers = _worker_issue_sets(config, repo_root)
+    else:
+        live_session_issue_numbers = frozenset()
+        sidecar_issue_numbers = frozenset()
 
     for issue in issues:
         issue_number = int(issue["number"])
@@ -1932,28 +1889,14 @@ def detect_drift(
                 )
             continue
 
-        # Skip issue_active_label_no_open_pr if already handled by session relabel
-        # (both fire for dead-session-with-no-PR-ever scenario), if the session
-        # is still alive (issue #214: don't strip labels from running workers),
-        # or if the issue's Worker Sidecar still exists: the dead-worker sweep
-        # owns that Worker's disposition, so this backstop must not return the
-        # issue to Ready behind it.
-        # Terminal-labeled issues are excluded: a repair pass must never make a
-        # human-needed/done issue dispatchable again by adding `ready` back.
         if (
             active_present
             and not terminal_present
             and not prs_linking_issue.get(issue_number)
-            and issue_number not in issues_handled_by_session_relabel
             and issue_number not in live_session_issue_numbers
             and issue_number not in sidecar_issue_numbers
             and _issue_state(issue) == "OPEN"
         ):
-            # Issue #417: this is the label-keyed backstop for an issue whose
-            # Sidecar is already gone. Removing the stale active label without
-            # also ensuring `ready` is present left the issue with no
-            # dispatch-eligible label at all -- fixed here to mirror the
-            # sibling `session_failed_relabeled` kind below.
             needs_ready = labels_cfg.ready not in issue_labels
             fix_actions = [
                 f"remove label '{label}' from issue #{issue_number}"
@@ -1998,7 +1941,6 @@ def detect_drift(
             if (
                 (stale_active or needs_pr_open)
                 and not terminal_present
-                and issue_number not in issues_handled_by_session_relabel
                 and issue_number not in live_session_issue_numbers
                 # Issue #1092: state corroborates the label -- some router is
                 # deliberately holding this issue in a lane and will re-set both
@@ -2984,145 +2926,6 @@ def apply_fixes(
                         kind=item.kind,
                         issue_number=item.issue_number,
                         pr_number=item.pr_number,
-                        detail=item.detail,
-                        fix_actions=tuple(fix_actions),
-                        remove_labels=item.remove_labels,
-                        add_labels=item.add_labels,
-                    )
-
-        elif item.kind == "provider_throttle_detected":
-            # Extract throttled_until from fix_actions
-            for action in item.fix_actions:
-                if action.startswith("set throttled_until="):
-                    throttled_until = action.split("=", 1)[1]
-                    new_state = set_throttled_until(
-                        new_state,
-                        throttled_until,
-                        source="reconcile_apply_fixes",
-                        reason=item.throttle_reason,
-                        adapter_kind=item.throttle_adapter_kind,
-                        harness=item.throttle_harness,
-                        model=item.throttle_model,
-                        state_path=state_path,
-                    )
-                    break
-
-        elif item.kind == "dead_worker_failure_kind":
-            # Issue #1917: persist the dead worker's classification on the issue
-            # entry so the orphan sweep can exempt provider-throttle deaths from
-            # its timed reap and redispatch cap. Never invents an issue entry.
-            # Written via ``worker_fate.persist_failure`` (``throttled_until=None``:
-            # the window has its own item above); only the stamped entry is folded
-            # back into ``new_issues``.
-            if item.issue_number is not None and item.failure_kind is not None:
-                issue_key = str(item.issue_number)
-                persisted = worker_fate.persist_failure(
-                    new_state,
-                    item.issue_number,
-                    worker_fate.FailureEvidence(
-                        kind=item.failure_kind, throttled_until=None, fresh=True
-                    ),
-                    adapter_kind=None,
-                    now=datetime.now(UTC),
-                    source="reconcile_apply_fixes",
-                )
-                stamped_issue = persisted.get("issues", {}).get(issue_key)
-                if isinstance(stamped_issue, dict) and issue_key in new_issues:
-                    new_issues[issue_key] = stamped_issue
-
-        elif item.kind == "session_failed_escalated":
-            # Issue #261: worker was killed by a push-gate hook — escalate
-            # via the same "redispatch_escalated" label edge workflow.py's
-            # reaper uses, instead of relabeling to ready.
-            # Issue #1266: this DriftItem is only ever raised when
-            # failure_kind is in DETERMINISTIC_ESCALATION_FAILURE_KINDS or
-            # DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS (see
-            # detect_drift) -- the exact gate workflow.py's own dead-session
-            # reapers use to resolve reason_class. This is a first-escalation
-            # path (reconcile.py detected a dead worker before any
-            # workflow.py sweep did), not a label-repair path, so it must
-            # independently resolve the reason_class from the carried
-            # failure_kind rather than hardcoding it -- otherwise the same
-            # dead-worker condition lands on a different label purely
-            # because reconcile.py's drift pass caught it first.
-            # Issue #807: a worktree_unsafe_local_commits death is a judgment
-            # call (reason_class="judgment", lands human_needed), not a
-            # mechanical one (reason_class="mechanical", lands
-            # operator_queue). Hardcoding "mechanical" here reproduced the
-            # #807 bug through the reconcile.py path.
-            if item.issue_number is not None:
-                deterministic_judgment = (
-                    item.failure_kind in DETERMINISTIC_JUDGMENT_ESCALATION_FAILURE_KINDS
-                )
-                reason_class = "judgment" if deterministic_judgment else "mechanical"
-                edge = _escalation_edge("redispatch_escalated", reason_class)
-                result = transition(
-                    gh,
-                    config.labels,
-                    item.issue_number,
-                    edge,
-                    state_path=state_path,
-                    repo=repo_name,
-                    pr_number=item.pr_number,
-                    cause=item.kind,
-                )
-                fix_actions = list(item.fix_actions)
-                if result.outcome != TransitionOutcome.APPLIED:
-                    fix_actions.append(
-                        f"transition outcome: {result.outcome.value}, "
-                        f"add_failures: {result.add_failures}, "
-                        f"remove_failures: {result.remove_failures}"
-                    )
-                    item = DriftItem(
-                        kind=item.kind,
-                        issue_number=item.issue_number,
-                        pr_number=item.pr_number,
-                        detail=item.detail,
-                        fix_actions=tuple(fix_actions),
-                        remove_labels=item.remove_labels,
-                        add_labels=item.add_labels,
-                    )
-
-        # Issue #2262: a no-PR backend cannot publish; the sweep's park lane
-        # owns local salvage and this item stays report-only via the event.
-        elif item.kind == "session_unpublished_work_salvaged" and publishes_pull_requests(gh):
-            # Issue #252: push the completed branch, create a PR, and move labels to pr_open.
-            # If any step fails, fall back to the normal relabel-to-ready path.
-            if item.issue_number is not None and item.branch and item.base_branch:
-                item = reconcile_salvage.apply_unpublished_work_salvage(
-                    gh, config, item, state_path=state_path
-                )
-
-        elif item.kind == "session_failed_relabeled":
-            # Issue #118: reconcile labels for dead sessions with no open PR.
-            # The item's computed sets strip the active labels and carry
-            # ``ready`` when it is missing; routing them through the seam
-            # records the return to ``ready`` (issue #2226).
-            if item.issue_number is not None:
-                # write-gate-exempt(issue=2226): apply_fixes is out-of-wave raw territory (no write_gate param; reachable only when `fix and not dry_run`).
-                label_result = apply_issue_labels(
-                    gh,
-                    config.labels,
-                    item.issue_number,
-                    add=item.add_labels,
-                    remove=item.remove_labels,
-                    to_state="ready",
-                    state_path=state_path,
-                    repo=repo_name,
-                    cause=item.reason or item.kind,
-                )
-                label_ok = label_result.ok
-                # Record label-write failures in the event
-                fix_actions = list(item.fix_actions)
-                if not label_ok:
-                    fix_actions.append("label_write_failed: true")
-                    # Replace item with updated fix_actions for event emission
-                    item = DriftItem(
-                        kind=item.kind,
-                        issue_number=item.issue_number,
-                        pr_number=item.pr_number,
-                        reason=item.reason,
-                        failure_kind=item.failure_kind,
                         detail=item.detail,
                         fix_actions=tuple(fix_actions),
                         remove_labels=item.remove_labels,
