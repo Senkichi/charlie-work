@@ -1,48 +1,3 @@
-"""Bounded retry of a dead worker's failed salvage push (issue #2847).
-
-The orphan sweep publishes a dead worker's committed-but-unpushed work once
-(``worktree.salvage_push_stranded_commits``). A transient failure of that one
-push -- ``push_failed: command timed out after 60s`` through a repo's pre-push
-gate on a loaded host -- used to be final: nothing retried it, the next
-redispatch found the commit sitting in the worktree, and the refuse-to-reset
-guard classified it as divergent local work
-(``worktree_unsafe_local_commits``, a judgment escalation, #807).
-
-``create_worktree`` calls :func:`retry_failed_salvage_push` before any of its
-guards. The retry runs only when ALL of these hold, so a real second writer
-still escalates exactly as before:
-
-- the newest salvage outcome recorded for the issue's branch is a
-  ``salvage_push_failed`` whose error is a *timeout* of the push
-  (:func:`is_transient_push_failure`);
-- the issue has attempts left (``dispatch.salvage_push_retries``, counted in
-  ``state["issues"][n]["salvage_push_retries"]``);
-- ``salvage_push_stranded_commits`` still finds a push to make. It re-probes
-  the remote every time and only fast-forwards (or creates an absent branch),
-  so a remote that moved since the failure surfaces as a ``skip_reason``
-  (``diverged``, ``remote_head_not_local``) rather than a push. An ancestry
-  probe that could not answer is ``ancestry_failed`` (transient), not
-  ``diverged``.
-
-Transient means a timeout and nothing else, deliberately. ``push_branch``
-records ``result.error or result.stderr`` and ``run_captured`` always sets
-``error`` on a failure -- ``command exited N`` or ``command timed out after
-Ns`` -- so a rejection's stderr (non-fast-forward, protected branch, a
-failing pre-push or pre-receive hook) is never in the recorded text and
-cannot be told apart from any other non-zero exit. Matching rejection wording
-would never match; allow-listing the one signature that IS distinguishable
-makes every other failure fall closed to the guards.
-
-The retry's own result is then handled by cause (:data:`TRANSIENT_SKIPS`,
-:data:`ON_ORIGIN_SKIPS`, :data:`FALL_THROUGH_SKIPS`): a skip that says the probe
-itself failed defers the launch like a failed push; a skip that says the work
-is already on origin counts as landed; a skip that says someone else writes
-the branch falls through to the guards.
-
-Kept out of ``worktree.py`` (file-size ratchet, #1442): the policy has no git
-dependency of its own -- the caller passes the push as a callable.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -52,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from . import state as _state
+from .git_probes import PushStatus
 
 logger = logging.getLogger(__name__)
 
@@ -61,10 +17,7 @@ SALVAGE_PUSHED = "salvage_pushed_stranded_commits"
 # of any other shape (a skip reason, a probe failure) is not a failed push.
 PUSH_FAILED_PREFIX = "push_failed:"
 RETRY_COUNT_FIELD = "salvage_push_retries"
-
-# ``run_captured``'s wording for a command that hit its timeout:
-# ``command timed out after {N}s`` -- the one failure of the push that says
-# nothing was refused. Every other recorded failure is ``command exited N``.
+PUSH_TRANSIENT_FIELD = "push_transient"
 _TIMEOUT_MARKER = "timed out after"
 
 # ``SalvagePushResult.skip_reason`` values, classified by what a retry should do
@@ -101,13 +54,11 @@ def skip_kind(skip_reason: str | None) -> str:
     return (skip_reason or "").partition(":")[0]
 
 
-def is_transient_push_failure(error: str | None) -> bool:
-    """True when ``error`` is a timeout of the salvage push itself.
+def is_transient_push_status(status: PushStatus) -> bool:
+    return status is not PushStatus.REJECTED
 
-    An allow-list on purpose: see the module docstring for why a rejection
-    cannot be recognised in the text production records, so anything that is
-    not positively a timeout is treated as final.
-    """
+
+def is_transient_push_failure(error: str | None) -> bool:
     text = error or ""
     return text.startswith(PUSH_FAILED_PREFIX) and _TIMEOUT_MARKER in text
 
@@ -134,6 +85,7 @@ class SalvageRetryOutcome:
     limit: int = 0
     error: str | None = None
     skip_reason: str | None = None
+    push_transient: bool | None = None
 
     @property
     def on_origin(self) -> bool:
@@ -142,16 +94,12 @@ class SalvageRetryOutcome:
 
     @property
     def defer(self) -> bool:
-        """True when the launch is worth deferring for another redispatch.
-
-        The push timed out, or the probe could not tell, and attempts remain.
-        A refused push, a moved remote or a live writer never defers.
-        """
         if not self.attempted or self.on_origin or self.attempt >= self.limit:
             return False
-        return (
-            is_transient_push_failure(self.error) or skip_kind(self.skip_reason) in TRANSIENT_SKIPS
-        )
+        push_transient = self.push_transient
+        if push_transient is None:
+            push_transient = is_transient_push_failure(self.error)
+        return push_transient or skip_kind(self.skip_reason) in TRANSIENT_SKIPS
 
     @property
     def reason(self) -> str | None:
@@ -175,13 +123,6 @@ def _event_matches(event: Any, issue_number: int, branch: str) -> Mapping[str, A
 def latest_retryable_failure(
     state: Mapping[str, Any], issue_number: int, branch: str
 ) -> Mapping[str, Any] | None:
-    """Payload of the newest salvage outcome for this branch, if it is a retryable failure.
-
-    Derived from the event ring, so there is no marker to go stale: a later
-    ``salvage_pushed_stranded_commits`` for the branch (the work is on origin)
-    or a non-transient failure supersedes an older failure. ``None`` when the
-    newest outcome is anything but a ``push_failed`` that timed out.
-    """
     for event in reversed(state.get("events") or []):
         payload = _event_matches(event, issue_number, branch)
         if payload is None:
@@ -191,7 +132,12 @@ def latest_retryable_failure(
             return None
         if kind == SALVAGE_PUSH_FAILED:
             error = payload.get("error")
-            return payload if isinstance(error, str) and is_transient_push_failure(error) else None
+            if not isinstance(error, str) or not error.startswith(PUSH_FAILED_PREFIX):
+                return None
+            transient = payload.get(PUSH_TRANSIENT_FIELD)
+            if isinstance(transient, bool):
+                return payload if transient else None
+            return payload if is_transient_push_failure(error) else None
     return None
 
 
@@ -270,6 +216,8 @@ def _record_outcome(
     elif result.error:
         kind = SALVAGE_PUSH_FAILED
         payload["error"] = result.error
+        if result.push_transient is not None:
+            payload[PUSH_TRANSIENT_FIELD] = result.push_transient
     else:
         # A skip that is not a landing (probe failure, moved remote, live
         # writer, ...): no push was made and nothing failed, so there is no
@@ -340,4 +288,5 @@ def retry_failed_salvage_push(
         limit=limit,
         error=result.error,
         skip_reason=result.skip_reason,
+        push_transient=result.push_transient,
     )
