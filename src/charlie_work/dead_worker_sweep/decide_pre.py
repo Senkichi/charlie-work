@@ -101,6 +101,8 @@ def _salvage_flow(
                 heads[number] = result.new_remote_sha
         elif result.error:
             payload["error"] = result.error
+            if result.push_transient is not None:
+                payload["push_transient"] = result.push_transient
             events.append(("salvage_push_failed", payload))
     return tuple(events), heads
 
