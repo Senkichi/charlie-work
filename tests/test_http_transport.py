@@ -55,7 +55,6 @@ from charlie_work.github_transport import (
     Response,
     RestRequest,
 )
-from charlie_work.github_transport.json_read import JsonRead
 from charlie_work.github_transport.legacy_argv import request_for_argv
 from charlie_work.instrumentation import query_events
 from charlie_work.transient_errors import is_transient_network_error
@@ -145,8 +144,6 @@ def test_graphql_mutation_is_not_candidate():
 # download); every other shape below has no row at all.
 _MODELLED_ELSEWHERE = {
     ("api", "repos/{owner}/{repo}/actions/jobs/1/logs"): RestRequest,
-    ("issue", "list", "--json", "number"): JsonRead,
-    ("pr", "view", "1", "--json", "state"): JsonRead,
 }
 
 
