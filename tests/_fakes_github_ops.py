@@ -12,11 +12,14 @@ from typing import Any, Literal
 from ci_fleet.github import GitHubError
 
 from charlie_work.github_capabilities._base import GitHubRunResult
+from charlie_work.github_capabilities._field_probes import field_list_probes
+from charlie_work.github_capabilities.diagnostics import FieldListCheck
 from charlie_work.github_capabilities.listings import (
     _normalize_reconcile_issue,
     _normalize_reconcile_pr,
     read_listing_pages,
 )
+from charlie_work.github_capabilities.transport import RECONCILE_ISSUE_FIELDS, RECONCILE_PR_FIELDS
 from charlie_work.github_capabilities.workflow_runs import (
     RunCommand,
     WORKFLOW_RUN_ROW_FIELDS,
@@ -98,6 +101,16 @@ class NamedOpsFake:
             return op_ok("")
 
         return self.ops.resolve("auth_status", (), {}, default=default)
+
+    def field_list_report(self) -> tuple[FieldListCheck, ...]:
+        def default() -> tuple[FieldListCheck, ...]:
+            probes = field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS)
+            return tuple(
+                FieldListCheck(constant, len(fields.split(",")))
+                for constant, fields, _probe in probes
+            )
+
+        return self.ops.resolve("field_list_report", (), {}, default=default)
 
     def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
         def default() -> GitHubRunResult:

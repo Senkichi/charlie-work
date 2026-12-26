@@ -14,6 +14,9 @@ from typing import Any, Literal, NoReturn
 from ci_fleet.github import GitHubError
 
 from charlie_work.github_capabilities._base import GitHubRunResult
+from charlie_work.github_capabilities._field_probes import field_list_probes
+from charlie_work.github_capabilities.diagnostics import FieldListCheck
+from charlie_work.github_capabilities.transport import RECONCILE_ISSUE_FIELDS, RECONCILE_PR_FIELDS
 from charlie_work.github_capabilities.workflow_runs import RunCommand
 
 NO_REMOTE = "local-file issue source: this repo has no GitHub remote"
@@ -76,6 +79,14 @@ class NoRemoteTimeline:
 class NoRemoteDiagnostics:
     def auth_status(self) -> GitHubRunResult:
         return no_remote_result()
+
+    def field_list_report(self) -> tuple[FieldListCheck, ...]:
+        probes = field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS)
+        unavailable = no_remote_result().error or NO_REMOTE
+        return tuple(
+            FieldListCheck(constant, len(fields.split(",")), unavailable=unavailable)
+            for constant, fields, _probe in probes
+        )
 
 
 class NoRemoteLookups:

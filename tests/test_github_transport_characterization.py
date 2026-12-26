@@ -76,7 +76,7 @@ def test_a_graphql_error_renders_as_the_api_message(tmp_path: Path) -> None:
     reply = graphql_failure("Could not resolve to a PullRequest with the number of 9.")
     gh, _http, _ = make_github(tmp_path, http=FakeAdapter("http", [reply]))
 
-    result = gh.run(["pr", "view", "9", "--json", "number"], allow_failure=True)
+    result = gh.pr_merge_state(9)
 
     assert result.ok is False
     assert "Could not resolve to a PullRequest" in result.error

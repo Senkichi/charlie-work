@@ -210,7 +210,7 @@ def test_killed_holder_releases_its_slot(tmp_path: Path) -> None:
         assert _locked(slots, 1)
     finally:
         _force_kill(holder)
-    assert not _locked(slots, 1)
+    _wait_for(lambda: not _locked(slots, 1))
 
 
 def test_run_under_threshold_never_takes_a_slot(tmp_path: Path) -> None:
