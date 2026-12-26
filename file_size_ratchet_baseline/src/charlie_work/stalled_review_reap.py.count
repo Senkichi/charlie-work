@@ -1,4 +1,4 @@
-1600
+1000
 # Issue #2086: +6 lines for the `adapter_kind` kwarg on
 # _set_reviewer_quota_exhausted_with_backoff, the `reason`/`adapter_kind`
 # provenance keys it stamps on the reviewer_quota record, and the sweep call

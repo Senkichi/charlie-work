@@ -1,4 +1,4 @@
-2200
+2000
 # Issue #1944: +12 lines for dispatch.archive_unreachable_local_commits bool
 # validation coverage (rejects a "false" string, accepts a real bool) in
 # build_config_from_data. Every dispatch.* validation test lives in
