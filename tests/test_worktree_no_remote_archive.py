@@ -22,6 +22,7 @@ from pathlib import Path
 
 import pytest
 
+import charlie_work.subprocess_runner as subprocess_runner
 from _worktree_fixtures import (
     REJECTED_PUSH_MESSAGE,
     _clone_repo,
@@ -31,8 +32,10 @@ from _worktree_fixtures import (
     _seed_diverged_branch,
 )
 from _worktree_fixtures import _wt_scratch as _register_wt_scratch  # noqa: F401 -- registers the wt_scratch fixture: worker sandboxes redirect TEMP/TMPDIR deep inside the checkout, where tmp_path-derived repo roots overrun git's internal worktree-path buffer (``git worktree add`` exits 128)
+from charlie_work import worktree_archive
 from charlie_work.config import DispatchConfig, OrchestratorConfig
 from charlie_work.instrumentation import query_events
+from charlie_work.subprocess_runner import RunResult
 from charlie_work.worktree import WorktreeUnsafeError, create_worktree, remove_worktree
 
 
@@ -286,3 +289,65 @@ def test_no_remote_archive_emits_event(wt_scratch: Path) -> None:
     assert payload["archive_ref"] == f"archive/{branch}-{_today()}"
     assert payload["tip_sha"] == old_tip
     assert payload["issue_number"] == 205
+
+
+def test_archive_name_probe_reads_through_the_default_git_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo"
+    _init_repo(repo_root)
+    branch = "agent/archive-probe"
+    tip_sha = _seed_diverged_branch(repo_root, branch)
+    delegate = subprocess_runner.run_captured
+    calls: list[tuple[list[str], Path, int]] = []
+
+    def recorder(command: list[str], *, cwd: Path, timeout_seconds: int) -> RunResult:
+        calls.append((list(command), cwd, timeout_seconds))
+        return delegate(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(subprocess_runner, "run_captured", recorder)
+
+    expected_name = f"archive/{branch}-{_today()}"
+
+    assert (
+        worktree_archive._archive_unreachable_branch_tip(repo_root, branch, tip_sha)
+        == expected_name
+    )
+    assert (
+        ["git", "rev-parse", "--verify", "-q", f"refs/heads/{expected_name}"],
+        repo_root,
+        60,
+    ) in calls
+
+
+def test_archive_refuses_when_the_name_probe_is_inconclusive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo_root = tmp_path / "repo"
+    _init_repo(repo_root)
+    branch = "agent/archive-inconclusive"
+    tip_sha = _seed_diverged_branch(repo_root, branch)
+    delegate = subprocess_runner.run_captured
+    expected_name = f"archive/{branch}-{_today()}"
+    probe_argv = ["git", "rev-parse", "--verify", "-q", f"refs/heads/{expected_name}"]
+    calls: list[list[str]] = []
+
+    def recorder(command: list[str], *, cwd: Path, timeout_seconds: int) -> RunResult:
+        argv = list(command)
+        calls.append(argv)
+        if argv == probe_argv:
+            return RunResult(
+                returncode=128,
+                stdout="",
+                stderr="fatal: bad",
+                error="command exited 128",
+            )
+        return delegate(command, cwd=cwd, timeout_seconds=timeout_seconds)
+
+    monkeypatch.setattr(subprocess_runner, "run_captured", recorder)
+
+    assert worktree_archive._archive_unreachable_branch_tip(repo_root, branch, tip_sha) is None
+    assert probe_argv in calls
+    assert (
+        _git(repo_root, "for-each-ref", "--format=%(refname)", "refs/heads/archive/").stdout == ""
+    )

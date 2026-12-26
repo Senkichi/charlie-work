@@ -31,6 +31,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from . import git_probes
 from .safe_ref import require_valid_sha
 from .subprocess_runner import run_captured
 
@@ -120,10 +121,9 @@ def create_review_checkout(
     """
     from .worktree import (
         WorktreeInfo,
-        _commit_exists_locally,
+        _GIT,
         _DEFAULT_TIMEOUT_SECONDS,
         _has_origin_remote,
-        _run_remote_captured,
     )
 
     if not head_sha:
@@ -154,22 +154,19 @@ def create_review_checkout(
     # guard). Pure-local repos (test fixtures) have no origin to fetch from —
     # the caller-supplied head_sha must already be reachable locally there.
     # Skip the network round-trip entirely when the commit is already local.
-    if _has_origin_remote(repo_root) and not _commit_exists_locally(repo_root, head_sha):
-        fetch_result = _run_remote_captured(
-            ["git", "fetch", "origin", head_sha],
-            cwd=repo_root,
-        )
+    if (
+        _has_origin_remote(repo_root)
+        and not git_probes.commit_exists(repo_root, head_sha, via=_GIT).yes
+    ):
+        fetch_result = git_probes.fetch_origin(repo_root, head_sha, via=_GIT)
         if not fetch_result.ok:
             # Raw-SHA fetches are refused by the server when the SHA is not
             # currently advertised (e.g. read just before a push updated the
             # branch). The PR head ref is always advertised — fall back to it
             # so a transient race doesn't block the review checkout; the
             # worktree add below still pins the exact caller-supplied head_sha.
-            _run_remote_captured(
-                ["git", "fetch", "origin", f"refs/pull/{pr_number}/head"],
-                cwd=repo_root,
-            )
-            if not _commit_exists_locally(repo_root, head_sha):
+            git_probes.fetch_origin(repo_root, f"refs/pull/{pr_number}/head", via=_GIT)
+            if not git_probes.commit_exists(repo_root, head_sha, via=_GIT).yes:
                 raise RuntimeError(
                     f"[git fetch origin {head_sha}] Failed to fetch head_sha {head_sha!r} "
                     f"for PR #{pr_number} review checkout: "
