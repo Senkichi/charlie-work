@@ -41,8 +41,6 @@ _RUN_ATTRIBUTE_PREFILTER = re.compile(r"\.\s*(?:#[^\n]*\n\s*)*run\b")
 
 EXPECTED_RUN_CALL_SITES: dict[str, int] = {
     "doctor.py": 4,
-    "merge_path/gather.py": 1,
-    "workflow.py": 1,
 }
 
 

@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 from .config import DispatchConfig, OrchestratorConfig
 from .github import GitHubError, GitHubLike, GitHubRunResult
@@ -569,6 +569,13 @@ class LocalFileGitHub(
         # strip lane never runs on this backend (it publishes no PRs), so the
         # unsupported edit is a value rather than an exception.
         return False
+
+    def pr_discussion(
+        self,
+        pr_number: int,
+        surface: Literal["issue_comments", "reviews", "review_comments"] = "issue_comments",
+    ) -> list[dict[str, Any]] | None:
+        return None
 
     def pr_comment(self, number: int, body_file: Path) -> None:
         raise GitHubError(_NO_REMOTE)

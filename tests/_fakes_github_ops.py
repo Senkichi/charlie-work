@@ -218,6 +218,41 @@ class NamedOpsFake:
 
         return self.ops.resolve("all_issues", (), {}, default=default)
 
+    def pr_discussion(
+        self,
+        pr_number: int,
+        surface: Literal["issue_comments", "reviews", "review_comments"] = "issue_comments",
+    ) -> list[dict[str, Any]] | None:
+        def default() -> list[dict[str, Any]] | None:
+            routes = {
+                "issue_comments": f"repos/{{owner}}/{{repo}}/issues/{pr_number}/comments",
+                "reviews": f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/reviews",
+                "review_comments": f"repos/{{owner}}/{{repo}}/pulls/{pr_number}/comments",
+            }
+            legacy_run = self._legacy_run()
+            if legacy_run is not None:
+                answer = legacy_run(
+                    ["api", "--paginate", routes[surface]],
+                    json_output=True,
+                    allow_failure=True,
+                )
+                if isinstance(answer, GitHubRunResult):
+                    if not answer.ok or not isinstance(answer.value, list):
+                        return None
+                    return answer.value
+                if isinstance(answer, list):
+                    return [item for item in answer if isinstance(item, dict)]
+                return None
+            if surface == "issue_comments":
+                return getattr(self, "pr_external_issue_comments", {}).get(pr_number, [])
+            if surface == "reviews":
+                return getattr(self, "pr_external_reviews", {}).get(pr_number, [])
+            return getattr(self, "pr_external_review_comments", {}).get(pr_number, [])
+
+        return self.ops.resolve(
+            "pr_discussion", (pr_number,), {"surface": surface}, default=default
+        )
+
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         def default() -> GitHubRunResult:
             legacy_run = self._legacy_run()

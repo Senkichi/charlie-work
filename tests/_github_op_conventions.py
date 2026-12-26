@@ -35,6 +35,7 @@ OP_CONVENTIONS: dict[str, OpConvention] = {
     "issue_state": OpConvention("value", (7,)),
     "all_pull_requests": OpConvention("rows"),
     "all_issues": OpConvention("rows"),
+    "pr_discussion": OpConvention("none", (7,)),
 }
 
 
