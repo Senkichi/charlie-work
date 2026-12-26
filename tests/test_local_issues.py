@@ -366,18 +366,6 @@ def test_null_object_commit_fails_as_value(gh: LocalFileGitHub) -> None:
     assert result.error
 
 
-def test_run_allow_failure_returns_structured_failure(gh: LocalFileGitHub) -> None:
-    result = gh.run(["issue", "list"], allow_failure=True)
-    assert isinstance(result, GitHubRunResult)
-    assert result.ok is False
-    assert result.error
-
-
-def test_run_raises_without_allow_failure(gh: LocalFileGitHub) -> None:
-    with pytest.raises(GitHubError):
-        gh.run(["issue", "list"])
-
-
 def test_merge_pr_and_pr_comment_raise(gh: LocalFileGitHub, tmp_path: Path) -> None:
     with pytest.raises(GitHubError):
         gh.merge_pr(1, "squash")
@@ -403,20 +391,7 @@ def test_name_with_owner(tmp_path: Path) -> None:
 
 @dataclass(frozen=True)
 class _SpyLocalFileGitHub(LocalFileGitHub):
-    """``LocalFileGitHub`` subclass that records every ``run`` invocation.
-
-    The dataclass is frozen, so ``calls`` is its own field (a mutable list
-    that gets appended to in place, never reassigned) rather than something
-    set via ``object.__setattr__``.
-    """
-
     calls: list[list[str]] = field(default_factory=list, compare=False, repr=False)
-
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> Any:
-        self.calls.append(list(args))
-        return super().run(args, json_output=json_output, allow_failure=allow_failure)
 
     def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
         self.calls.append(["issue_blocked_by", str(issue_number)])

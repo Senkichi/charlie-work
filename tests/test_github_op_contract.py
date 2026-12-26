@@ -126,8 +126,9 @@ def test_named_ops_fake_builds_its_script_lazily() -> None:
 def test_no_remote_answers_match_local_file_github_run(tmp_path: Path) -> None:
     local = LocalFileGitHub(repo_root=tmp_path, issues_dir=tmp_path / "issues")
 
-    assert local.run([], allow_failure=True) == no_remote_result()
+    assert not hasattr(local, "run")
+    assert local.ci_fleet_client().run([], allow_failure=True) == no_remote_result()
     with pytest.raises(GitHubError) as excinfo:
-        local.run(["api", "x"])
+        local.ci_fleet_client().run(["api", "x"])
     assert str(excinfo.value) == f"{NO_REMOTE} (gh api x)"
     assert local.pr_close(1) == no_remote_result()

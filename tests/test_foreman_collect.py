@@ -372,9 +372,6 @@ class _StatusFakeGitHub:
     def check_graphql_rate_limit(self, threshold: int):
         return (True, 10000, 0)
 
-    def run(self, args, *, json_output=False, allow_failure=False):
-        return [] if json_output else ""
-
     def issue_blocked_by(self, issue_number: int):
         return op_ok([])
 

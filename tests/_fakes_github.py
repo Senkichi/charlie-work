@@ -23,7 +23,6 @@ file-size cap.
 
 from __future__ import annotations
 
-import re
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +33,6 @@ from _fakes_github_ops import NamedOpsFake
 
 
 class FakeGitHub(NamedOpsFake):
-    _named_ops_base_run = True
-
     def __init__(self, repo_root: Any = None, dry_run: bool = False) -> None:
         self.repo_root = repo_root
         self.dry_run = dry_run
@@ -448,45 +445,7 @@ class FakeGitHub(NamedOpsFake):
         return open_issues
 
     def issue_dependencies(self, issue_numbers: list[int]) -> dict[int, list[int]]:
-        """Batched blocked-by lookup via the per-issue ``self.run`` path, so
-        ``dependencies_response`` overrides and run-call assertions behave as
-        they do for production clients (GitHubLike contract)."""
         return {n: github_module.get_github_issue_dependencies(self, n) for n in issue_numbers}
-
-    def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):
-        # Handle external findings API calls (issue #950).
-        joined = " ".join(args)
-        m = re.search(r"/issues/(\d+)/comments", joined)
-        if m and "/pulls/" not in joined:
-            return self.pr_external_issue_comments.get(int(m.group(1)), [])
-        m = re.search(r"/pulls/(\d+)/reviews", joined)
-        if m and "/comments" not in joined:
-            return self.pr_external_reviews.get(int(m.group(1)), [])
-        m = re.search(r"/pulls/(\d+)/comments", joined)
-        if m and "/reviews/" not in joined:
-            return self.pr_external_review_comments.get(int(m.group(1)), [])
-        # Handle paginated PR list REST API calls from reconcile.py.
-        if args[0] == "api" and "pulls?state=all" in args[1]:
-            url = args[1]
-            page_match = re.search(r"[?&]page=(\d+)", url)
-            page = int(page_match.group(1)) if page_match else 1
-            per_page_match = re.search(r"[?&]per_page=(\d+)", url)
-            per_page = int(per_page_match.group(1)) if per_page_match else 100
-            start = (page - 1) * per_page
-            return self.prs[start : start + per_page]
-        # Handle paginated issue list REST API calls from reconcile.py.
-        if args[0] == "api" and "issues?state=all" in args[1]:
-            url = args[1]
-            page_match = re.search(r"[?&]page=(\d+)", url)
-            page = int(page_match.group(1)) if page_match else 1
-            per_page_match = re.search(r"[?&]per_page=(\d+)", url)
-            per_page = int(per_page_match.group(1)) if per_page_match else 100
-            start = (page - 1) * per_page
-            return self.issues[start : start + per_page]
-        # Handle other API calls (for reconcile tests)
-        if json_output:
-            return []
-        return ""
 
     def commit(self, sha: str) -> github_module.GitHubRunResult:
         commit = self.commits.get(sha)

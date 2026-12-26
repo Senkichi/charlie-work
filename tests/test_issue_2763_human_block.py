@@ -30,7 +30,6 @@ from _merge_path_characterization_harness import _PR, _cfg, _run
 
 from charlie_work.config import AutoMergeConfig, OrchestratorConfig, build_config_from_data
 from charlie_work.config_validation import ConfigError
-from charlie_work.github import GitHubRunResult
 from charlie_work.merge_path.decide import decide_merge
 from charlie_work.merge_path.gather import config_slice
 from charlie_work.merge_path.human_block import (
@@ -326,15 +325,12 @@ class _Gh(FakeGitHub):
         self.comment_reads = 0
         self.comments_unreadable = False
 
-    def run(self, args: list[str], *, json_output: bool = False, allow_failure: bool = False):
-        joined = " ".join(args)
-        if re.search(r"/issues/\d+/comments$", joined):
+    def pr_discussion(self, pr_number: int, surface: str = "issue_comments"):
+        if surface == "issue_comments":
             self.comment_reads += 1
             if self.comments_unreadable:
-                return GitHubRunResult(
-                    ok=False, returncode=1, stdout="", stderr="boom", value=None, error="boom"
-                )
-        return super().run(args, json_output=json_output, allow_failure=allow_failure)
+                return None
+        return super().pr_discussion(pr_number, surface)
 
 
 def _config(*, honor: bool = True, mergequeue: str | None = "mergequeue") -> OrchestratorConfig:

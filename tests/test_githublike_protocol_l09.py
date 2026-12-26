@@ -1,25 +1,3 @@
-"""Track 2 L09 (issue #1593): Transport capability move regression tests.
-
-New file, not appended to ``test_githublike_protocol.py`` (deliberate test-
-layout change, matching every earlier leaf) -- shares the AST/signature
-helpers via ``tests/_githublike_protocol_helpers.py``.
-
-L09 is the final Track 2 leaf: it moves the non-``GitHubLike`` internals
-off ``GitHub`` and onto the ``Transport`` capability collaborator
-(design doc Section 3.2/5). Unlike every prior leaf, ``Transport`` is not a
-``GitHubLike`` sub-protocol cluster -- there is no ``TransportLike`` Protocol
-and no ``isinstance`` conformance claim to make for it. What this file covers
-instead: the moved-member delegates exist and route correctly, ``run`` (the
-134-patch-site interception seam) and ``__post_init__`` are provably
-unaffected, retry/timeout constants still flow from ``RuntimeConfig`` through
-``run`` via the now-relocated ``_max_retries``/``_retry_base_seconds``/
-``_timeout_seconds``, the ``validate_field_lists`` import-depth fix reaches
-the real ``charlie_work.config.ConfigError``, and a positive control
-demonstrating the L07-established same-collaborator bypass hazard class
-(present here as a documented hazard, not as an existing test's bug -- the
-census in the L09 PR body found zero existing tests that it actually breaks).
-"""
-
 from __future__ import annotations
 
 import ast
@@ -55,30 +33,14 @@ TRANSPORT_MOVED_MEMBERS = (
     "validate_field_lists",
 )
 
-# The members that stay lexically on GitHub: the dataclass hook, the legacy
-# argv seam, and the ci_fleet Edge-client accessor.
-GITHUB_STAYING_MEMBERS = ("__post_init__", "run", "ci_fleet_client")
+GITHUB_STAYING_MEMBERS = ("__post_init__", "ci_fleet_client")
 
 
 def test_github_isinstance_githublike(tmp_path: Path) -> None:
-    """``GitHub`` must still satisfy ``GitHubLike`` after the L09 move.
-
-    None of the moved names are ``GitHubLike`` protocol members (design
-    doc Section 3.2: Transport is not a sub-protocol cluster), so this is a
-    pure regression check that removing them did not disturb the protocol's
-    structural conformance -- covering the task's "isinstance sites in
-    workflow.py/test_githublike_protocol.py" concern for this leaf.
-    """
     assert isinstance(GitHub(tmp_path), GitHubLike)
 
 
 def test_transport_members_are_not_lexical_github_defs() -> None:
-    """``GitHub`` must no longer lexically define any of the moved members.
-
-    Track 2 L09 (issue #1593) moved them to ``Transport``; they are now served
-    on ``GitHub`` by generated delegates (class-level assignments, not
-    ``def``s) carrying ``__wrapped__``.
-    """
     lexical = _lexical_github_defs()
     for name in TRANSPORT_MOVED_MEMBERS:
         assert name not in lexical, f"{name} is still a lexical GitHub def"
@@ -90,11 +52,6 @@ def test_transport_members_are_not_lexical_github_defs() -> None:
         assert delegate.__wrapped__ is vars(Transport)[name], (
             f"GitHub.{name}.__wrapped__ does not point at Transport.{name}"
         )
-    # The non-dunder staying members are still real lexical defs, not
-    # delegates. ``_lexical_github_defs()`` deliberately excludes
-    # dunder-shaped names (including hand-written ones like ``__post_init__``)
-    # -- see its own docstring -- so dunders are checked separately below via
-    # a direct, unfiltered AST walk in ``test_github_direct_def_count_is_two``.
     for name in GITHUB_STAYING_MEMBERS:
         if name.startswith("__"):
             continue
@@ -105,15 +62,6 @@ def test_transport_members_are_not_lexical_github_defs() -> None:
 
 
 def test_github_direct_def_count_is_two() -> None:
-    """``GitHub`` has exactly three direct defs: ``__post_init__``, ``run``
-    and ``ci_fleet_client``.
-
-    Uses a direct, unfiltered AST walk (matching the attachment-contracts
-    ``member_count`` ratchet's own counting rule: every direct
-    ``FunctionDef``/``AsyncFunctionDef`` child of ``ClassDef.body``, dunders
-    included) rather than the shared ``_lexical_github_defs()`` helper, which
-    deliberately excludes dunders for its own (protocol-conformance) purpose.
-    """
     tree = parsed(Path(_github_module.__file__))
     (github_cls,) = [
         n for n in ast.walk(tree) if isinstance(n, ast.ClassDef) and n.name == "GitHub"
@@ -127,16 +75,11 @@ def test_github_direct_def_count_is_two() -> None:
 
 
 def test_transport_routes_point_at_the_transport_collaborator() -> None:
-    """``_ROUTES`` must route every moved name to ``_transport``."""
     for name in TRANSPORT_MOVED_MEMBERS:
         assert _ROUTES[name] == "_transport"
 
 
 def test_build_routes_matches_module_level_routes() -> None:
-    """``_build_routes()`` must be pure and reproduce the frozen ``_ROUTES``/
-    ``_SIGNATURE_SOURCE`` module-level tuple exactly -- the CLI-independent
-    check task item 7 requires (never the CLI, per issue #1600).
-    """
     routes, signature_source = _build_routes()
     assert routes == _ROUTES
     for name in TRANSPORT_MOVED_MEMBERS:
@@ -144,11 +87,6 @@ def test_build_routes_matches_module_level_routes() -> None:
 
 
 def test_transport_members_signature_compatible() -> None:
-    """Each moved member's installed ``GitHub`` delegate signature must match
-    the ``Transport`` method's exact signature (name/kind/return), including
-    the string return annotation -- what ``functools.wraps`` +
-    ``__signature__`` (``github_delegation.py``) are for.
-    """
     for name in TRANSPORT_MOVED_MEMBERS:
         transport_sig = inspect.signature(getattr(Transport, name))
         delegate_sig = inspect.signature(getattr(GitHub, name))
@@ -156,12 +94,6 @@ def test_transport_members_signature_compatible() -> None:
 
 
 def test_max_retries_retry_base_seconds_timeout_seconds_have_no_decorator() -> None:
-    """Answers the task's property-shaped-delegate question directly: none of
-    the three retry-knob methods carries ``@property`` or any other
-    decorator (design doc Section 3.1's decorator invariant), so no
-    property-shaped delegate extension to ``github_delegation.py`` is needed.
-    Checked by AST, not by reading source by eye.
-    """
     src = inspect.getsource(Transport)
     tree = ast.parse(src)
     (transport_cls,) = [n for n in tree.body if isinstance(n, ast.ClassDef)]
@@ -175,12 +107,6 @@ def test_max_retries_retry_base_seconds_timeout_seconds_have_no_decorator() -> N
 
 
 def test_retry_knobs_read_from_runtime_config_through_delegates(tmp_path: Path) -> None:
-    """``_max_retries``/``_retry_base_seconds``/``_timeout_seconds`` must read
-    ``self.runtime`` (forwarded from the ``Transport`` collaborator to the
-    owning ``GitHub`` instance via ``CapabilityCollaborator.__getattr__``) and
-    fall back to the relocated ``_DEFAULT_GH_*`` constants when ``runtime`` is
-    ``None`` -- called directly through the installed delegates.
-    """
     from charlie_work.config import RuntimeConfig
 
     gh_default = GitHub(tmp_path)
@@ -200,14 +126,6 @@ def test_retry_knobs_read_from_runtime_config_through_delegates(tmp_path: Path) 
 
 
 def test_retry_constants_read_through_run(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """``run`` (unchanged, stays on the owner) must actually consult the
-    relocated ``_max_retries()``/``_retry_base_seconds()`` through the
-    installed delegate on every retry loop iteration -- not just that the
-    delegate methods work in isolation (the test above), but that ``run``'s
-    retry loop really calls through them. Patches
-    Scripts the http adapter with a repeating transient 502 and patches
-    ``time.sleep`` to keep this fast and deterministic.
-    """
     monkeypatch.setattr(time, "sleep", lambda *_a, **_k: None)
 
     gh, http, _ = make_github(
@@ -215,28 +133,14 @@ def test_retry_constants_read_through_run(monkeypatch: pytest.MonkeyPatch, tmp_p
         http=FakeAdapter("http", [ok("Bad Gateway", status=502)]),
         runtime=RuntimeConfig(gh_max_retries=2, gh_retry_base_seconds=0.01),
     )
-    with pytest.raises(_github_module.GitHubError):
-        gh.run(["api", "repos/{owner}/{repo}/issues"])
 
-    # max_retries=2 -> 3 attempts total (initial + 2 retries). If `run` were
-    # not reading _max_retries() through the delegate (e.g. a stale closure
-    # over the default), this would be 4 (the _DEFAULT_GH_MAX_RETRIES=3 value).
+    result = gh.issue_blocked_by(9)
+
+    assert result.ok is False
     assert len(http.api_requests) == 3
 
 
-def test_run_stays_lexical_not_a_delegate() -> None:
-    """``run`` must remain a real lexical ``GitHub`` method, never replaced by
-    a generated delegate -- it is the 134-patch-site interception seam and
-    must never move (design doc Section 3.2).
-    """
-    assert "run" in GitHub.__dict__
-    assert not hasattr(GitHub.__dict__["run"], "__wrapped__")
-
-
 def test_normalize_rest_pr_delegate_reachable(tmp_path: Path) -> None:
-    """``gh._normalize_rest_pr(...)`` reaches the moved ``Transport`` body
-    through the installed delegate and produces the documented mapping.
-    """
     gh = GitHub(tmp_path)
     pr = {
         "number": 5,
@@ -256,18 +160,11 @@ def test_normalize_rest_pr_delegate_reachable(tmp_path: Path) -> None:
         "state": "MERGED",
         "headRefOid": "abc123",
         "mergeCommitOid": "def456",
-        # Issue #1803: REST `merged_at` is carried through as `mergedAt`
-        # (None here -- the fixture omits the field).
         "mergedAt": None,
     }
 
 
 def test_pr_checks_fallback_delegate_reachable(tmp_path: Path) -> None:
-    """``_pr_checks_fallback`` was deleted with the ``gh pr checks`` dependency
-    (ADR-0006, B7): the rollup read *is* ``pr_checks`` now, so a PR with no
-    checks is answered ``[]`` by the delegate in one request, with no second
-    endpoint to disambiguate it.
-    """
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [checks_reply()]))
 
     assert not hasattr(GitHub, "_pr_checks_fallback")
@@ -276,10 +173,6 @@ def test_pr_checks_fallback_delegate_reachable(tmp_path: Path) -> None:
 
 
 def test_repo_owner_name_delegate_uses_owner_shared_list_cache(tmp_path: Path) -> None:
-    """``_repo_owner_name``'s cache read/write must hit the OWNER's
-    ``_list_cache`` -- the same shared-by-reference decoupling every leaf's
-    cache-backed member relies on (design doc Section 3.3).
-    """
     gh = GitHub(tmp_path)
     assert gh._transport._list_cache is gh._list_cache
 
@@ -291,15 +184,6 @@ def test_repo_owner_name_delegate_uses_owner_shared_list_cache(tmp_path: Path) -
 def test_validate_field_lists_import_depth_fix_reaches_real_config_error(
     tmp_path: Path,
 ) -> None:
-    """The one disclosed non-verbatim edit in this leaf: ``validate_field_lists``'s
-    local ``from .config import ConfigError`` became ``from ..config import
-    ConfigError`` because the function physically moved one package level
-    deeper (``charlie_work`` -> ``charlie_work.github_capabilities``). Proves
-    the fix reaches the identical, real ``charlie_work.config.ConfigError``
-    type (not a shadow/duplicate at the wrong path) by forcing a rejected
-    field and checking the raised exception's type identity directly against
-    an import of ``charlie_work.config``.
-    """
     reply = Response(
         200,
         (),
@@ -317,34 +201,6 @@ def test_validate_field_lists_import_depth_fix_reaches_real_config_error(
 
 
 class _SubclassOverridesRepoOwnerName(GitHub):
-    """Positive control for the L07-established same-collaborator bypass
-    hazard class, applied to L09.
-
-    ``_repo_owner_name`` and ``_graphql_query`` both moved to ``Transport`` in
-    this same leaf, and ``_graphql_query``'s body calls
-    ``self._repo_owner_name()`` internally. A ``GitHub`` subclass override of
-    ``_repo_owner_name`` is consulted for an EXTERNAL call
-    (``gh._repo_owner_name()`` resolves via ordinary Python MRO on the ``gh``
-    instance -- the subclass wins). It is NOT consulted for
-    ``_graphql_query``'s INTERNAL ``self._repo_owner_name()`` call: that call's
-    ``self`` is ``gh._transport`` (the ``Transport`` collaborator instance),
-    whose own MRO (``Transport`` -> ``CapabilityCollaborator`` -> ``object``)
-    has no path back to a ``GitHub`` subclass at all -- normal attribute
-    lookup finds ``Transport._repo_owner_name`` directly and never reaches
-    ``CapabilityCollaborator.__getattr__``, let alone a ``GitHub`` subclass's
-    ``__dict__``.
-
-    This is a documented hazard *class*, not a fix for an existing broken
-    test: the L09 PR body's census (every ``GitHub.<name>`` attribute access,
-    every ``monkeypatch.setattr``/``patch``/``patch.object`` at class,
-    instance, and subclass granularity) found zero current tests that
-    actually rely on a subclass override of any of the moved names
-    being observed by another moved member's internal call. This class exists
-    solely to demonstrate what such a bypass would look like, per the task's
-    instruction to document the hazard the way L07 did for
-    ``are_issues_open``/``issue_view``.
-    """
-
     def _repo_owner_name(self) -> tuple[str, str]:
         return ("subclass-owner", "subclass-repo")
 
@@ -352,15 +208,6 @@ class _SubclassOverridesRepoOwnerName(GitHub):
 def test_subclass_override_of_repo_owner_name_is_bypassed_by_graphql_query(
     tmp_path: Path,
 ) -> None:
-    """Positive control: prove the bypass empirically, not just by argument.
-
-    The subclass override IS consulted for the external call. It is NOT
-    consulted for ``_graphql_query``'s internal call: seeding the owner's
-    shared ``_list_cache`` (bypassing ``_repo_owner_name``'s own subprocess
-    call, keeping this hermetic) with a *different* owner/name pair proves
-    ``_graphql_query`` used ``Transport._repo_owner_name`` -- which reads that
-    cache -- rather than the subclass's hardcoded override.
-    """
     http = FakeAdapter("http", [ok({"data": {}})])
     gh = _SubclassOverridesRepoOwnerName(
         tmp_path,
@@ -368,12 +215,8 @@ def test_subclass_override_of_repo_owner_name_is_bypassed_by_graphql_query(
         adapters=Adapters(http=http, gh=FakeAdapter("gh", token="tok-1")),
     )
 
-    # External call: the subclass override wins, as ordinary Python attribute
-    # resolution on the `gh` instance predicts.
     assert gh._repo_owner_name() == ("subclass-owner", "subclass-repo")
 
-    # Internal call, from within Transport: seed a DIFFERENT owner/name pair
-    # in the shared cache that only Transport's real _repo_owner_name reads.
     gh._list_cache[("_repo_owner_name",)] = ("real-owner", "real-repo")
 
     gh._graphql_query("query { viewer { login } }")
@@ -386,12 +229,6 @@ def test_subclass_override_of_repo_owner_name_is_bypassed_by_graphql_query(
 def test_graphql_issue_states_and_dependencies_call_through_transport_internals(
     tmp_path: Path,
 ) -> None:
-    """``_graphql_issue_states``/``_graphql_issue_dependencies`` call
-    ``self._repo_owner_name()`` and ``self._graphql_query()`` -- both moved to
-    ``Transport`` in this same leaf, so these are same-collaborator internal
-    calls too. Scripting the HTTP adapter (the one seam that never moves) must
-    still be enough to drive both end to end, with no bypass.
-    """
     states = ok({"data": {"repository": {"s_1": {"number": 1, "state": "OPEN"}}}})
     deps = ok(
         {

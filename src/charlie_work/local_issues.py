@@ -47,7 +47,6 @@ from .local_no_remote import (
     NoRemoteTimeline,
     NoRemoteWorkflowRuns,
     no_remote_result,
-    refuse_no_remote,
 )
 from .outbound_body_guard import (
     OutboundBodyGuardError,
@@ -590,19 +589,6 @@ class LocalFileGitHub(
         raise GitHubError(_NO_REMOTE)
 
     # -- owner members -----------------------------------------------------
-
-    def run(
-        self,
-        args: list[str],
-        *,
-        json_output: bool = False,
-        allow_failure: bool = False,
-        long_call: bool = False,
-    ) -> Any:
-        """There is no ``gh`` to run. Same failure contract as the real client."""
-        if allow_failure:
-            return no_remote_result()
-        refuse_no_remote("gh " + " ".join(args[:2]))
 
     # -- RepoMetaLike ------------------------------------------------------
 

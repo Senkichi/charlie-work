@@ -40,7 +40,7 @@ class _StubOwner:
     def __init__(self) -> None:
         self.some_attr = "owner-value"
 
-    def run(self) -> str:
+    def ping(self) -> str:
         return "ran"
 
 
@@ -93,7 +93,7 @@ def test_forwards_method_and_data_attribute_to_owner() -> None:
     owner = _StubOwner()
     collab = CapabilityCollaborator(owner)
 
-    assert collab.run() == "ran"
+    assert collab.ping() == "ran"
     assert collab.some_attr == "owner-value"
 
 

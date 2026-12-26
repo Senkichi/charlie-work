@@ -388,15 +388,6 @@ def test_loop_corrects_escalated_label_divergence_via_reconcile_pass(tmp_path: P
             ]
             self.prs = []
 
-        def run(
-            self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-        ) -> Any:
-            if args[:2] == ["issue", "list"]:
-                return self.issues
-            if args[:2] == ["pr", "list"]:
-                return self.prs
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
-
         def issue_list(self, labels: Any = None, state: Any = None) -> list[dict[str, Any]]:
             return self.issues
 
