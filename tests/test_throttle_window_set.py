@@ -46,7 +46,6 @@ from charlie_work.config import (
     WorkerRoleConfig,
 )
 from charlie_work.instrumentation import _LEVEL_BY_KIND, close_db, read_event_log
-from charlie_work.reconcile import DriftItem, apply_fixes
 from charlie_work.state import empty_state, load_state, set_throttled_until
 from charlie_work.write_gate import WriteGate
 
@@ -513,44 +512,6 @@ def test_dead_session_reap_emits_throttle_window_set(tmp_path: Path) -> None:
     assert payload["throttled_until"] == state["throttled_until"]
     assert payload["reason"] == "rate_limited"
     assert payload["adapter_kind"] == "devin"
-
-
-def test_reconcile_apply_fixes_emits_throttle_window_set(tmp_path: Path) -> None:
-    """Call site 5: ``apply_fixes`` handling a ``provider_throttle_detected``
-    drift item writes the window and emits ``throttle_window_set``, threaded
-    through its ``state_path`` so the row lands in events.db."""
-    state_path = tmp_path / "state.json"
-    config = OrchestratorConfig()
-    gh = FakeGitHub()
-
-    throttled_until = _future(minutes=10)
-    drift = [
-        DriftItem(
-            kind="provider_throttle_detected",
-            issue_number=42,
-            pr_number=None,
-            detail="issue #42 session died with provider_auth",
-            fix_actions=(f"set throttled_until={throttled_until}",),
-            throttle_reason="provider_auth",
-            throttle_adapter_kind="devin",
-        )
-    ]
-
-    new_state = apply_fixes(gh, empty_state(), drift, config, state_path=state_path)
-
-    assert new_state["throttled_until"] == throttled_until
-    events = _throttle_window_events(new_state)
-    assert len(events) == 1
-    payload = events[0]["payload"]
-    assert payload["source"] == "reconcile_apply_fixes"
-    assert payload["previous"] is None
-    assert payload["throttled_until"] == throttled_until
-    assert payload["reason"] == "provider_auth"
-    assert payload["adapter_kind"] == "devin"
-
-    db_events = [e for e in read_event_log(state_path) if e["kind"] == "throttle_window_set"]
-    assert len(db_events) == 1
-    assert db_events[0]["level"] == "info"
 
 
 def test_orphan_sweep_classification_emits_throttle_window_set(

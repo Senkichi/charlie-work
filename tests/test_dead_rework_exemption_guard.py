@@ -66,11 +66,6 @@ NOT_A_DEAD_REWORK_SESSION: Mapping[str, str] = {
         "the no-open-PR reclaim (reclaim_route -> Reclaim.NO_OPEN_PR); a rework session "
         "always has an open PR and goes to _route_open_pr instead"
     ),
-    "reconcile.py::apply_fixes": (
-        "applies the session_failed_escalated drift item, which detect_drift raises only "
-        "for a worker with no open PR and a DETERMINISTIC_* failure kind; a provider-throttle "
-        "kind is in neither set"
-    ),
     "orchestration/dispatch_state.py::_dispatch_impl": (
         "fresh implementer dispatch: applies the escalation edge for the launch-result cap "
         "(decided in worker_launch_outcome.record_failed_launch) and the cross-repo "

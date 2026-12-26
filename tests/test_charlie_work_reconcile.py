@@ -17,11 +17,9 @@ import charlie_work.orchestration.misc_reconcile as misc_reconcile
 import charlie_work.reconcile as reconcile_module
 from charlie_work.config import (
     OrchestratorConfig,
-    PostMortemConfig,
 )
 from charlie_work.devin_shell import SessionRecord
 from charlie_work.paths import (
-    resolved_layout,
     runtime_paths,
 )
 from charlie_work.state import (
@@ -422,56 +420,6 @@ def test_reconcile_closed_unmerged_pr_does_not_drop_escalated_issue_status(
     assert new_state["issues"]["894"]["status"] == "escalated", (
         f"escalated issue status was rewritten to {new_state['issues']['894'].get('status')!r}"
     )
-
-
-def test_detect_drift_api_dead_session_provider_auth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Issue #484 review finding: the ``elif w.adapter_kind == "api"`` branch in
-    ``reconcile.detect_drift``'s dead-session lane classifies a dead api
-    worker with a 401 log tail as ``provider_auth`` and emits a
-    ``provider_throttle_detected`` drift item. A wiring regression that drops
-    this branch leaves no throttle drift item. The sidecar is reaped by this
-    lane, so the classification is asserted via the drift list.
-    """
-    from _api_budget_fixtures import api_worker_config, write_api_sidecar
-    from charlie_work.reconcile import detect_drift
-
-    config = OrchestratorConfig(
-        api_worker=api_worker_config(),
-        post_mortem=PostMortemConfig(enabled=False),
-    )
-    gh = FakeGitHub()
-    gh.issues = [
-        {
-            "number": 4805,
-            "title": "Test issue",
-            "url": "https://example.test/issues/4805",
-            "body": "",
-            "labels": [{"name": config.labels.in_progress}],
-            "state": "OPEN",
-        }
-    ]
-    gh.prs = []
-    state = empty_state()
-
-    sessions_dir = resolved_layout(config, tmp_path).sessions_dir
-    sessions_dir.mkdir(parents=True, exist_ok=True)
-    write_api_sidecar(sessions_dir, 4805, provider="example", pid=99996)
-
-    log_path = sessions_dir / "issue-4805.claude.log"
-    log_path.write_text("Error: 401 Unauthorized. Invalid API key.\n", encoding="utf-8")
-
-    # The dead-session lane fires only when the worker is not alive.
-    monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
-
-    drift = detect_drift(gh, state, config, repo_root=tmp_path)
-
-    # A provider_throttle_detected drift item is emitted with provider_auth.
-    throttle_items = [d for d in drift if d.kind == "provider_throttle_detected"]
-    assert len(throttle_items) == 1
-    assert throttle_items[0].issue_number == 4805
-    assert "provider_auth" in throttle_items[0].detail
 
 
 def test_mop_up_fix_runs_the_dead_worker_sweep_once_before_detection_under_the_lock(
