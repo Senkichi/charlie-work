@@ -25,14 +25,8 @@ from charlie_work.state import empty_state
 
 _ISSUE = 42
 
-# The two ways a dead Worker's Sidecar survives Reconcile's own Worker sweep:
-# the periodic Repo pass call (dead-session block skipped) and read-only or
-# dry-run Reconcile (no host effects at all).
-_SWEEP_MODES = pytest.mark.parametrize(
-    ("skip_dead_session_sweep", "host_effects"),
-    [(True, True), (False, False)],
-    ids=["periodic-repo-pass", "read-only"],
-)
+# why: both callers now run the same read-only detection.
+_SWEEP_MODES = pytest.mark.parametrize("sweep_mode", ["periodic-repo-pass", "read-only"])
 
 
 def _write_dead_devin_sidecar(config: OrchestratorConfig, repo_root: Path) -> Path:
@@ -64,8 +58,7 @@ def _backstop_items(drift: list) -> list:
 def test_backstop_skips_issue_while_dead_worker_sidecar_exists(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    skip_dead_session_sweep: bool,
-    host_effects: bool,
+    sweep_mode: str,
 ) -> None:
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_a, **_k: False)
     config = OrchestratorConfig()
@@ -77,8 +70,6 @@ def test_backstop_skips_issue_while_dead_worker_sidecar_exists(
         empty_state(),
         config,
         repo_root=tmp_path,
-        skip_dead_session_sweep=skip_dead_session_sweep,
-        host_effects=host_effects,
     )
 
     assert sidecar.exists(), "the Sidecar must survive this sweep mode"
@@ -93,8 +84,7 @@ def test_backstop_skips_issue_while_dead_worker_sidecar_exists(
 def test_backstop_fires_once_the_sidecar_is_reaped(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    skip_dead_session_sweep: bool,
-    host_effects: bool,
+    sweep_mode: str,
 ) -> None:
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_a, **_k: False)
     config = OrchestratorConfig()
@@ -106,8 +96,6 @@ def test_backstop_fires_once_the_sidecar_is_reaped(
         empty_state(),
         config,
         repo_root=tmp_path,
-        skip_dead_session_sweep=skip_dead_session_sweep,
-        host_effects=host_effects,
     )
     assert _backstop_items(first) == []
 
@@ -118,8 +106,6 @@ def test_backstop_fires_once_the_sidecar_is_reaped(
         empty_state(),
         config,
         repo_root=tmp_path,
-        skip_dead_session_sweep=skip_dead_session_sweep,
-        host_effects=host_effects,
     )
 
     items = _backstop_items(second)
@@ -133,8 +119,7 @@ def test_backstop_fires_once_the_sidecar_is_reaped(
 def test_open_pr_arm_is_unchanged_by_a_dead_worker_sidecar(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
-    skip_dead_session_sweep: bool,
-    host_effects: bool,
+    sweep_mode: str,
 ) -> None:
     """Only the no-open-PR backstop respects Sidecars; the open-PR self-heal
     (``issue_active_label_with_open_pr``) still fires for a dead Worker."""
@@ -151,8 +136,6 @@ def test_open_pr_arm_is_unchanged_by_a_dead_worker_sidecar(
         empty_state(),
         config,
         repo_root=tmp_path,
-        skip_dead_session_sweep=skip_dead_session_sweep,
-        host_effects=host_effects,
     )
 
     open_pr_items = [d for d in drift if d.kind == "issue_active_label_with_open_pr"]
