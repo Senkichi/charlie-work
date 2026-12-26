@@ -8,12 +8,13 @@ from pathlib import Path
 from unittest.mock import MagicMock
 
 import pytest
-from _fake_transport import make_github
+from _fake_transport import make_github, send_via_guard
 from _fleet_dispatch_fixtures import registered_repo
 from charlie_work import markdown_guard
 from charlie_work.command_result import CommandResult
 from charlie_work.config import OrchestratorConfig, ReviewDispatchConfig
 from charlie_work.fleet_lanes import Lane, LanePolicy, _run_fleet_repo_lane
+from charlie_work.github_transport import RestRequest
 from charlie_work.instrumentation import close_db, query_events
 
 
@@ -52,7 +53,7 @@ def test_lane_close_emits_against_the_lane_client(tmp_path: Path) -> None:
     state = tmp_path / "fleet" / "state.json"
     lane_gh, _, _ = make_github(tmp_path / "lane-repo")
     app_gh, _, _ = make_github(tmp_path / "app-repo")
-    lane_gh.run(["api", "repos/{owner}/{repo}/issues"])
+    send_via_guard(lane_gh, RestRequest.of("GET", "repos/{owner}/{repo}/issues"))
     app = MagicMock()
     app.gh = app_gh
     lane = Lane.adopt(

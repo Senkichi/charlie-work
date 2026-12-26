@@ -6,10 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from _fake_transport import FakeAdapter, make_github, ok, sent
+from _fake_transport import FakeAdapter, make_github, ok, send_via_guard, sent
 from _fakes_github import FakeGitHub
 from charlie_work.github import GitHubError, GitHubRunResult
 from charlie_work.local_issues import LocalFileGitHub
+from charlie_work.github_transport import RestRequest
 from charlie_work.local_no_remote import no_remote_result
 
 
@@ -56,9 +57,14 @@ def test_edge_client_matches_the_plain_client_rendering(tmp_path: Path) -> None:
     gh, _, _ = make_github(tmp_path, http=FakeAdapter("http", replies))
     argv = ["api", "repos/o/r"]
 
-    assert gh.run(argv, json_output=True) == gh.ci_fleet_client().run(argv, json_output=True)
-    assert gh.run(argv) == gh.ci_fleet_client().run(argv)
-    assert gh.run(argv, allow_failure=True) == gh.ci_fleet_client().run(argv, allow_failure=True)
+    request = RestRequest.of("GET", "repos/o/r")
+    assert send_via_guard(gh, request, json_output=True) == gh.ci_fleet_client().run(
+        argv, json_output=True
+    )
+    assert send_via_guard(gh, request) == gh.ci_fleet_client().run(argv)
+    assert send_via_guard(gh, request, allow_failure=True) == gh.ci_fleet_client().run(
+        argv, allow_failure=True
+    )
 
 
 # Issue #3809's redundancy report marks these rows coverage-equal because

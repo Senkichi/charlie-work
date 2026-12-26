@@ -10,7 +10,6 @@ from pathlib import Path
 from _fake_transport import FakeAdapter, failure, make_github, ok, sent
 from charlie_work.github_transport import FailureKind, RestRequest
 from charlie_work.github_transport.guarded import is_retryable
-from charlie_work.github_transport.legacy_argv import request_for_argv
 
 
 def _rejected():
@@ -92,18 +91,6 @@ def test_github_dry_run_allows_readonly_command(tmp_path: Path) -> None:
     assert len(http.calls) == 1  # read-only command still executes under dry-run
 
 
-def test_is_mutating_classifies_readonly_and_mutating() -> None:
-    """Mutation-ness is a property of the typed request (ADR-0006).
-
-    A read-only gh shape translates to a request whose ``is_mutation`` is False;
-    a mutating shape has no row at all, so ``GitHub.run`` refuses it rather than
-    guessing at a classification.
-    """
-    for mutating in (["pr", "merge", "1"], ["issue", "edit", "1"], ["label", "create", "x"]):
-        assert request_for_argv(mutating) is None
-    assert request_for_argv(["run", "cancel", "7"]) is None
-
-
 def test_is_mutating_blocks_the_argv_delete_branch_actually_builds(tmp_path: Path) -> None:
     """#914/#917: `-X DELETE` classified as read-only, so `--dry-run` really deleted
     PR head branches.
@@ -121,50 +108,6 @@ def test_is_mutating_blocks_the_argv_delete_branch_actually_builds(tmp_path: Pat
     dry, dry_http, _ = make_github(tmp_path, dry_run=True)
     assert dry.delete_branch("feature/x") is True
     assert dry_http.calls == []
-
-
-def test_is_mutating_api_method_spellings_and_preserved_reads() -> None:
-    """Every spelling `gh` accepts for a mutating method has no row, and the
-    real read call sites keep theirs.
-
-    The read-only half is the half that protects `--dry-run` from being tightened into
-    uselessness: these are real live call sites, and without them a future "just deny
-    all `gh api`" change passes every other test in the suite. The table fails
-    CLOSED: an argv it cannot model is refused, never run as a guess.
-    """
-    for mutating in (
-        ["api", "-X", "DELETE", "repos/o/r/git/refs/heads/x"],
-        ["api", "-X=DELETE", "repos/o/r/git/refs/heads/x"],
-        ["api", "-XDELETE", "repos/o/r/git/refs/heads/x"],
-        ["api", "-X", "POST", "repos/o/r/actions/runners/remove-token"],
-        ["api", "--method", "PATCH", "repos/o/r/issues/1"],
-        ["api", "--method=PUT", "repos/o/r/branches/main/protection"],
-        ["api", "-X"],  # named but valueless -> fail closed, not open
-        ["api", "--method"],
-        ["api", "repos/o/r/issues", "-f", "title=x"],  # params switch gh to POST
-        ["api", "repos/o/r/issues", "--field=labels[]=bug"],
-        # pflag takes an attached shorthand value here too, exactly as for -X (#919).
-        ["api", "repos/o/r/issues", "-ftitle=x"],
-        ["api", "repos/o/r/issues", "-Flabels[]=bug"],
-        ["api", "repos/o/r/issues", "-F"],
-        ["api", "repos/o/r/issues", "--raw-field", "title=x"],
-        ["api", "repos/o/r/issues", "--input", "body.json"],
-        ["api", "repos/o/r/issues", "--input=-"],
-    ):
-        assert request_for_argv(mutating) is None, mutating
-
-    for readonly in (
-        ["api", "rate_limit"],
-        ["api", "repos/o/r/commits/abc/check-runs"],
-        ["api", "repos/o/r/compare/main...topic"],
-        ["api", "repos/o/r/branches/main/protection"],
-        # A header is not a method -- github.py:1033 fetches a diff this way.
-        ["api", "repos/o/r/pulls/1", "-H", "Accept: application/vnd.github.v3.diff"],
-        ["api", "repos/o/r/issues", "--paginate"],
-    ):
-        translated = request_for_argv(readonly)
-        assert translated is not None, readonly
-        assert translated.request.is_mutation is False, readonly
 
 
 def test_token_minting_posts_do_not_retry_post_send_failures() -> None:

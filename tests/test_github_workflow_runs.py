@@ -283,25 +283,6 @@ def test_workflow_run_command_books_the_workflow_runs_label(tmp_path: Path) -> N
     assert capabilities == ["workflow_runs"]
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["run", "cancel", "7"],
-        ["run", "rerun", "7"],
-        ["run", "rerun", "7", "--failed"],
-    ],
-    ids=["cancel", "rerun", "rerun_failed"],
-)
-def test_github_run_refuses_the_retired_run_argv(tmp_path: Path, argv: list[str]) -> None:
-    github, http, gh_adapter = make_github(tmp_path)
-
-    with pytest.raises(GitHubError, match="unsupported argv"):
-        github.run(argv, allow_failure=True)
-
-    assert http.calls == []
-    assert gh_adapter.calls == []
-
-
 def test_fake_workflow_run_command_replays_a_run_override() -> None:
     class CancelledFake(FakeGitHub):
         def run(self, args, *, json_output=False, allow_failure=False):  # noqa: ANN001, ANN202
