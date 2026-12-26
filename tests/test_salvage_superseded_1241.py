@@ -18,7 +18,12 @@ import json
 from datetime import UTC, datetime
 from pathlib import Path
 
+import pytest
+
+import charlie_work.worktree as worktree
 from _fakes_github import FakeGitHub
+from _git_probe_arrangements import _clone_with_landed_and_unlanded_branches
+from _git_probe_faults import EXIT_128, TIMEOUT, fault_operation
 from _reconcile_fixtures import (
     _issue,
     _setup_completed_worktree,
@@ -141,6 +146,51 @@ def test_salvage_branch_reachable_from_main_false_on_fetch_failure(
     _git(repo_root, "commit", "-m", "initial commit")
 
     assert salvage_branch_reachable_from_main(repo_root, "agent/issue-1241", "main") is False
+
+
+@pytest.mark.parametrize(
+    "arrangement",
+    [
+        "landed_branch",
+        "unlanded_branch",
+        "fetch_timeout",
+        "ancestry_timeout",
+        "ancestry_exit_128",
+        "non_repository",
+    ],
+    ids=[
+        "landed_branch",
+        "unlanded_branch",
+        "fetch_timeout",
+        "ancestry_timeout",
+        "ancestry_exit_128",
+        "non_repository",
+    ],
+)
+def test_salvage_reachable_from_main_reading(
+    arrangement: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    branch = "agent/x" if arrangement == "unlanded_branch" else "agent/landed"
+    if arrangement == "non_repository":
+        cwd = tmp_path / "empty"
+        cwd.mkdir()
+    else:
+        cwd = _clone_with_landed_and_unlanded_branches(tmp_path)
+    if arrangement == "fetch_timeout":
+        fault_operation(monkeypatch, worktree, "fetch_origin", TIMEOUT)
+    elif arrangement == "ancestry_timeout":
+        fault_operation(monkeypatch, worktree, "is_ancestor", TIMEOUT)
+    elif arrangement == "ancestry_exit_128":
+        fault_operation(monkeypatch, worktree, "is_ancestor", EXIT_128)
+
+    reading = worktree.salvage_branch_reachable_from_main(cwd, branch, "origin/main")
+
+    if arrangement == "landed_branch":
+        assert reading is True
+    else:
+        assert reading is False
 
 
 # ---------------------------------------------------------------------------
