@@ -51,6 +51,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from .collect_only_gate import COLLECT_ONLY_GATE_CHECK_NAME
 from .escalation import _escalate_issue, _escalation_edge, _record_issue_label_error
 from .github import label_names
 from .labels import TransitionOutcome
@@ -64,6 +65,8 @@ if TYPE_CHECKING:
 
 OPERATOR_GATED_ESCALATION_REASON = "operator_gated_check_failed"
 """``escalation_reason`` the route stamps and the ``review_dispatch_escalated`` reason."""
+
+COLLECT_GATE_EXEMPTION_NEEDED_ESCALATION_REASON = "collect_gate_exemption_needed"
 
 
 @dataclass(frozen=True)
@@ -101,6 +104,54 @@ def is_operator_gated_failure(
     return bool(set(dispatch.human_merge_labels) & set(issue_labels))
 
 
+def is_collect_gate_exemption_needed(
+    labels: LabelConfig,
+    failed_checks: Iterable[str],
+    issue: Any,
+    pr: Any,
+) -> bool:
+    exempt_label = labels.collect_gate_exempt
+    if not exempt_label or set(failed_checks) != {COLLECT_ONLY_GATE_CHECK_NAME}:
+        return False
+    if not isinstance(issue, dict) or "body" not in issue:
+        return False
+    body = issue.get("body")
+    if not isinstance(body, str):
+        return False
+    if not isinstance(pr, dict) or "labels" not in pr:
+        return False
+    return exempt_label in body and exempt_label not in label_names(pr)
+
+
+def route_collect_gate_exemption_needed_pr(
+    *,
+    state_file: Path,
+    write_gate: WriteGate,
+    gh: GitHubLike,
+    labels: LabelConfig,
+    pr_number: int,
+    issue_number: int,
+    failed_checks: Iterable[str],
+    head_sha: str | None,
+    issue: Any,
+    pr: Any,
+) -> OperatorGatedRouteOutcome | None:
+    failed = tuple(failed_checks)
+    if not is_collect_gate_exemption_needed(labels, failed, issue, pr):
+        return None
+    return route_operator_gated_pr(
+        state_file=state_file,
+        write_gate=write_gate,
+        gh=gh,
+        labels=labels,
+        pr_number=pr_number,
+        issue_number=issue_number,
+        failed_checks=failed,
+        head_sha=head_sha,
+        escalation_reason=COLLECT_GATE_EXEMPTION_NEEDED_ESCALATION_REASON,
+    )
+
+
 def route_operator_gated_pr(
     *,
     state_file: Path,
@@ -111,6 +162,7 @@ def route_operator_gated_pr(
     issue_number: int,
     failed_checks: Iterable[str],
     head_sha: str | None,
+    escalation_reason: str = OPERATOR_GATED_ESCALATION_REASON,
 ) -> OperatorGatedRouteOutcome:
     """Park the PR's issue on the operator queue instead of requesting rework.
 
@@ -136,7 +188,7 @@ def route_operator_gated_pr(
         state = _escalate_issue(
             state,
             issue_number,
-            reason=OPERATOR_GATED_ESCALATION_REASON,
+            reason=escalation_reason,
             reason_class="mechanical",
             pr_number=pr_number,
         )
@@ -149,7 +201,7 @@ def route_operator_gated_pr(
                 # Parking the PR is not a review attempt; report the counter
                 # unchanged so "escalation without attempts" stays queryable.
                 "attempt_count": int(pr_state.get("review_dispatch_attempt_count", 0)),
-                "reason": OPERATOR_GATED_ESCALATION_REASON,
+                "reason": escalation_reason,
                 "failed_required_checks": failed,
                 "head_sha": head_sha,
             },
@@ -163,7 +215,7 @@ def route_operator_gated_pr(
         issue_number,
         edge,
         pr_number=pr_number,
-        cause=OPERATOR_GATED_ESCALATION_REASON,
+        cause=escalation_reason,
     )
     if result.outcome == TransitionOutcome.APPLIED:
         return OperatorGatedRouteOutcome(routed=True)
@@ -199,45 +251,57 @@ def park_operator_gated_review(
     issue_number: int | None,
     verdict: JanitorVerdict,
 ) -> OperatorGatedReviewExit | None:
-    """Park the PR if its only failure is an operator-gated check; else ``None``.
-
-    ``None`` -- the caller continues to the flake rerun and the rework verdict
-    exactly as before -- unless the PR is bound to an issue, the failure is the
-    PR's sole janitor failure (``verdict.is_check_failure_block``) and
-    :func:`is_operator_gated_failure` holds. The issue's labels are read from the
-    ``issue`` payload ``review()`` already fetched, so no GitHub call is added on any
-    path; a payload without a ``labels`` key is unreadable, not label-free, and
-    returns ``None``.
-
-    Otherwise :func:`route_operator_gated_pr` runs and its outcome is folded into
-    the exit: ``escalated`` is ``False`` when another lane had already escalated
-    the PR (nothing written).
-    """
     if issue_number is None or not verdict.is_check_failure_block:
         return None
     issue_labels = label_names(issue) if isinstance(issue, dict) and "labels" in issue else None
-    if not is_operator_gated_failure(
+    operator_gated = is_operator_gated_failure(
         config.dispatch, verdict.failed_required_checks, issue_labels
-    ):
-        return None
-    routed = route_operator_gated_pr(
-        state_file=state_file,
-        write_gate=write_gate,
-        gh=gh,
-        labels=config.labels,
-        pr_number=pr_number,
-        issue_number=issue_number,
-        failed_checks=verdict.failed_required_checks,
-        head_sha=pr.get("headRefOid"),
     )
+    collect_gate_exemption_needed = False
+    if operator_gated:
+        routed = route_operator_gated_pr(
+            state_file=state_file,
+            write_gate=write_gate,
+            gh=gh,
+            labels=config.labels,
+            pr_number=pr_number,
+            issue_number=issue_number,
+            failed_checks=verdict.failed_required_checks,
+            head_sha=pr.get("headRefOid"),
+        )
+    else:
+        collect_routed = route_collect_gate_exemption_needed_pr(
+            state_file=state_file,
+            write_gate=write_gate,
+            gh=gh,
+            labels=config.labels,
+            pr_number=pr_number,
+            issue_number=issue_number,
+            failed_checks=verdict.failed_required_checks,
+            head_sha=pr.get("headRefOid"),
+            issue=issue,
+            pr=pr,
+        )
+        if collect_routed is None:
+            return None
+        collect_gate_exemption_needed = True
+        routed = collect_routed
     checks = ", ".join(verdict.failed_required_checks)
     outcome = "issue parked on the operator queue" if routed.routed else "already escalated"
+    if collect_gate_exemption_needed:
+        message = (
+            f"PR #{pr_number} waits for operator-applied label "
+            f"{config.labels.collect_gate_exempt}; {outcome}"
+        )
+    else:
+        message = f"PR #{pr_number} held by operator-gated check(s) {checks}; {outcome}"
     return OperatorGatedReviewExit(
-        message=f"PR #{pr_number} held by operator-gated check(s) {checks}; {outcome}",
+        message=message,
         data={
             "pr": pr_number,
             "issue": issue_number,
             "operator_gated": True,
+            "collect_gate_exemption_needed": collect_gate_exemption_needed,
             "escalated": routed.routed,
             "label_error": routed.label_error,
             "checks_unavailable": False,
