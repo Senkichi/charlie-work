@@ -98,6 +98,54 @@ class NamedOpsFake:
 
         return self.ops.resolve("issue_blocked_by", (issue_number,), {}, default=default)
 
+    def pr_numbers_for_head(self, branch: str) -> GitHubRunResult:
+        def default() -> GitHubRunResult:
+            legacy_run = self._legacy_run()
+            if legacy_run is None:
+                return op_failed("unknown")
+            answer = legacy_run(
+                ["pr", "list", "--head", branch, "--state", "all", "--json", "number"],
+                json_output=True,
+                allow_failure=True,
+            )
+            if isinstance(answer, GitHubRunResult):
+                return answer
+            return op_failed("unknown")
+
+        return self.ops.resolve("pr_numbers_for_head", (branch,), {}, default=default)
+
+    def pr_merge_state(self, pr_number: int) -> GitHubRunResult:
+        def default() -> GitHubRunResult:
+            legacy_run = self._legacy_run()
+            if legacy_run is None:
+                return op_failed("unknown")
+            answer = legacy_run(
+                ["pr", "view", str(pr_number), "--json", "state,mergedAt,headRefOid"],
+                json_output=True,
+                allow_failure=True,
+            )
+            if isinstance(answer, GitHubRunResult):
+                return answer
+            return op_failed("unknown")
+
+        return self.ops.resolve("pr_merge_state", (pr_number,), {}, default=default)
+
+    def issue_state(self, issue_number: int) -> GitHubRunResult:
+        def default() -> GitHubRunResult:
+            legacy_run = self._legacy_run()
+            if legacy_run is None:
+                return op_failed("unknown")
+            answer = legacy_run(
+                ["issue", "view", str(issue_number), "--json", "state"],
+                json_output=True,
+                allow_failure=True,
+            )
+            if isinstance(answer, GitHubRunResult):
+                return answer
+            return op_failed("unknown")
+
+        return self.ops.resolve("issue_state", (issue_number,), {}, default=default)
+
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         def default() -> GitHubRunResult:
             legacy_run = self._legacy_run()

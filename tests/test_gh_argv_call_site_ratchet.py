@@ -45,9 +45,6 @@ EXPECTED_RUN_CALL_SITES: dict[str, int] = {
     "merge_path/gather.py": 1,
     "reconcile.py": 2,
     "workflow.py": 1,
-    "worktree_closed_reclaim.py": 1,
-    "worktree_pr_lanes.py": 1,
-    "worktree_pr_lookup.py": 1,
 }
 
 

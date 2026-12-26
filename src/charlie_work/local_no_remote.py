@@ -76,3 +76,12 @@ class NoRemoteTimeline:
 class NoRemoteLookups:
     def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
         return no_remote_result()
+
+    def pr_numbers_for_head(self, branch: str) -> GitHubRunResult:
+        return no_remote_result()
+
+    def pr_merge_state(self, pr_number: int) -> GitHubRunResult:
+        return no_remote_result()
+
+    def issue_state(self, issue_number: int) -> GitHubRunResult:
+        return no_remote_result()
