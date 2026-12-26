@@ -664,10 +664,7 @@ def test_circuit_breaker_shared_across_http_and_gh_transports(tmp_path: Path):
 
     gh_calls_before = len(gh_adapter.calls)
     http_calls_before = len(http.calls)
-    # A call routed to the *other* adapter (a gh-local command) must now also
-    # fail fast, proving the shared breaker gates ``run()`` itself, upstream
-    # of adapter selection.
-    result = github.run(["auth", "status"], allow_failure=True)
+    result = github.auth_status()
     assert result.ok is False
     assert "circuit breaker open" in (result.error or "").lower()
     assert len(gh_adapter.calls) == gh_calls_before

@@ -73,6 +73,11 @@ class NoRemoteTimeline:
         return None
 
 
+class NoRemoteDiagnostics:
+    def auth_status(self) -> GitHubRunResult:
+        return no_remote_result()
+
+
 class NoRemoteLookups:
     def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
         return no_remote_result()

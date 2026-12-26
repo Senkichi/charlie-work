@@ -582,7 +582,7 @@ def test_doctor_auth_status_row(
         ("issue_state", "lookups"),
         ("doctor_issue_list", "gh.issue_list"),
         ("doctor_pr_list", "gh.pr_list"),
-        ("auth_status", "gh.auth_status"),
+        ("auth_status", "diagnostics"),
     ],
     # why: collect-only leaf identity is the pre-migration id, not the row's current expectation.
     ids=(

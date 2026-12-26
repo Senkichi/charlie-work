@@ -12,7 +12,6 @@ Every argv maps to exactly one of:
 * a ``RestRequest`` for the ``gh api`` REST-GET shape,
 * a ``JsonRead`` for the ``gh issue|pr ... --json`` reads (executed over
   GraphQL, ``json_read.py``),
-* a ``CliRequest`` for the gh-local commands, or
 * ``None``: not in the table. ``GitHub.run`` raises ``GitHubError`` for it;
   there is no verbatim ``gh`` passthrough.
 
@@ -31,7 +30,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING
 from urllib.parse import parse_qsl
 
-from .request import ACCEPT_JSON, CliCommand, CliRequest, Request, RestRequest
+from .request import ACCEPT_JSON, Request, RestRequest
 
 if TYPE_CHECKING:  # json_read imports the guard, which imports this module
     from .json_read import JsonRead
@@ -209,16 +208,9 @@ def _json_row(args: list[str], long_call: bool) -> Translated | None:
     )
 
 
-# gh-local commands that never touch the HTTP API (B14: ``auth token`` is
-# resolved by the guard itself; ``auth status`` stays a gh call).
-_CLI_ROWS = {command.value: command for command in CliCommand}
-
-
 def request_for_argv(args: list[str], *, long_call: bool = False) -> Translated | None:
     """Map gh argv (without the leading ``gh``) onto a request, or ``None``
     when the argv is not in the table."""
-    if tuple(args) in _CLI_ROWS:
-        return Translated(CliRequest(_CLI_ROWS[tuple(args)]))
     if args and args[0] in ("issue", "pr"):
         return _json_row(args, long_call)
     if not args or args[0] != "api":

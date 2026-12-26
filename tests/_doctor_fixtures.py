@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from ci_fleet.github import GitHubError
 
 import _git_templates
 from charlie_work.config import (
@@ -24,6 +25,7 @@ from charlie_work.config import (
     ApiProviderConfig,
     ApiWorkerConfig,
 )
+from charlie_work.github_capabilities._base import GitHubRunResult
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -224,6 +226,18 @@ class FakeDoctorGitHub:
 
     def run(self, args, **kwargs):
         return ""
+
+    def auth_status(self) -> GitHubRunResult:
+        try:
+            value = self.run(["auth", "status"])
+        except GitHubError as exc:
+            error = str(exc)
+            return GitHubRunResult(
+                ok=False, returncode=1, stdout="", stderr=error, value=None, error=error
+            )
+        return GitHubRunResult(
+            ok=True, returncode=0, stdout=value, stderr="", value=value, error=None
+        )
 
     def label_list(self):
         return [{"name": name} for name in self.labels]
