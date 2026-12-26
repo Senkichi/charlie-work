@@ -1166,15 +1166,12 @@ def salvage_push_stranded_commits(
         return SalvagePushResult(pushed=False, skip_reason="branch_ref_missing")
     local_sha = local_result.stdout.strip()
 
-    remote_exists = _remote_branch_exists(worktree_path, branch)
-    if remote_exists is None:
+    remote = git_probes.remote_branch_tip(worktree_path, branch, via=_GIT)
+    if remote.inconclusive:
         return SalvagePushResult(pushed=False, skip_reason="remote_probe_failed")
 
-    old_remote_sha: str | None = None
-    if remote_exists:
-        old_remote_sha = _remote_branch_head_sha(worktree_path, branch)
-        if old_remote_sha is None:
-            return SalvagePushResult(pushed=False, skip_reason="remote_probe_failed")
+    old_remote_sha = remote.sha
+    if remote.present:
         if old_remote_sha == local_sha:
             return SalvagePushResult(
                 pushed=False, skip_reason="up_to_date", old_remote_sha=old_remote_sha
