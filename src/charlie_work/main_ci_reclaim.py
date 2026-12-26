@@ -137,15 +137,6 @@ class MainCiReclaimResult:
 
 
 def _object_exists(repo_root: Path, sha: str) -> bool:
-    """Return True if ``sha`` names a commit object present in the local store.
-
-    Gate ancestry questions on this first: ``git merge-base --is-ancestor``
-    exits non-zero both for "not an ancestor" and for "I have never heard of
-    that object" -- conflating the two would let a not-yet-fetched commit
-    read as "not an ancestor, therefore safe to cancel" instead of "unknown,
-    must skip". Asks the shared ``git_probes.commit_exists`` probe; this
-    caller's policy remains that inconclusive is not proof of presence.
-    """
     return git_probes.commit_exists(repo_root, sha, via=_GIT).yes
 
 
@@ -159,16 +150,8 @@ def _is_strict_ancestor(repo_root: Path, ancestor_sha: str, descendant_sha: str)
     workflow's ``head_sha === context.sha`` check), but this function's own
     name promises "strict", so it enforces the property independently
     rather than relying solely on the caller.
-
-    Returns False -- never raises -- when either object is unknown to this
-    checkout (see ``_object_exists``): an ancestry question about an object
-    this repo has never fetched has no safe "yes" answer.
     """
     if ancestor_sha == descendant_sha:
-        return False
-    if not _object_exists(repo_root, ancestor_sha) or not _object_exists(
-        repo_root, descendant_sha
-    ):
         return False
     return git_probes.is_ancestor(repo_root, ancestor_sha, descendant_sha, via=_GIT).yes
 
