@@ -64,7 +64,7 @@ def _same_path(a: Path, b: Path) -> bool:
 
 
 def has_origin(repo_root: Path) -> bool:
-    return _git(repo_root, "remote", "get-url", "origin").ok
+    return git_probes.has_origin(repo_root, via=_GIT).yes
 
 
 def is_primary_checkout(repo_root: Path) -> bool:
