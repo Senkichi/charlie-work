@@ -1,22 +1,3 @@
-"""Remember that the field lists passed schema validation (issue #2438).
-
-``Transport.validate_field_lists`` costs ~8 GraphQL points and used to run on
-every ``OrchestratorApp`` construction -- every lane pass, reap sweep and CLI
-command -- about 30% of the hourly GraphQL budget. The answer only changes when
-the compiled field-list constants change (a code deploy) or GitHub's schema
-changes (rare), so a pass is remembered:
-
-* in-process, keyed by ``(state dir, repo slug)``; and
-* on disk, as ``field-list-probe.json`` next to ``state.json``, keyed by a
-  digest of the field-list constants plus the repo slug, valid for 24 hours.
-
-Only a fully clean validation (every probe accepted, none skipped or
-inconclusive) is stamped. The cache is trusted, not proven, so a schema
-rejection on a *real* call (``_send.send_read``) clears the stamp and raises
-``ConfigError`` -- the same outcome the probes would have produced. Set
-``CHARLIE_FIELD_LIST_PROBE_CACHE=off`` to always probe.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -35,7 +16,6 @@ STAMP_FILENAME = "field-list-probe.json"
 STAMP_TTL_SECONDS = 24 * 60 * 60
 KILL_SWITCH_ENV = "CHARLIE_FIELD_LIST_PROBE_CACHE"
 
-# (state dir, "owner/repo") -> digest validated in this process.
 _VALIDATED: dict[tuple[str, str], str] = {}
 
 
@@ -44,7 +24,6 @@ def enabled() -> bool:
 
 
 def digest_of(probes: list[tuple[str, str, Any]], slug: str) -> str:
-    """Stable digest of every ``(constant, fields)`` pair plus the repo slug."""
     material = json.dumps([[c, f] for c, f, _ in probes] + [slug])
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -54,7 +33,6 @@ def _key(state_dir: Path, slug: str) -> tuple[str, str]:
 
 
 def is_fresh(state_dir: Path, slug: str, digest: str, *, now: float | None = None) -> bool:
-    """True iff this exact digest was validated in-process or stamped < 24h ago."""
     if not enabled():
         return False
     key = _key(state_dir, slug)
@@ -74,7 +52,6 @@ def is_fresh(state_dir: Path, slug: str, digest: str, *, now: float | None = Non
 
 
 def record(state_dir: Path, slug: str, digest: str, *, now: float | None = None) -> None:
-    """Remember a clean validation (process + disk). Disk failure is non-fatal."""
     if not enabled():
         return
     _VALIDATED[_key(state_dir, slug)] = digest
@@ -99,13 +76,8 @@ def clear(state_dir: Path, slug: str) -> None:
 
 
 def check_real_call(collab: Any, owner: str, name: str, outcome: Any) -> None:
-    """Raise ``ConfigError`` if a real call's schema rejection contradicts a trusted pass.
-
-    A no-op unless this process is relying on a cached validation for the repo,
-    so callers that never validated keep their errors-as-values behavior.
-    """
     if not _VALIDATED:
-        return  # nothing cached in this process: the common, zero-cost path
+        return
     from ..config import ConfigError
     from ._field_probes import probe_verdict
     from .circuit_breaker_transport import circuit_breaker_state_path
@@ -113,7 +85,7 @@ def check_real_call(collab: Any, owner: str, name: str, outcome: Any) -> None:
     slug = f"{owner}/{name}"
     repo_root = getattr(collab, "repo_root", None)
     if repo_root is None:
-        return  # a bare double with no repo: it cannot hold a cached validation
+        return
     state_dir = circuit_breaker_state_path(getattr(collab, "runtime", None), repo_root).parent
     if _key(state_dir, slug) not in _VALIDATED:
         return

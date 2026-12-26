@@ -1,16 +1,3 @@
-"""Issue #2090: resume a devin-shell review session that ended on a refused exec.
-
-App-level: every test drives ``OrchestratorApp._reap_review_verdicts`` against a
-real devin review sidecar + log on disk. Only the process boundary is faked:
-``popen_worker`` (records the resume argv, writes what the "resumed Devin"
-would print into the log handle it was given), ``devin list`` (the session-id
-source), and the checkout teardown (``remove_review_checkout`` as bound by
-``charlie_work.workflow`` -- the suite-patchable seam the miss path calls -- and by
-``charlie_work.stalled_review_reap``; the real one shells out to
-``git worktree list/remove/prune`` against a tmp_path that is not a git repo).
-State, events, sidecars, caps and the reaper itself are real.
-"""
-
 from __future__ import annotations
 
 import json
@@ -54,13 +41,11 @@ VERDICT = (
 
 
 class _Rig:
-    """Fake process boundary + liveness for one app."""
-
     def __init__(self, monkeypatch: pytest.MonkeyPatch, app: Any) -> None:
         self.app = app
         self.reviews_dir: Path = app._layout.reviews_dir
         self.popens: list[dict[str, Any]] = []
-        self.next_output: list[str] = []  # what each resumed session prints
+        self.next_output: list[str] = []
         self.live: set[int] = set()
         self.launch_error: OSError | None = None
         self.list_rows: list[dict[str, Any]] | None = [
@@ -93,12 +78,6 @@ class _Rig:
             return True
 
         alive = lambda pid, *_: pid in self.live  # noqa: E731
-        # Two import sites reach the same teardown: the miss path calls it through
-        # ``charlie_work.workflow``, while the stall sweep binds it on its own
-        # namespace. Both go to the one recording fake so no reap in this module
-        # shells out to ``git worktree`` (issue #2643). Patch each site exactly
-        # once: a second patch of the same attribute would silently bypass the
-        # recorder the pin test relies on.
         for seam in ("charlie_work.workflow", "charlie_work.stalled_review_reap"):
             monkeypatch.setattr(f"{seam}.remove_review_checkout", fake_remove_review_checkout)
         monkeypatch.setattr(devin_review_resume, "popen_worker", fake_popen)
@@ -142,7 +121,6 @@ class _Rig:
         return self.app._reap_review_verdicts(self.reviews_dir)
 
     def finish_resumed(self) -> None:
-        """The resumed process exits (its log keeps what it printed)."""
         self.live.clear()
 
     def events(self, kind: str) -> list[dict[str, Any]]:
@@ -174,9 +152,6 @@ def _rig(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, **review_dispatch: Any
     return _Rig(monkeypatch, app)
 
 
-# --- acceptance 1: reject once, resumed session emits a verdict ---------------
-
-
 def test_rejected_review_is_resumed_and_the_verdict_is_recorded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -206,7 +181,7 @@ def test_rejected_review_is_resumed_and_the_verdict_is_recorded(
     assert [r["decision"] for r in second["recorded"]] == ["approved"]
     assert second["missed"] == []
     assert rig.events("review_verdict_missed") == []
-    assert len(rig.popens) == 1  # a verdict ends the resuming
+    assert len(rig.popens) == 1
 
 
 def test_the_nudge_file_states_the_allow_list_rendered_from_the_constant(
@@ -218,15 +193,12 @@ def test_the_nudge_file_states_the_allow_list_rendered_from_the_constant(
 
     argv = rig.popens[0]["argv"]
     nudge = Path(argv[argv.index("--prompt-file") + 1])
-    assert nudge != rig.reviews_dir / "p.devin.md"  # the original prompt is replaced
+    assert nudge != rig.reviews_dir / "p.devin.md"
     text = nudge.read_text(encoding="utf-8")
     assert text == review_exec_nudge_text()
     for entry in _REVIEW_EXEC_ALLOWLIST:
         assert f"`{entry[len('Exec(') : -1]}`" in text, entry
     assert "REFUSED" in text and "Do not retry" in text and "verdict" in text
-
-
-# --- acceptance 2: reject every time -> exactly N resumes, then a miss --------
 
 
 @pytest.mark.parametrize("limit", [1, 2, 3])
@@ -269,16 +241,13 @@ def test_a_new_dispatch_gets_a_fresh_resume_budget(
     rig.seed_dead_review()
     rig.reap()
     rig.finish_resumed()
-    assert len(rig.reap()["missed"]) == 1  # budget spent for this dispatch
+    assert len(rig.reap()["missed"]) == 1
 
-    rig.seed_dead_review()  # re-dispatch: new review_dispatched_at
+    rig.seed_dead_review()
     _set_review_dispatched_state(rig.app, PR, ISSUE, "2026-09-30T19:00:00Z")
     rig.reap()
 
     assert len(rig.popens) == 2
-
-
-# --- acceptance 3: a resume that cannot launch falls back to a miss -----------
 
 
 def test_resume_launch_failure_falls_back_to_a_miss_as_a_value(
@@ -288,7 +257,7 @@ def test_resume_launch_failure_falls_back_to_a_miss_as_a_value(
     rig.seed_dead_review()
     rig.launch_error = FileNotFoundError("devin not found")
 
-    result = rig.reap()  # must not raise
+    result = rig.reap()
 
     assert len(result["missed"]) == 1
     failed = rig.events("review_exec_rejection_resume_failed")
@@ -301,7 +270,7 @@ def test_unknown_session_id_falls_back_to_a_miss(
 ) -> None:
     rig = _rig(monkeypatch, tmp_path)
     rig.seed_dead_review()
-    rig.list_rows = None  # `devin list` fails
+    rig.list_rows = None
 
     result = rig.reap()
 
@@ -348,29 +317,22 @@ def test_claude_code_reviews_are_not_resumed(
     assert rig.popens == []
 
 
-# --- acceptance 4: the resumed session occupies the SAME slot -----------------
-
-
 def test_resumed_session_is_not_double_counted_in_either_cap(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     rig = _rig(monkeypatch, tmp_path)
     rig.seed_dead_review()
     state_file = rig.app.paths.state_file
-    # dead original: no slot
     assert count_live_sessions(rig.reviews_dir, state_file, REVIEW_LANE) == 0
 
     rig.reap()
 
-    # Per-repo cap: one sidecar, one live pid -> exactly one slot, not two.
     assert len(list(rig.reviews_dir.glob("issue-*.json"))) == 1
     assert count_live_sessions(rig.reviews_dir, state_file, REVIEW_LANE) == 1
     entry = load_state(state_file)["prs"][str(PR)]
     assert entry["reviewer_pid"] == rig.popens[0]["pid"]
     assert entry["review_dispatch_status"] == "review_dispatch_dispatched"
 
-    # Fleet cap: the fleet registry sums the same per-repo count over the
-    # registered repo; register this app's repo and count it.
     from charlie_work.fleet_registry import count_fleet_live_reviews
 
     fleet_dir = tmp_path / "fleet"
@@ -398,9 +360,6 @@ def test_resumed_session_is_not_double_counted_in_either_cap(
     assert (count, list(skipped)) == (1, [])
 
 
-# --- session-id source / command / config units -------------------------------
-
-
 def _list_returning(monkeypatch: pytest.MonkeyPatch, payload: Any, *, ok: bool = True) -> None:
     text = payload if isinstance(payload, str) else json.dumps(payload)
     monkeypatch.setattr(
@@ -422,7 +381,6 @@ def test_find_session_id_picks_newest_active_since_launch(
         ],
     )
     assert find_devin_session_id("devin", tmp_path, started_epoch=2000.4) == "newest"
-    # Nothing active since the launch: an earlier round's session is never picked.
     assert find_devin_session_id("devin", tmp_path, started_epoch=9000.0) is None
 
 
@@ -468,9 +426,6 @@ def test_the_allow_list_is_not_widened() -> None:
 
 def test_knob_defaults_to_two_and_validates() -> None:
     assert build_config_from_data({}).review_dispatch.review_exec_rejection_max_resumes == 2
-    # Issue #2116: YAML null on this non-Optional int knob used to build None and
-    # raise "<=' not supported between 'NoneType' and 'int'" inside the review pass;
-    # the validator's class-level null rule defaults it instead.
     null = build_config_from_data({"review_dispatch": {"review_exec_rejection_max_resumes": None}})
     assert (
         null.review_dispatch.review_exec_rejection_max_resumes
@@ -485,13 +440,9 @@ def test_knob_defaults_to_two_and_validates() -> None:
 
 
 def test_resume_never_blocks_on_the_worker() -> None:
-    # CLAUDE.md invariant: adapters use Popen and return; no wait/communicate.
     src = Path(devin_review_resume.__file__).read_text(encoding="utf-8")
     assert ".wait(" not in src and ".communicate(" not in src
-    assert subprocess  # (module imported for the Popen-stderr redirect constant)
-
-
-# --- issue #2162: the stall sweep must not reap a resumed review ---------------
+    assert subprocess
 
 
 def test_resumed_review_survives_the_stall_sweep_and_its_verdict_is_recorded(
@@ -502,10 +453,10 @@ def test_resumed_review_survives_the_stall_sweep_and_its_verdict_is_recorded(
     from charlie_work.stalled_review_reap import _detect_and_handle_stalled_reviews
 
     rig = _rig(monkeypatch, tmp_path)
-    rig.seed_dead_review()  # original dispatch is far older than the stale timeout
+    rig.seed_dead_review()
     rig.next_output = [VERDICT]
-    rig.reap()  # resume launches inside the harvest
-    rig.finish_resumed()  # ...and exits before the sweep runs
+    rig.reap()
+    rig.finish_resumed()
 
     app = rig.app
     stalled = _detect_and_handle_stalled_reviews(
@@ -551,15 +502,13 @@ def test_resume_restamps_claim_age_and_keeps_the_budget_key_in_step(
     assert claim["review_exec_resume_dispatched_at"] == claim["review_dispatched_at"]
     assert claim["review_exec_resume_count"] == 1
     rig.finish_resumed()
-    assert len(rig.reap()["missed"]) == 1  # cap still enforced
+    assert len(rig.reap()["missed"]) == 1
     assert len(rig.popens) == 1
 
 
 def test_fresh_sidecar_alone_protects_a_stale_claim_from_the_stall_sweep(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Isolates ``fresh_sidecar_pr_keys``: the claim is stale with a dead pid, and only the
-    sidecar (written without a claim restamp) is fresh."""
     from datetime import UTC, datetime
 
     from charlie_work.stalled_review_reap import _detect_and_handle_stalled_reviews
@@ -572,7 +521,7 @@ def test_fresh_sidecar_alone_protects_a_stale_claim_from_the_stall_sweep(
     sidecar["started_at"] = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
     before = load_state(rig.app.paths.state_file)["prs"][str(PR)]
-    assert before["review_dispatched_at"] == "2026-09-30T18:18:27Z"  # stale claim
+    assert before["review_dispatched_at"] == "2026-09-30T18:18:27Z"
 
     app = rig.app
     stalled = _detect_and_handle_stalled_reviews(
@@ -590,15 +539,7 @@ def test_fresh_sidecar_alone_protects_a_stale_claim_from_the_stall_sweep(
     assert claim["review_dispatch_status"] == "review_dispatch_dispatched"
 
 
-# --- issue #2110: two concurrent reaps of one dead reviewer are single-owner --
-
-
 def _reap_concurrently(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
-    """Run two reaps so both pass the status check before either proceeds.
-
-    The barrier sits on the first log parse, i.e. right after the claim section,
-    which is exactly the window the unguarded code raced in.
-    """
     import threading
 
     from charlie_work.orchestration import misc_review_verdicts as mrv
@@ -610,7 +551,7 @@ def _reap_concurrently(rig: _Rig, monkeypatch: pytest.MonkeyPatch) -> list[dict[
         try:
             barrier.wait()
         except threading.BrokenBarrierError:
-            pass  # the claim loser never reaches the parse; the winner proceeds alone
+            pass
         return real(path)
 
     monkeypatch.setattr(mrv, "_parse_review_verdict_from_log", gated)
@@ -653,9 +594,6 @@ def test_concurrent_reaps_of_a_dead_reviewer_with_a_verdict_record_once(
     assert rig.popens == []
 
 
-# --- issue #2110: the claim is released on every non-terminal exit ------------
-
-
 def _claim(rig: _Rig) -> Any:
     state = load_state(rig.app.paths.state_file)
     return state["prs"][str(PR)].get("review_reaped_for")
@@ -678,7 +616,6 @@ def test_failed_record_review_releases_the_claim_and_the_next_pass_retries(
     monkeypatch.setattr(rig.app, "record_review", flaky)
 
     first = rig.reap()
-    # Issue #2476: reason is the stable token; the refusal message is detail.
     assert [m["reason"] for m in first["missed"]] == ["record_review_refused"]
     assert [m["detail"] for m in first["missed"]] == ["boom"]
     assert _claim(rig) is None
@@ -742,7 +679,6 @@ def test_stale_snapshot_of_a_resumed_session_is_not_resumed_or_torn_down(
     rig = _rig(monkeypatch, tmp_path)
     rig.seed_dead_review()
     stale = mrv.iter_workers(rig.reviews_dir)
-    # A concurrent reaper resumed the session: new live pid + re-stamped sidecar.
     sidecar = rig.reviews_dir / f"issue-{PR}.json"
     data = json.loads(sidecar.read_text(encoding="utf-8"))
     data.update(pid=40_002, started_at="2026-09-30T18:19:00Z")
@@ -763,21 +699,9 @@ def test_stale_snapshot_of_a_resumed_session_is_not_resumed_or_torn_down(
     assert _claim(rig) is None
 
 
-# --- the checkout teardown stays behind the faked seam (issue #2586) ---------
-
-
 def test_the_miss_path_releases_the_checkout_through_the_faked_seam(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Pin: a verdict-miss teardown must reach ``workflow.remove_review_checkout``.
-
-    The ledger flagged this module's miss-path tests for a real-git teardown
-    (``git worktree list/remove/prune`` against a non-repo tmp_path) priced into
-    the ``call`` phase. This pin fails if the reaper stops releasing the
-    checkout on a miss (no recorded teardown), if the rig's seam patch is
-    dropped (real git runs and ``checkout_teardowns`` stays empty), or if the
-    fake stops removing the directory.
-    """
     rig = _rig(monkeypatch, tmp_path, review_exec_rejection_max_resumes=0)
     rig.seed_dead_review()
 

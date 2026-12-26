@@ -1,22 +1,3 @@
-"""Lifecycle-transition instrumentation tests (issue #2226).
-
-The issue: events.db had no record of lifecycle transitions — nothing marked
-an issue becoming Ready or moving between Queued / In progress / PR open /
-Reviewing / Needs rework / Done, so lead time and stage time had to be
-reconstructed in the dashboard from unrelated events.
-
-These tests pin the contract:
-
-- ``labels.transition``/``labels.apply_issue_labels`` is the single
-  issue-label write seam and emits ``lifecycle_transition`` (ordered
-  ``from_state``/``to_state`` chain read back out of events.db).
-- Reapplying a transition to the already-recorded state emits no duplicate.
-- Intake emits ``ready_observed`` once per issue per Ready episode.
-- Both kinds are registered at ``info`` level.
-- No ``add_issue_label``/``remove_issue_label`` call may live outside
-  ``labels.py`` — the AST-derived seam-coverage invariant.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -60,25 +41,17 @@ def _transitions(state_path: Path, issue_number: int) -> list[tuple[str | None, 
     return [(e["payload"]["from_state"], e["payload"]["to_state"]) for e in events]
 
 
-# ---------------------------------------------------------------------------
-# Ordered lifecycle sequence — the canonical path end to end.
-# ---------------------------------------------------------------------------
-
-
 def test_lifecycle_sequence_records_ordered_transitions(tmp_path: Path) -> None:
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, gh)
 
-    # Intake observes the ready label — the episode-opening event.
     result = app.intake()
     assert result.ok
 
     labels = config.labels
     sp = paths.state_file
-    # ready -> in_progress -> pr_open -> reviewing -> needs_rework
-    #       -> in_progress -> pr_open -> reviewing -> done
     transition(gh, labels, 123, "dispatched", state_path=sp)
     transition(gh, labels, 123, "unescalated_pr_open", state_path=sp, pr_number=456)
     transition(gh, labels, 123, "review_started", state_path=sp, pr_number=456)
@@ -111,16 +84,10 @@ def test_lifecycle_sequence_records_ordered_transitions(tmp_path: Path) -> None:
     assert len(ready_events) == 1
     assert ready_events[0]["payload"]["issue_number"] == 123
 
-    # The merged transition carries the full payload contract.
     done_event = query_events(sp, kind="lifecycle_transition", issue_number=123)[-1]
     assert done_event["payload"]["pr_number"] == 456
     assert done_event["payload"]["cause"] == "merge_finalize"
     assert done_event["level"] == "info"
-
-
-# ---------------------------------------------------------------------------
-# Duplicate suppression.
-# ---------------------------------------------------------------------------
 
 
 def test_reapplied_edge_emits_no_duplicate(tmp_path: Path) -> None:
@@ -136,7 +103,6 @@ def test_reapplied_edge_emits_no_duplicate(tmp_path: Path) -> None:
 
 
 def test_first_transition_records_none_from_state(tmp_path: Path) -> None:
-    """No prior event chain -> ``from_state`` is None (unknown, not assumed)."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub()
@@ -147,13 +113,7 @@ def test_first_transition_records_none_from_state(tmp_path: Path) -> None:
     assert len(events) == 1
     assert events[0]["payload"]["from_state"] is None
     assert events[0]["payload"]["to_state"] == "in_progress"
-    # The edge name is the default cause.
     assert events[0]["payload"]["cause"] == "dispatched"
-
-
-# ---------------------------------------------------------------------------
-# apply_issue_labels — the explicit-set repair seam.
-# ---------------------------------------------------------------------------
 
 
 def test_apply_issue_labels_emits_for_explicit_repair_sets(tmp_path: Path) -> None:
@@ -162,7 +122,6 @@ def test_apply_issue_labels_emits_for_explicit_repair_sets(tmp_path: Path) -> No
     gh = FakeGitHub()
     labels = config.labels
 
-    # A reconcile-style repair converging on done via explicit sets.
     result = apply_issue_labels(
         gh,
         labels,
@@ -182,7 +141,6 @@ def test_apply_issue_labels_emits_for_explicit_repair_sets(tmp_path: Path) -> No
 
 
 def test_apply_issue_labels_non_lifecycle_labels_emit_nothing(tmp_path: Path) -> None:
-    """Unrelated labels (e.g. prose_only_deps) must not fake a lifecycle move."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub()
@@ -201,8 +159,6 @@ def test_apply_issue_labels_non_lifecycle_labels_emit_nothing(tmp_path: Path) ->
 
 
 def test_nothing_changed_repair_observes_state(tmp_path: Path) -> None:
-    """An idempotent repair (empty add/remove) still records the state it
-    converged on — e.g. a closed issue whose active labels were already gone."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub()
@@ -219,7 +175,6 @@ def test_nothing_changed_repair_observes_state(tmp_path: Path) -> None:
     assert result.outcome is TransitionOutcome.NOTHING_CHANGED
     assert _transitions(sp, 123) == [(None, "closed")]
 
-    # A second identical repair is a genuine no-op now.
     result2 = apply_issue_labels(
         gh,
         config.labels,
@@ -233,9 +188,6 @@ def test_nothing_changed_repair_observes_state(tmp_path: Path) -> None:
 
 
 def test_partial_failure_emits_nothing(tmp_path: Path) -> None:
-    """A transition whose writes did not all land records no lifecycle move —
-    the event chain must not claim a state the labels may not actually hold."""
-
     class FlakyRemoveGitHub(FakeGitHub):
         def remove_issue_label(self, number: int, label: str) -> bool:
             super().remove_issue_label(number, label)
@@ -252,8 +204,6 @@ def test_partial_failure_emits_nothing(tmp_path: Path) -> None:
 
 
 def test_transition_without_state_path_still_writes_labels(tmp_path: Path) -> None:
-    """``state_path=None`` keeps the label writes — only the event is skipped.
-    This is the escape hatch for call sites with no events.db in scope."""
     config = OrchestratorConfig()
     gh = FakeGitHub()
 
@@ -264,7 +214,6 @@ def test_transition_without_state_path_still_writes_labels(tmp_path: Path) -> No
 
 
 def test_dry_run_write_gate_transition_emits_nothing(tmp_path: Path) -> None:
-    """WriteGate dry-run: no label writes, no event — the no-op invariant."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub()
@@ -279,16 +228,13 @@ def test_dry_run_write_gate_transition_emits_nothing(tmp_path: Path) -> None:
 
 
 def test_raw_transition_under_dry_run_gh_emits_nothing(tmp_path: Path) -> None:
-    """Callers that bypass ``WriteGate`` still get no event under dry-run:
-    ``gh.dry_run`` suppresses the emit at the seam — the label writes are
-    transport no-ops, so no transition actually occurred."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub(dry_run=True)
 
     result = transition(gh, config.labels, 123, "dispatched", state_path=sp)
 
-    assert result.outcome is TransitionOutcome.APPLIED  # transport-level no-op
+    assert result.outcome is TransitionOutcome.APPLIED
     assert query_events(sp, kind="lifecycle_transition") == []
 
 
@@ -312,17 +258,9 @@ def test_write_gate_transition_binds_state_path_repo_and_payload(
     assert events[0]["repo"] == "test-repo"
 
 
-# ---------------------------------------------------------------------------
-# WriteGate.apply_issue_labels — repo-bound seam for computed repair sets.
-# ---------------------------------------------------------------------------
-
-
 def test_write_gate_apply_issue_labels_binds_repo_and_payload(
     tmp_path: Path,
 ) -> None:
-    """``gate.apply_issue_labels`` emits ``lifecycle_transition`` into the
-    bound state.db with the gate's ``repo`` on the row, forwarding
-    ``pr_number``/``cause`` verbatim."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub()
@@ -351,8 +289,6 @@ def test_write_gate_apply_issue_labels_binds_repo_and_payload(
 
 
 def test_write_gate_apply_issue_labels_dry_run_is_noop(tmp_path: Path) -> None:
-    """Dry-run gate: no label writes and no event — the no-op invariant holds
-    for the repair-set seam exactly as it does for ``gate.transition``."""
     config = OrchestratorConfig()
     sp = _state_path(tmp_path, config)
     gh = FakeGitHub()
@@ -373,15 +309,7 @@ def test_write_gate_apply_issue_labels_dry_run_is_noop(tmp_path: Path) -> None:
     assert query_events(sp, kind="lifecycle_transition") == []
 
 
-# ---------------------------------------------------------------------------
-# repo binding on the non-gate paths — events.db rows must not be repo=NULL.
-# ---------------------------------------------------------------------------
-
-
 def test_salvage_pr_open_binds_repo_and_pr_number(tmp_path: Path) -> None:
-    """``_open_salvage_pr`` (the sweep's salvage lane) is non-gate exempt —
-    the ``pr_salvage`` event still records the repo name and the created
-    PR number."""
     from _salvage_fixtures import _SalvageTestGitHub, _salvage_labels
 
     from charlie_work.workflow import _open_salvage_pr
@@ -418,9 +346,6 @@ def test_salvage_pr_open_binds_repo_and_pr_number(tmp_path: Path) -> None:
 def test_salvage_pr_open_falsy_pr_number_sentinel_emits_nothing(
     tmp_path: Path,
 ) -> None:
-    """Dry-run sentinel: ``gh.pr_create`` returns a falsy PR number (0) under
-    dry-run — ``state_path`` degrades to ``None`` so no lifecycle event claims
-    a transition for a PR that was never opened."""
     from _salvage_fixtures import _SalvageTestGitHub, _salvage_labels
 
     from charlie_work.workflow import _open_salvage_pr
@@ -449,9 +374,6 @@ def test_salvage_pr_open_falsy_pr_number_sentinel_emits_nothing(
 
 
 def test_sweep_strip_lane_emits_human_needed_with_repo(tmp_path: Path) -> None:
-    """The orphan sweep's strip-and-flag lane writes through the WriteGate:
-    active labels removed, ``human_needed`` applied, and the event row bound
-    to the sweep's repo."""
     from charlie_work.escalation import _strip_active_and_flag_human_needed
 
     config = OrchestratorConfig()
@@ -480,11 +402,6 @@ def test_sweep_strip_lane_emits_human_needed_with_repo(tmp_path: Path) -> None:
     assert events[0]["repo"] == "sweep-repo"
 
 
-# ---------------------------------------------------------------------------
-# ready_observed — once per issue per Ready episode.
-# ---------------------------------------------------------------------------
-
-
 def test_intake_emits_ready_observed_once_per_episode(tmp_path: Path) -> None:
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -492,7 +409,7 @@ def test_intake_emits_ready_observed_once_per_episode(tmp_path: Path) -> None:
     app = OrchestratorApp(tmp_path, paths, config, gh)
 
     assert app.intake().ok
-    assert app.intake().ok  # label unchanged across passes: no duplicate
+    assert app.intake().ok
 
     ready_events = query_events(paths.state_file, kind="ready_observed", issue_number=123)
     assert len(ready_events) == 1
@@ -501,19 +418,13 @@ def test_intake_emits_ready_observed_once_per_episode(tmp_path: Path) -> None:
 
 
 def test_ready_removed_and_readded_opens_new_episode(tmp_path: Path) -> None:
-    """Merged/closed transitions strip ``ready``; the next sighting of the
-    label is a new episode and emits ``ready_observed`` again."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, gh)
 
     assert app.intake().ok
-    # Episode 1 ends: the merged edge strips the ready label (and the fake
-    # records the write) — the event chain moves to ``done``.
     transition(gh, config.labels, 123, "merged", state_path=paths.state_file)
-    # The fake does not mutate its issue label list, so intake re-observes
-    # the still-present ready label — a fresh episode in event-chain terms.
     assert app.intake().ok
 
     ready_events = query_events(paths.state_file, kind="ready_observed", issue_number=123)
@@ -521,8 +432,6 @@ def test_ready_removed_and_readded_opens_new_episode(tmp_path: Path) -> None:
 
 
 def test_ready_episode_stays_open_through_dispatch(tmp_path: Path) -> None:
-    """``dispatched`` keeps the ``ready`` label on the issue — intake must not
-    re-emit ``ready_observed`` for an in-flight issue every pass."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeGitHub()
@@ -536,11 +445,6 @@ def test_ready_episode_stays_open_through_dispatch(tmp_path: Path) -> None:
 
     ready_events = query_events(paths.state_file, kind="ready_observed", issue_number=123)
     assert len(ready_events) == 1
-
-
-# ---------------------------------------------------------------------------
-# Done via reconcile — merge observed outside the orchestrator.
-# ---------------------------------------------------------------------------
 
 
 def test_reconcile_merged_outside_orchestrator_records_done(tmp_path: Path) -> None:
@@ -569,20 +473,12 @@ def test_reconcile_merged_outside_orchestrator_records_done(tmp_path: Path) -> N
     assert payload["cause"] == "merged_outside_orchestrator"
 
 
-# ---------------------------------------------------------------------------
-# Registry + seam coverage.
-# ---------------------------------------------------------------------------
-
-
 def test_lifecycle_event_kinds_registered_as_info() -> None:
     assert _LEVEL_BY_KIND["lifecycle_transition"] == "info"
     assert _LEVEL_BY_KIND["ready_observed"] == "info"
 
 
 def test_issue_label_writes_go_through_the_seam() -> None:
-    """AST-derived: ``gh.add_issue_label``/``gh.remove_issue_label`` calls are
-    forbidden outside ``labels.py``, the module that owns every issue-label
-    write and emits ``lifecycle_transition``."""
     src_root = Path(__file__).parents[1] / "src" / "charlie_work"
     offenders: list[str] = []
     for path in source_files(src_root):
@@ -603,10 +499,6 @@ def test_issue_label_writes_go_through_the_seam() -> None:
 
 
 def test_every_named_edge_emits_its_lifecycle_state(tmp_path: Path) -> None:
-    """Seam coverage: every named edge in ``_edges()`` produces exactly one
-    ``lifecycle_transition`` event with the edge's resolved ``to_state`` —
-    either derived from its add-set via ``LabelConfig`` or pinned by
-    ``_EDGE_STATE_OVERRIDES`` for add-less dispositions."""
     config = OrchestratorConfig()
     labels = config.labels
     sp = _state_path(tmp_path, config)
@@ -625,12 +517,6 @@ def test_every_named_edge_emits_its_lifecycle_state(tmp_path: Path) -> None:
         )
 
 
-# ``issue["status"]``/``pr["status"]`` cache writes that legitimately assign a
-# lifecycle-state name -- each is a state.json mirror paired with the label
-# transition that owns the lifecycle move (in the same function or in the
-# review/record-review callback it delegates to). A NEW write of a lifecycle
-# state name outside this set fails the build: it would move the cache without
-# the seam's ``lifecycle_transition`` event.
 _STATUS_CACHE_MIRROR_ALLOWLIST = {
     ("apply_stages.py", "re_review"),
     ("local_lanes.py", "_local_build_packet"),
@@ -641,10 +527,6 @@ _STATUS_CACHE_MIRROR_ALLOWLIST = {
 
 
 def test_status_writes_of_lifecycle_states_stay_paired_with_the_seam() -> None:
-    """AST-derived: a ``["status"] = <lifecycle state>`` write (subscript or
-    dict literal) may only appear in a function that calls the label seam
-    (``transition``/``apply_issue_labels``, on any receiver) or in the
-    allow-listed cache-mirror functions above."""
     lifecycle_states = set(_label_state_map(OrchestratorConfig().labels).values())
     src_root = Path(__file__).parents[1] / "src" / "charlie_work"
     offenders: list[str] = []

@@ -1,11 +1,3 @@
-"""Decisions for dead workers that have no open PR.
-
-``triage_no_pr`` and ``probe_no_pr`` are the pre-lock halves (fate resolution,
-the three operator-queue escalations, the park/reclaim lane, the pushed-branch
-probes); ``lock_no_pr_flow`` is the in-lock half (PR-open lane, escalation
-bookkeeping, the #1243 redispatch cap, reclaim reporting, drift backfill).
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -56,7 +48,6 @@ class NoPrTriage:
 
 
 def triage_no_pr(facts: SweepFacts, no_pr: tuple[int, ...]) -> Flow:
-    """Resolve fates, escalate the structurally hopeless, park or reclaim the rest."""
     active_set = facts.config.labels.active
     issues = (yield FetchOpenIssues("no_pr")).issues_by_number
     fates: dict[int, FateResult] = {}
@@ -75,8 +66,6 @@ def triage_no_pr(facts: SweepFacts, no_pr: tuple[int, ...]) -> Flow:
         removed = sorted(active)
         fate = fates[number]
         if fate.verified_no_changes:
-            # #2185: the worker's success outcome is consumed before any orphan
-            # classification. A refused claim falls through to today's handling.
             detail = verified_detail(fate.worker_outcome)
             closed = yield CloseVerifiedNoChanges(number, detail)
             if closed.ok:
@@ -140,7 +129,6 @@ def triage_no_pr(facts: SweepFacts, no_pr: tuple[int, ...]) -> Flow:
 
 
 def probe_no_pr(facts: SweepFacts, no_pr: tuple[int, ...], triage: NoPrTriage) -> Flow:
-    """Branch-head probes and the pushed-without-PR fate. Returns ``(details, candidates)``."""
     active_set = facts.config.labels.active
     details: dict[int, dict[str, Any]] = {}
     candidates: dict[int, dict[str, Any]] = {}
@@ -185,7 +173,6 @@ def probe_no_pr(facts: SweepFacts, no_pr: tuple[int, ...], triage: NoPrTriage) -
 
 
 def lock_no_pr_flow(facts: SweepFacts, pre: PreOutcome, draft: Draft) -> Flow:
-    """The in-lock no-open-PR arm. Returns True when the issue joined ``reap_escalations``."""
     number = draft.issue
     entry = draft.work
     config = facts.config
@@ -193,10 +180,6 @@ def lock_no_pr_flow(facts: SweepFacts, pre: PreOutcome, draft: Draft) -> Flow:
 
     escalation = pre.escalations.get(number)
     if escalation is not None and escalation[0] == "verified_no_changes":
-        # #2185: closed pre-lock; the close wins over a pushed-orphan candidate
-        # (a stale branch is left for the operator, never salvaged into a PR on
-        # the closed issue). Release the claim. Not an escalation, not a
-        # redispatch, and deliberately returns before the #1243 cap bookkeeping.
         entry["status"] = "closed"
         entry["orphan_flagged_at"] = stamp
         yield emit(
@@ -302,9 +285,6 @@ def lock_no_pr_flow(facts: SweepFacts, pre: PreOutcome, draft: Draft) -> Flow:
         window_minutes=config.watchdog.redispatch_window_minutes,
         max_auto_redispatch=config.watchdog.max_auto_redispatch,
         stamp=stamp,
-        # Sweep-start clock: decide reads no clock of its own. The original sampled wall
-        # time at this call; the skew (seconds) is negligible against the 240-minute window.
-        # Intentional (#2114 F): revisit only if ``redispatch_window_minutes`` shrinks to minutes.
         now=pre.now,
     )
     history = list(verdict.orphan_redispatch_at)
@@ -350,10 +330,6 @@ def lock_no_pr_flow(facts: SweepFacts, pre: PreOutcome, draft: Draft) -> Flow:
             session_failed_relabeled_payload(
                 issue_number=number,
                 reason="dead_worker_no_open_pr_orphan_sweep",
-                # Issue #2289: the death event carries the classification so a
-                # throttle death is recognisable to attempt_resume. The stamp is
-                # written by persist_pre_classified in the lock phase, before
-                # this decide runs.
                 failure_kind=persisted_failure(entry).kind,
                 **reclaim,
             ),

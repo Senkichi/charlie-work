@@ -1,10 +1,3 @@
-"""Request handlers for the lock and post phases, plus the ``serve`` dispatcher.
-
-Lock-phase handlers read the state copy the shell loaded under the lock
-(``ctx.state``); post-phase handlers run with no lock held and take
-``state_lock`` themselves where they read persisted state.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -92,12 +85,8 @@ def open_pr_for_branch(ctx: SweepContext, req: OpenPrForBranch) -> PrOpenResult:
 
 
 def advance_to_pr_open(ctx: SweepContext, req: AdvanceToPrOpen) -> bool:
-    """#1128: strip the active labels and add ``pr-open`` for an unverdicted PR."""
     number = req.issue
     labels = label_names((ctx.issues or {}).get(number) or {})
-    # Issue #2226: route through the WriteGate's canonical seam so the
-    # PR-open transition lands in events.db bound to this repo; the
-    # conditional add preserves the no-redundant-write contract.
     result = ctx.write_gate.apply_issue_labels(
         ctx.gh,
         ctx.config.labels,
@@ -205,10 +194,9 @@ def read_applied_heads(ctx: SweepContext, _req: ReadAppliedHeads) -> dict[str, A
 
 
 def review(ctx: SweepContext, req: Review) -> ReviewResult:
-    """Run the review callback outside any lock, then read the fresh disposition facts."""
     ctx.review_prs[req.issue] = req.pr_number
     callback = ctx.review_callback
-    if callback is None:  # decide never yields Review without a callback; stay total
+    if callback is None:
         return ReviewResult(
             False, False, False, False, False, "no review callback", None, None, None
         )
@@ -241,12 +229,6 @@ def review(ctx: SweepContext, req: Review) -> ReviewResult:
 
 
 def guarded_update(ctx: SweepContext, req: GuardedUpdate) -> bool:
-    """Re-check the guards on a fresh load under one short lock, then merge.
-
-    Returns whether the merge was written: ``False`` means a concurrent writer
-    changed the issue's status or the PR's reviewed head first, and the flow
-    must not record anything that presumes the write (ADR-0001: merge, never
-    replace the entry). ``req.event`` is appended in this same lock window."""
     with ctx.ports.state_lock(ctx.state_file):
         state = ctx.ports.load_state(ctx.state_file)
         entry = (state.get("issues") or {}).get(str(req.issue))
@@ -266,8 +248,6 @@ def guarded_update(ctx: SweepContext, req: GuardedUpdate) -> bool:
                 entry[key] = stamp
         if req.event is not None:
             kind, payload = req.event
-            # An append_event failure propagates before save_state: status and
-            # event are both absent, never status without its audit row (#2113).
             state = ctx.write_gate.append_event(
                 state,
                 # event-consumer: audit-only -- pass-through of the kind ``decide*`` chose
@@ -339,5 +319,4 @@ HANDLERS: dict[type, Callable[[SweepContext, Any], Any]] = {
 
 
 def serve(ctx: SweepContext, request: Any) -> Any:
-    """Run one request against the world and return its result value."""
     return HANDLERS[type(request)](ctx, request)

@@ -1,5 +1,3 @@
-"""Vendored Living Journal tokens and the CSS generator built from them."""
-
 from charlie_work.dashboard.theme.assets import (
     base_css,
     static_asset,

@@ -1,10 +1,3 @@
-"""Gate-side merge_ready characterization: checks, conflict, merge train, revert.
-
-Continuation of ``test_merge_path_characterization.py`` (split to stay under
-the 800-line module cap); the harness lives in
-``_merge_path_characterization_harness.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -41,11 +34,6 @@ from _merge_path_characterization_harness import (
 )
 
 
-# ===========================================================================
-# Checks: unavailable, failed, pending, infra, readiness stall
-# ===========================================================================
-
-
 class _ChecksUnavailable(FakeGitHub):
     def pr_checks(self, number: int):  # type: ignore[override]
         return None
@@ -61,7 +49,6 @@ def test_checks_unavailable_blocks_merge_and_reports_not_ok_both_paths(tmp_path:
         assert out.data["merged"] is False
         assert out.gh.merged == []
     assert pair.dry.result.message == "dry-run: checks unavailable (gh failure)"
-    # Live: an approved, un-mergeable pass counts as a failed attempt.
     assert pair.live.pr_entry["consecutive_failed_merge_attempts"] == 1
     _assert_dry_run_inert(pair.dry)
 
@@ -92,7 +79,6 @@ def test_failed_required_check_below_threshold_counts_attempt_without_rework(
     assert live.data["merge_attempt_alarm"] is False
     assert live.issue_entry.get("status") != "rework_requested"
     assert "check_failure_rework_requested" not in live.new_event_kinds()
-    # Dry-run reports persisted counters unchanged and never alarms.
     assert dry.data["consecutive_failed_merge_attempts"] == 0
     assert dry.data["merge_attempt_alarm"] is False
     assert dry.data["merge_attempt_warning"] is None
@@ -112,7 +98,6 @@ def test_failed_required_check_at_threshold_routes_rework_live_only(tmp_path: Pa
     assert "merge_failed_attempt_alarm" in live.new_event_kinds()
     assert (_ISSUE, "agent:needs-rework") in live.gh.labels_added
 
-    # DIVERGENCE (recon a.3 #8): dry-run never alarms or routes.
     assert dry.data["merge_attempt_alarm"] is False
     assert dry.data["merge_attempt_warning"] is None
     _assert_dry_run_inert(dry)
@@ -149,7 +134,6 @@ def test_failed_attempt_counter_climbs_then_clamps_and_alarms_once(tmp_path: Pat
             {"name": "Pre-commit", "state": "SUCCESS"},
         ]
     )
-    # Bound issue already escalated: no rework routing, so only the counter moves.
     app = OrchestratorApp(root, paths, config, gh)
     app.record_review(_PR, "approved", summary="ok", verdict_provenance="fresh_llm_review")
     _seed_issue_entry(paths, status="escalated", escalation_reason="redispatch_cap_exceeded")
@@ -163,7 +147,7 @@ def test_failed_attempt_counter_climbs_then_clamps_and_alarms_once(tmp_path: Pat
 def test_readiness_no_ci_stall_requests_rework_live_and_dry_run_skips_it(
     tmp_path: Path,
 ) -> None:
-    stale = "2020-01-01T00:00:00Z"  # fixed, ancient: always past the stall window
+    stale = "2020-01-01T00:00:00Z"
 
     def gh_factory() -> FakeGitHub:
         gh = FakeGitHubWithMissingRequired()
@@ -194,7 +178,6 @@ def test_readiness_no_ci_stall_requests_rework_live_and_dry_run_skips_it(
     assert "readiness_no_ci_rework_requested" in live.new_event_kinds()
     assert (live.paths.prs / "pr-456" / "rework-prompt.md").exists()
 
-    # DIVERGENCE (recon a.3 #2): dry-run skips the stall lane entirely.
     assert "readiness_no_ci_stall" not in dry.data
     assert dry.data["can_merge"] is False
     assert dry.data["summary_ready"] is False
@@ -226,16 +209,10 @@ def test_infra_failed_sole_blocker_reruns_live_and_dry_run_skips_remediation(
     assert "infra_rerun_triggered" in live.new_event_kinds()
     assert live.pr_entry["infra_rerun_attempts"] == {"sha-abc123": {"Tests passed": {"12345": 1}}}
 
-    # DIVERGENCE (recon a.3 #2): dry-run never reruns anything.
     assert "infra_rerun_run_ids" not in dry.data
     assert dry.gh.rerun_calls == []  # type: ignore[attr-defined]
     assert dry.data["can_merge"] is False
     _assert_dry_run_inert(dry)
-
-
-# ===========================================================================
-# Merge conflict
-# ===========================================================================
 
 
 def test_conflict_below_threshold_counts_attempt_and_flags_conflict(tmp_path: Path) -> None:
@@ -272,7 +249,6 @@ def test_conflict_at_threshold_routes_rework_live_only(tmp_path: Path) -> None:
     assert "merge_conflict_rework_requested" in live.new_event_kinds()
     assert (_ISSUE, "agent:needs-rework") in live.gh.labels_added
     assert (live.paths.prs / "pr-456" / "rework-prompt.md").exists()
-    # The approved verdict survives the rework request.
     assert live.data["review_decision"]["decision"] == "approved"
 
     assert dry.data["merge_attempt_alarm"] is False
@@ -284,9 +260,6 @@ def test_conflict_at_threshold_routes_rework_live_only(tmp_path: Path) -> None:
 def test_conflict_with_live_rework_worker_waits_live_while_dry_run_keeps_evaluating(
     tmp_path: Path, issue_status: str
 ) -> None:
-    """DIVERGENCE (recon a.3 #1): live returns the early 'being resolved'
-    wait shape; the dry-run has no such early return."""
-
     def pre(_app: OrchestratorApp, paths: Any, _gh: FakeGitHub) -> None:
         _seed_issue_entry(paths, status=issue_status)
 
@@ -333,8 +306,6 @@ def test_conflict_with_blocked_issue_is_not_rerouted_live(tmp_path: Path) -> Non
 
 
 def test_conflict_on_escalated_issue_is_still_routed_to_rework(tmp_path: Path) -> None:
-    """#776: the conflict lane deliberately does NOT exclude 'escalated'."""
-
     def pre(_app: OrchestratorApp, paths: Any, _gh: FakeGitHub) -> None:
         _seed_issue_entry(paths, status="escalated", escalation_reason="redispatch_cap_exceeded")
 
@@ -344,10 +315,6 @@ def test_conflict_on_escalated_issue_is_still_routed_to_rework(tmp_path: Path) -
     assert live.data["merge_attempt_alarm"] is True
     assert "merge_conflict_rework_requested" in live.new_event_kinds()
 
-
-# ===========================================================================
-# Merge train: front-of-train, stale base
-# ===========================================================================
 
 _NOT_HEAD_MSG = f"PR #{_PR} is not the head of the merge-train queue"
 _NOT_HEAD_KEYS = {
@@ -387,7 +354,6 @@ def test_front_of_train_param_not_this_pr_is_not_ready_same_shape_both_paths(
         assert out.data["consecutive_failed_merge_attempts"] == 0
         assert out.gh.merged == []
         assert out.gh.pr_update_branch_calls == []
-        # Neither path stamps dry_run on this shape; neither writes state.
         assert "dry_run" not in out.data
         assert out.state_after == out.state_before
 
@@ -429,9 +395,6 @@ def test_front_of_train_discovers_head_from_pr_list_when_param_absent(tmp_path: 
             summary="ok",
             verdict_provenance="fresh_llm_review",
         )
-        # PR 100 must be the earlier reviewed one. record_review stamps
-        # wall-clock seconds, so PR 456 (reviewed first by the harness) wins
-        # whenever the two stamps straddle a second boundary; pin it.
         decision_path = _paths.prs / "pr-100" / "review-decision.json"
         decision = json.loads(decision_path.read_text(encoding="utf-8"))
         decision["reviewed_at"] = "2020-01-01T00:00:00Z"
@@ -458,8 +421,6 @@ def _stale_cfg() -> OrchestratorConfig:
 def test_stale_base_defers_merge_live_persists_dry_run_previews(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # A sync that reports success but does not move the head leaves the PR
-    # stale, exercising the freshness gate rather than the sync step.
     monkeypatch.setattr(FakeGitHub, "pr_update_branch", lambda self, n: True)
     pair = _pair(tmp_path, _stale_cfg(), _stale_base_gh)
 
@@ -515,14 +476,12 @@ def test_stale_base_is_repaired_by_update_branch_then_merges_live(tmp_path: Path
     assert live.data["merged"] is True
     assert live.data["can_merge"] is True
     assert live.gh.merged == [(_PR, "squash")]
-    # The sync moved the head: the approval was re-pinned to the new head.
     assert live.data["review_decision"]["reviewed_head_sha"] == "sha-abc123-updated"
 
 
 def test_sync_branch_refused_approval_carry_does_not_merge_live(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #2205: a newer verdict made ``_update_approval_head`` refuse the synced head."""
     monkeypatch.setattr(OrchestratorApp, "_update_approval_head", lambda self, *a, **k: False)
     live = _run(tmp_path / "live", _stale_cfg(), _stale_base_gh, dry_run=False)
 
@@ -545,11 +504,6 @@ def test_update_branch_failure_marks_sync_failed_and_blocks_merge(tmp_path: Path
     assert live.data["can_merge"] is False
     assert live.data["merged"] is False
     assert live.gh.merged == []
-
-
-# ===========================================================================
-# Cross-PR revert
-# ===========================================================================
 
 
 def _patch_revert(
@@ -625,11 +579,6 @@ def test_cross_pr_revert_clean_leaves_the_merge_path_untouched(
     assert pair.live.data["cross_pr_revert_undetermined"] is False
     assert pair.dry.data["can_merge"] is True
     assert "would merge" in pair.dry.result.message
-
-
-# ===========================================================================
-# Self-merge finalization details (live only)
-# ===========================================================================
 
 
 def test_self_merge_honours_delete_branch_false_and_keeps_merge_on_delete_failure(

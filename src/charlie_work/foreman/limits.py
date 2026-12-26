@@ -1,28 +1,3 @@
-"""Structural limits: escalation breaker, unattended limit, verdict (issue #3123).
-
-Design §10/§16. Evaluated at the start of every non-dry-run pass for each
-foreman whose state is ``active`` or ``degraded`` — ``pass_run._pass_one``
-calls :func:`evaluate_limits` before the wake predicate so a transition
-applies to the Turn about to run (a breaker-tripped foreman's new issues
-stay unarmed via the ``degraded`` state; a failed verdict's forced
-``propose`` is read by ``apply_checks._arm_or_raise``).
-
-The three limits share one bookkeeping shape:
-
-* ``state.degraded_reasons`` records which limits currently hold — the
-  ``degraded`` state is the union of independent causes, so clearing one
-  (breaker recovered) must not clear the other (a stale decision item).
-* One event on each transition, one on each recovery — the audit trail the
-  heartbeat alarms and the dashboard read.
-* Decision/report items are how each limit reaches the operator; an item
-  resolved (answered *or* dismissed — both are operator actions on the
-  question) is the recovery path the design calls "the operator's answer".
-
-``state.json`` stays a cache: every field the limits write round-trips
-through the tolerant decoder, and a state.json that predates this feature
-reads as "no reasons recorded" — the next pass recomputes from scratch.
-"""
-
 from __future__ import annotations
 
 import json
@@ -48,57 +23,36 @@ if TYPE_CHECKING:
     from ..foreman_config import ForemanBreakerConfig
     from .collect import Foreman
 
-#: Degraded causes the limits manage (``state.degraded_reasons`` members).
 DEGRADED_BREAKER = "breaker"
 DEGRADED_UNATTENDED = "unattended"
 DEGRADED_REASONS = frozenset({DEGRADED_BREAKER, DEGRADED_UNATTENDED})
 
-#: Event kinds — each is registered under ``event_levels/`` (the registry
-#: test fails the build on an unregistered kind).
 EVENT_BREAKER_TRIPPED = "foreman_breaker_tripped"
 EVENT_BREAKER_RECOVERED = "foreman_breaker_recovered"
 EVENT_UNATTENDED_LIMIT = "foreman_unattended_limit"
 EVENT_UNATTENDED_RECOVERED = "foreman_unattended_recovered"
 EVENT_VERDICT = "foreman_verdict"
 
-#: Lifecycle ``to_state`` values (``labels._label_state_map`` +
-#: ``_EDGE_STATE_OVERRIDES``) that close an issue out. "Finished" for the
-#: breaker and the verdict means the issue's *latest* recorded lifecycle
-#: state is one of these; the escalation rate is the share that landed in
-#: Human needed or Operator queue.
 FINISHED_STATES = frozenset({"done", "review_ready", "operator_queue", "human_needed", "closed"})
 ESCALATED_STATES = frozenset({"operator_queue", "human_needed"})
 DONE_STATE = "done"
 
-#: The verdict's fixed thresholds (design §16 — "Two thresholds, set now").
 VERDICT_MIN_ISSUES = 20
 VERDICT_MAX_AGE_DAYS = 14
 VERDICT_DONE_SHARE_RATIO = 0.8
 VERDICT_TOKEN_SHARE_MAX = 0.25
 
-#: Session event-log name fragments for worker/reviewer token accounting —
-#: ``issue-<n>.events.jsonl`` (worker), ``-review`` (reviewer), ``-rework``
-#: (rework) under the sessions dir (``claude_code._events_path``).
 _ISSUE_EVENTS_RE = re.compile(r"issue-(\d+)(|-review|-rework)\.events\.jsonl$")
 
 
 @dataclass(frozen=True)
 class FinishedIssue:
-    """One issue whose latest recorded lifecycle state is terminal."""
-
     number: int
     to_state: str
     event_id: int
 
 
 def _finished_issues(foreman: Foreman) -> list[FinishedIssue]:
-    """Every finished issue in the repo's events.db, newest-finished first.
-
-    An issue "finished" when its *latest* ``lifecycle_transition`` landed on
-    a terminal state — a later re-arm (``unescalated_requeued`` → ``ready``)
-    takes it back out of the finished set, so only the last transition counts.
-    Event id order is the finish order.
-    """
     latest: dict[int, dict[str, Any]] = {}
     for event in query_events(foreman.state_file, kind="lifecycle_transition"):
         number = event.get("issue_number")
@@ -119,13 +73,6 @@ def _finished_issues(foreman: Foreman) -> list[FinishedIssue]:
 
 
 def _snapshot_owned(foreman: Foreman) -> set[int]:
-    """Open issues in the repo's status snapshot carrying a ``foreman:`` label.
-
-    The same local source Collect reads — an owned issue here needs no
-    completed Turn to count, so it closes the register's pickup gap below.
-    Any ``foreman:`` name matches (``foreman:other`` included): the baseline
-    is "no foreman owns", not "this foreman does not own".
-    """
     prefix = foreman.labels.foreman_prefix
     if not prefix:
         return set()
@@ -146,25 +93,6 @@ def _snapshot_owned(foreman: Foreman) -> set[int]:
 
 
 def _all_foreman_owned(foreman: Foreman, fleet_dir: Path) -> set[int]:
-    """Issue numbers the baseline's "no foreman owns" rule excludes (§10/§15).
-
-    Two local sources stand in for the GitHub label read the pass does not
-    make:
-
-    * every foreman's ``state.issues`` register — authored *and* tracked
-      issues recorded at the last completed Turn, plus entries the register
-      keeps after their label left the snapshot (a Turn's register write
-      unions prior entries forward, so it only grows);
-    * this repo's status snapshot — open issues carrying any ``foreman:``
-      label, covering a tracked issue between the operator adding the label
-      and its foreman's next completed Turn.
-
-    The approximation errs in *both* directions: a retained or foreign-repo
-    register entry can exclude an issue no foreman currently owns, and the
-    residual gap — an owned issue that finished and left the snapshot before
-    any Turn recorded it — still lands in the baseline. Both residuals age
-    out as the ``baseline_sample`` window slides past.
-    """
     owned = _snapshot_owned(foreman)
     for _name, root in store.list_foremen(fleet_dir):
         owned.update(fstate.read_state_snapshot(root).issues)
@@ -172,7 +100,6 @@ def _all_foreman_owned(foreman: Foreman, fleet_dir: Path) -> set[int]:
 
 
 def _escalation_rate(window: list[FinishedIssue]) -> float:
-    """Share of the window that ended in Human needed or Operator queue."""
     if not window:
         return 0.0
     return sum(1 for f in window if f.to_state in ESCALATED_STATES) / len(window)
@@ -203,11 +130,6 @@ def _raise_breaker_item(
     rate: float,
     baseline_rate: float,
 ) -> str | None:
-    """Raise the breaker's course-check decision item; reuse an open one.
-
-    Reuses the recorded open item if one survives (a degraded foreman whose
-    operator manually resumed it re-trips without spamming a second copy).
-    """
     if prior_item_id is not None:
         prior = items.get(prior_item_id)
         if prior is not None and prior.status in (
@@ -239,7 +161,6 @@ def _raise_breaker_item(
 def _stale_decision(
     items: tuple[fitems.Item, ...], *, max_days: int, now: datetime
 ) -> fitems.Item | None:
-    """The oldest open ``decision`` item when it is older than ``max_days``."""
     oldest: fitems.Item | None = None
     oldest_at: datetime | None = None
     for item in fitems.open_items(items):
@@ -258,22 +179,10 @@ def _stale_decision(
 
 
 def _turn_events(foreman: Foreman) -> list[dict[str, Any]]:
-    """Every ``foreman_turn_completed`` event, oldest first."""
     return query_events(fpaths.state_path(foreman.root), kind="foreman_turn_completed")
 
 
 def _worker_reviewer_tokens(foreman: Foreman, issues: set[int]) -> int | None:
-    """Worker+reviewer tokens recorded against ``issues`` — or ``None``.
-
-    Two sources: the api-budget ledger's ``SessionEntry`` rows (api adapter,
-    issue #480) and the claude-code session event logs
-    ``issue-<n>[-review|-rework].events.jsonl`` under the sessions dir, whose
-    last ``tokens`` value is the session's cumulative total
-    (``worker.parse_cumulative_usage``). Devin-shell sessions record no
-    per-issue token source — ``None`` (no data at all) is reported as
-    unknown rather than counted as zero spend, so a fleet without recorded
-    usage is not flunked on an absent denominator.
-    """
     found = False
     total = 0
     ledger_file = ledger_path(foreman.state_root)
@@ -301,7 +210,6 @@ def _worker_reviewer_tokens(foreman: Foreman, issues: set[int]) -> int | None:
 
 
 def _cumulative_tokens(events_path: Path) -> int | None:
-    """Last ``tokens`` value in a session events.jsonl (the cumulative total)."""
     try:
         tokens: int | None = None
         with events_path.open("r", encoding="utf-8", errors="replace") as handle:
@@ -325,7 +233,6 @@ def _verdict_numbers(
     authored_finished: list[FinishedIssue],
     baseline: list[FinishedIssue],
 ) -> dict[str, Any]:
-    """Both §16 numbers: Done share vs baseline, Turn tokens vs worker spend."""
     done_share = (
         sum(1 for f in authored_finished if f.to_state == DONE_STATE) / len(authored_finished)
         if authored_finished
@@ -372,7 +279,6 @@ def _verdict_report_text(foreman: Foreman, numbers: dict[str, Any]) -> str:
 
 
 def _raise_retune_item(foreman: Foreman) -> str | None:
-    """The failed verdict's "retire or retune" decision item; its id or None."""
     created = fitems.create_item(
         foreman.root,
         kind=fitems.ITEM_DECISION,
@@ -391,11 +297,6 @@ def _raise_retune_item(foreman: Foreman) -> str | None:
 
 
 def _resolve_item(items: dict[str, fitems.Item], item_id: str | None) -> bool:
-    """Whether the recorded item was resolved by the operator.
-
-    Answered or dismissed both count — each is an operator action on the
-    question; only an item still open (or gone, treated as not resolved) holds.
-    """
     if item_id is None:
         return False
     item = items.get(item_id)
@@ -412,13 +313,6 @@ def evaluate_limits(
     breaker: ForemanBreakerConfig,
     now: datetime,
 ) -> fstate.ForemanState:
-    """Re-evaluate breaker, unattended limit and verdict for one foreman.
-
-    Called at the start of each pass for ``active``/``degraded`` foremen.
-    Returns the persisted state — callers should treat the return value as
-    the foreman's current state (it may differ from ``foreman.state`` when a
-    transition landed this pass).
-    """
     root = foreman.root
     state = fstate.read_state_snapshot(root)
     items = fitems.load_items(root)
@@ -434,10 +328,6 @@ def evaluate_limits(
     reasons = set(state.degraded_reasons) & DEGRADED_REASONS
     changes: dict[str, Any] = {}
 
-    # --- escalation breaker ------------------------------------------------
-    # Only evaluates once the foreman's own sample is full and a non-foreman
-    # baseline exists — the design's "no probation" is the open-issue bound,
-    # not a grace window here.
     sample_full = len(sample) >= breaker.sample
     over = (
         sample_full
@@ -449,9 +339,6 @@ def evaluate_limits(
         resolved = _resolve_item(by_id, state.breaker_item_id)
         if resolved or not over:
             reasons.discard(DEGRADED_BREAKER)
-            # An answer while the rate is still over acknowledges *this*
-            # sample — the breaker stays quiet until a new finished issue
-            # changes it; a rate recovery clears the acknowledgement.
             changes["breaker_ack_sample"] = sample_key if (resolved and over) else ()
             _emit(
                 foreman,
@@ -465,11 +352,6 @@ def evaluate_limits(
                 },
             )
         else:
-            # Still tripped and unanswered: the course-check item is the only
-            # operator-facing path back, so a missing one is re-raised — a
-            # failed create_item at trip time or a wiped items.json must not
-            # leave a degraded foreman with nothing to answer (same shape as
-            # the forced-arming re-raise below).
             recorded = by_id.get(state.breaker_item_id) if state.breaker_item_id else None
             if recorded is None or recorded.status not in open_status:
                 item_id = _raise_breaker_item(
@@ -503,7 +385,6 @@ def evaluate_limits(
             },
         )
 
-    # --- unattended limit ---------------------------------------------------
     stale = _stale_decision(items, max_days=foreman.charter.bounds.max_unanswered_days, now=now)
     if DEGRADED_UNATTENDED in reasons:
         if stale is None:
@@ -526,7 +407,6 @@ def evaluate_limits(
             },
         )
 
-    # --- verdict ------------------------------------------------------------
     if not state.verdict_raised:
         authored = {n for n, entry in state.issues.items() if entry.body_hash}
         authored_finished = [f for f in foreman_finished if f.number in authored]
@@ -542,9 +422,6 @@ def evaluate_limits(
                 kind=fitems.ITEM_REPORT,
                 text=_verdict_report_text(foreman, numbers),
             )
-            # A report item that could not be raised leaves the verdict
-            # unraised — retrying next pass beats marking a verdict the
-            # operator never saw.
             if report.ok:
                 changes["verdict_raised"] = True
                 if not numbers["passed"]:
@@ -552,10 +429,6 @@ def evaluate_limits(
                     changes["verdict_item_id"] = _raise_retune_item(foreman)
                 _emit(foreman, EVENT_VERDICT, numbers)
 
-    # A resolved retire/retune item clears the forced arming — the only path
-    # back to the charter's own ``arming`` (design §16). While forced, a
-    # missing decision item (a failed create, or a wiped items.json) is
-    # re-raised so the answer path back never disappears.
     if state.forced_arming is not None:
         if _resolve_item(by_id, state.verdict_item_id):
             changes["forced_arming"] = None
@@ -567,7 +440,6 @@ def evaluate_limits(
                 if retune is not None:
                     changes["verdict_item_id"] = retune
 
-    # --- persist -------------------------------------------------------------
     reasons_tuple = tuple(sorted(reasons))
     changes["degraded_reasons"] = reasons_tuple
     if state.state in ("active", "degraded"):

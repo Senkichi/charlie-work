@@ -1,5 +1,3 @@
-"""Stage drill-down page (``/flow/<stage>``): the issues behind one Flow number on Now."""
-
 from __future__ import annotations
 
 from datetime import tzinfo

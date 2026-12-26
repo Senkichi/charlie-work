@@ -1,28 +1,3 @@
-"""Skip the full merge re-check for a PR already handed to the merge queue (#2440).
-
-A PR carrying ``mergequeue_label`` is owned by the queue: ``merge_ready`` on it
-only re-reads ``pr_view``/``pr_checks`` and the linked issue to re-prove what
-the hand-off already established, and re-POSTs the label. With a deep queue
-that is most of the pass's GraphQL budget. This module decides, from data the
-pass already holds, when that re-check can be skipped.
-
-The skip holds only while every one of these is true (any change falls through
-to the full ``merge_ready``, which is the only path that can react to it):
-
-* the per-pass PR snapshot still shows the queue label;
-* the PR's head SHA equals ``prs[n].mergequeue_head_sha`` -- the head recorded
-  by the accounting stage right after the hand-off;
-* neither the PR nor the linked issue (read from the per-pass open-issue list)
-  carries a hold label (``labels.merge_hold`` or a ``human_merge_labels``
-  entry), and the issue is not ``priority:critical`` (a late critical label
-  needs the skip-line hand-off);
-* the last full check (``prs[n].mergequeue_checked_at``) is under
-  ``RECHECK_INTERVAL`` old.
-
-``decide`` is pure; ``merge_ready_unless_queued`` is the one gather+apply seam
-the reap loop calls instead of ``merge_ready``.
-"""
-
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -48,7 +23,6 @@ class QueueSkipFacts:
     pr_head_sha: str | None
     persisted: PersistedPr
     issue_bound: bool
-    # ``None`` = the issue was not in the cached list: cannot prove it is unheld.
     issue_labels: frozenset[str] | None
     now: datetime
 
@@ -64,7 +38,6 @@ def parse_stamp(value: str | None) -> datetime | None:
 
 
 def decide(facts: QueueSkipFacts) -> bool:
-    """True when the full re-check can be skipped this pass."""
     p = facts.persisted
     label = facts.mergequeue_label
     if not label or label not in facts.pr_labels:
@@ -104,10 +77,6 @@ def merge_ready_unless_queued(
     errors: list[Any],
     merges: list[Any],
 ) -> bool:
-    """Run ``merge_ready`` for ``pr`` and record it, unless the queue skip holds.
-
-    Returns True when the PR was skipped (zero GitHub calls, no event).
-    """
     pr_number = int(pr["number"])
     skipped = False
     if not app.dry_run and (label := app.config.auto_merge.mergequeue_label):

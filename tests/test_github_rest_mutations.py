@@ -1,9 +1,3 @@
-"""REST mutations as typed requests (ADR-0006, flagged changes B2/B3/B8/B9/B11).
-
-Every case drives a real ``GitHub`` over scripted adapters (``make_github``);
-nothing touches the network, ``gh`` or the host clock.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -76,9 +70,6 @@ def test_merge_pr_unknown_flag_raises_config_error_before_any_request(tmp_path: 
 
 
 def test_merge_pr_auto_still_goes_through_the_gh_cli(tmp_path: Path) -> None:
-    """B10: ``--auto`` has no REST route, so it is a node-id read plus the
-    ``enablePullRequestAutoMerge`` mutation, both over GraphQL (the leaf name
-    predates the migration, when it was a ``gh pr merge --auto`` passthrough)."""
     replies = [
         graphql_ok({"repository": {"pullRequest": {"id": "PR_node7"}}}),
         graphql_ok({"enablePullRequestAutoMerge": {"pullRequest": {"number": 7}}}),
@@ -95,8 +86,6 @@ def test_merge_pr_auto_still_goes_through_the_gh_cli(tmp_path: Path) -> None:
 
 
 def test_merge_pr_auto_and_match_head_commit_are_rejected(tmp_path: Path) -> None:
-    """``--auto`` has no head-commit guard wired: the combination that would
-    silently drop ``--match-head-commit`` is refused like an unsupported flag."""
     gh, http, gh_adapter = make_github(tmp_path)
 
     with pytest.raises(ConfigError, match="match-head-commit"):
@@ -110,8 +99,6 @@ def test_merge_pr_dry_run_sends_nothing_and_still_reads_as_merged(tmp_path: Path
 
     assert gh.merge_pr(7, "squash") == "merged #7"
 
-    # The mergeStateStatus pre-check is a read and still goes out; the merge
-    # itself is never sent.
     assert rest_sent(http) == []
     assert all(isinstance(r, GraphQLRequest) for r in http.api_requests)
     assert gh_adapter.api_requests == []
@@ -191,12 +178,6 @@ def test_pr_create_returns_none_on_a_failed_create(tmp_path: Path) -> None:
     assert gh.pr_create("agent/issue-1", "main", "title", "body") is None
 
 
-# --- merge_pr keeps gh's branch-protection gate ([gt-fix-r1] F2) ---------------
-# `gh pr merge` read mergeStateStatus and refused BLOCKED/BEHIND/DIRTY on its own
-# side; the REST PUT has no such pre-check and an admin token would merge through
-# branch protection. Each refusal must send NO mutation.
-
-
 @pytest.mark.parametrize(
     ("state", "reason"),
     [
@@ -249,7 +230,6 @@ def test_merge_pr_an_unreadable_state_raises_and_sends_no_merge(tmp_path: Path) 
 
 
 def test_merge_pr_a_partial_read_with_errors_fails_closed(tmp_path: Path) -> None:
-    """GraphQL partial data (a node plus ``errors``) is not a clean CLEAN read."""
     partial = Response(
         200,
         (),
@@ -268,18 +248,16 @@ def test_merge_pr_a_partial_read_with_errors_fails_closed(tmp_path: Path) -> Non
 @pytest.mark.parametrize(
     "node",
     [
-        None,  # pullRequest: null (a 200 that resolved nothing)
-        {},  # a PR object the field was not selected on
-        {"mergeStateStatus": None},  # explicit null
-        {"mergeStateStatus": ""},  # an empty state
+        None,
+        {},
+        {"mergeStateStatus": None},
+        {"mergeStateStatus": ""},
     ],
     ids=["null-pr", "missing-field", "null-field", "empty-field"],
 )
 def test_merge_pr_a_200_without_merge_state_status_fails_closed(
     tmp_path: Path, node: object
 ) -> None:
-    """A 200 body that does not carry ``mergeStateStatus`` is not a green
-    light: fail closed and never send the merge PUT."""
     gh, http, _ = make_github(
         tmp_path, http=FakeAdapter("http", [graphql_ok({"repository": {"pullRequest": node}})])
     )

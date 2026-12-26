@@ -1,13 +1,3 @@
-"""``propose_done`` running a charter ``done_when.check`` (design §8.3, issue #3119).
-
-Split out of ``test_foreman_apply.py`` (per-module size cap): these cases
-need a *real git* repo — the check runs in a fresh detached worktree at the
-default branch tip — so the foreman and the repo both live under
-``wt_scratch``. Covers the pass (foreman moves to ``done``, final report
-item), the failure (refused with the command's tail, recorded for the next
-briefing), the timeout, and dry-run.
-"""
-
 from __future__ import annotations
 
 import json
@@ -47,7 +37,6 @@ def _setup_done(
     state: str = "active",
     standing: bool = False,
 ) -> tuple[Path, LocalFileGitHub, Charter]:
-    """A foreman directory plus a *real git* repo — ``done_when.check`` worktrees from it."""
     froot = wt_scratch / "foremen" / "pepe"
     froot.mkdir(parents=True)
     save_state(froot, ForemanState(state=state))
@@ -84,11 +73,9 @@ def test_propose_done_runs_done_when_and_moves_foreman_to_done(wt_scratch: Path)
     (outcome,) = result.value.outcomes
     assert outcome.outcome == OUTCOME_APPLIED
     assert "done" in (outcome.detail or "")
-    # The check ran inside the detached check/ worktree, removed after.
     cwd = Path(ran_in.read_text(encoding="utf-8").strip())
     assert os.path.normcase(cwd) == os.path.normcase((froot / "check").resolve())
     assert not (froot / "check").exists()
-    # A pass moves the foreman to done and raises a final report.
     assert read_state_snapshot(froot).state == "done"
     (item,) = load_items(froot)
     assert item.kind == "report"
@@ -110,11 +97,9 @@ def test_propose_done_done_when_failure_is_refused_with_the_tail(wt_scratch: Pat
     (outcome,) = result.value.outcomes
     assert outcome.outcome == OUTCOME_REFUSED
     assert "exited 3" in (outcome.reason or "")
-    # The command's tail rides the refusal into the next briefing.
     assert "tail-marker boom" in (outcome.reason or "")
     assert read_state_snapshot(froot).state == "active"
     assert not (froot / "check").exists()
-    # The briefing's refused section reads applied.jsonl records by `outcome`.
     (record,) = [
         json.loads(line)
         for line in applied_path(froot, "t1").read_text(encoding="utf-8").splitlines()
@@ -141,8 +126,6 @@ def test_propose_done_done_when_timeout_is_refused(wt_scratch: Path, monkeypatch
 
 
 def test_propose_done_done_when_missing_binary_is_refused(wt_scratch: Path) -> None:
-    """An argv[0] that does not exist is a refusal value, not an exception —
-    and the check worktree is still removed (issue #3124)."""
     froot, gh, charter = _setup_done(
         wt_scratch,
         check=("no-such-foreman-check-binary-3124", "--probe"),
@@ -162,10 +145,6 @@ def test_propose_done_done_when_missing_binary_is_refused(wt_scratch: Path) -> N
 def test_propose_done_carrying_a_command_cannot_influence_what_runs(
     wt_scratch: Path, field: str
 ) -> None:
-    """The done-check argv comes only from the charter — never model output
-    (design §8.3, issue #3124). The ``propose_done`` schema admits no command
-    field at all, so a model-supplied one fails the whole Turn output and
-    nothing runs."""
     model_marker = wt_scratch / "model-argv-ran.txt"
     charter_marker = wt_scratch / "charter-argv-ran.txt"
     froot, gh, charter = _setup_done(
@@ -188,13 +167,9 @@ def test_propose_done_carrying_a_command_cannot_influence_what_runs(
     }
     _write_actions(froot, "t1", action)
     result = apply_turn(froot, "t1", charter=charter, gh=gh)
-    # The schema's additionalProperties:False on propose_done rejects the
-    # field; the Turn output fails as one error before any action applies.
     assert not result.ok
     assert "additional property" in (result.error or "")
     assert field in (result.error or "")
-    # Neither argv ran: not the model's, and not the charter's either —
-    # a malformed Turn applies nothing.
     assert not model_marker.exists()
     assert not charter_marker.exists()
     assert not (froot / "check").exists()

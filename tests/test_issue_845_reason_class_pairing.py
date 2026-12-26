@@ -1,20 +1,3 @@
-"""Tests for issue #845: escalation ``escalation_reason`` and ``reason_class`` must stay paired.
-
-Issue #845: when a dispatch failure was non-terminal, the ``else`` branch in
-``_update_dispatch_outcome`` popped ``escalation_reason`` but left the stale
-``reason_class`` behind. That stale ``reason_class`` could mislead the
-``_maybe_deescalate_mechanical`` sweep into treating a later escalation as
-mechanical when it should be judgment.
-
-The fix consolidates every escalation behind ``workflow._escalate_issue`` and
-clearing behind ``state.clear_escalation``, so the two fields are written and
-cleared as an atomic pair and a terminal status cannot be written without a
-reason.
-
-Issue #981: ``state.set_escalation`` was the pre-#750 half-write helper and is
-now dead code; these tests exercise ``_escalate_issue`` instead.
-"""
-
 from __future__ import annotations
 
 import sys
@@ -40,8 +23,6 @@ from _fakes_github import FakeGitHub
 
 
 def _closed_pr_app(tmp_path: Path) -> tuple[OrchestratorApp, FakeGitHub]:
-    """A dispatchable ready issue #123, with the default fixture PR #456
-    closed so it doesn't trip the open-PR exclusion."""
     config = OrchestratorConfig(
         devin=DevinConfig(dispatch_command=(sys.executable, "-c", "import sys; sys.exit(1)")),
         worker=WorkerRoleConfig(harness="command"),
@@ -73,8 +54,6 @@ def _fake_dispatch_sessions_factory(failure_kind: str | None):
 
 
 def test_escalate_issue_and_clear_escalation_pair_fields() -> None:
-    """``_escalate_issue`` writes status and the paired fields;
-    ``clear_escalation`` removes the paired fields."""
     state: dict[str, Any] = {
         "issues": {"123": {"number": 123, "status": "rework_requested"}},
         "prs": {},
@@ -95,7 +74,7 @@ def test_escalate_issue_and_clear_escalation_pair_fields() -> None:
     assert "escalation_reason" not in issue
     assert "reason_class" not in issue
 
-    clear_escalation({})  # safe on empty dicts
+    clear_escalation({})
 
     with pytest.raises(ValueError):
         _escalate_issue(
@@ -107,19 +86,6 @@ def test_escalate_issue_and_clear_escalation_pair_fields() -> None:
 
 
 def test_escalate_issue_rejects_blocked_with_non_judgment_reason_class() -> None:
-    """Issue #1765 finding 5: ``status="blocked"`` requires
-    ``reason_class="judgment"``, enforced at the single writer.
-
-    ``_escalation_edge`` has no mechanical counterpart for the "blocked"
-    edge, so a "blocked but mechanical" entry would resolve to
-    ``human_needed`` where every other mechanical escalation resolves to
-    ``operator_queued`` -- silently reintroducing the #1266 clobber the
-    moment such an entry reached the label-repair sweep or reconcile's
-    drift converger. Without this, that combination is never actually
-    written today (the sole call site hardcodes "judgment"), so this test
-    would pass equally well before and after the fix if it only checked
-    live callers -- it has to construct the forbidden combination directly.
-    """
     with pytest.raises(ValueError, match="blocked"):
         _escalate_issue(
             {"issues": {"1": {"number": 1}}, "prs": {}},
@@ -129,7 +95,6 @@ def test_escalate_issue_rejects_blocked_with_non_judgment_reason_class() -> None
             status="blocked",
         )
 
-    # The one reason_class the taxonomy allows for "blocked" still succeeds.
     state = _escalate_issue(
         {"issues": {"1": {"number": 1}}, "prs": {}},
         1,
@@ -141,10 +106,6 @@ def test_escalate_issue_rejects_blocked_with_non_judgment_reason_class() -> None
 
 
 def test_state_integrity_no_paired_field_without_the_other() -> None:
-    """A state-integrity assertion: ``escalation_reason`` and ``reason_class``
-    must appear and disappear as a pair on escalated/block issue entries, and
-    ``escalation_reason`` must never appear on a non-escalated entry.
-    """
     state = {
         "issues": {
             "123": {
@@ -171,20 +132,11 @@ def test_state_integrity_no_paired_field_without_the_other() -> None:
     with pytest.raises(AssertionError):
         _assert_issue_escalation_pairing(state)
 
-    # Once the non-terminal issue is cleared, the invariant holds.
     state["issues"]["125"] = clear_escalation(dict(state["issues"]["125"]))
     _assert_issue_escalation_pairing(state)
 
 
 def _assert_issue_escalation_pairing(state: dict) -> None:
-    """Check that issue escalation fields are kept paired.
-
-    - ``escalation_reason`` must never appear without ``reason_class``.
-    - ``escalation_reason`` must only appear on ``escalated`` or ``blocked`` issues.
-    - ``escalated`` or ``blocked`` issues with ``reason_class`` must also have
-      ``escalation_reason`` (legacy backfill may leave only ``reason_class``,
-      but new code should never create that state).
-    """
     for key, entry in state.get("issues", {}).items():
         if not isinstance(entry, dict):
             continue
@@ -207,8 +159,6 @@ def _assert_issue_escalation_pairing(state: dict) -> None:
 def test_dispatch_non_terminal_failure_clears_stale_reason_class(
     tmp_path: Path, fake_host
 ) -> None:
-    """A non-terminal dispatch failure must clear both escalation fields, not
-    leave a stale ``reason_class`` behind."""
     app, _ = _closed_pr_app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -218,8 +168,6 @@ def test_dispatch_non_terminal_failure_clears_stale_reason_class(
             "dispatch_failed_at": [
                 (datetime.now(UTC) - timedelta(hours=5)).isoformat().replace("+00:00", "Z")
             ],
-            # Pre-existing stale pair: the bug used to pop escalation_reason
-            # but leave reason_class.
             "escalation_reason": "redispatch_cap_exceeded",
             "reason_class": "mechanical",
         }
@@ -240,8 +188,6 @@ def test_dispatch_non_terminal_failure_clears_stale_reason_class(
 def test_record_review_request_changes_cap_writes_paired_fields(
     tmp_path: Path,
 ) -> None:
-    """A request_changes verdict that hits the rework cap must write a
-    non-null ``escalation_reason`` alongside ``reason_class == "mechanical"``."""
     config = OrchestratorConfig(review=ReviewConfig(max_rework_cycles=2))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -270,8 +216,6 @@ def test_record_review_request_changes_cap_writes_paired_fields(
 def test_record_review_blocked_writes_paired_judgment_fields(
     tmp_path: Path,
 ) -> None:
-    """A blocked verdict must write a non-null ``escalation_reason``
-    alongside ``reason_class == "judgment"``."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -292,8 +236,6 @@ def test_record_review_blocked_writes_paired_judgment_fields(
 def test_deescalation_sweep_skips_blocked_review_verdict(
     tmp_path: Path,
 ) -> None:
-    """A blocked review verdict is ``judgment``; the mechanical de-escalation
-    sweep must leave it untouched."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()

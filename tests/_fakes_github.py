@@ -1,26 +1,3 @@
-"""Shared FakeGitHub fake family for the orchestrator test suite.
-
-A single in-memory fake standing in for ``charlie_work.github.GitHub`` across
-the whole suite, plus a small inheritance ladder of narrower variants that
-override one or two methods (configurable checks, check-run annotations,
-missing required checks, and missing-required-plus-workflow-runs). Hoisted
-out of ``test_charlie_work.py`` (issue #1284) because it is imported by
-every other test module that needs a fake GitHub client -- keeping one
-definition here is what keeps ``test_doctor.py``'s field-constant guard
-(issue #64) meaningful: there is exactly one ``FakeGitHub`` for the
-orchestrator suite, not a per-file copy that can drift out of payload sync.
-
-``test_reconcile.py`` defines its own, unrelated ``FakeGitHub`` (a
-minimal reconcile-pass double, not this fake) -- see
-``tests/_reconcile_fixtures.py``. The two are not related and must never be
-merged or made to subclass one another.
-
-``FakeGitHubWithRerunCapture`` (the ``gh run rerun``-capturing variant)
-lives in the sibling module ``tests/_fakes_github_rerun.py`` -- split out
-in the issue #1936 rework to keep this file under the repo's 800-line
-file-size cap.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -46,7 +23,6 @@ class FakeGitHub(NamedOpsFake):
                 "state": "OPEN",
             }
         ]
-        # A janitor-green PR: open, non-draft, linked issue, tests mentioned.
         self.prs = [
             {
                 "number": 456,
@@ -94,28 +70,16 @@ class FakeGitHub(NamedOpsFake):
         self.pr_external_issue_comments: dict[int, list[dict[str, Any]]] = {}
         self.pr_external_reviews: dict[int, list[dict[str, Any]]] = {}
         self.pr_external_review_comments: dict[int, list[dict[str, Any]]] = {}
-        # Issue #1853: record orchestrator-applied PR edits/comments so the
-        # rework-outcome lane's tests can assert exactly-once application.
         self.pr_edits: list[tuple[int, str]] = []
         self.issue_body_edits: list[tuple[int, str]] = []
         self.comment_edits: list[tuple[str, str]] = []
         self.pr_comments_posted: list[tuple[int, str]] = []
-        # Actions job-log responses keyed by job id (issue #1686): the review
-        # packet's collect-gate exemption section reads the gate job's log
-        # through the actions_job_log named operation.
         self.job_logs: dict[int, str] = {}
         self.closed_issues: list[int] = []
         self.commits: dict[str, dict[str, Any]] = {}
-        # Default base head and per-(base,head) compare overrides for testing
-        # the merge-base freshness gate.
         self.base_head_sha = "base-sha"
         self.compare_overrides: dict[tuple[str, str], dict[str, Any] | None] = {}
         self.compare_diff_overrides: dict[tuple[str, str], str | None] = {}
-        # Per-base branch protection overrides for testing issue #812's
-        # freshness-policy derivation. Default (no override) is None, matching
-        # the real GitHub.branch_protection()'s fail-closed return on any read
-        # failure -- so every pre-existing test keeps exercising the
-        # require_current_base fallback unchanged unless it opts in.
         self.branch_protection_overrides: dict[str, dict[str, Any] | None] = {}
         self.branch_protection_calls: list[str] = []
         self._record_pr_heads(self.prs)
@@ -129,7 +93,6 @@ class FakeGitHub(NamedOpsFake):
             self._record_pr_heads(value)
 
     def _record_pr_heads(self, prs: list[dict[str, Any]]) -> None:
-        """Index PR head SHAs as commits rooted at the current base tip."""
         base = self.base_head_sha
         for pr in prs:
             head = pr.get("headRefOid")
@@ -140,13 +103,9 @@ class FakeGitHub(NamedOpsFake):
         return (True, 10000, 0)
 
     def invalidate_list_cache(self) -> None:
-        # The real GitHub clears its per-pass list cache here (called at the
-        # start of every loop pass); the fake has no cache, so this is a no-op.
         self.list_cache_invalidations = getattr(self, "list_cache_invalidations", 0) + 1
 
     def issue_list(self, labels=None, state=None):
-        # Honor the label filter: return only issues with the ready label
-        # Support both old signature (ready_label: str) and new (labels=None, state=None)
         if isinstance(labels, str):
             ready_label = labels
             issues = [
@@ -165,15 +124,6 @@ class FakeGitHub(NamedOpsFake):
             ]
         else:
             issues = self.issues
-        # Issue #1229: honor the ``state`` parameter when it is explicitly
-        # passed, matching the real ``GitHub.issue_list`` (which the
-        # branch-issue validator calls with ``state="open"``). When ``state``
-        # is None, preserve the pre-#1229 behavior of returning all
-        # label-matched issues — the real client defaults None to "open", but
-        # many existing tests seed ``self.issues`` with CLOSED issues and call
-        # ``issue_list()`` (no state) expecting them back, so narrowing the
-        # default would break them. Callers that need open-only filtering
-        # pass ``state="open"`` explicitly (as the validator does).
         if state is not None:
             wanted = state.upper()
             if wanted == "ALL":
@@ -184,7 +134,6 @@ class FakeGitHub(NamedOpsFake):
         return issues
 
     def issue_view(self, number: int):
-        # Return the issue matching the requested number
         for issue in self.issues:
             if issue["number"] == number:
                 return issue
@@ -203,13 +152,6 @@ class FakeGitHub(NamedOpsFake):
         return [pr for pr in self.prs if pr.get("state", "OPEN").upper() == "MERGED"]
 
     def merged_prs_for_issue(self, issue_number: int, branch_prefix: str):
-        # Issue #882: match the production shape. GitHubCLI.merged_prs_for_issue
-        # always returns a MergedPRSearchResult carrying ``.ok``; the base fake
-        # used to return a plain list, which only worked because the sole
-        # consumer reads defensively via ``getattr(merged_prs, "ok", True)``.
-        # Returning the typed wrapper here keeps the fake and the real thing
-        # agreeing, so a future caller that reads ``.ok`` directly does not pass
-        # tests here and AttributeError in production.
         matched = []
         for pr in self.prs:
             if pr.get("state", "OPEN").upper() != "MERGED":
@@ -224,10 +166,8 @@ class FakeGitHub(NamedOpsFake):
         return github_module._MergedPRSearchResult(matched, ok=True)
 
     def pr_view(self, number: int, *, fields: str | None = None):
-        # Return the PR matching the requested number
         for pr in self.prs:
             if pr["number"] == number:
-                # Return a copy with the current head SHA (if overridden)
                 pr_copy = dict(pr)
                 if number in self.pr_head_shas:
                     pr_copy["headRefOid"] = self.pr_head_shas[number]
@@ -239,12 +179,6 @@ class FakeGitHub(NamedOpsFake):
         return self.pr_create_return
 
     def pr_commits(self, number: int) -> list[dict[str, Any]] | None:
-        # No fixture data configured means an empty list, matching the real
-        # GitHub.pr_commits's "no failure, nothing found" shape rather than
-        # raising. A ``pr_commits_by_number[number]`` entry overrides the
-        # default (including with ``None``, the real client's failure shape)
-        # for call sites like the test-adequacy gate in ``review()`` that
-        # feed REST-shaped commit payloads downstream.
         if number in self.pr_commits_by_number:
             return self.pr_commits_by_number[number]
         return []
@@ -257,12 +191,9 @@ class FakeGitHub(NamedOpsFake):
         ]
 
     def check_run_annotations(self, check_run_id: int) -> list[dict[str, Any]]:
-        # Mirrors the real GitHub.check_run_annotations default: no
-        # annotations configured means an empty list, never a raise.
         return []
 
     def pr_diff(self, number: int):
-        # Return custom diff if set, otherwise default
         if number in self.diffs:
             return self.diffs[number]
         return "diff --git a/file b/file"
@@ -280,10 +211,7 @@ class FakeGitHub(NamedOpsFake):
         return self.add_pr_label_ok
 
     def close_issue(self, number: int) -> bool:
-        """Track issue closure for testing. Idempotent — returns True even if already closed."""
-        # Track the closure
         self.closed_issues.append(number)
-        # Update the issue state in the issues list
         for issue in self.issues:
             if issue["number"] == number:
                 issue["state"] = "CLOSED"
@@ -291,7 +219,6 @@ class FakeGitHub(NamedOpsFake):
         return True
 
     def issue_comment(self, number: int, body_file: Path) -> None:
-        """Record issue comments posted by the orchestrator (issue #1000)."""
         posted = getattr(self, "issue_comments_posted", [])
         posted.append((number, Path(body_file).read_text(encoding="utf-8")))
         self.issue_comments_posted = posted
@@ -303,17 +230,12 @@ class FakeGitHub(NamedOpsFake):
         self, number: int, strategy: str, admin: bool = False, merge_flags: tuple[str, ...] = ()
     ) -> str:
         self.merged.append((number, strategy))
-        # merge_flags takes precedence over admin
         if merge_flags:
             self.merged_admin_flags.append("--admin" in merge_flags)
         else:
             self.merged_admin_flags.append(admin)
         self.merged_merge_flags.append(merge_flags)
 
-        # Model the real effect of a merge: the base branch tip advances to a
-        # merge commit whose parents are the previous base tip and the merged PR
-        # head. This lets stale-base tests derive base movement organically from
-        # recorded merges instead of hand-feeding compare_overrides.
         pr: dict[str, Any] | None = None
         for candidate in self.prs:
             if candidate.get("number") == number:
@@ -342,8 +264,6 @@ class FakeGitHub(NamedOpsFake):
         if self.pr_ready_ok:
             for pr in self.prs:
                 if pr["number"] == number:
-                    # Simulate GitHub's real effect: the PR is no longer a
-                    # draft, so the next janitor pass sees isDraft=False.
                     pr["isDraft"] = False
                     break
             return github_module.GitHubRunResult(
@@ -389,8 +309,6 @@ class FakeGitHub(NamedOpsFake):
         if self.push_empty_commit_ok:
             for pr in self.prs:
                 if pr.get("headRefName") == branch:
-                    # Simulate GitHub's real effect: the branch tip moves to a
-                    # new (synthetic) SHA, same as a real empty-commit push.
                     old_head = pr.get("headRefOid", "")
                     pr["headRefOid"] = f"{old_head}-empty-commit"
                     break
@@ -404,16 +322,11 @@ class FakeGitHub(NamedOpsFake):
 
     def pr_update_branch(self, pr_number: int) -> bool:
         self.pr_update_branch_calls.append(pr_number)
-        # Simulate a base update by moving the PR's head to a new SHA
-        # This reproduces the churn that the fix prevents
         for pr in self.prs:
             if pr["number"] == pr_number:
-                # Append a merge-SHA marker to simulate the head moving
                 old_head = pr.get("headRefOid", "")
                 new_head = f"{old_head}-updated"
                 pr["headRefOid"] = new_head
-                # A real update-branch makes the PR current with its base. Future
-                # compare calls for the new head should see the current base tip.
                 pr["mergeStateStatus"] = "CLEAN"
                 base_ref = pr.get("baseRefName") or "main"
                 base_head = self.base_head_sha
@@ -421,8 +334,6 @@ class FakeGitHub(NamedOpsFake):
                     "base_commit": {"sha": base_head},
                     "merge_base_commit": {"sha": base_head},
                 }
-                # Record the fake commit metadata so the post-sync verification
-                # helper sees a valid GitHub web-flow merge commit.
                 self.commits[new_head] = {
                     "parents": [
                         {"sha": old_head},
@@ -435,7 +346,6 @@ class FakeGitHub(NamedOpsFake):
         return False
 
     def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
-        """Default implementation: check the actual state field in issues."""
         open_issues: set[int] = set()
         for number in issue_numbers:
             for issue in self.issues:
@@ -463,7 +373,6 @@ class FakeGitHub(NamedOpsFake):
         )
 
     def _ancestors(self, sha: str) -> set[str]:
-        """Return all ancestors of ``sha`` (including ``sha`` itself)."""
         seen: set[str] = set()
         stack = [sha]
         while stack:
@@ -484,12 +393,6 @@ class FakeGitHub(NamedOpsFake):
         return seen
 
     def _merge_base(self, base_sha: str, head_sha: str) -> str | None:
-        """Return the best common ancestor of ``base_sha`` and ``head_sha``.
-
-        The best common ancestor is a common ancestor that is not itself an
-        ancestor of another common ancestor. For linear DAGs this is the usual
-        merge-base; the simple filter works for the small graphs in these tests.
-        """
         base_ancestors = self._ancestors(base_sha)
         head_ancestors = self._ancestors(head_sha)
         common = base_ancestors & head_ancestors
@@ -503,7 +406,6 @@ class FakeGitHub(NamedOpsFake):
         if not best:
             best = list(common)
 
-        # Deterministic tie-break: prefer the ancestor closest to the base tip.
         def _distance(source: str, target: str) -> int:
             if source == target:
                 return 0
@@ -535,8 +437,6 @@ class FakeGitHub(NamedOpsFake):
             return override
         base_head = self.base_head_sha
 
-        # Find the matching PR so we can honor mergeStateStatus hints when the
-        # graph is not enough or contradicts a BEHIND signal.
         matching_pr = None
         for pr in self.prs:
             if pr.get("headRefOid") == head:
@@ -551,16 +451,10 @@ class FakeGitHub(NamedOpsFake):
                             break
                     break
 
-        # If we have a commit graph for both the current base tip and the head,
-        # derive the merge base from recorded merges. This is the path that lets
-        # merge tests prove ``merge advances main`` organically.
         if base_head in self.commits and head in self.commits:
             merge_base = self._merge_base(base_head, head)
             base_current = merge_base == base_head
             if base_current and str(matching_pr.get("mergeStateStatus") or "").upper() == "BEHIND":
-                # A BEHIND mergeStateStatus is a stronger stale signal than the
-                # current graph, so tests can still simulate a stale branch by
-                # setting mergeStateStatus to BEHIND.
                 return {
                     "base_commit": {"sha": base_head},
                     "merge_base_commit": {"sha": f"{base_head}-stale"},
@@ -570,9 +464,6 @@ class FakeGitHub(NamedOpsFake):
                 "merge_base_commit": {"sha": merge_base if merge_base else ""},
             }
 
-        # If no graph is available, fall back to the PR's mergeStateStatus when
-        # it is known. Tests can still use compare_overrides to model exceptional
-        # cases (e.g. CLEAN-but-stale where mergeStateStatus lags).
         if (
             matching_pr is not None
             and str(matching_pr.get("mergeStateStatus") or "").upper() == "BEHIND"
@@ -581,7 +472,6 @@ class FakeGitHub(NamedOpsFake):
                 "base_commit": {"sha": base_head},
                 "merge_base_commit": {"sha": f"{base_head}-stale"},
             }
-        # Default: the PR's merge-base is the current base tip.
         return {
             "base_commit": {"sha": base_head},
             "merge_base_commit": {"sha": base_head},
@@ -601,7 +491,6 @@ class FakeGitHub(NamedOpsFake):
         self.labels_created.append((label, color, description))
 
     def label_list(self) -> list[dict[str, object]]:
-        # Return all labels that have been created — simulates creation success.
         return [{"name": name} for name, _color, _desc in self.labels_created]
 
     def pr_comment(self, number: int, body_file: Path) -> None:
@@ -644,15 +533,11 @@ class FakeGitHub(NamedOpsFake):
 
 
 class FakeGitHubWithChecks(FakeGitHub):
-    """FakeGitHub whose pr_checks returns a configurable list."""
-
     def __init__(self, checks: list[dict[str, Any]] | None = None) -> None:
         super().__init__()
         self.checks = checks if checks is not None else []
 
     def pr_checks(self, number: int) -> list[dict[str, Any]]:
-        # Mirror production GitHub.pr_checks: inject databaseId/runId from the
-        # check link, but only when not already provided by the test.
         return [
             {
                 **check,
@@ -664,9 +549,6 @@ class FakeGitHubWithChecks(FakeGitHub):
 
 
 class FakeGitHubWithChecksAndAnnotations(FakeGitHubWithChecks):
-    """FakeGitHubWithChecks whose check_run_annotations returns a configurable
-    per-check-run-id mapping (issue #771 tests)."""
-
     def __init__(
         self,
         checks: list[dict[str, Any]] | None = None,
@@ -680,19 +562,11 @@ class FakeGitHubWithChecksAndAnnotations(FakeGitHubWithChecks):
 
 
 class FakeGitHubWithMissingRequired(FakeGitHubWithChecks):
-    """No required checks present at all, so every required check is missing."""
-
     def __init__(self) -> None:
         super().__init__(checks=[])
 
 
 class FakeGitHubWithMissingRequiredAndRuns(FakeGitHubWithMissingRequired):
-    """No required checks reported at all (so every required check is
-    "missing" per the janitor gate), plus a configurable
-    ``workflow_runs_for_head`` response so tests can control whether GitHub
-    Actions ever created a run for the head SHA.
-    """
-
     def __init__(self, runs: list[dict[str, Any]] | None) -> None:
         super().__init__()
         self._runs = runs
@@ -702,10 +576,6 @@ class FakeGitHubWithMissingRequiredAndRuns(FakeGitHubWithMissingRequired):
 
 
 class _IssueViewCountingGitHub(FakeGitHub):
-    """FakeGitHub subclass that records every ``issue_view`` call so tests can
-    assert the merge-hold check reuses review()'s own per-pass issue fetch
-    instead of issuing a redundant second ``gh issue view`` call."""
-
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self.issue_view_calls: list[int] = []

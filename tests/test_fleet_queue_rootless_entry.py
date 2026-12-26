@@ -28,8 +28,6 @@ def test_queue_command_isolates_rootless_entry(
     fleet_dir = tmp_path / "override-fleet"
     good = tmp_path / "good"
     good.mkdir()
-    # Run from a directory that exists, so a cwd fallback would be visible
-    # as an aggregated "owner/bad" row instead of an error.
     elsewhere = tmp_path / "elsewhere"
     elsewhere.mkdir()
     monkeypatch.chdir(elsewhere)

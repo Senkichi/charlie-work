@@ -1,15 +1,3 @@
-"""``charlie reap-reviews`` / ``OrchestratorApp.reap_reviews`` (issue #1874).
-
-The dead-reviewer reap only runs inside ``dispatch_reviews`` at the top of a
-``loop()`` pass. Issue #1874 was the first live proof of the gap: a reviewer
-pid died mid-review and no pass ran for 70+ minutes (``newest_loop_started
-age=74m``), so the claim sat open past every stale threshold and the
-heartbeat could only flag it — there was no sanctioned command to force the
-reap. These tests pin the standalone path: the same sweep block must run
-even while the repo's supervisor lock is held (the wedged-supervisor shape),
-and must re-dispatch in the same invocation when the lock is free.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -37,7 +25,6 @@ def _stale_dispatched_claim(
     age: timedelta = timedelta(hours=1),
     pid: int = 999999999,
 ) -> None:
-    """Seed state.json with a stale ``review_dispatch_dispatched`` claim."""
     old = (datetime.now(UTC) - age).isoformat().replace("+00:00", "Z")
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -70,14 +57,6 @@ def _open_pr(pr_number: int, issue_number: int = 10) -> dict[str, Any]:
 
 
 def test_reap_reviews_frees_dead_claim_while_supervisor_lock_held(tmp_path: Path) -> None:
-    """Issue #1874 core: the reap must not depend on a loop pass running.
-
-    Holds the repo's supervisor lock to simulate the wedged supervisor from
-    the incident (a live fleet supervisor mid-pass in this repo's lane).
-    ``reap_reviews`` must still free the dead reviewer's stale claim — the
-    sweeps never launch a reviewer, so the lock's double-dispatch window
-    cannot open — and report that dispatch was skipped.
-    """
     app = _dispatch_reviews_app(tmp_path, prs=[_open_pr(100)])
     reviews_dir = app._layout.reviews_dir
     _stale_dispatched_claim(app, 100)
@@ -104,23 +83,14 @@ def test_reap_reviews_frees_dead_claim_while_supervisor_lock_held(tmp_path: Path
         and event.get("payload", {}).get("pr_number") == 100
         for event in state.get("events", [])
     )
-    # The command records its own invocation for post-incident forensics:
-    # which mode ran and which PRs the sweep freed.
     invoked = query_events(app.paths.state_file, kind="review_reap_invoked")
     assert len(invoked) == 1
     assert invoked[0]["payload"]["mode"] == "reap_only"
     assert invoked[0]["payload"]["reaped_prs"] == [100]
-    # The dead sidecar is reaped so it cannot resurface as a phantom claim.
     assert not sidecar.exists()
 
 
 def test_reap_reviews_dispatches_freed_claim_when_lock_free(monkeypatch, tmp_path: Path) -> None:
-    """With no supervisor running, reap + re-dispatch happen in one call.
-
-    The claim is reaped by the sweep block at the top of dispatch_reviews,
-    then the freed PR is re-dispatched immediately instead of waiting out a
-    pass cadence that may not arrive (the #1874/#1863 failure shape).
-    """
     app = _dispatch_reviews_app(tmp_path, prs=[_open_pr(100)])
     reviews_dir = app._layout.reviews_dir
     _write_review_packet(tmp_path, 100, "sha-100")
@@ -153,8 +123,6 @@ def test_reap_reviews_dispatches_freed_claim_when_lock_free(monkeypatch, tmp_pat
 
 
 def test_reap_reviews_dry_run_reports_without_mutating(tmp_path: Path) -> None:
-    """``--dry-run`` previews the reap: the stale claim is reported as
-    reapable, but state, sidecar, and checkouts are untouched."""
     app = _dispatch_reviews_app(tmp_path, prs=[_open_pr(100)], dry_run=True)
     reviews_dir = app._layout.reviews_dir
     _stale_dispatched_claim(app, 100)
@@ -171,7 +139,6 @@ def test_reap_reviews_dry_run_reports_without_mutating(tmp_path: Path) -> None:
     assert claims[100]["stale"] is True
     assert claims[100]["would_reap"] is True
 
-    # Nothing was reaped: claim intact, sidecar intact, no sweep events.
     state = load_state(app.paths.state_file)
     assert state["prs"]["100"]["review_dispatch_status"] == "review_dispatch_dispatched"
     assert sidecar.exists()
@@ -181,9 +148,6 @@ def test_reap_reviews_dry_run_reports_without_mutating(tmp_path: Path) -> None:
 
 
 def test_reap_reviews_skips_fresh_dead_claim(tmp_path: Path) -> None:
-    """A dead reviewer inside the 5-minute stale window is not reaped —
-    the timeout exists so a very recently dead reviewer is not immediately
-    re-dispatched into a flaky launch path."""
     app = _dispatch_reviews_app(tmp_path, prs=[_open_pr(100)])
     reviews_dir = app._layout.reviews_dir
     _stale_dispatched_claim(app, 100, age=timedelta(seconds=30))
@@ -210,8 +174,6 @@ def test_reap_reviews_skips_fresh_dead_claim(tmp_path: Path) -> None:
 
 
 def test_reap_reviews_skips_live_reviewer(monkeypatch, tmp_path: Path, fake_host) -> None:
-    """A stale-timestamped claim whose reviewer pid is still alive is left
-    alone: liveness, not the timestamp alone, decides the reap."""
     app = _dispatch_reviews_app(tmp_path, prs=[_open_pr(100)])
     reviews_dir = app._layout.reviews_dir
     _stale_dispatched_claim(app, 100)
@@ -235,15 +197,11 @@ def test_reap_reviews_skips_live_reviewer(monkeypatch, tmp_path: Path, fake_host
 
 
 def test_reap_reviews_reaps_when_dispatch_disabled(tmp_path: Path) -> None:
-    """Issue #868 through the new command: ``review_dispatch.enabled=false``
-    gates launches, never the cleanup a previously-dispatched claim needs."""
     app = _dispatch_reviews_app(tmp_path, prs=[_open_pr(100)], enabled=False)
     reviews_dir = app._layout.reviews_dir
     _stale_dispatched_claim(app, 100)
     _make_dead_review_sidecar(reviews_dir, 100, "ordinary crash output\n")
 
-    # Lock free -> reap_reviews delegates to dispatch_reviews, which runs the
-    # sweeps above the enabled gate and then returns the disabled result.
     result = app.reap_reviews()
 
     assert result.ok is True
@@ -254,7 +212,6 @@ def test_reap_reviews_reaps_when_dispatch_disabled(tmp_path: Path) -> None:
 
 
 def test_reap_reviews_no_open_claims_is_clean_noop(tmp_path: Path) -> None:
-    """Nothing to reap: a healthy repo returns ok with an empty sweep."""
     app = _dispatch_reviews_app(tmp_path, prs=[])
 
     lock = try_acquire_supervisor_lock(layout.supervisor_lock_path(app.paths.root))
@@ -269,11 +226,6 @@ def test_reap_reviews_no_open_claims_is_clean_noop(tmp_path: Path) -> None:
     assert result.data["stalled"] == []
 
 
-# ---------------------------------------------------------------------------
-# CLI plumbing
-# ---------------------------------------------------------------------------
-
-
 def test_reap_reviews_subparser_parses_flags() -> None:
     parser = cli.build_parser()
 
@@ -286,14 +238,9 @@ def test_reap_reviews_subparser_parses_flags() -> None:
     assert args.limit == 3
     assert args.dry_run is True
 
-    # Global --dry-run works in either position (the _add_dry_run SUPPRESS
-    # convention, guarded repo-wide by test_cli_dry_run.py).
     args = parser.parse_args(["--dry-run", "reap-reviews"])
     assert args.dry_run is True
 
 
 def test_reap_reviews_is_state_affecting_for_sibling_clone_guard() -> None:
-    """The command mutates state.json, so it must be in
-    ``_STATE_AFFECTING_COMMANDS`` — otherwise a wrong-cwd invocation writes a
-    reap record into a sibling clone's phantom state dir (issue #1376)."""
     assert "reap-reviews" in cli._STATE_AFFECTING_COMMANDS

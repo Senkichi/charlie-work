@@ -1,10 +1,3 @@
-"""Fleet-supervisor and fleet-dir virtualization checks for ``run_doctor``.
-
-Split out of ``tests/test_doctor.py`` (issue #1563, Track 1 shoulder) --
-bodies are verbatim relocations; shared helpers live in
-``tests/_doctor_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -25,7 +18,6 @@ from _doctor_fixtures import (
 def test_doctor_skips_fleet_supervisor_check_when_fleet_not_configured(
     tmp_path: Path,
 ) -> None:
-    """No fleet supervisor warning when fleet.json does not exist."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeDoctorGitHub(labels=config.labels.all)
@@ -41,14 +33,12 @@ def test_doctor_warns_when_fleet_configured_but_not_supervised(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """fleet.json has repos but no supervisor lock held → warning."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
     gh = FakeDoctorGitHub(labels=config.labels.all)
     _make_fleet_json(tmp_path, paths.root)
 
-    # All locks are acquirable, so no supervisor is running.
     monkeypatch.setattr(
         "charlie_work.doctor.try_acquire_supervisor_lock",
         lambda _path: MagicMock(),
@@ -68,22 +58,20 @@ def test_doctor_passes_when_fleet_supervisor_lock_held(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """fleet-supervisor.lock held means the fleet is being driven."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
     gh = FakeDoctorGitHub(labels=config.labels.all)
     _make_fleet_json(tmp_path, paths.root)
 
-    # Touch the fleet supervisor lock file so the existence check triggers the probe.
     fleet_lock_path = tmp_path / "fleet" / "fleet-supervisor.lock"
     fleet_lock_path.parent.mkdir(parents=True, exist_ok=True)
     fleet_lock_path.write_text("", encoding="utf-8")
 
     def _fake_lock(path: Path) -> MagicMock | None:
         if path.name == "fleet-supervisor.lock":
-            return None  # held
-        return MagicMock()  # repo locks free
+            return None
+        return MagicMock()
 
     monkeypatch.setattr(
         "charlie_work.doctor.try_acquire_supervisor_lock",
@@ -103,7 +91,6 @@ def test_doctor_fleet_supervisor_per_repo_aware(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
-    """A single held repo lock does not hide unsupervised repos in the fleet."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
@@ -135,12 +122,10 @@ def test_doctor_fleet_supervisor_per_repo_aware(
         encoding="utf-8",
     )
 
-    # Create the per-repo lock files so the probe attempts to acquire them.
     (state_dir1 / "supervisor.lock").write_text("", encoding="utf-8")
     (state_dir2 / "supervisor.lock").write_text("", encoding="utf-8")
 
     def _fake_lock(path: Path) -> MagicMock | None:
-        # Only repo1 has a live per-repo supervisor.
         if "state1" in str(path):
             return None
         return MagicMock()
@@ -169,7 +154,6 @@ def test_doctor_fleet_supervisor_per_repo_aware(
 
 
 def test_doctor_warns_when_fleet_dir_is_virtualized(tmp_path: Path, monkeypatch: Any) -> None:
-    """A literal/resolved divergence fires a warning naming both paths."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeDoctorGitHub(labels=config.labels.all)
@@ -187,27 +171,22 @@ def test_doctor_warns_when_fleet_dir_is_virtualized(tmp_path: Path, monkeypatch:
     virt = by_name["fleet dir virtualization"]
     assert virt.ok is False
     assert virt.severity == "warning"
-    # Both paths must be named so the operator can see where it landed.
     assert str(fleet_dir_path) in virt.detail
     assert str(redirected) in virt.detail
-    # Reference the #590 failure and state the write-forks-a-copy consequence.
     assert "#590" in virt.detail
     assert "private copy" in virt.detail
-    # Warning-only: a virtualized fleet dir is not fatal for an interactive human.
     assert ok is True
 
 
 def test_doctor_is_silent_when_fleet_dir_is_not_virtualized(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
-    """Equal literal and resolved paths produce no virtualization check."""
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeDoctorGitHub(labels=config.labels.all)
 
     fleet_dir_path = tmp_path / "fleet"
     fleet_dir_path.mkdir(parents=True, exist_ok=True)
-    # No divergence injection: resolve() returns the literal path unchanged.
     ok, checks = run_doctor(
         tmp_path, paths, config, tmp_path / "c.yaml", gh, fleet_dir_override=str(fleet_dir_path)
     )
@@ -218,14 +197,8 @@ def test_doctor_is_silent_when_fleet_dir_is_not_virtualized(
 
 
 def test_fleet_dir_virtualization_probe_is_repo_agnostic(tmp_path: Path, monkeypatch: Any) -> None:
-    """The probe fires for any fleet_dir override, not just charlie-work's layout.
-
-    The redirection is a per-process property of the host, so a repo whose
-    fleet dir is unrelated to charlie-work's own layout must still be flagged.
-    """
     from charlie_work.fleet_paths import fleet_dir_virtualization
 
-    # An arbitrary override path with no charlie-work-specific component.
     literal = tmp_path / "some-other-repo" / "fleet-state"
     redirected = tmp_path / "Packages" / "other-app" / "LocalCache" / "some-other-repo"
     _patch_resolve_to_diverge(monkeypatch, literal, redirected)
@@ -237,7 +210,6 @@ def test_fleet_dir_virtualization_probe_is_repo_agnostic(tmp_path: Path, monkeyp
 
 
 def test_fleet_dir_virtualization_returns_none_when_equal(tmp_path: Path) -> None:
-    """No divergence -> None (the probe must stay silent)."""
     from charlie_work.fleet_paths import fleet_dir_virtualization
 
     literal = tmp_path / "fleet"
@@ -246,12 +218,6 @@ def test_fleet_dir_virtualization_returns_none_when_equal(tmp_path: Path) -> Non
 
 
 def test_run_doctor_wires_the_virtualization_probe(tmp_path: Path, monkeypatch: Any) -> None:
-    """Pin the wiring, not just the probe body.
-
-    Deleting the ``_check_fleet_dir_virtualization`` call in ``run_doctor``
-    would leave the probe-body tests green while the probe silently stopped
-    running for operators.
-    """
     config = _config(auto_merge=AutoMergeConfig(required_checks=(), enabled=False))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeDoctorGitHub(labels=config.labels.all)

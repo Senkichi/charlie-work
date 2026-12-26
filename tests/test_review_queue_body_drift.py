@@ -1,15 +1,3 @@
-"""Review-queue body-drift guard for ``request_changes`` verdicts (issue #1983).
-
-The carry-forward / stranded-reroute half of the #1939 body-change signal:
-when a ``request_changes`` verdict's required fix lived in the PR body and
-the live body now differs from the verdict's ``reviewed_body_sha256``
-baseline, ``review_queue()`` must queue a FRESH review (never auto-approve)
-instead of carrying the verdict forward onto a content-identical head or
-re-routing it to rework. Before this fix a body-only rework looped through
-``dispatch_rework`` until the redispatch cap escalated the issue (downstream-repo
-PR #2201). Shared fakes and helpers in ``tests/_review_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import hashlib
@@ -25,17 +13,10 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def _body_sha256(body: str | None) -> str:
-    """The ``reviewed_body_sha256`` wire contract (issue #1939): SHA-256 of the
-    PR body with CRLF/CR line endings normalized to LF, ``None`` treated as
-    the empty string."""
     text = (body or "").replace("\r\n", "\n").replace("\r", "\n")
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-# Same patch-id-carry-forward diff shape as
-# test_charlie_work_review_stale_ci.py: tier-1 matches when ``reviewed_patch_id``
-# equals ``_calculate_patch_id`` of this text and no tier-2 signature fields are
-# recorded (the legacy-decision path in ``_check_carry_forward``).
 _DIFF = (
     "diff --git a/file b/file\n"
     "index 123..456 100644\n"
@@ -76,13 +57,6 @@ def _request_changes_decision(
 
 
 def test_carry_forward_skipped_when_request_changes_body_drifted(tmp_path: Path) -> None:
-    """Issue #1983 AC1: a request_changes verdict, a patch-id-identical new
-    head, and a changed live body must NOT carry forward -- the verdict's
-    only finding was already satisfied by the body edit, which no diff-based
-    tier can see. The PR falls through to the stale-queue path (a fresh
-    review supersedes the verdict, never auto-approved), no
-    ``verdict_carried_forward_*`` event fires, and no
-    ``stranded_request_changes_rework_requested`` re-routing happens."""
     from charlie_work.janitor import _calculate_patch_id
 
     old_head = "sha-abc123"
@@ -115,7 +89,6 @@ def test_carry_forward_skipped_when_request_changes_body_drifted(tmp_path: Path)
         }
     ]
 
-    # The decision file must NOT have been carried forward onto the new head.
     decision = json.loads(
         (app.paths.prs / f"pr-{_PR_NUMBER}" / "review-decision.json").read_text(encoding="utf-8")
     )
@@ -137,12 +110,6 @@ def test_carry_forward_skipped_when_request_changes_body_drifted(tmp_path: Path)
 
 
 def test_same_head_body_drift_queues_review_not_rework(tmp_path: Path) -> None:
-    """Issue #1983 AC2: a body-only rework with no push leaves the head
-    unchanged, so the verdict is "reviewed at live head". The same-head
-    branch must queue a fresh review rather than fire
-    ``_reroute_stranded_request_changes`` -- re-driving rework on a verdict
-    whose body finding is already fixed is exactly the loop the issue
-    reports."""
     head = "sha-live-head"
     pr = _stale_ci_pr(_PR_NUMBER, _ISSUE_NUMBER, head)
     pr["body"] = _NEW_BODY
@@ -180,10 +147,6 @@ def test_same_head_body_drift_queues_review_not_rework(tmp_path: Path) -> None:
 
 
 def test_same_head_body_drift_requeue_deduped(tmp_path: Path) -> None:
-    """``review_queue()`` runs multiple times per loop pass (issue #1120), so
-    the ``request_changes_body_changed_requeued`` emission must dedup like
-    ``stale_ci_verdict_requeued``: queued on every call (dispatch dedup is
-    separate) but emitted once per live head+body combination."""
     head = "sha-live-head"
     pr = _stale_ci_pr(_PR_NUMBER, _ISSUE_NUMBER, head)
     pr["body"] = _NEW_BODY
@@ -203,10 +166,6 @@ def test_same_head_body_drift_requeue_deduped(tmp_path: Path) -> None:
 
 
 def test_same_head_unchanged_body_still_reroutes_to_rework(tmp_path: Path) -> None:
-    """Issue #1983 AC3 (same-head regression): an unchanged body means the
-    verdict still stands -- the stranded-verdict repair fires exactly as
-    before, routing the issue to ``rework_requested`` and never queueing a
-    re-review."""
     head = "sha-live-head"
     pr = _stale_ci_pr(_PR_NUMBER, _ISSUE_NUMBER, head)
     pr["body"] = _NEW_BODY
@@ -236,9 +195,6 @@ def test_same_head_unchanged_body_still_reroutes_to_rework(tmp_path: Path) -> No
 
 
 def test_carry_forward_applies_when_body_unchanged(tmp_path: Path) -> None:
-    """Issue #1983 AC3 (carry-forward regression): a patch-id-identical head
-    with an UNCHANGED body keeps the existing carry-forward -- the verdict
-    re-pins to the new head and no re-review is queued."""
     from charlie_work.janitor import _calculate_patch_id
 
     old_head = "sha-abc123"
@@ -275,9 +231,6 @@ def test_carry_forward_applies_when_body_unchanged(tmp_path: Path) -> None:
 
 
 def test_carry_forward_applies_when_body_baseline_missing(tmp_path: Path) -> None:
-    """Issue #1983 AC4 (legacy verdict): a request_changes recorded before
-    ``reviewed_body_sha256`` existed has no baseline to compare, so the
-    drift check fails closed -- carry-forward behaves exactly as today."""
     from charlie_work.janitor import _calculate_patch_id
 
     old_head = "sha-abc123"
@@ -310,9 +263,6 @@ def test_carry_forward_applies_when_body_baseline_missing(tmp_path: Path) -> Non
 
 
 def test_approved_verdict_carries_forward_across_body_change(tmp_path: Path) -> None:
-    """Issue #1983 AC5: an ``approved`` verdict is unaffected -- it still
-    carries forward across a body edit (only ``request_changes`` gains the
-    drift guard)."""
     from charlie_work.janitor import _calculate_patch_id
 
     old_head = "sha-abc123"
@@ -353,9 +303,6 @@ def test_approved_verdict_carries_forward_across_body_change(tmp_path: Path) -> 
 
 
 def test_same_head_legacy_verdict_still_reroutes_to_rework(tmp_path: Path) -> None:
-    """Issue #1983 AC4 (same-head legacy half): a request_changes verdict
-    with no ``reviewed_body_sha256`` keeps today's behavior -- the
-    stranded-verdict repair still routes it to rework."""
     head = "sha-live-head"
     pr = _stale_ci_pr(_PR_NUMBER, _ISSUE_NUMBER, head)
     pr["body"] = _NEW_BODY
@@ -379,13 +326,6 @@ def test_same_head_legacy_verdict_still_reroutes_to_rework(tmp_path: Path) -> No
 def test_applied_body_outcome_requeues_review_and_is_not_restranded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issues #2092 / #1983 end to end: a body-only rework worker writes
-    ``.worker-outcome.json`` with a new body, the orchestrator applies it
-    (``rework_outcome_applied body_updated=true``, head unchanged), the issue
-    is routed to review (``reviewing``), and the NEXT ``review_queue()``
-    passes must (a) NOT re-strand the still-pinned ``request_changes`` verdict
-    into rework and (b) queue a fresh review at the SAME head -- suppressing
-    the re-strand without a re-review would just park the PR."""
     from charlie_work import rework_outcome
     from charlie_work.config import WORKER_OUTCOME_FILENAME
     from charlie_work.worktree import worktree_path_for_branch
@@ -399,7 +339,6 @@ def test_applied_body_outcome_requeues_review_and_is_not_restranded(
     app = _review_queue_app(tmp_path, prs=[pr], dry_run=False)
     _write_review_packet(tmp_path, _PR_NUMBER, head, _request_changes_decision(head))
 
-    # Rework worker's body-only outcome: no new commit, head unchanged.
     monkeypatch.setattr(rework_outcome, "remote_branch_head_sha", lambda *_a: head)
     worktrees_dir = tmp_path / "worktrees"
     worktree = worktree_path_for_branch(tmp_path, branch, worktrees_dir)
@@ -434,12 +373,10 @@ def test_applied_body_outcome_requeues_review_and_is_not_restranded(
     assert app.gh.prs[0]["body"] == _NEW_BODY
     assert app.gh.prs[0]["headRefOid"] == head
 
-    # orphaned_worker_routed_to_review: the issue now sits in ``reviewing``.
     state = load_state(app.paths.state_file)
     state["issues"][str(_ISSUE_NUMBER)]["status"] = "reviewing"
     save_state(app.paths.state_file, state)
 
-    # Two passes (the restorer used to fire ~60s later, i.e. on a later pass).
     for _ in range(2):
         result = app.review_queue()
         assert result.ok is True

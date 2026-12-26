@@ -1,22 +1,3 @@
-"""Issue #2002: the orphan sweep must classify a dead worker's sidecar log
-before crediting its death into ``worker_death_at``.
-
-The dead-session classifier (``dead_worker_reap._classify_dead_sessions_
-and_update_throttle_state``) gates on ``is_worker_confirmed_dead`` -- a
-verdict the Signal-1 inconclusive-probe deferral and the fresh-real-
-activity veto can push to a later pass -- while the state.json-keyed
-orphan sweep keys on a bare dead ``worker_pid``. A rate-limited rework
-death can therefore reach the sweep's ``worker_death_at`` credit sites in
-a pass where ``dead_worker_failure_kind`` was never stamped, and the
-pre-#2002 gate (``is_provider_throttle_failure`` on the missing stamp)
-credited it anyway -- the #1971 ``worker_death_loop`` escalation.
-
-These tests run the real ``_detect_and_handle_orphaned_workers`` over the
-shared dead-worker-with-PR bed plus a devin sidecar/log pair, so the
-classify-at-credit seam (``dead_worker_classification``) is exercised
-end-to-end rather than mocked.
-"""
-
 from __future__ import annotations
 
 import json
@@ -52,12 +33,6 @@ def _write_devin_sidecar(
     log_path: Path,
     extra: dict[str, Any] | None = None,
 ) -> Path:
-    """Write the devin ``issue-<n>.json`` sidecar ``iter_workers`` reads.
-
-    Same file ``launch_devin_session`` writes at dispatch -- for a rework
-    dispatch the sidecar name is unchanged while ``log_path`` points at
-    ``issue-<n>-rework.log``.
-    """
     payload: dict[str, Any] = {
         "issue_number": issue_number,
         "branch": f"agent/issue-{issue_number}",
@@ -75,15 +50,6 @@ def _write_devin_sidecar(
 
 
 def test_rate_limited_rework_death_classified_not_credited(tmp_path: Path, monkeypatch) -> None:
-    """AC1: a rate-limited rework death reaching the sweep in the same pass
-    its sidecar log could be classified does NOT append ``worker_death_at``.
-
-    Reproduce from the issue: the dead worker's devin log ends in
-    ``Reached free model rate limit`` and the state entry carries no
-    ``dead_worker_failure_kind`` stamp (the confirmed-dead classifier had
-    not reached it). The sweep must classify the log itself, stamp the
-    kind, arm the provider cooldown, and skip the credit.
-    """
     config, paths, fake_gh, _dispatched_at = _dead_worker_rework_bed(tmp_path)
     sessions_dir = _sessions_dir(tmp_path)
     log_path = sessions_dir / "issue-207-rework.log"
@@ -97,23 +63,13 @@ def test_rate_limited_rework_death_classified_not_credited(tmp_path: Path, monke
 
     state = load_state(paths.state_file)
     entry = state["issues"]["207"]
-    # Recovery still runs -- the issue returns to rework_requested...
     assert entry.get("status") == "rework_requested"
-    # ...but a provider-throttle death is never a credited death.
     assert not entry.get("worker_death_at")
     assert entry.get("dead_worker_failure_kind") == "rate_limited"
-    # The fleet cooldown is armed even though the dead-session classifier
-    # never ran this pass -- arming cannot be left to a later lane because
-    # the sidecar now carries failure_kind and would return the stamp
-    # without recomputing the window.
     assert state.get("throttled_until")
-    # No credit -> no per-death kind record.
     assert not entry.get("worker_death_failure_kinds")
-    # The sidecar itself was stamped, so the classifier lane's later pass
-    # reaps it with the same classification instead of re-deriving it.
     sidecar = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert sidecar.get("failure_kind") == "rate_limited"
-    # The recovery event records the resolved classification.
     recovered = [
         e
         for e in state.get("events", [])
@@ -125,11 +81,6 @@ def test_rate_limited_rework_death_classified_not_credited(tmp_path: Path, monke
 
 
 def test_resolve_persists_via_primitive_and_keeps_the_locked_entry_live(tmp_path: Path) -> None:
-    """The classification is written by ``worker_fate.persist_failure`` (kind,
-    ``classified_at`` and the cooldown together), yet the sweep's own ``entry``
-    object stays the one stored in ``state["issues"]`` -- the caller keeps
-    mutating it after this call, so identity must survive the pure rewrite.
-    """
     sessions_dir = _sessions_dir(tmp_path)
     log_path = sessions_dir / "issue-207.log"
     log_path.write_text("Reached free model rate limit\n", encoding="utf-8")
@@ -153,14 +104,12 @@ def test_resolve_persists_via_primitive_and_keeps_the_locked_entry_live(tmp_path
     assert state["throttled_until"]
     assert state["throttle_reason"] == "rate_limited"
     assert state["throttle_adapter_kind"] == "devin"
-    entry["later_mutation"] = True  # would be lost if the stored entry were a copy
+    entry["later_mutation"] = True
     assert state["issues"]["207"]["later_mutation"] is True
     close_db(tmp_path / "state.json")
 
 
 def test_unclassified_death_credited_and_records_null_kind(tmp_path: Path, monkeypatch) -> None:
-    """AC2 (unclassified arm): a death whose log shows no classification
-    signature is still credited -- and the credit records its (null) kind."""
     config, paths, fake_gh, _dispatched_at = _dead_worker_rework_bed(tmp_path)
     sessions_dir = _sessions_dir(tmp_path)
     log_path = sessions_dir / "issue-207-rework.log"
@@ -177,20 +126,15 @@ def test_unclassified_death_credited_and_records_null_kind(tmp_path: Path, monke
     assert entry.get("status") == "rework_requested"
     death_at = entry.get("worker_death_at")
     assert isinstance(death_at, list) and len(death_at) == 1
-    # The credit and its attribution share the same timestamp key.
     assert entry.get("worker_death_failure_kinds") == {death_at[0]: None}
     assert not state.get("throttled_until")
 
 
 def test_stamped_death_credited_and_records_kind(tmp_path: Path, monkeypatch) -> None:
-    """AC2 (stamped arm): a death already stamped by another lane is
-    credited (non-throttle kind) and the stamp is recorded alongside the
-    timestamp so the attribution survives an unescalate."""
     config, paths, fake_gh, _dispatched_at = _dead_worker_rework_bed(tmp_path)
     state = load_state(paths.state_file)
     state["issues"]["207"]["dead_worker_failure_kind"] = "stalled"
     save_state(paths.state_file, state)
-    # No sidecar for this worker -- the epoch stamp alone must suffice.
     _sessions_dir(tmp_path)
 
     _run_orphan_sweep(tmp_path, paths, config, fake_gh, monkeypatch=monkeypatch)
@@ -219,7 +163,6 @@ def _write_claude_sidecar(
     pid: int,
     log_path: Path,
 ) -> Path:
-    """Write the ``issue-<n>.claude.json`` / ``issue-<n>.api.json`` sidecar."""
     suffix = {"claude-code": "claude", "api": "api", "opencode": "opencode"}[adapter_kind]
     payload = {
         "issue_number": issue_number,
@@ -243,9 +186,6 @@ def _events(state: dict[str, Any], kind: str) -> list[dict[str, Any]]:
         for e in state.get("events", [])
         if e.get("kind") == kind and e.get("payload", {}).get("issue_number") == 207
     ]
-
-
-# --- approved-rework restore site (real sweep) ---------------------------
 
 
 def test_approved_rework_restore_rate_limited_death_not_credited(
@@ -298,11 +238,7 @@ def test_approved_rework_restore_unclassified_death_credited_with_null_kind(
     assert event["payload"]["worker_death_at"] == death_at[0]
 
 
-# --- unreviewed-PR advance site (real sweep) -----------------------------
-
-
 def _unreviewed_pr_bed(tmp_path: Path) -> tuple[Any, Any, Any]:
-    """Dead worker 207 with an open PR and no review verdict yet."""
     config, paths, fake_gh, _ = _dead_worker_rework_bed(tmp_path)
     state = load_state(paths.state_file)
     state["prs"]["100"] = {"reviewed_head_sha": None}
@@ -319,7 +255,6 @@ def _unreviewed_pr_bed(tmp_path: Path) -> tuple[Any, Any, Any]:
             "state": "OPEN",
         }
     )
-    # ``_dead_worker_rework_bed`` wrote a request_changes flat verdict.
     (paths.prs / "pr-100" / "review-decision.json").unlink()
     return config, paths, fake_gh
 
@@ -327,9 +262,6 @@ def _unreviewed_pr_bed(tmp_path: Path) -> tuple[Any, Any, Any]:
 def test_unreviewed_pr_clean_exit_worker_quoting_rate_limit_is_not_log_classified(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """#656 false-positive class: a clean-exit worker that opened a PR and whose
-    final prose quotes ``rate limit`` must not arm a fleet throttle, stamp the
-    sidecar, or be attributed a kind -- it is still credited as unclassified."""
     config, paths, fake_gh = _unreviewed_pr_bed(tmp_path)
     sessions_dir = _sessions_dir(tmp_path)
     log_path = sessions_dir / "issue-207.log"
@@ -343,8 +275,6 @@ def test_unreviewed_pr_clean_exit_worker_quoting_rate_limit_is_not_log_classifie
             {
                 "exit_code": 0,
                 "duration_seconds": 12.0,
-                # This dispatch's own record (rule 1: ended_at > dispatched_at;
-                # the bed dispatched an hour ago).
                 "ended_at": (datetime.now(UTC) - timedelta(minutes=5))
                 .isoformat()
                 .replace("+00:00", "Z"),
@@ -401,9 +331,6 @@ def test_unreviewed_pr_advance_credits_stamped_kind(tmp_path: Path, monkeypatch)
     assert entry["worker_death_failure_kinds"] == {death_at[0]: "stalled"}
 
 
-# --- adapter branches -----------------------------------------------------
-
-
 def _run_claude_family_case(
     tmp_path: Path, adapter_kind: str, log_text: str, monkeypatch
 ) -> tuple[Any, Path]:
@@ -436,7 +363,6 @@ def test_claude_family_adapter_rate_limited_death_not_credited(
 
 
 def test_opencode_provider_error_death_not_credited(tmp_path: Path, monkeypatch) -> None:
-    """opencode logs classify through its provider-error digest, not raw text."""
     log = (
         '{"type":"step_start"}\n'
         '{"type":"error","error":{"name":"APIError","data":{"message":"Usage limit reached",'
@@ -468,9 +394,6 @@ def test_claude_family_adapter_unclassified_death_credited(
     assert not state.get("throttled_until")
 
 
-# --- _worker_view_for_entry matching -------------------------------------
-
-
 def test_worker_view_for_entry_pid_mismatch_returns_none(tmp_path: Path) -> None:
     sessions_dir = _sessions_dir(tmp_path)
     log_path = sessions_dir / "issue-207.log"
@@ -480,7 +403,6 @@ def test_worker_view_for_entry_pid_mismatch_returns_none(tmp_path: Path) -> None
     assert _worker_view_for_entry(sessions_dir, {"worker_pid": 99999}, 207) is None
     view = _worker_view_for_entry(sessions_dir, {"worker_pid": 11111}, 207)
     assert view is not None and view.pid == 11111
-    # Legacy entry without a recorded pid accepts a lone sidecar.
     assert _worker_view_for_entry(sessions_dir, {}, 207) is not None
 
 
@@ -500,8 +422,6 @@ def test_worker_view_for_entry_multiple_sidecars_returns_none(tmp_path: Path) ->
 def test_sweep_falls_back_to_unclassified_credit_when_sidecar_unmatchable(
     tmp_path: Path, case: str, monkeypatch
 ) -> None:
-    """Through the real sweep: an unmatchable sidecar set means the rate-limit
-    log is never read, so the death is credited (unclassified), no throttle."""
     config, paths, fake_gh, _ = _dead_worker_rework_bed(tmp_path)
     sessions_dir = _sessions_dir(tmp_path)
     log_path = sessions_dir / "issue-207-rework.log"
@@ -550,13 +470,7 @@ def test_classify_log_false_never_reads_sidecar(tmp_path: Path) -> None:
     assert "failure_kind" not in json.loads(sidecar_path.read_text(encoding="utf-8"))
 
 
-# --- dead_worker_reap credit site ----------------------------------------
-
-
 def test_reap_restore_records_failure_kind_alongside_death(tmp_path: Path) -> None:
-    """``dead_worker_reap._reap_restore_rework_requested`` must pass the
-    resolved ``failure_kind`` into ``_credit_worker_death`` so the credit and
-    its attribution are recorded together."""
     from charlie_work.dead_worker_sweep.effects_rework import _reap_restore_rework_requested
     from charlie_work.worker import WorkerView
 
@@ -592,12 +506,7 @@ def test_reap_restore_records_failure_kind_alongside_death(tmp_path: Path) -> No
     assert entry["worker_death_failure_kinds"] == {death_at[0]: "worker_died"}
 
 
-# --- unescalate survival --------------------------------------------------
-
-
 def test_worker_death_failure_kinds_survives_real_unescalate(tmp_path: Path, monkeypatch) -> None:
-    """Credit a death, escalate, run the real ``unescalate``: the per-death
-    kinds map survives while ``worker_death_at`` and the epoch stamp clear."""
     config, paths, fake_gh, _ = _dead_worker_rework_bed(tmp_path)
     state = load_state(paths.state_file)
     state["issues"]["207"]["dead_worker_failure_kind"] = "stalled"

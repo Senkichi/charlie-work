@@ -1,11 +1,3 @@
-"""The text a cloud session starts from.
-
-The session is started by firing the repo's cloud scheduled task, whose
-stored prompt (``TASK_PROMPT``) is the same for every launch. The fire text
-names the prompt branch; everything else, the cloud protocol and the worker
-prompt itself, travels in the prompt file on that branch.
-"""
-
 from __future__ import annotations
 
 from .outcome import OUTCOME_FILENAME, PROMPT_FILENAME
@@ -66,7 +58,6 @@ assumes the fleet host.
 """
 
 
-# The parts of the protocol that depend on whether the pull request exists yet.
 _NEW_PR_WORDING = {
     "pull_request_rule": "The fleet opens it from the outcome you report.",
     "new_pr_fields": ', `"pr_title"`, `"pr_body"`',
@@ -87,10 +78,6 @@ _REWORK_WORDING = {
 def build_prompt_file(
     prompt_text: str, *, branch: str, outcome_branch: str, rework: bool = False
 ) -> str:
-    """The prompt-branch file: the cloud protocol, then the worker prompt unchanged.
-
-    ``rework`` words the protocol for a branch whose pull request already exists.
-    """
     header = _PROTOCOL.format(
         branch=branch,
         outcome_branch=outcome_branch,
@@ -103,8 +90,6 @@ def build_prompt_file(
 
 PROMPT_BRANCH_PREFIX = "fleet-prompt/"
 
-# The fixed prompt stored on each repo's cloud scheduled task. Every launch
-# fires the same task; only the fire text (the prompt branch) differs.
 TASK_PROMPT = (
     "Fleet task. The fire payload that follows this message holds one branch name "
     f"and nothing else. Fetch that branch from origin and read the file {PROMPT_FILENAME} "
@@ -115,7 +100,6 @@ TASK_PROMPT = (
 
 
 def build_fire_text(prompt_branch: str) -> str:
-    """The text a launch fires the task with: the prompt branch name, nothing else."""
     if not prompt_branch.startswith(PROMPT_BRANCH_PREFIX) or any(
         ch.isspace() for ch in prompt_branch
     ):

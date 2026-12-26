@@ -1,14 +1,3 @@
-"""A BaseException while building a Fleet pass Lane still releases the repo lock.
-
-``fleet_loop`` takes the per-repo supervisor lock, then builds the GitHub
-client and the ``OrchestratorApp`` and submits the Lane body. That block
-released the lock only on ``Exception``, so a ``BaseException`` (a
-``PassDeadlineExceeded`` refusal, a ``KeyboardInterrupt``) raised during
-construction left the lock held by an orphaned handle for as long as the
-exception's traceback lived. The fix releases on ``BaseException`` and
-re-raises, so the exception still leaves ``fleet_loop`` exactly as before.
-"""
-
 from __future__ import annotations
 
 import json
@@ -29,8 +18,7 @@ from charlie_work.supervise import try_acquire_supervisor_lock
 from charlie_work.workflow import OrchestratorApp
 
 
-class _Interrupt(BaseException):
-    """Stands in for KeyboardInterrupt without interrupting pytest."""
+class _Interrupt(BaseException): ...
 
 
 def _fleet_with_one_repo(tmp_path: Path) -> tuple[Path, Path]:
@@ -76,8 +64,6 @@ def test_lock_is_released_when_app_construction_raises_a_base_exception(
     with pytest.raises(exc_type) as excinfo:
         fleet_loop(fleet_dir_override=str(fleet_dir), global_config=None, work_only=True)
 
-    # ``excinfo`` keeps the traceback, and with it fleet_loop's frame, alive
-    # here, so a lock that was never released is still held at this point.
     assert excinfo.value is not None
     lock = try_acquire_supervisor_lock(layout.supervisor_lock_path(state_dir))
     assert lock is not None, "the per-repo supervisor lock must be free again"

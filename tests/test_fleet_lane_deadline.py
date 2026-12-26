@@ -1,29 +1,3 @@
-"""Mid-lane in-pass deadline enforcement for fleet repo lanes (issue #1948).
-
-``fleet_loop``'s cooperative deadline (``max_pass_runtime_seconds``, issue
-#1832) was previously only consulted *between* repo lanes, so a single lane
-whose GitHub calls all timed out could overrun the pass budget by tens of
-minutes -- production ``fleet_pass_deadline_deferred`` events showed
-whole-pass elapsed times of 2708-4878s against a 1800s budget. The fix
-threads the same ``deadline_exceeded`` predicate three ways:
-
-1. ``_run_fleet_repo_lane`` arms it on the lane's own ``GitHub`` client --
-   ``GitHub.run()`` refuses a new call (or aborts a retry chain) the moment
-   the budget is spent, raising ``PassDeadlineExceeded`` (a
-   ``BaseException`` -- the ``asyncio.CancelledError`` precedent, so no
-   ``except Exception`` / ``except GitHubError`` site can swallow it and
-   re-enter the ordinary-failure vocabulary) instead of accumulating
-   timeout+backoff cycles.
-2. The lane checks it at its own yield points (before the first real
-   phase, between the work-only dispatch and review-dispatch calls).
-3. ``loop()`` -> ``_loop_impl`` -> ``_loop_body`` carries it into the
-   per-repo pass, which checks it at every GitHub-touching sub-phase
-   boundary and at the top of the per-PR review/merge scan; a lane cut
-   short returns ``data["deadline_deferred"] = True``, which ``fleet_loop``
-   collects into ``deadline_partial_repo_keys`` (distinct from the
-   never-started ``deferred`` list).
-"""
-
 from __future__ import annotations
 
 import datetime
@@ -71,24 +45,12 @@ from charlie_work.command_result import CommandResult
 from charlie_work.workflow import OrchestratorApp
 
 
-# ---------------------------------------------------------------------------
-# GitHub.run() transport-level refusal (the per-call yield point)
-# ---------------------------------------------------------------------------
-
-
 _RATE_LIMIT = RestRequest.of("GET", "rate_limit")
 
 
 def test_gh_run_refuses_call_when_pass_deadline_exceeded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """An armed, tripped deadline refuses a gh call without spawning it.
-
-    The refusal RAISES ``PassDeadlineExceeded`` under BOTH allow_failure
-    modes: a refusal is control flow, not a transport failure, and every
-    existing allow_failure consumer misreads a refusal-shaped result as a
-    real gh failure (the review finding this contract answers).
-    """
     gh, http, _ = make_github(tmp_path)
     set_pass_deadline_exceeded(gh, lambda: True)
 
@@ -102,16 +64,6 @@ def test_gh_run_refuses_call_when_pass_deadline_exceeded(
 
 
 def test_pass_deadline_exceeded_is_cancellation_not_an_exception() -> None:
-    """``PassDeadlineExceeded`` must be uncatchable by ``except Exception``.
-
-    ``asyncio.CancelledError`` precedent: a refusal is cooperative
-    cancellation. The lane's call graph contains broad ``except Exception``
-    handlers whose fallbacks are dangerous on a spent budget (stale-data
-    rework routing, fail-open branch validation, merge_ready's comment
-    handler falling through to the failed-attempt counter). BaseException
-    makes the whole class of swallow bugs unreachable, and keeps the
-    refusal out of every ``except GitHubError`` failure-value translator.
-    """
     assert issubclass(PassDeadlineExceeded, BaseException)
     assert not issubclass(PassDeadlineExceeded, Exception)
 
@@ -121,7 +73,6 @@ def test_pass_deadline_exceeded_is_cancellation_not_an_exception() -> None:
 
 
 def test_gh_run_unarmed_deadline_is_inert(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """No armed hook (every non-fleet caller) means zero behavior change."""
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok("ok-out")]))
 
     assert send_via_guard(gh, _RATE_LIMIT) == "ok-out"
@@ -131,19 +82,10 @@ def test_gh_run_unarmed_deadline_is_inert(monkeypatch: pytest.MonkeyPatch, tmp_p
 def test_gh_run_aborts_retry_chain_at_deadline(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A deadline reached mid-retry-chain aborts without burning a backoff.
-
-    The predicate is False until the first attempt has been sent and True
-    for the pre-sleep re-check, so the run must refuse rather than sleeping
-    into a second spawn -- the whole point of #1948 is that the lane stops
-    accumulating timeout+backoff cycles once the budget is spent.
-    """
     http = FakeAdapter("http", [failure(FailureKind.TIMEOUT, "timed out after 30s")])
     gh, _http, _ = make_github(tmp_path, http=http)
 
     def _deadline() -> bool:
-        # Open for the pre-attempt checks (including the one gating the
-        # ``gh auth token`` mint), spent once the first request has failed.
         return len(http.api_requests) >= 1
 
     set_pass_deadline_exceeded(gh, _deadline)
@@ -163,20 +105,10 @@ def test_gh_run_aborts_retry_chain_at_deadline(
 def test_gh_run_checks_deadline_before_transient_retry_backoff(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The NON-timeout retry branch re-checks the deadline before backoff.
-
-    ``test_gh_run_aborts_retry_chain_at_deadline`` covers the
-    ``TimeoutExpired`` branch; this covers the sibling branch -- a
-    transient non-timeout gh failure ("connection reset") that
-    ``is_retryable`` classifies retryable for a read call. The predicate
-    is False for the pre-attempt check and True for the pre-sleep check.
-    """
     http = FakeAdapter("http", [failure(FailureKind.SENT_NO_RESPONSE, "connection reset by peer")])
     gh, _http, _ = make_github(tmp_path, http=http)
 
     def _deadline() -> bool:
-        # Open for the pre-attempt checks (including the one gating the
-        # ``gh auth token`` mint), spent once the first request has failed.
         return len(http.api_requests) >= 1
 
     set_pass_deadline_exceeded(gh, _deadline)
@@ -193,17 +125,11 @@ def test_gh_run_checks_deadline_before_transient_retry_backoff(
     assert sleeps == [], "the deadline refusal must precede the backoff sleep"
 
 
-# ---------------------------------------------------------------------------
-# _run_fleet_repo_lane yield points + hook arming
-# ---------------------------------------------------------------------------
-
-
 def _lane_lock() -> MagicMock:
     return MagicMock(name="lane_lock")
 
 
 def test_fleet_repo_lane_arms_deadline_on_real_github(tmp_path: Path) -> None:
-    """A lane with a real GitHub client arms the run()-level deadline hook."""
     real_gh = GitHub(tmp_path)
     app = MagicMock()
     app.gh = real_gh
@@ -230,14 +156,12 @@ def test_fleet_repo_lane_arms_deadline_on_real_github(tmp_path: Path) -> None:
 
     assert result.ok is True
     assert real_gh._pass_deadline_exceeded is predicate
-    # And the armed client actually refuses once the predicate trips.
     set_pass_deadline_exceeded(real_gh, lambda: True)
     with pytest.raises(PassDeadlineExceeded, match="in-pass deadline"):
         send_via_guard(real_gh, _RATE_LIMIT, allow_failure=True)
 
 
 def test_fleet_repo_lane_stops_between_dispatch_and_review_dispatch(tmp_path: Path) -> None:
-    """work_only lane: deadline tripped after dispatch defers dispatch_reviews."""
     app = MagicMock()
     app.dispatch.return_value = CommandResult(True, "dispatched", {"selected_count": 1})
     config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
@@ -270,7 +194,6 @@ def test_fleet_repo_lane_stops_between_dispatch_and_review_dispatch(tmp_path: Pa
 
 
 def test_fleet_repo_lane_bails_before_first_phase(tmp_path: Path) -> None:
-    """Deadline already spent at lane start: no dispatch/loop call at all."""
     app = MagicMock()
     lock = _lane_lock()
 
@@ -300,7 +223,6 @@ def test_fleet_repo_lane_bails_before_first_phase(tmp_path: Path) -> None:
 
 
 def test_fleet_repo_lane_threads_deadline_into_loop(tmp_path: Path) -> None:
-    """The full-loop lane forwards the SAME predicate object into app.loop()."""
     app = MagicMock()
     app.loop.return_value = CommandResult(True, "ok", {})
     predicate = lambda: False  # noqa: E731 -- tiny predicate, not a named fn
@@ -327,7 +249,6 @@ def test_fleet_repo_lane_threads_deadline_into_loop(tmp_path: Path) -> None:
 
 
 def test_fleet_repo_lane_no_deadline_is_inert(tmp_path: Path) -> None:
-    """deadline_exceeded=None keeps the pre-#1948 lane behavior byte-identical."""
     app = MagicMock()
     app.loop.return_value = CommandResult(True, "ok", {})
 
@@ -351,13 +272,7 @@ def test_fleet_repo_lane_no_deadline_is_inert(tmp_path: Path) -> None:
     app.loop.assert_called_once_with(3, merge=True, deadline_exceeded=None)
 
 
-# ---------------------------------------------------------------------------
-# _loop_body sub-phase boundary checks (real OrchestratorApp + FakeGitHub)
-# ---------------------------------------------------------------------------
-
-
 def _build_app(root: Path) -> tuple[OrchestratorApp, Any, FakeGitHub]:
-    """Minimal real-app harness in the shape of test_write_gate_dry_run_loop's."""
     config = OrchestratorConfig(
         devin=DevinConfig(dispatch_command=(sys.executable, "-c", "import sys; print('ok')")),
         deescalation=DeescalationConfig(enabled=False),
@@ -380,7 +295,6 @@ def _build_app(root: Path) -> tuple[OrchestratorApp, Any, FakeGitHub]:
 
 
 def test_loop_body_returns_deferred_when_deadline_already_hit(tmp_path: Path) -> None:
-    """A lane submitted on a dead budget returns an empty deferred pass."""
     app, paths, fake_gh = _build_app(tmp_path / "repo")
     intake_calls: list = []
     real_issue_list = fake_gh.issue_list
@@ -400,13 +314,6 @@ def test_loop_body_returns_deferred_when_deadline_already_hit(tmp_path: Path) ->
 
 
 def test_loop_body_defers_phases_after_deadline_trips_mid_pass(tmp_path: Path) -> None:
-    """Deadline tripped during intake: every later gh sub-phase is deferred.
-
-    The predicate trips inside the real ``intake()`` call, so every
-    sub-phase boundary after it must read True: the dispatch lanes become
-    ``deadline_deferred`` placeholders, the PR scan runs on an empty list,
-    and the pass is marked partial rather than erroring.
-    """
     app, paths, fake_gh = _build_app(tmp_path / "repo")
     pr_list_calls: list = []
     real_pr_list = fake_gh.pr_list
@@ -431,9 +338,7 @@ def test_loop_body_defers_phases_after_deadline_trips_mid_pass(tmp_path: Path) -
     assert result.ok is True
     assert result.data["deadline_deferred"] is True
     assert "(partial: in-pass deadline reached)" in result.message
-    # intake itself ran (the deadline was still open when it started)...
     assert "deadline_deferred" not in result.data["intake"]
-    # ...but every GitHub-touching phase after it was deferred.
     for phase in ("dispatch_rework", "dispatch", "dispatch_reviews", "local_lane"):
         assert result.data[phase] == {"deadline_deferred": True}, phase
     assert result.data["reaped"] == []
@@ -446,13 +351,6 @@ def test_loop_body_defers_phases_after_deadline_trips_mid_pass(tmp_path: Path) -
 def test_loop_body_breaks_pr_scan_when_deadline_trips_mid_iteration(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The per-PR review/merge scan stops at the first PR past the deadline.
-
-    PR1 resolves to no linked issue (cheap continue); the predicate trips
-    during PR1's ``linked_issue_number`` call, so iteration 2's boundary
-    check breaks the scan before PR2 -- a linked PR that would otherwise
-    reach the review machinery -- is touched.
-    """
     app, paths, fake_gh = _build_app(tmp_path / "repo")
     unlinked_pr = {
         "number": 101,
@@ -502,17 +400,13 @@ def test_loop_body_breaks_pr_scan_when_deadline_trips_mid_iteration(
 
     assert result.ok is True
     assert result.data["deadline_deferred"] is True
-    # PR1 was iterated (unlinked -> continue); PR2's linked PR never reached
-    # the counter -- had the loop-top check not fired, this would be 1.
     assert result.data["open_tracked_prs"] == 0
-    # PR2's review machinery never ran: no pr-456 packet directory.
     assert not (paths.prs / "pr-456").exists()
     events = query_events(paths.state_file, kind="loop_pass_deadline_deferred")
     assert len(events) == 1
 
 
 def test_loop_body_unarmed_deadline_runs_full_pass(tmp_path: Path) -> None:
-    """No predicate (None) or a never-tripping one: no deadline markers."""
     app, paths, fake_gh = _build_app(tmp_path / "repo")
 
     result = app._loop_body(
@@ -527,22 +421,10 @@ def test_loop_body_unarmed_deadline_runs_full_pass(tmp_path: Path) -> None:
     assert query_events(paths.state_file, kind="loop_pass_deadline_deferred") == []
 
 
-# ---------------------------------------------------------------------------
-# fleet_loop collection: mid-lane partials are not never-started deferrals
-# ---------------------------------------------------------------------------
-
-
 def test_fleet_loop_records_mid_lane_partial_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A lane that ran and returned ``deadline_deferred`` is a PARTIAL pass.
-
-    It lands in ``data["repos"]`` (the lane really ran) AND in
-    ``data["deadline_partial_repo_keys"]`` / the pass-level event --
-    never in ``data["deferred"]``, which is reserved for lanes that never
-    started.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args: [],
@@ -566,8 +448,6 @@ def test_fleet_loop_records_mid_lane_partial_repo(
     )
     opener = scripted_lanes({"owner/repo1": mock_app}, fleet_dir=fleet_dir_path)
 
-    # Clock always under the fleet-level deadline -> the partial marking
-    # came from the lane itself, not a between-lane deferral.
     clock = _StepClock(steps=[0.0], after=1.0)
 
     result = fleet_loop(
@@ -586,7 +466,6 @@ def test_fleet_loop_records_mid_lane_partial_repo(
     assert result.data["deferred"] == []
     assert result.data["deadline_partial_repo_keys"] == ["owner/repo1"]
 
-    # The predicate threaded into the lane is the live pass budget check.
     _, kwargs = mock_app.loop.call_args
     assert callable(kwargs["deadline_exceeded"])
     assert kwargs["deadline_exceeded"]() is False

@@ -1,17 +1,3 @@
-"""``launch_failed`` event emission at the launch seam (issue #2246).
-
-Every worker/reviewer launch path that comes back as an error value must emit
-exactly one ``launch_failed`` event at launch time — at the seam where the
-record's ``.error`` is set, not a sweep cycle later. The event carries
-``role`` ("worker"/"reviewer"), ``harness``, ``model`` (the role-chain entry
-actually tried), ``issue_number``/``pr_number``, a bounded ``error_class``,
-and the (truncated) error text.
-
-These tests drive the REAL launch functions — a nonexistent binary and a
-failing ``Popen`` per adapter — and read the events back out of the SQLite
-``events.db`` that lives beside ``state.json`` under ``runtime.state_dir``.
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -47,7 +33,6 @@ _MISSING_BINARY = ("this-binary-does-not-exist-xyz-2246",)
 
 
 def _state_path(repo_root: Path) -> Path:
-    """Where the launch seam's events land: the repo's runtime state file."""
     paths = runtime_paths(repo_root, OrchestratorConfig().runtime.state_dir)
     return paths.state_file
 
@@ -57,15 +42,12 @@ def _launch_failed(repo_root: Path) -> list[dict[str, Any]]:
 
 
 def _install_fake_worktree(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """Fake ``create_worktree`` on the shared checkout phase."""
     monkeypatch.setattr(
         launch_checkout, "create_worktree", lambda *a, **k: _fake_worktree(tmp_path, "b")
     )
 
 
 def _install_fake_review_checkout(monkeypatch: pytest.MonkeyPatch, reviews_dir: Path) -> None:
-    """Fake the review-checkout pair on the shared checkout phase."""
-
     def fake_checkout(repo_root: Path, pr_number: int, head_sha: str, *, reviews_dir: Path):
         checkout = reviews_dir / f"pr-{pr_number}"
         checkout.mkdir(parents=True, exist_ok=True)
@@ -93,9 +75,6 @@ def _api_worker_config() -> ApiWorkerConfig:
         worker_template="worker_claude_code.md",
         rework_template="rework.md",
     )
-
-
-# --- worker launches ---------------------------------------------------------
 
 
 def test_launch_devin_session_missing_binary_emits_launch_failed(
@@ -252,7 +231,6 @@ def test_launch_api_worker_missing_binary_emits_launch_failed(
     payload = events[0]["payload"]
     assert payload["role"] == "worker"
     assert payload["harness"] == "api"
-    # The api adapter pins the provider's configured model, not worker.model.
     assert payload["model"] == "kimi-k3"
     assert payload["issue_number"] == 11
     assert payload["error_class"] == "spawn"
@@ -271,8 +249,6 @@ def test_launch_api_worker_failing_popen_emits_launch_failed(
     def boom(*args: Any, **kwargs: Any) -> Any:
         raise OSError("spawn blew up")
 
-    # api_worker delegates to claude_code.launch_claude_worker, which resolves
-    # popen_worker from claude_code's module namespace.
     monkeypatch.setattr(claude_code, "popen_worker", boom)
 
     record = launch_api_worker(
@@ -297,7 +273,6 @@ def test_launch_api_worker_failing_popen_emits_launch_failed(
 def test_launch_api_worker_disabled_config_emits_launch_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Early error-value paths (before delegation) also emit once."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -320,9 +295,6 @@ def test_launch_api_worker_disabled_config_emits_launch_failed(
     assert payload["harness"] == "api"
     assert payload["error_class"] == "config"
     assert payload["issue_number"] == 13
-
-
-# --- reviewer launches -------------------------------------------------------
 
 
 def test_review_launch_claude_worker_emits_launch_failed(
@@ -351,7 +323,6 @@ def test_review_launch_claude_worker_emits_launch_failed(
     payload = events[0]["payload"]
     assert payload["role"] == "reviewer"
     assert payload["harness"] == "claude-code"
-    # In review mode the record's issue_number field IS the PR number.
     assert payload["pr_number"] == 500
     assert payload["issue_number"] is None
     assert payload["error_class"] == "spawn"
@@ -393,7 +364,6 @@ def test_review_launch_devin_session_emits_launch_failed(
 
 
 def test_review_launch_unsupported_harness_emits_launch_failed(tmp_path: Path) -> None:
-    """The host port's synthetic error record is part of the same seam."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
 
@@ -429,9 +399,6 @@ def test_review_launch_unsupported_harness_emits_launch_failed(tmp_path: Path) -
 def test_review_resume_popen_failure_emits_launch_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, fake_host
 ) -> None:
-    """devin_review_resume's Popen failure is a reviewer launch that came
-    back as an error value -- it must emit launch_failed too (the site the
-    issue cited)."""
     from _review_fixtures import _dispatch_reviews_app
 
     app = _dispatch_reviews_app(tmp_path)
@@ -492,9 +459,6 @@ def test_review_resume_popen_failure_emits_launch_failed(
     assert payload["model"] == "swe-2-high"
     assert payload["pr_number"] == 2087
     assert payload["error_class"] == "spawn"
-
-
-# --- adapter-dispatch error values (no record produced) ----------------------
 
 
 def test_command_adapter_failure_emits_launch_failed(tmp_path: Path) -> None:
@@ -559,8 +523,6 @@ def test_unsupported_adapter_emits_launch_failed(tmp_path: Path) -> None:
 def test_devin_shell_adapter_exception_emits_launch_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The defensive except-shim in _run_devin_shell_adapter is an adapter-level
-    launch error value (adapters.py's own seam for it)."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     manifest_path = tmp_path / "manifest.json"
@@ -597,9 +559,6 @@ def test_devin_shell_adapter_exception_emits_launch_failed(
 def test_claude_code_adapter_exception_emits_launch_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Issue #2229: the claude-code adapter path has the same errors-as-values
-    seam as devin-shell -- an unexpected raise inside ``launch_claude_worker``
-    becomes a failed result plus one ``launch_failed`` event, not a pass abort."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     manifest_path = tmp_path / "manifest.json"
@@ -636,8 +595,6 @@ def test_claude_code_adapter_exception_emits_launch_failed(
 def test_api_adapter_exception_emits_launch_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Issue #2229: same boundary for the api adapter -- a raise inside
-    ``launch_api_worker`` comes back as a failed result, not a raise."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     manifest_path = tmp_path / "manifest.json"
@@ -672,13 +629,9 @@ def test_api_adapter_exception_emits_launch_failed(
     assert payload["error_class"] == "internal"
 
 
-# --- invariants ---------------------------------------------------------------
-
-
 def test_successful_launch_emits_no_launch_failed(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Exactly-once means zero on the success path too."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -702,7 +655,4 @@ def test_successful_launch_emits_no_launch_failed(
 
 
 def test_launch_failed_is_registered_error_level() -> None:
-    """The kind is registered in the level registry as ``error``: a failed
-    launch ended the dispatch and burns the rework cap — error-tier like
-    ``review_verdict_missed``, not a routine operational warning."""
     assert _LEVEL_BY_KIND.get("launch_failed") == "error"

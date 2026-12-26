@@ -1,5 +1,3 @@
-"""Characterization pins for the local merge gate's crash and record-key edges."""
-
 from __future__ import annotations
 
 import tempfile
@@ -128,7 +126,6 @@ def _spy_gate_updates(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, dict[s
 def test_stale_green_pairing_relaunch_counters(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
 ) -> None:
-    """A stale deferred-green pairing relaunches as a bounded resync."""
     app, _head = _approved_lane(lane_repo)
     _set_record_fields(
         app,
@@ -166,7 +163,6 @@ def test_stale_green_pairing_relaunch_counters(
 def test_crash_between_claim_clear_and_relaunch_claim_write(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
 ) -> None:
-    """A crash inside a relaunch does not restart the episode counters."""
     app, head = _approved_lane(lane_repo)
     _seed_dead_claim(
         app, lane_repo, 7, head, resync_count=1, orphan_count=1, infra_relaunch_count=0
@@ -196,8 +192,6 @@ def test_crash_between_claim_clear_and_relaunch_claim_write(
 def test_adopt_rebuilds_claim_with_record_counters(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host: Any
 ) -> None:
-    """Adopt copies the record's pre-bump counters: a crash between a relaunch's
-    spawn and its claim write loses one increment."""
     app, head = _approved_lane(lane_repo)
     _set_record_fields(
         app,
@@ -292,8 +286,6 @@ def test_read_order_pid_file_only_for_dead_claim(
     started_at = str(_record(app)["local_suite_started_at"])
     _set_record_fields(app, 7, local_suite_pid=4243)
     _write_pid_file(app, 7, pid=4242, head_sha=head, started_at=started_at)
-    # A prior duration sample keeps ``effective_suite_timeout`` from scanning the
-    # artifact dir; the pin is the poll's own read order, not that fallback read.
     app._local_gate_event("local_suite_ok", {"pr_number": 7, "duration_seconds": 1.0})
     alive = {4242: None} | ({4243: None} if stored_alive else {})
     journal, probe = _install_journal(monkeypatch, fake_host, alive=alive)

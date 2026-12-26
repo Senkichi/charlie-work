@@ -1,5 +1,3 @@
-"""Tests for the host-wide ``dashboard:`` config section (ADR-0008, ADR-0007)."""
-
 from __future__ import annotations
 
 import dataclasses

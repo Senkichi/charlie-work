@@ -1,11 +1,3 @@
-"""Tests for issue #1460: read_advisories / advisory_log_exists.
-
-Positive control: write a record via the same JSONL shape ``hook_entry``
-writes, then read it back through ``read_advisories`` -- this is the load-
-bearing control for the "no rows" case elsewhere (an empty read alone proves
-nothing without a positive-control read that succeeds).
-"""
-
 from __future__ import annotations
 
 import json
@@ -31,7 +23,6 @@ def test_advisory_log_exists_false_when_missing(tmp_path: Path) -> None:
 
 
 def test_positive_control_write_then_read_back(tmp_path: Path) -> None:
-    """A record written in the current (post-#1460) shape round-trips."""
     record = {
         "severity": "block",
         "file": "src/foo.py",
@@ -57,8 +48,6 @@ def test_positive_control_write_then_read_back(tmp_path: Path) -> None:
 
 
 def test_old_shape_record_without_redirect_or_timestamp_parses(tmp_path: Path) -> None:
-    """A record written before #1460 (no redirect/timestamp keys) must still
-    parse -- read_advisories tolerates the old shape."""
     old_record = {
         "severity": "error",
         "file": "src/bar.py",
@@ -90,7 +79,7 @@ def test_malformed_lines_are_skipped_best_effort(tmp_path: Path) -> None:
         [
             "not json at all {{{",
             json.dumps(["not", "an", "object"]),
-            json.dumps({"severity": "block"}),  # missing required fields
+            json.dumps({"severity": "block"}),
             json.dumps(good),
             "",
         ],

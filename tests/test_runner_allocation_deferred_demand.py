@@ -1,9 +1,3 @@
-"""``runner_allocation.deferred_demand`` (spec B1, interface I-1) via ci-fleet 0.8.0.
-
-``deferred_demand: []`` is the kill switch (spec A5): no deferred sets, today's
-demand accounting.
-"""
-
 from __future__ import annotations
 
 import importlib
@@ -29,11 +23,6 @@ def _deferred(entries: object) -> object:
 
 
 def _load_layered(tmp_path: Path, entry: dict[str, object]) -> OrchestratorConfig:
-    """Load a fleet-global layer holding one ``deferred_demand`` entry over a valid repo layer.
-
-    The repo layer is non-empty on purpose: the #665 rescue only applies when there is a
-    per-repo config to rescue onto, so an empty one would make every error propagate.
-    """
     fleet = tmp_path / "fleet"
     fleet.mkdir()
     repo = tmp_path / "repo"
@@ -72,15 +61,9 @@ def test_unknown_entry_key_is_rejected() -> None:
         _deferred([{"labels": ["cap-py"], "after_seconds": 180, "age": 1}])
 
 
-# The layered-load outcome of a bad entry in the host-wide global layer is split on purpose
-# (see the comment on ``OrchestratorConfig.runner_allocation``): ``after_seconds`` has a
-# use-site ``Entries`` rule, so it is a rescuable ``FieldError``; ``labels`` has none, so
-# ci-fleet's own constructor rejects it as a loud ``ConstructionError``.
 def test_valid_deferred_demand_in_the_global_layer_survives_the_layered_load(
     tmp_path: Path,
 ) -> None:
-    # Positive control for the two tests below: same fixture, only the entry differs, so
-    # their rescued / loud outcomes come from the bad value and not from the fixture.
     config = _load_layered(tmp_path, _VALID_ENTRY)
     assert [Path(s).name for s in config.sources] == ["config.yaml", "orchestrator.config.yaml"]
     assert config.runner_allocation.deferred_demand == (
@@ -95,12 +78,9 @@ def test_bad_after_seconds_in_the_global_layer_is_rescued_onto_the_repo_layer(
     with caplog.at_level(logging.WARNING, logger="charlie_work.global_config"):
         config = _load_layered(tmp_path, {**_VALID_ENTRY, "after_seconds": bad})
 
-    # The global layer is discarded: only the repo layer contributes, so the host-wide
-    # knob falls back to its default (the kill-switch value).
     assert [Path(s).name for s in config.sources] == ["orchestrator.config.yaml"]
     assert config.dispatch.default_limit == 2
     assert config.runner_allocation.deferred_demand == ()
-    # ...but not silently: one warning names the discarded layer and the failing key.
     warnings = [
         r.getMessage() for r in caplog.records if "global layer was discarded" in r.getMessage()
     ]
@@ -119,16 +99,9 @@ def test_bad_labels_in_the_global_layer_stays_loud(tmp_path: Path, bad: object) 
 
 
 def test_installed_ci_fleet_ships_the_deferred_demand_spill_module() -> None:
-    # Capability, not a version string: ``ci_fleet.spill`` is the spill-runner surface
-    # ``deferred_demand`` configures, absent from ci-fleet before 0.8.0 and present in every
-    # later release, so this fails on a too-old install and survives future bumps.
-    # ``tests/test_ci_fleet_floor_guard.py`` keeps pyproject's floor, uv.lock and the
-    # installed ci-fleet equal, so the installed module is the floor's capability.
     importlib.import_module("ci_fleet.spill")
 
 
 @pytest.mark.parametrize("kind", ["deferred_demand_spilled", "platform_feature_skipped"])
 def test_ci_fleet_event_kinds_are_registered_as_info(kind: str) -> None:
-    # ``.get``, not ``_classify_level``: the classifier defaults an unregistered kind to
-    # "info", so asserting "info" through it could never fail.
     assert _LEVEL_BY_KIND.get(kind) == "info"

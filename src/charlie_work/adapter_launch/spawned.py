@@ -1,15 +1,3 @@
-"""Spawned launch phase shared by the adapter launch functions.
-
-The phase owns the post-spawn tail once ``Popen`` has returned: read the
-process start time, start the Terminal-record watcher best-effort, write
-the Writer marker best-effort, announce the launch, build the record, and
-write its Sidecar. A Sidecar write ``OSError`` stops the spawned Worker
-through ``launch_post_spawn`` and comes back as ``SidecarWriteFailed``;
-the caller owns checkout teardown and the one ``launch_failed`` event.
-The phase never waits on the process, emits no event, and tears nothing
-down itself.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -45,13 +33,6 @@ class SpawnOps:
 
 
 def spawn_ops_for(view_kind: str, sessions_dir: Path, number: int) -> SpawnOps:
-    """Build the post-spawn operations for one Adapter view kind.
-
-    The Sidecar access is resolved before a process exists so a harness with
-    no Sidecar cannot leave a spawned Worker unrecorded. The Terminal-record
-    gate is evaluated when the watcher op runs: an unknown profile or a lookup
-    failure fails open and starts the watcher.
-    """
     from .. import adapter_fate_profile
 
     profile = adapter_fate_profile.profile_for(view_kind)
@@ -61,7 +42,7 @@ def spawn_ops_for(view_kind: str, sessions_dir: Path, number: int) -> SpawnOps:
 
     def start_watcher(process: subprocess.Popen[Any], outcome_worktree: Path | None) -> object:
         try:
-            from .. import worker_fate  # lazy: the profile table reaches back into the Adapters
+            from .. import worker_fate
 
             watcher_profile = worker_fate.profile_for(view_kind)
             writes_terminal_record = (
@@ -90,8 +71,6 @@ def spawn_ops_for(view_kind: str, sessions_dir: Path, number: int) -> SpawnOps:
 
 @dataclass(frozen=True)
 class SidecarWriteFailed(Generic[R]):
-    """The post-spawn Sidecar write raised OSError; the Worker has been stopped."""
-
     record: R
     spawned: SpawnedWorker
     error: str
@@ -107,7 +86,6 @@ def complete_launch(
     ops: SpawnOps,
     announce: Callable[[SpawnedWorker], None] | None = None,
 ) -> R | SidecarWriteFailed[R]:
-    """Run the post-spawn launch tail without blocking on the Worker."""
     pid = process.pid
     spawned = SpawnedWorker(pid, ops.process_start_time(pid))
     launch_post_spawn.start_watcher_best_effort(ops.start_watcher, process, outcome_worktree)

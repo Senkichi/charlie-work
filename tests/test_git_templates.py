@@ -1,5 +1,3 @@
-"""Tests for ``tests/_git_templates.py`` (HS-CW-4): per-process git repo templates."""
-
 from __future__ import annotations
 
 import shutil
@@ -22,8 +20,6 @@ def _forms(path: Path) -> tuple[str, str]:
 
 
 def _observe(repo: Path, base: Path) -> dict[str, str]:
-    """Everything a test can see of a repo, with ``base`` spelled ``<BASE>``."""
-
     def git(*args: str) -> str:
         out = subprocess.run(
             ["git", *args], cwd=repo, check=True, capture_output=True, text=True
@@ -102,8 +98,8 @@ def test_template_copy_matches_a_fresh_build(tmp_path: Path, shape: str) -> None
     registry = TemplateRegistry()
     fresh_base, copy_base = tmp_path / "fresh", tmp_path / "copy"
     fresh = _fresh(shape, fresh_base)
-    _copied(shape, tmp_path / "warm", registry)  # first call builds the template
-    copied = _copied(shape, copy_base, registry)  # second call is a pure copy
+    _copied(shape, tmp_path / "warm", registry)
+    copied = _copied(shape, copy_base, registry)
     expected_shape = {"clone": "clone-of-bare"}.get(shape, shape)
     assert registry.materialized[expected_shape] == 2
     for fresh_repo, copied_repo in zip(fresh, copied, strict=True):
@@ -221,8 +217,6 @@ def test_template_with_a_linked_worktree_is_refused(tmp_path: Path) -> None:
 
 
 def test_init_repo_with_origin_rewrites_the_url_per_copy(tmp_path: Path) -> None:
-    """Copies of the ``plain-origin`` shape carry the caller's URL, not the
-    build-time placeholder or a sibling copy's URL."""
     registry = TemplateRegistry()
     assert _git_templates.init_repo_with_origin(
         tmp_path / "a",
@@ -245,8 +239,6 @@ def test_init_repo_with_origin_rewrites_the_url_per_copy(tmp_path: Path) -> None
 
 
 def test_init_repo_with_origin_unsafe_url_builds_fresh(tmp_path: Path) -> None:
-    """A URL git would quote in config is not byte-rewritable; the caller takes
-    the fresh path (real ``git remote add``) instead."""
     registry = TemplateRegistry()
     assert not _git_templates.init_repo_with_origin(
         tmp_path / "repo",
@@ -258,12 +250,6 @@ def test_init_repo_with_origin_unsafe_url_builds_fresh(tmp_path: Path) -> None:
 
 
 def test_helpers_init_git_repo_goes_through_the_template(tmp_path: Path) -> None:
-    """Issue #2387: ``_helpers._init_git_repo`` must materialize through the
-    per-process ``plain`` git template instead of re-running the five-process
-    init sequence per call — the ledger measured
-    ``test_pure_throttle_death_without_turn_limit_still_rolls_back`` at ~2.9x
-    baseline because each repo paid the full spawn cost on the Windows CI
-    host."""
     import _helpers
 
     before = _git_templates._REGISTRY.materialized["plain"]
@@ -274,12 +260,6 @@ def test_helpers_init_git_repo_goes_through_the_template(tmp_path: Path) -> None
 
 
 def test_local_lane_fixtures_init_repo_goes_through_the_template(tmp_path: Path) -> None:
-    """Issue #3436: ``_local_lane_fixtures._init_repo`` must materialize
-    through the per-process ``plain`` git template instead of re-running
-    the ``init``/``config``/``commit`` spawn sequence per call — the ledger
-    flagged ``Tests shard 3/6`` at ~1.3x baseline with ``test_local_lane``
-    among its dominant content, and every repo paid the full spawn
-    cost on the Windows CI host (same fix class as #2425/#2387)."""
     import _local_lane_fixtures
 
     before = _git_templates._REGISTRY.materialized["plain"]
@@ -292,12 +272,6 @@ def test_local_lane_fixtures_init_repo_goes_through_the_template(tmp_path: Path)
 def test_local_gate_async_fixtures_init_repo_goes_through_the_template(
     tmp_path: Path,
 ) -> None:
-    """Issue #3436: ``_local_gate_async_fixtures._init_repo`` must
-    materialize through the per-process ``plain`` git template instead of
-    re-running the ``init``/``config``/``commit`` spawn sequence per call —
-    the ledger flagged ``Tests shard 3/6`` at ~1.3x baseline with
-    ``test_local_merge_gate_async`` its dominant content (same fix
-    class as #2425/#2387)."""
     import _local_gate_async_fixtures
 
     before = _git_templates._REGISTRY.materialized["plain"]
@@ -308,13 +282,6 @@ def test_local_gate_async_fixtures_init_repo_goes_through_the_template(
 
 
 def test_main_sync_repos_materialize_from_git_templates(tmp_path: Path) -> None:
-    """Issue #3945: ``make_sync_repos`` must copy the per-process git templates.
-
-    The main-sync family is dominant shard-4/6 content. Materializing its
-    repository triple is dominated by git-process spawns on the Windows CI
-    host, so the counters pin the zero-spawn copy path (same fix class as
-    #3436/#2425/#2387).
-    """
     import _main_sync_fixtures
 
     before_pair = _git_templates._REGISTRY.materialized["ebc"]

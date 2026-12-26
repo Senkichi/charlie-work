@@ -1,11 +1,3 @@
-"""``load_config`` validation of the ``test_adequacy`` and
-``coverage_probe`` sections: tuple-field coercion, bad-type rejection,
-and full-override acceptance.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1552, Track-1
-wave 6/8).
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,7 +6,6 @@ from charlie_work.config import load_config
 
 
 def test_config_test_adequacy_coerces_tuple_fields_to_tuple(tmp_path: Path) -> None:
-    """YAML lists in test_adequacy tuple fields round-trip to tuples."""
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text(
         """test_adequacy:
@@ -57,7 +48,6 @@ def test_config_test_adequacy_coerces_tuple_fields_to_tuple(tmp_path: Path) -> N
 
 
 def test_config_rejects_non_list_test_adequacy_tuple_field(tmp_path: Path) -> None:
-    """Tuple fields given as scalars raise ConfigError."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -80,7 +70,6 @@ def test_config_rejects_non_list_test_adequacy_tuple_field(tmp_path: Path) -> No
 
 
 def test_config_rejects_non_str_element_in_test_adequacy_tuple_field(tmp_path: Path) -> None:
-    """Tuple fields with non-str elements raise ConfigError."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -103,7 +92,6 @@ def test_config_rejects_non_str_element_in_test_adequacy_tuple_field(tmp_path: P
 
 
 def test_config_rejects_bad_type_min_product_lines(tmp_path: Path) -> None:
-    """min_product_lines as string raises ConfigError."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -126,10 +114,8 @@ def test_config_rejects_bad_type_min_product_lines(tmp_path: Path) -> None:
 
 
 def test_config_rejects_bad_type_min_diff_coverage(tmp_path: Path) -> None:
-    """min_diff_coverage as string raises ConfigError; int is accepted."""
     from charlie_work.config import ConfigError
 
-    # Reject string
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text(
         "test_adequacy:\n  min_diff_coverage: high\n",
@@ -148,7 +134,6 @@ def test_config_rejects_bad_type_min_diff_coverage(tmp_path: Path) -> None:
     assert "min_diff_coverage" in message
     assert "expected number" in message
 
-    # Accept int
     config_path.write_text(
         "test_adequacy:\n  min_diff_coverage: 1\n",
         encoding="utf-8",
@@ -158,7 +143,6 @@ def test_config_rejects_bad_type_min_diff_coverage(tmp_path: Path) -> None:
 
 
 def test_config_rejects_empty_exempt_marker(tmp_path: Path) -> None:
-    """exempt_marker as empty string raises ConfigError."""
     from charlie_work.config import ConfigError
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -181,7 +165,6 @@ def test_config_rejects_empty_exempt_marker(tmp_path: Path) -> None:
 
 
 def test_config_rejects_non_bool_test_adequacy_flags(tmp_path: Path) -> None:
-    """Boolean flags as strings raise ConfigError."""
     from charlie_work.config import ConfigError
 
     for bool_key in ("enabled", "coverage_enabled", "require_assertions"):
@@ -205,7 +188,6 @@ def test_config_rejects_non_bool_test_adequacy_flags(tmp_path: Path) -> None:
 
 
 def test_config_accepts_full_test_adequacy_override(tmp_path: Path) -> None:
-    """A YAML block overriding every field loads correctly."""
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text(
         """test_adequacy:
@@ -250,7 +232,6 @@ def test_config_accepts_full_test_adequacy_override(tmp_path: Path) -> None:
 
 
 def test_config_coverage_probe_coerces_tuple_fields_to_tuple(tmp_path: Path) -> None:
-    """YAML lists in coverage_probe tuple fields round-trip to tuples."""
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text(
         """coverage_probe:
@@ -360,9 +341,6 @@ def test_config_rejects_non_bool_coverage_probe_flags(tmp_path: Path) -> None:
 
 
 def test_config_accepts_full_coverage_probe_override(tmp_path: Path) -> None:
-    """A YAML block overriding every field loads correctly and does NOT
-    disturb TestAdequacyConfig's reserved Tier-3 fields (independent
-    sections -- issues #1260/#1261 design item 2)."""
     config_path = tmp_path / "orchestrator.config.yaml"
     config_path.write_text(
         """coverage_probe:
@@ -397,6 +375,5 @@ def test_config_accepts_full_coverage_probe_override(tmp_path: Path) -> None:
     assert config.coverage_probe.check_unwired_symbols is False
     assert config.coverage_probe.test_function_prefix == "def scenario_"
     assert config.coverage_probe.private_name_prefix == "__"
-    # TestAdequacyConfig's reserved Tier-3 fields are untouched defaults.
     assert config.test_adequacy.coverage_enabled is False
     assert config.test_adequacy.min_diff_coverage == 0.0

@@ -1,13 +1,3 @@
-"""Orphan-sweep redispatch caps: observation identity and history.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1547, Track-1 wave 1/8):
-the ``test_orphan_sweep_redispatch_cap_*`` seam's bookkeeping half --
-first-observation long-history handling, distinct-identity counting toward
-the cap, and the api-worker-disabled variant. Trigger/reset conditions
-live in ``tests/test_charlie_work_orphan_sweep.py``; shared fakes and
-helpers in ``tests/_rework_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from datetime import (
@@ -37,18 +27,6 @@ from charlie_work.state import (
 def test_orphan_sweep_redispatch_cap_first_observation_with_long_history(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1243 regression: an issue whose adapter_history already exceeds
-    max_auto_redispatch from an earlier, unrelated PR cycle must NOT be
-    escalated on the very first orphan-sweep pass. The first-observation
-    branch resets orphan_redispatch_at to [now] (count=1), so the cap
-    counts attempts since this failure mode started, not the issue's entire
-    historical adapter_history length. With the timestamp-list counter
-    (independent of adapter routing mode, appending only on a not-yet-counted
-    dispatch identity), adapter_history is not read at all -- but the seed
-    keeps a long adapter_history to prove the new counter does not depend
-    on it.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -56,10 +34,6 @@ def test_orphan_sweep_redispatch_cap_first_observation_with_long_history(
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
-    # Seed the issue with 5 adapter_history entries (more than
-    # max_auto_redispatch=3) and NO orphan_redispatch_head_sha set -- this
-    # is the first time the orphan-sweep cap code sees this issue. The
-    # entries represent dispatches from an earlier, unrelated PR cycle.
     base_time = datetime.now(UTC)
     state = load_state(paths.state_file)
     state["issues"]["1243"] = {
@@ -103,7 +77,6 @@ def test_orphan_sweep_redispatch_cap_first_observation_with_long_history(
 
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
-    # First orphan-sweep pass through the cap code for this issue.
     with host_probe(monkeypatch, alive=False):
         _detect_and_handle_orphaned_workers(
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
@@ -112,18 +85,12 @@ def test_orphan_sweep_redispatch_cap_first_observation_with_long_history(
     st = load_state(paths.state_file)
     entry = st["issues"]["1243"]
 
-    # The cap must NOT fire on the first observation, even though
-    # len(adapter_history)=5 > max_auto_redispatch=3. The first-observation
-    # branch reset orphan_redispatch_at to [now], so redispatch_count=1.
     assert entry.get("status") == "dispatched"
     assert entry.get("escalation_reason") is None
 
-    # The head fingerprint and timestamp list must be persisted so subsequent
-    # passes can compare against them.
     assert entry.get("orphan_redispatch_head_sha") == "none:none"
     assert len(entry.get("orphan_redispatch_at", [])) == 1
 
-    # No escalation event must have been emitted.
     escalated_events = [
         e for e in st.get("events", []) if e.get("kind") == "orphan_sweep_redispatch_escalated"
     ]
@@ -133,24 +100,6 @@ def test_orphan_sweep_redispatch_cap_first_observation_with_long_history(
 def test_orphan_sweep_redispatch_cap_fires_with_api_worker_disabled(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1243 regression: the redispatch cap must fire in the default
-    configuration where ``api_worker.enabled`` is ``False`` (the production
-    default). In that configuration, ``adapter_history`` never grows (the
-    per-issue adapter selector that wrote it was deleted in Phase 2 Track B,
-    PR #1517). The previous ``len(adapter_history)``-based counter therefore
-    never incremented and the cap never fired -- leaving the #709 infinite
-    loop unbounded.
-
-    This test exercises the real orphan-sweep reclaim -> redispatch cycle
-    with ``api_worker`` left at its default (disabled) config, proving:
-    1. ``adapter_history`` stays empty throughout (the old counter's source
-       never grows).
-    2. The ``orphan_redispatch_at`` timestamp list increments once per
-       distinct redispatch (a fresh ``dispatched_at`` each attempt).
-    3. The cap fires after ``max_auto_redispatch + 1`` attempts.
-    """
-
-    # api_worker.enabled defaults to False -- no need to set it explicitly.
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -166,9 +115,6 @@ def test_orphan_sweep_redispatch_cap_fires_with_api_worker_disabled(
         "worker_pid": 99999,
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
-        # adapter_history is empty -- as it would be in production with
-        # api_worker disabled (the per-issue adapter selector that wrote it
-        # was deleted in Phase 2 Track B, PR #1517).
     }
     save_state(paths.state_file, state)
 
@@ -201,15 +147,6 @@ def test_orphan_sweep_redispatch_cap_fires_with_api_worker_disabled(
             )
 
     def _simulate_dispatch(dispatch_index: int) -> None:
-        """Simulate a real dispatch between sweeps WITHOUT touching
-        adapter_history. In production with api_worker disabled, the
-        per-issue adapter selector that wrote it was deleted in Phase 2
-        Track B (PR #1517), so adapter_history stays empty. This helper
-        resets the labels and orphan flags that a real dispatch would
-        reset, and assigns a fresh ``dispatched_at`` (as a genuine
-        redispatch always does), which changes the dead-dispatch identity
-        the cap dedupes on.
-        """
         st = load_state(paths.state_file)
         entry = st["issues"]["1243"]
         entry.pop("orphan_flagged_at", None)
@@ -223,33 +160,24 @@ def test_orphan_sweep_redispatch_cap_fires_with_api_worker_disabled(
 
     max_attempts = config.watchdog.max_auto_redispatch
 
-    # Run max_attempts sweeps that proceed (count 1..max_attempts), then
-    # one more that must escalate (count max_attempts+1 > max_attempts).
     for attempt in range(1, max_attempts + 1):
         _run_sweep(monkeypatch=monkeypatch)
         st = load_state(paths.state_file)
         entry = st["issues"]["1243"]
-        # adapter_history must stay empty -- the old counter's source never
-        # grows in the default config.
         assert entry.get("adapter_history", []) == [], (
             f"adapter_history must stay empty with api_worker disabled (attempt {attempt})"
         )
-        # The counter must grow once per distinct redispatch attempt.
         assert len(entry.get("orphan_redispatch_at", [])) == attempt, (
             f"orphan_redispatch_at must have {attempt} entries after attempt {attempt}"
         )
         assert entry.get("status") == "dispatched"
-        # Simulate the reclaim's label change landing on GitHub, then the
-        # next dispatch resetting labels to in_progress.
         fake_gh.issues[0]["labels"] = [{"name": config.labels.ready}]
         _simulate_dispatch(attempt + 1)
 
-    # Final sweep: count = max_attempts + 1 > max_attempts -> ESCALATE.
     _run_sweep(monkeypatch=monkeypatch)
     st = load_state(paths.state_file)
     entry = st["issues"]["1243"]
 
-    # adapter_history is STILL empty -- the cap fired without it ever growing.
     assert entry.get("adapter_history", []) == []
 
     assert entry.get("status") == "escalated"
@@ -267,14 +195,6 @@ def test_orphan_sweep_redispatch_cap_fires_with_api_worker_disabled(
 def test_orphan_sweep_redispatch_cap_counts_distinct_identities_and_escalates(
     tmp_path: Path, monkeypatch
 ) -> None:
-    """Issue #1243 round-3 fix: when each sweep pass observes a genuinely
-    NEW dead dispatch (distinct ``worker_pid`` each time, head unchanged),
-    the counter must still increment every pass and the cap must still fire
-    once the count exceeds ``max_auto_redispatch`` -- proving the dedup fix
-    only suppresses re-observation of the SAME dispatch, not real repeated
-    redispatch attempts.
-    """
-
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -320,9 +240,6 @@ def test_orphan_sweep_redispatch_cap_counts_distinct_identities_and_escalates(
             )
 
     def _simulate_redispatch(worker_pid: int) -> None:
-        """A genuine redispatch always assigns a new worker_pid -- change the
-        dead-dispatch identity so the next sweep counts it as a new attempt.
-        """
         st = load_state(paths.state_file)
         entry = st["issues"]["1243"]
         entry.pop("orphan_flagged_at", None)
@@ -347,7 +264,6 @@ def test_orphan_sweep_redispatch_cap_counts_distinct_identities_and_escalates(
         fake_gh.issues[0]["labels"] = [{"name": config.labels.ready}]
         _simulate_redispatch(90001 + attempt)
 
-    # Final sweep: count = max_attempts + 1 > max_attempts -> ESCALATE.
     _run_sweep(monkeypatch=monkeypatch)
     st = load_state(paths.state_file)
     entry = st["issues"]["1243"]

@@ -1,33 +1,3 @@
-"""Nothing-to-dispatch results for the dispatch lanes (issue #3139).
-
-A lane whose lock-free scan finds nothing to launch returns through here
-without requesting the launch permit, so the pending ``FleetLaunchLock``
-handle is never realized -- ending the hold (observed at 183 s) that
-starved the other lanes of the shared fleet lock. Two shapes, each
-mirroring the lane's existing empty-path tail exactly:
-
-* ``nothing_to_dispatch`` -- the fresh lane, whose ``dispatch`` event is
-  unconditional (it is where ``backlog_reachability`` /
-  ``dispatch_staleness`` telemetry lives), emitted with an exact ``0``
-  hold, an empty phase map, and the governor-only fields at the values a
-  deferral before the governor reports (``clamped`` false,
-  ``dispatch_limit`` unclamped).
-* ``nothing_to_dispatch_rework`` -- the rework lane's ``not selected``
-  tail: "no rework candidates found" and no ``dispatch_rework`` event
-  (that path emits none either).
-
-Both run the same lock-free gates the permit would have run --
-:func:`~charlie_work.worker_launch_gates.lock_free_launch_gates`, then
-the fleet provider-throttle window -- so an empty pass on a paused or
-throttled repo reports the same deferral it always did instead of a clean
-"nothing to dispatch" that would mask it.
-
-These are plain functions, deliberately not in
-``charlie_work.orchestration``: the delegation installer attaches every
-top-level ``def`` of a delegate module onto ``OrchestratorApp``, and this
-internal plumbing is not app surface.
-"""
-
 from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
@@ -61,8 +31,6 @@ if TYPE_CHECKING:
 
 
 def _workflow() -> Any:
-    # ``charlie_work.workflow`` imports the orchestration delegates, which
-    # import this module -- resolve it at call time, not import time.
     import charlie_work.workflow as wf
 
     return wf
@@ -75,38 +43,14 @@ def _dispatch_staleness_bookkeeping(
     successful_issue_numbers: set[int],
     backlog_reachability: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Issue #946/#1769 cadence bookkeeping, shared by both dispatch outcomes.
-
-    Runs the durable-baseline marker, the staleness check, and the
-    edge-triggered ``dispatch_stale`` alert -- the same sequence the launch
-    path runs inside the state lock before appending its ``dispatch`` event
-    -- and returns ``(state, dispatch_staleness_for_event)``: the updated
-    state plus the ``should_emit``-stripped staleness payload the caller
-    embeds in that event. The #3139 never-realized-lock path calls this too
-    so a nothing-to-dispatch pass reports staleness identically.
-    """
-    # Issue #1769: a single frozen clock read for this whole cluster --
-    # the durable baseline marker, the staleness check, and the alert
-    # cadence marker all timestamp against the same instant, mirroring
-    # the #828/#838 single-frozen-clock-per-pass invariant.
     dispatch_cadence_now = app.host.clock.now()
     dispatch_cadence_now_iso = (
         dispatch_cadence_now.replace(microsecond=0).isoformat().replace("+00:00", "Z")
     )
     if successful_issue_numbers:
-        # Durable baseline marker (issue #1769): persisted here,
-        # whenever a pass actually dispatches, instead of re-derived by
-        # scanning events.db -- a durable field cannot fall out of a
-        # rolling window the way a count-bounded lookback can.
         state = record_non_empty_dispatch(
             state, dispatch_cadence_now_iso, sorted(successful_issue_numbers)
         )
-    # Issue #1769 review follow-up: a repo that was already mid-stall (or
-    # already existed) before the durable marker was introduced never
-    # takes the write path above on its own -- a stalled repo dispatches
-    # nothing by definition. One-time recovery from events.db history so
-    # that case does not report `no_baseline` forever. No-ops instantly
-    # once a baseline exists or a prior attempt already ran.
     state = backfill_dispatch_baseline(state, app.paths.state_file)
     dispatch_staleness = check_dispatch_staleness(
         state,
@@ -115,28 +59,14 @@ def _dispatch_staleness_bookkeeping(
         recent_issue_numbers=sorted(successful_issue_numbers),
         now=dispatch_cadence_now,
     )
-    # `should_emit` is this method's own control-flow answer, not a fact
-    # worth persisting: it is `True` on every `dispatch_stale` row by
-    # construction (the event is only ever recorded when it's `True`),
-    # so embedding it in the payload/ring entry can never discriminate
-    # anything a reader doesn't already know (review finding #7).
     dispatch_staleness_for_event = {
         key: value for key, value in dispatch_staleness.items() if key != "should_emit"
     }
     if dispatch_staleness["stale"]:
-        # Issue #1769: edge-triggered + bounded low-rate reminder, not
-        # an unconditional re-fire every pass the condition holds (the
-        # design artifact's section 6 policy). `should_emit` already
-        # encodes both the stall-onset edge and the reminder cadence.
         if dispatch_staleness["should_emit"]:
             state = arm_dispatch_stale_alert(state, dispatch_cadence_now_iso)
             state = app._record_event(state, "dispatch_stale", dispatch_staleness_for_event)
     else:
-        # Reset the alert marker only on a genuine resolution -- an
-        # "unknown" reading (backlog_not_observed, no_baseline,
-        # threshold_disabled) must not be mistaken for one, or a
-        # transient blip resets the edge and the very next real
-        # observation re-fires immediately (review finding #4).
         state = clear_dispatch_stale_alert(state, reason=dispatch_staleness["reason"])
     return state, dispatch_staleness_for_event
 
@@ -147,14 +77,6 @@ def _dispatch_deferral_result(
     merged_prs_for_tripwire: list[dict[str, Any]] | None,
     launch_lock: FleetLaunchLock,
 ) -> CommandResult:
-    """The fresh lane's deferral result -- the permit branch and the #3139
-    nothing-to-dispatch preflight build the same payload.
-
-    Issue #3139: the lock fields ride the deferral payload too
-    (``records_deferral`` copies ``data`` into the ``dispatch_deferred``
-    event) so a deferral that happened after the governor ran reports its
-    ``governor`` phase.
-    """
     data = {
         "selected_count": 0,
         "attempted_count": 0,
@@ -182,8 +104,6 @@ def _rework_deferral_result(
     operator_claimed_skipped: list[int],
     launch_lock: FleetLaunchLock,
 ) -> CommandResult:
-    """The rework lane's deferral result -- same payload whether the
-    deferral came from the permit or the #3139 empty-pass preflight."""
     data = {
         "adapter": app.config.worker.harness,
         "selected_count": 0,
@@ -211,12 +131,6 @@ def nothing_to_dispatch(
     stalled_entries: list[dict[str, int]] | None,
     launch_lock: FleetLaunchLock,
 ) -> CommandResult:
-    """Issue #3139: the fresh lane's "nothing to dispatch" result.
-
-    The lock-free gates the permit would have run still run: an empty pass
-    on a paused or throttled repo reports the same deferral it always did,
-    never a clean "nothing to dispatch" that would mask it.
-    """
     _wf = _workflow()
     merged_prs_for_tripwire: list[dict[str, Any]] | None = (
         merged_prs.items
@@ -249,10 +163,6 @@ def nothing_to_dispatch(
     results_path = app._layout.session_results
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
-        # Same audit event the launch path emits for issues the
-        # operator-claimed filter kept out of the candidate set -- a CLOSED
-        # ready issue can carry the marker, and its presence still gets
-        # reported even though nothing here can launch.
         operator_claimed_ready = sorted(
             operator_claimed_issues(state) & {int(issue["number"]) for issue in issues}
         )
@@ -260,8 +170,6 @@ def nothing_to_dispatch(
             state = app.write_gate.append_event(
                 state,
                 # event-consumer: audit-only -- records a skip that the
-                # candidate filter already enforced; the skip itself
-                # already happened.
                 "dispatch_skip_operator_claimed",
                 {"issue_numbers": operator_claimed_ready},
             )
@@ -297,10 +205,6 @@ def nothing_to_dispatch(
                 **launch_lock.event_fields(),
                 "backlog_reachability": backlog_reachability,
                 "dispatch_staleness": dispatch_staleness_for_event,
-                # The governor never ran, so its subfields take their
-                # pre-governor-deferral values -- absent. `clamped` and
-                # `dispatch_limit` stay in the shape so readers never
-                # re-derive the shape difference.
                 "concurrency_governor": {
                     "clamped": False,
                     "dispatch_limit": dispatch_limit,
@@ -310,12 +214,8 @@ def nothing_to_dispatch(
         app.write_gate.save_state(state)
     worker_fate.report_stale_evidence(app.paths.state_file, {}, write_gate=app.write_gate)
 
-    # Emit notification digest if there are health transitions (stalled sessions)
-    # This will be enhanced by #165 to include RUNAWAY/DEAD/escalated transitions
     _emit_stalled_session_digest(app, stalled_entries)
 
-    # Emit dispatch-alert digest -- a never-launched pass has no transitions,
-    # so this no-ops exactly as the empty-input call on the launch path does.
     _emit_attention_digest(app, {}, state_field="dispatch_alert")
 
     data = {
@@ -359,15 +259,6 @@ def nothing_to_dispatch_rework(
     operator_claimed_skipped: list[int],
     launch_lock: FleetLaunchLock,
 ) -> CommandResult:
-    """Issue #3139: the rework lane's "no candidates" result.
-
-    Returned when the scan found no rework candidate (``rework_requested``
-    + open PR + not operator-claimed), so the pending fleet lock handle was
-    never realized. Mirrors the ``not selected`` tail: the same data keys
-    with their empty-pass values, no ``dispatch_rework`` event (that path
-    emits none either), and none of the governor report fields the governor
-    never produced.
-    """
     _wf = _workflow()
     selection, preflight = lock_free_launch_gates(app)
     if preflight is not None:

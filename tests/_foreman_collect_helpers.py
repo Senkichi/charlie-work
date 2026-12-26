@@ -1,16 +1,3 @@
-"""Shared world-builder for the Collect step tests (issue #3118).
-
-``test_foreman_collect.py`` builds every scenario on the same seeded world —
-a registered repo, a scaffolded foreman, hub-side ``state.json``/``events.db``,
-a review-decision record, memory/journal/inbox/items, a prior Turn's
-``applied.jsonl`` and a status snapshot. That machinery lives here so the
-test module stays a list of assertions.
-
-Golden briefings live under ``tests/fixtures/foreman/``; regenerate them with
-``FOREMAN_REGEN_GOLDEN=1 uv run --extra dev pytest tests/test_foreman_collect.py``
-after an intended render change, and review the diff like any other change.
-"""
-
 from __future__ import annotations
 
 import json
@@ -178,7 +165,6 @@ def _build_world(
         ),
     )
 
-    # Hub-side state.json: escalation fields for issue 11.
     world.state_file.write_text(
         json.dumps(
             {
@@ -200,7 +186,6 @@ def _build_world(
 
     monkeypatch.setattr(instrumentation, "_now_iso", lambda: world.current_ts)
 
-    # events.db: ids 1-5 predate the cursor; the delta starts at 6.
     for i in range(5):
         world.log("loop_pass", {"pass": i}, "2026-11-25T08:0%d:00Z" % i)
     world.log("ready_observed", {"issue_number": 11}, "2026-11-25T09:00:00Z")
@@ -237,7 +222,6 @@ def _build_world(
     )
     world.log("runner_capacity_starved", {"demand": 5, "capacity": 2}, "2026-11-25T11:06:00Z")
 
-    # Review decision record for the linked PR of issue 11.
     pr_dir = state_root / "prs" / "pr-7"
     pr_dir.mkdir(parents=True)
     required = (
@@ -258,7 +242,6 @@ def _build_world(
         encoding="utf-8",
     )
 
-    # Memory files with pinned mtimes (a is oldest, d newest).
     memory_dir = f_paths.memory_dir(world.foreman_root)
     memory_dir.mkdir(parents=True, exist_ok=True)
     memory_specs = (
@@ -284,7 +267,6 @@ def _build_world(
             ("Noise entry %d " % i + "x" * 3000, f"t-noise-{i}", "2026-11-25T08:0%d:00Z" % i)
             for i in range(3)
         ]
-    # Two old entries so limit=5 visibly bites.
     journal_entries.insert(0, ("Ancient entry one.", None, "2026-11-20T09:00:00Z"))
     journal_entries.insert(0, ("Ancient entry two.", None, "2026-11-19T09:00:00Z"))
     for text, turn_id, ts in journal_entries:
@@ -334,9 +316,6 @@ def _build_world(
     )
     assert answered.ok, answered.error
 
-    # Previous Turn's Apply record: one applied file_issue plus a refusal.
-    # Records carry the keys ``foreman.apply._append_record`` writes — the
-    # refused section reads this exact shape (``outcome``, not ``status``).
     turn_dir = world.foreman_root / "turns" / "t-0011"
     turn_dir.mkdir(parents=True, exist_ok=True)
     applied_records = [
@@ -363,7 +342,6 @@ def _build_world(
         "".join(json.dumps(record) + "\n" for record in applied_records), encoding="utf-8"
     )
 
-    # A live quota-ledger restriction (fleet dir is conftest-redirected).
     ledger = {
         "version": 1,
         "restrictions": {

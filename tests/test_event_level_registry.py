@@ -1,23 +1,3 @@
-"""Per-kind event-level registry tests (issue #1838).
-
-``instrumentation._LEVEL_BY_KIND`` is built once at import from the per-kind
-entry files in ``src/charlie_work/event_levels/`` -- one ``<kind>.level``
-file per kind, first line the level (``info``/``warning``/``error``), every
-remaining line blank or a ``#`` rationale comment. The directory replaces
-the monolithic dict that made every kind-adding PR collide on the same
-lines of ``instrumentation.py`` (the shared-append-point defect class of
-#1802/#1837).
-
-These tests pin the loader's fail-closed contract -- a missing directory, a
-stray file, a subdirectory, an invalid kind name, or a malformed body all
-raise ``LevelRegistryError`` rather than silently skipping -- and verify
-the shipped registry is what the module snapshot actually loaded. The
-emit-site coverage direction (every literal kind passed to
-``log_event``/``append_event``/``_record_event`` must be registered) is
-enforced by ``test_event_kind_registry_exhaustive`` in
-``test_instrumentation_event_kind_registry.py``, unchanged.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -44,12 +24,6 @@ def _write(directory: Path, name: str, text: str) -> Path:
 
 
 def test_shipped_registry_loads_strictly_and_matches_snapshot() -> None:
-    """The committed ``event_levels/`` dir is exactly what ``_LEVEL_BY_KIND`` holds.
-
-    The strict load raising here would mean a malformed entry reached the
-    tree; the equality check pins that the module-level snapshot is built
-    from this directory (not a stale in-module dict or a second source).
-    """
     loaded = _load_level_registry(_EVENT_LEVELS_DIR)
     assert loaded, "the shipped event-level registry must not be empty"
     assert dict(_LEVEL_BY_KIND) == loaded
@@ -57,7 +31,6 @@ def test_shipped_registry_loads_strictly_and_matches_snapshot() -> None:
 
 
 def test_shipped_registry_has_one_file_per_kind() -> None:
-    """Every kind is its own file -- the property that removes the append point."""
     files = [p for p in _EVENT_LEVELS_DIR.iterdir() if p.is_file()]
     stems = {p.name[: -len(".level")] for p in files}
     assert len(files) == len(stems), "two files resolved to the same kind"
@@ -76,8 +49,6 @@ def test_local_merge_gate_result_reused_is_registered_at_info(
 
 
 def test_orphaned_worker_routed_to_review_is_not_error_level() -> None:
-    """A completed worker outcome routed into review is recovery progress,
-    not an operator-facing error."""
     assert _LEVEL_BY_KIND.get("orphaned_worker_routed_to_review") == "info"
 
 

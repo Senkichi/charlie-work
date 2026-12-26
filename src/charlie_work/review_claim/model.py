@@ -1,10 +1,3 @@
-"""Review claim model: owned fields, step values, and change values.
-
-Pure data only. The package owns the Review claim policy vocabulary; this
-module deliberately performs no I/O and reads no clock so every decision can
-be tested as a value transformation.
-"""
-
 from __future__ import annotations
 
 import types
@@ -71,8 +64,6 @@ REARM_FIELDS: frozenset[str] = frozenset(
 
 
 class ClaimStage(StrEnum):
-    """The on-disk values of ``review_dispatch_status``."""
-
     PENDING = "review_dispatch_pending"
     DISPATCHED = "review_dispatch_dispatched"
     FAILED = "review_dispatch_failed"
@@ -80,22 +71,17 @@ class ClaimStage(StrEnum):
 
 
 class DeathCause(StrEnum):
-    """Why a dead Reviewer produced no verdict."""
-
     NO_VERDICT = "not_throttled"
     THROTTLED = "throttled"
     LOG_UNREADABLE = "undetermined"
     PROVIDER_API_ERROR = "provider_api_error"
 
 
-class PolicyRequired(ValueError):
-    """A Review claim step that needs caps was evaluated without them."""
+class PolicyRequired(ValueError): ...
 
 
 @dataclass(frozen=True)
 class ClaimPolicy:
-    """Review claim caps, named for the policy rather than one config section."""
-
     max_attempts: int = 3
     max_turn_limit_misses: int = 0
     max_log_unreadable: int = 0
@@ -113,8 +99,6 @@ class ClaimPolicy:
 
 @dataclass(frozen=True)
 class Claimed:
-    """A new Reviewer claim was taken; its launch facts were resolved once."""
-
     at: str
     issue_number: int | None
     effort_arm: str | None
@@ -124,8 +108,6 @@ class Claimed:
 
 @dataclass(frozen=True)
 class Launched:
-    """A claimed Reviewer launch returned a live process identity."""
-
     at: str
     pid: int
     process_start_time: float | None
@@ -133,61 +115,46 @@ class Launched:
 
 @dataclass(frozen=True)
 class LaunchFailed:
-    """A claimed Reviewer launch failed as a per-PR failure value."""
-
     at: str
     error: str
 
 
 @dataclass(frozen=True)
-class LaunchAbandoned:
-    """A claimed launch never ran: release the claim and refund the attempt."""
+class LaunchAbandoned: ...
 
 
 @dataclass(frozen=True)
 class ReviewerDied:
-    """A Reviewer exited without a verdict; ``failed_at`` is its Sidecar start."""
-
     cause: DeathCause
     failed_at: str
 
 
 @dataclass(frozen=True)
-class DeployInterrupted:
-    """A self-deploy interrupted the Reviewer: release and refund (issue #2103)."""
+class DeployInterrupted: ...
 
 
 @dataclass(frozen=True)
 class VerdictMissed:
-    """A Reviewer session ended without a Verdict; ``reason`` is its miss kind."""
-
     reason: str
 
 
 @dataclass(frozen=True)
-class VerdictRecorded:
-    """A Verdict was recorded: complete the Review claim and reset its streaks."""
+class VerdictRecorded: ...
 
 
 @dataclass(frozen=True)
 class PacketBuilt:
-    """A Review packet was built for ``head``."""
-
     head: str | None
 
 
 @dataclass(frozen=True)
 class WentStale:
-    """An open or never-claimed Review claim aged past its stale timeout."""
-
     stage: Literal["pending", "dispatched", "unclaimed"]
     failed_at: str
 
 
 @dataclass(frozen=True)
 class CapExhausted:
-    """A Review claim cap escalated: fail the claim and keep the attempt spent."""
-
     at: str
 
 
@@ -208,8 +175,6 @@ ClaimStep = (
 
 @dataclass(frozen=True)
 class ReapView:
-    """One row of the claim-level reap view."""
-
     stage: Literal["pending", "dispatched"]
     claim_at: str | None
     stale: bool
@@ -218,8 +183,6 @@ class ReapView:
 
 @dataclass(frozen=True)
 class ClaimChange:
-    """The immutable field writes one Review claim step decided."""
-
     fields: Mapping[str, Any]
     counted: bool
     refunded: bool
@@ -230,5 +193,4 @@ class ClaimChange:
         object.__setattr__(self, "fields", types.MappingProxyType(dict(self.fields)))
 
     def over(self, record: Mapping[str, Any]) -> dict[str, Any]:
-        """Apply these writes to ``record`` and return a new dict."""
         return {**record, **self.fields}

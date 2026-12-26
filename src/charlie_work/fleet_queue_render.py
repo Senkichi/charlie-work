@@ -1,5 +1,3 @@
-"""Human-readable rendering for the fleet queue inspection commands."""
-
 from __future__ import annotations
 
 from typing import Any
@@ -57,7 +55,6 @@ def _review_item_line(item: Any) -> str:
 
 
 def render_fleet_queue(data: dict[str, Any], *, fleet_command: str) -> list[str]:
-    """Render one human-readable fleet queue report without mutating its data."""
     queue_label = "operator queue" if fleet_command == "operator-queue" else "review queue"
     item_line = _operator_item_line if fleet_command == "operator-queue" else _review_item_line
 

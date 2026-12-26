@@ -1,14 +1,3 @@
-"""``_resolve_default_branch_ref`` reads ``git remote get-url origin`` three ways.
-
-Exit 0 means origin is configured (resolve ``origin/<default>``), exit 2 means
-there is no remote named origin (a pure-local repository, answered ``"HEAD"``),
-and every other outcome (another exit code, a timeout, a spawn error) means
-the question could not be answered. The last case must raise ``RuntimeError``
-and never answer ``"HEAD"``: basing a fresh Worker branch on the operator
-checkout's local HEAD is how unpublished operator commits shipped in Worker
-pull requests (issue 239).
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -39,7 +28,6 @@ def _clone_with_origin_head(tmp_path: Path) -> Path:
 
 
 def _fault_get_url(monkeypatch: pytest.MonkeyPatch, faulted: RunResult) -> list[list[str]]:
-    """Answer ``git remote get-url origin`` with ``faulted``; run every other argv for real."""
     real_run = worktree.run_captured
     seen: list[list[str]] = []
 
@@ -103,7 +91,6 @@ def test_get_url_fault_message_carries_git_error_text(
 
 
 def test_get_url_exit_2_still_answers_head(tmp_path: Path) -> None:
-    """A repository with no remote named origin (git exits 2) stays a pure-local repo."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 

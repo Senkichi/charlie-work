@@ -1,11 +1,3 @@
-"""Stage 4 of the live **Merge path**: the effects ``decide_merge`` planned.
-
-Exactly one of hand-off / self-merge / human-merge hand-off runs (the plan makes
-them exclusive), then the conflict and check-failure rework routes, which are
-exclusive with all three. Each effect reports back through ``EffectResults``;
-nothing here decides. Every state write goes through the ``WriteGate``.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -33,7 +25,6 @@ _HUMAN_MERGE_COMMENT = (
 
 
 def label_error_of(edge: str, result: Any) -> dict[str, Any] | None:
-    """``None`` for an applied transition, else the failure record the result reports."""
     if result.outcome == TransitionOutcome.APPLIED:
         return None
     return {
@@ -57,7 +48,6 @@ def apply_merge_plan(
     plan: MergePlan,
     results: EffectResults,
 ) -> tuple[EffectResults, dict[str, Any] | None]:
-    """Run the planned effects; returns the updated results and the post-merge ``label_error``."""
     write_gate = require_write_gate(write_gate)
     label_error: dict[str, Any] | None = None
     if plan.action_hand_off:
@@ -85,19 +75,8 @@ def _hand_off(
     plan: MergePlan,
     results: EffectResults,
 ) -> EffectResults:
-    """Aviator hand-off: add the mergequeue label, and on success mark the PR queued (ADR-0003).
-
-    A PR whose snapshot already shows the queue label is not re-POSTed (#2440): the
-    add is idempotent, so the call would only cost budget. The skip-line check
-    runs on every full pass regardless, unless the skip-line label is already there.
-
-    A PR whose linked issue is ``priority:critical`` gets the skip-line label
-    first, so Aviator queues it at the front (TIS-CW-7).
-    """
     labels_on_pr = label_names(pr)
     already_labelled = cfg.mergequeue_label in labels_on_pr
-    # Only the queue-label POST is gated on already_labelled: an issue that gains
-    # priority:critical after the PR was queued must still get the skip-line label.
     if not (cfg.skip_line_label and cfg.skip_line_label in labels_on_pr):
         _add_skip_line_if_critical(app, pr_number, issue_number, cfg)
     applied = already_labelled or app.gh.add_pr_label(pr_number, cfg.mergequeue_label)
@@ -125,13 +104,6 @@ def _hand_off(
 def _add_skip_line_if_critical(
     app: Any, pr_number: int, issue_number: int | None, cfg: MergePathConfig
 ) -> bool:
-    """Add ``cfg.skip_line_label`` when the PR's linked issue is ``priority:critical``.
-
-    Runs before the queue label so Aviator sees both when it queues the PR. Reads
-    the issue labels from the per-pass open-issue list, else live. Best effort: an
-    unreadable issue or a failed label add leaves the PR to queue in normal
-    order; it never blocks the hand-off.
-    """
     if not cfg.skip_line_label or not cfg.priority_prefix or issue_number is None:
         return False
     labels = open_issue_labels(app.gh, issue_number)
@@ -161,8 +133,6 @@ def _self_merge(
     results: EffectResults,
 ) -> tuple[EffectResults, dict[str, Any] | None]:
     auto = app.config.auto_merge
-    # ``merge_pr`` raises on failure by design: the merge is irreversible and a
-    # caller must see it.
     merge_output = app.gh.merge_pr(
         pr_number, auto.strategy, admin=auto.admin, merge_flags=auto.merge_flags
     )
@@ -185,7 +155,6 @@ def _self_merge(
         write_gate.save_state(state)
     results = replace(results, merge_output=merge_output, merged_at=merged_at)
     label_error: dict[str, Any] | None = None
-    # Cleanup is best-effort and must finish even when the pass budget is spent.
     with pass_deadline_suspended(app.gh):
         if issue_number is not None:
             transitioned = write_gate.transition(
@@ -226,7 +195,6 @@ def _human_merge(
     issue_number: int | None,
     results: EffectResults,
 ) -> EffectResults:
-    """Human-merge hand-off (issue #1598): escalate as policy, label, and comment once."""
     state_file = app.paths.state_file
     with ports.state_lock(state_file):
         state = ports.load_state(state_file)
@@ -282,12 +250,8 @@ def _route_rework(
     plan: MergePlan,
     results: EffectResults,
 ) -> EffectResults:
-    """Conflict, check-failure and queue-cap rework routes (exclusive with merge actions)."""
     summary = plan.readiness.summary
     if plan.requeue_rework:
-        # Issue #2743: the same cap/rescue/escalation wrapper the conflict
-        # route uses, with its own attempt ledger so rework cycles for the
-        # queue-cap lane stay bounded independently of conflict rework.
         routed = app._route_janitor_gate_failure_to_rework(
             pr,
             issue_number,

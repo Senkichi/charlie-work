@@ -1,14 +1,3 @@
-"""The wake predicate and deferral bounds (design §7, issue #3122).
-
-Split out of ``pass_run.py`` for the file-size ratchet: ``wake_reason``
-decides whether a foreman wants a Turn this pass (lifecycle changed, inbox,
-item answer, signal, report cadence, quiet elapsed), ``_deferral_reason``
-decides whether a wanted Turn waits (fleet paused, min interval, turns-per-
-day bound, stale snapshot, decide deferred). ``pass_run`` re-exports the
-public surface so its ``__all__`` and the tests' ``pass_run.WAKE_*`` /
-``pass_run.DEFER_*`` spellings keep working.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -24,17 +13,14 @@ from .items import STATUS_ANSWERED
 
 EVENT_WAKE_DEFERRED = "foreman_wake_deferred"
 
-#: Wake-predicate reasons (design §7): what made this foreman want a Turn.
 WAKE_LIFECYCLE = "lifecycle_changed"
 WAKE_INBOX = "inbox"
 WAKE_ITEM_ANSWER = "item_answer"
 WAKE_SIGNAL = "signal"
 WAKE_REPORT_DUE = "report_due"
 WAKE_QUIET = "quiet_elapsed"
-#: Not a predicate — the resume marker when a pass finishes a crashed Turn.
 WAKE_RESUME = "resume"
 
-#: Deferral reasons carried on ``foreman_wake_deferred`` (design §7).
 DEFER_FLEET_PAUSED = "fleet_paused"
 DEFER_MIN_INTERVAL = "min_turn_interval_minutes"
 DEFER_MAX_TURNS = "max_turns_per_day"
@@ -43,12 +29,10 @@ DEFER_DECIDE = "decide_deferred"
 
 
 def _today(now: datetime) -> str:
-    """The UTC date bucket ``turns_today`` counts in."""
     return now.astimezone(UTC).strftime("%Y-%m-%d")
 
 
 def _new_item_answer(foreman: Foreman) -> bool:
-    """An item moved to ``answered`` after the last Turn completed."""
     last = parse_iso_timestamp(foreman.state.last_turn_at)
     for item in fitems.load_items(foreman.root):
         if item.status != STATUS_ANSWERED or not item.answered_at:
@@ -60,8 +44,6 @@ def _new_item_answer(foreman: Foreman) -> bool:
 
 
 def _report_due(foreman: Foreman, now: datetime) -> bool:
-    """The daily ``cadence.report_at`` (local HH:MM) passed since the last
-    scheduled Turn — one catch-up Turn however many days were missed."""
     cadence = foreman.charter.cadence
     report_at = cadence.report_at if cadence is not None else None
     if not report_at:
@@ -77,13 +59,11 @@ def _report_due(foreman: Foreman, now: datetime) -> bool:
 
 
 def _quiet_due(foreman: Foreman, now: datetime) -> bool:
-    """``bounds.max_quiet_hours`` elapsed since the last Turn."""
     last = parse_iso_timestamp(foreman.state.last_turn_at)
     return last is None or (now - last) >= timedelta(hours=foreman.charter.bounds.max_quiet_hours)
 
 
 def wake_reason(foreman: Foreman, *, now: datetime) -> str | None:
-    """The first true wake condition for ``foreman``, or ``None``."""
     state = foreman.state
     if lifecycle_fingerprint(foreman) != state.lifecycle_fingerprint:
         return WAKE_LIFECYCLE
@@ -101,7 +81,6 @@ def wake_reason(foreman: Foreman, *, now: datetime) -> str | None:
 
 
 def _deferral_reason(foreman: Foreman, *, fleet_paused: bool, now: datetime) -> str | None:
-    """The bound that defers a wanted Turn, or ``None``."""
     if fleet_paused:
         return DEFER_FLEET_PAUSED
     bounds = foreman.charter.bounds

@@ -1,11 +1,3 @@
-"""The Pipeline panel: one connected track of stage nodes, the longest queue in focus.
-
-The headline is the takeaway ("15 PRs piled up at PR open"). Each node is a button that
-opens a per-repo drawer (``now.js`` shows the drawer named by the URL hash, so it survives
-refresh); the "why" link opens the ready-but-not-dispatchable breakdown. Node text is HTML;
-only the circles are ``aria-hidden`` SVG whose size is an SVG attribute in ``em``.
-"""
-
 from __future__ import annotations
 
 import math
@@ -17,8 +9,6 @@ from .now_fmt import esc, slug
 _TRACK = ("Dispatchable", "Queued", "In progress", "PR open", "Reviewing")
 _PR_STAGES = frozenset({"PR open", "Reviewing"})
 DONE = "Merged 24h"
-# The rework arc runs Reviewing -> In progress; now-page.css pins it to these grid columns
-# (``.arc-curve``), so a reordered ``_TRACK`` must fail loudly (tests assert it).
 ARC_COLUMNS = (_TRACK.index("In progress") + 1, _TRACK.index("Reviewing") + 2)
 _REASON_LABEL = {
     "terminal_label": "Terminal label",
@@ -36,7 +26,6 @@ def _count(flow: FlowModel, name: str) -> int:
 
 
 def _focus_stage(flow: FlowModel) -> tuple[str, int]:
-    """The queue the operator should look at: the biggest stage past Dispatchable."""
     best = ("", 0)
     for name in _TRACK[1:]:
         if _count(flow, name) > best[1]:
@@ -53,7 +42,6 @@ def headline(flow: FlowModel) -> str:
 
 
 def _dot(count: int | None) -> str:
-    """Circle sized by sqrt(count), in em so it scales with the type; ``None`` is dashed."""
     r = 0.64 if not count else min(2.0, (9 + 3.2 * math.sqrt(count)) / 14)
     d = f"{2 * r:.2f}"
     unknown = ' class="unk"' if count is None else ""

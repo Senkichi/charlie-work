@@ -1,16 +1,3 @@
-"""Archive unreachable diverged branch tips on no-remote repos (issue #1944).
-
-On a repo with no origin remote, an agent branch's commits past the default
-branch can never become "pushed" — there is nowhere to push to — so the
-refuse-to-reset guard's ``worktree_unsafe_local_commits`` verdict can never
-resolve and every requeue escalates to human-needed forever (mdls #144).
-These helpers preserve the diverged tip on a local
-``archive/<branch>-<utc-date>`` branch so ``create_worktree`` can permit the
-reset instead; repos WITH a remote keep refusing because a salvage push is
-real there.
-
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -19,21 +6,12 @@ from pathlib import Path
 from . import git_probes
 from .subprocess_runner import run_captured
 
-# Same value as ``worktree._DEFAULT_TIMEOUT_SECONDS``; declared locally like
-# ``attempt_refs`` does — a cross-module import back into worktree.py would
-# close an import cycle (worktree.py imports this module).
 _DEFAULT_TIMEOUT_SECONDS = 60
 
 
 def _resolve_reset_target_tip(
     repo_root: Path, branch: str, worktree_path: Path | None
 ) -> str | None:
-    """Resolve the commit the refuse-to-reset probe measured (issue #1944).
-
-    Mirrors ``_worktree_refuse_to_reset_reason``'s own tip resolution: the
-    worktree's ``HEAD`` when the directory exists, else the ``branch`` tip.
-    Returns None when the ref does not resolve — the caller keeps the refusal.
-    """
     if worktree_path is not None and worktree_path.is_dir():
         tip = git_probes.ref_tip(worktree_path, "HEAD")
     else:
@@ -43,26 +21,11 @@ def _resolve_reset_target_tip(
     return None
 
 
-# Local-only archive namespace for diverged branch tips on repos with no
-# remote (issue #1944). A plain branch — never pushed, there is nowhere to
-# push to — distinct from the refs/charlie/* namespaces, which stay out of
-# ``git branch`` listings on purpose; an archive the operator must be able
-# to find and merge by hand is deliberately a first-class branch.
 _ARCHIVE_BRANCH_PREFIX = "archive"
 _ARCHIVE_NAME_ATTEMPTS = 100
 
 
 def _archive_unreachable_branch_tip(repo_root: Path, branch: str, tip_sha: str) -> str | None:
-    """Preserve ``tip_sha`` on branch ``archive/<branch>-<utc-date>``.
-
-    Returns the archive branch name, or None when no archive could be
-    created or verified — the caller keeps the refusal in that case, so a
-    failed archive never downgrades the safety property. When a ref with the
-    same name already points at the same tip, the existing ref is reused
-    (the second refuse-to-reset probe of one dispatch sees the archive the
-    first created). A same-named ref at a different tip gets a ``-2``,
-    ``-3``, … suffix so two diverged tips on one day never overwrite.
-    """
     date = datetime.now(UTC).strftime("%Y%m%d")
     base_name = f"{_ARCHIVE_BRANCH_PREFIX}/{branch}-{date}"
     for suffix in range(1, _ARCHIVE_NAME_ATTEMPTS + 1):
@@ -73,8 +36,6 @@ def _archive_unreachable_branch_tip(repo_root: Path, branch: str, tip_sha: str) 
                 return name
             continue
         if existing.inconclusive:
-            # Not a clean "ref absent" verdict — a probe failure or a
-            # verify that printed nothing. Refuse rather than guess.
             return None
         create = run_captured(
             ["git", "branch", name, tip_sha],
@@ -93,26 +54,12 @@ def _emit_local_commits_archived_event(
     archive_ref: str,
     tip_sha: str,
 ) -> None:
-    """Best-effort: record a ``worktree_local_commits_archived`` event.
-
-    Same contract as ``worktree.create_worktree``'s ``_emit_rescue_event``:
-    no state file (no config) or an instrumentation I/O error is silently
-    skipped — the archive branch itself is the durable artifact, not the
-    event. Deduped on ``archive_ref`` via ``emitted`` because one dispatch
-    can run the refuse-to-reset probe twice (once for the worktree, once
-    for the branch) against the same tip — the archive already exists the
-    second time, and a duplicate event would double-count one archival.
-    """
     if state_file is None or archive_ref in emitted:
         return
     emitted.add(archive_ref)
     try:
         from .instrumentation import log_event
 
-        # standalone helper, not an OrchestratorApp method -- no
-        # write_gate receiver exists to convert to; event is
-        # best-effort (the archive branch is the durable artifact),
-        # same out-of-wave pattern as the #1423 site baselined above.
         # write-gate-exempt(issue=1944): no write_gate receiver; best-effort event
         log_event(
             state_file,
@@ -136,26 +83,6 @@ def _archive_unreachable_tip_if_applicable(
     emitted: set[str],
     issue_number: int | None,
 ) -> bool:
-    """Archive a diverged no-remote branch tip; True = the reset may proceed.
-
-    On a repo with no origin remote the "local commits not on remote branch"
-    verdict can never resolve — there is nowhere to push — so every requeue
-    of a diverged agent branch escalates to human-needed forever (mdls #144).
-    Archiving the unreachable tip to a local ``archive/<branch>-<utc-date>``
-    branch permits the reset instead.
-
-    The caller gates on the ``dispatch.archive_unreachable_local_commits``
-    kill switch, the ``WORKTREE_UNSAFE_KIND_LOCAL_COMMITS`` reason kind, and
-    ``_has_origin_remote`` BEFORE calling — those checks stay in
-    ``worktree.py`` because the config type, the kind classifier, and the
-    remote probe all live there, and importing them back would close the
-    import cycle this module exists to break.
-
-    A ``False`` return is a fall-through to capture-or-refuse: archival
-    declines on an unresolvable tip or a failed/unverifiable archive ref —
-    and in both cases the caller still refuses, so a declined archive never
-    downgrades the safety property.
-    """
     tip_sha = _resolve_reset_target_tip(repo_root, branch, check_path)
     if tip_sha is None:
         return False

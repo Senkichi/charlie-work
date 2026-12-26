@@ -1,22 +1,3 @@
-"""CI must run against the ci-fleet floor, and every use-site config rule must name a real field.
-
-``RunnerAllocationConfig`` is ci-fleet's class; ``config.py`` attaches ``FieldRules`` to
-its fields at the use site. ``validate_section`` only checks those rule keys lazily, when
-a config actually contains the section, and then raises ``TypeError`` -- so a rule for a
-field the installed ci-fleet lacks surfaces at runtime, on the host, not at import.
-
-Two guards close that gap together:
-
-* ``test_ci_fleet_floor_equals_locked_version``: the ``ci-fleet>=X`` floor in
-  pyproject.toml equals the version in uv.lock, which CI installs (``uv sync --frozen``).
-  So the suite always runs against the oldest ci-fleet the pin admits; a floor left
-  behind a lock bump fails here instead of admitting a version the code was never
-  tested on.
-* ``test_every_use_site_rule_names_a_field_of_its_section``: walks the whole config
-  tree eagerly and fails on any ``FieldRules``/``Entries`` key that is not a field of
-  the class it targets -- whether or not any test config contains that section.
-"""
-
 from __future__ import annotations
 
 import importlib.metadata
@@ -55,13 +36,10 @@ def test_ci_fleet_floor_equals_locked_version() -> None:
 
 
 def test_suite_runs_on_the_locked_ci_fleet() -> None:
-    # Without this, a venv that drifted from the lock would make the floor check above
-    # a statement about a file rather than about what the suite just exercised.
     assert importlib.metadata.version("ci-fleet") == _locked()
 
 
 def _rule_sites(cls: type, path: str, seen: set[type]) -> list[tuple[str, type, set[str]]]:
-    """Every (dotted path, target class, rule keys) for use-site rules under ``cls``."""
     if cls in seen:
         return []
     seen = seen | {cls}
@@ -81,8 +59,6 @@ def _rule_sites(cls: type, path: str, seen: set[type]) -> list[tuple[str, type, 
 
 def test_every_use_site_rule_names_a_field_of_its_section() -> None:
     sites = _rule_sites(OrchestratorConfig, "", set())
-    # Positive control: the walk must reach the ci-fleet-owned section whose rules
-    # motivated this test, or an empty "no bad rules" result proves nothing.
     assert any(path == "runner_allocation" for path, _, _ in sites), sites
     bad = {
         path: sorted(keys - {s.name for s in field_specs(target)})

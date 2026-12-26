@@ -1,19 +1,3 @@
-"""The History page (spec section 4): tabs, a range control, metric cards, one big chart.
-
-One server render covers one range and all four tabs (the tab dots need every tab's
-cards): ``/history?range=<range>`` is the full page, ``/history/fragment?range=<range>``
-the ``#hist`` region alone. ``#hist`` is the htmx target: it re-fetches itself every
-rollup interval (``outerHTML``), and ``history.js`` fetches another range's fragment when
-the range changes. UI state (tab, metric, range, picked bucket) lives in the URL hash,
-owned by ``history.js`` and re-applied after every swap through ``aria-pressed``,
-``data-*`` and ``hidden`` -- never ``class``, which htmx settles back to the server's.
-
-Cards are wrong-way movers first; a tab holding one carries a dot. The page has no inline
-script or style (CSP): layout is in now-page.css (the shared fluid frame, ``body.now``)
-and history.css (``body.hist``), drawing in history-chart.js. Every dynamic value is
-escaped.
-"""
-
 from __future__ import annotations
 
 import json
@@ -42,11 +26,10 @@ HREF = "/history"
 FRAGMENT = "/history/fragment"
 log = logging.getLogger("charlie_work.dashboard")
 
-Results = Mapping[str, HistoryResult]  # tab key -> that tab's read for one range
+Results = Mapping[str, HistoryResult]
 
 
 def _fault(metric: MetricData, exc: Exception) -> Card:
-    """The error card a render fault degrades one metric to."""
     error = f"{type(exc).__name__}: {exc}"
     return Card(metric.metric_id, metric.metric_id, 0, "mean", "error", error=error)
 
@@ -54,7 +37,6 @@ def _fault(metric: MetricData, exc: Exception) -> Card:
 def _metric_parts(
     card: Card, metric: MetricData, view: HistoryView, grid: tuple[str, ...], known, tz
 ) -> tuple[str, str, str, dict]:
-    """``(card, head, lower, chart entry)``; a render fault degrades this metric only."""
     try:
         kind = metric.error_kind
         return (
@@ -65,7 +47,6 @@ def _metric_parts(
         )
     except Exception as exc:  # noqa: BLE001 - a bad card is a value, not a 500
         log.exception("history card failed to render: %s", metric.metric_id)
-        # the fallback is fixed text only: nothing in it can fault the same way again
         bad = _fault(metric, exc)
         return (
             render_card(bad, metric, ()),
@@ -132,8 +113,6 @@ def _meta(views: list[HistoryView], range_key: str) -> str:
 
 
 def _unclassified_note(views: list[HistoryView]) -> str:
-    """Coverage caveat naming the event kinds the rollup counted but has neither a
-    handler, level-registry entry, nor known-ignored reason for (issues #2269, #3093): they dropped to no rows."""
     kinds = sorted({k for v in views for k in v.unclassified_kinds})
     if not kinds:
         return ""
@@ -172,11 +151,6 @@ def render_region(
     known_repos: frozenset[str] = frozenset(),
     refresh_seconds: int = 120,
 ) -> str:
-    """The ``#hist`` region: the htmx target and the body of the full page.
-
-    ``known_repos`` (the registry's slugs) are the only repos whose drawer rows and
-    bucket drawers link to a repo drill-down.
-    """
     views = [r for r in results.values() if isinstance(r, HistoryView)]
     open_tag = (
         f'<div id="hist" class="hbody" data-range="{esc(range_key)}" data-tab="{esc(tab)}" '
@@ -240,7 +214,6 @@ def render_history(
     known_repos: frozenset[str] = frozenset(),
     refresh_seconds: int = 120,
 ) -> str:
-    """The full History page for one range (every tab)."""
     region = render_region(
         results, range_key, tab, tz=tz, known_repos=known_repos, refresh_seconds=refresh_seconds
     )

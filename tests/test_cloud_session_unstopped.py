@@ -1,5 +1,3 @@
-"""A session whose stop was not delivered stays recorded, and its branches stay until it is."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

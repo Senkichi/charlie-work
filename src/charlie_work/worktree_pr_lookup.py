@@ -1,12 +1,3 @@
-"""Head-branch PR discovery for the ``clean_worktrees`` lane (issue #1713).
-
-Extracted from ``worktree.py`` under the file-size ratchet (issue #1442):
-new code must not land in the over-cap monolith, so the fallback lookup --
-and the ``WorktreeCleanGH`` protocol both it and ``clean_worktrees`` type
-their ``gh`` parameter against -- lives here and is re-imported by
-``worktree.py``.
-"""
-
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
@@ -29,10 +20,6 @@ def _pr_number_for_head_branch(gh: WorktreeCleanGH, branch: str) -> tuple[int | 
         error = result.error if isinstance(result, GitHubRunResult) else "unknown"
         return None, f"head-branch PR lookup failed: {error}"
     if not isinstance(result.value, list):
-        # e.g. gh exited 0 with empty stdout: cannot distinguish an empty
-        # result from an unreadable one (same ambiguity github.py's
-        # allow_failure=False path calls out) -- treat as lookup failure,
-        # never as "zero matches".
         return None, "head-branch PR lookup returned no usable list"
     entries = result.value
     if not entries:

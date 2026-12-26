@@ -1,11 +1,3 @@
-"""Shared fixtures for the ``charlie experiment-report`` tests (issue #1701).
-
-Hoisted out of ``test_experiment_report.py`` under the repo's 800-line
-file-size cap (issue #1442), the same pattern ``_cli_fixtures.py``
-established: the event builders every report-level test uses, plus the
-fake-repo helpers the CLI-driving tests share.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -52,7 +44,6 @@ def _state_path(repo: Path) -> Path:
 
 
 def _repo_with_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
-    """A fake repo with one recorded event (and thus a live events.db)."""
     monkeypatch.setattr(cli, "GitHub", _FakeGitHub)
     repo = _make_repo(tmp_path)
     state_path = _state_path(repo)
@@ -70,7 +61,4 @@ def _repo_with_db(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path
 
 
 def _state_dir_snapshot(state_path: Path) -> dict[str, bytes]:
-    """Every file in the state dir mapped to its bytes -- catches a WAL
-    sidecar, a .migrated rename, or any stray file, not just the two
-    byte-compared files."""
     return {p.name: p.read_bytes() for p in sorted(state_path.parent.iterdir()) if p.is_file()}

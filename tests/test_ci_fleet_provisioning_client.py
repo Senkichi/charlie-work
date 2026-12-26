@@ -1,13 +1,3 @@
-"""ci_fleet's provisioning hand-offs can mint runner tokens; allocation cannot.
-
-ci_fleet mints a runner registration token (``provision_runner``) and a remove
-token (``scale_down_idle_runners`` -> ``gracefully_remove_runner``) by calling
-``gh.run(["api", "-X", "POST", <route>], json_output=True)`` on the client
-charlie-work hands it. The shared gh-argv table refuses both, so every
-provisioning hand-off site must pass a ``ProvisioningGitHubClient`` that accepts
-exactly those two routes, and no other hand-off site may receive one.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -34,7 +24,6 @@ _REG = "repos/{owner}/{repo}/actions/runners/registration-token"
 _RM = "repos/{owner}/{repo}/actions/runners/remove-token"
 _SRC = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
 
-# callee -> index of the positional client argument ci_fleet mints through.
 _MINTING_CALLEES = {
     "provision_runner": 0,
     "scale_down_idle_runners": 2,
@@ -166,7 +155,6 @@ def _provision_command(monkeypatch: pytest.MonkeyPatch, tmp_path: Path, gh: Any)
     return captured
 
 
-# (site, how to drive it, which token ci_fleet mints there)
 _SITES = [
     ("prologue-up", _prologue(ScaleAction.UP), "registration"),
     ("prologue-down", _prologue(ScaleAction.DOWN), "remove"),
@@ -282,8 +270,6 @@ def test_minting_client_relays_reads_and_refuses_every_other_post(
 
 
 def _enclosing_functions(tree: ast.AST) -> dict[ast.AST, str]:
-    # ast.walk is breadth-first, so an inner function is visited after its
-    # outer one and the innermost name wins.
     owner: dict[ast.AST, str] = {}
     for func in ast.walk(tree):
         if isinstance(func, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -306,12 +292,6 @@ def _is_provisioning_client(node: ast.AST) -> bool:
 
 
 def test_only_provisioning_sites_hand_ci_fleet_a_minting_client() -> None:
-    """Census over src: which hand-off site passes which kind of client.
-
-    Every call into a ci_fleet minting entry point passes a client built inline
-    as ``ProvisioningGitHubClient(...)``, and that class is constructed nowhere
-    else, so no allocation or observation hand-off can receive one.
-    """
     minting_sites: set[tuple[str, str, str]] = set()
     wrong_client: list[str] = []
     constructions: list[str] = []

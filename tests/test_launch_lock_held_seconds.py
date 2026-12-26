@@ -1,10 +1,3 @@
-"""Issue #3089: ``dispatch`` / ``dispatch_rework`` Events report how long the
-fleet launch lock was held (Host clock), and omit the field when none was.
-
-Helpers are reinlined per file -- the zero cross-test-import guard forbids
-``from test_* import``.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -70,17 +63,6 @@ PRE, HELD, POST = 7.0, 3.0, 11.0
 
 
 class _Phased:
-    """Fake clock plus a spy that advances it on every GitHub call.
-
-    The step depends on where the pass is relative to the fleet launch lock
-    (told apart by the holder sidecar, which exists only while the OS lock is
-    held): ``PRE`` before the lock is realized (the handle already exists),
-    ``HELD`` while it is held, ``POST`` once it has been released.  A correct
-    ``launch_lock_held_seconds`` therefore counts only the HELD steps (plus
-    the launch itself) -- stamping the start at handle mint or the end at
-    Event emission would add PRE / POST steps and fail.
-    """
-
     def __init__(self, app: OrchestratorApp, clock: FakeClock) -> None:
         self.clock = clock
         self.holder = layout.fleet_lock_holder_path(override=app.fleet_dir_override)
@@ -117,7 +99,7 @@ def _install_hosts(fake_host: Any, spy: list[_Phased] | None = None) -> FakeCloc
     clock = FakeClock(start=datetime(2026, 1, 1, tzinfo=UTC))
 
     def _launch(_repo_root, _manifest, _results, settings, requests):
-        clock.advance(LAUNCH_SECONDS)  # time passes inside the locked window
+        clock.advance(LAUNCH_SECONDS)
         if spy:
             spy[0].launched += LAUNCH_SECONDS
         return [
@@ -161,9 +143,6 @@ def test_pass_holding_the_lock_reports_held_seconds(tmp_path: Path, lane: str, f
 
 @LANES
 def test_value_is_exactly_acquire_to_release(tmp_path: Path, lane: str, fake_host) -> None:
-    """The clock also moves before the lock is realized (after the handle is
-    minted) and after it is released but before the aggregate Event is built;
-    neither may leak into the reported value."""
     spy: list[_Phased] = []
     clock = _install_hosts(fake_host, spy)
     app = _app(tmp_path, lane, fleet_cap=4)
@@ -191,9 +170,6 @@ def test_pass_without_a_fleet_cap_omits_the_field(tmp_path: Path, lane: str, fak
 
 @LANES
 def test_dry_run_with_a_fleet_cap_omits_the_field(tmp_path: Path, lane: str, fake_host) -> None:
-    """A dry run releases the lock right after the governor and emits no
-    aggregate ``dispatch`` / ``dispatch_rework`` Event at all, so no Event may
-    carry the field."""
     _install_hosts(fake_host)
     app = _app(tmp_path, lane, fleet_cap=4, dry_run=True)
 
@@ -204,9 +180,6 @@ def test_dry_run_with_a_fleet_cap_omits_the_field(tmp_path: Path, lane: str, fak
 
 
 def test_rework_without_valid_prompts_reports_elapsed_so_far(tmp_path: Path, fake_host) -> None:
-    """The no-valid-rework-prompts ``dispatch_rework`` Event is built while the
-    lock is still held (the lane's ``finally`` releases it afterwards), so the
-    field there is the Host-clock time elapsed up to the emission."""
     spy: list[_Phased] = []
     clock = _install_hosts(fake_host, spy)
     app = _app(tmp_path, REWORK, fleet_cap=4)

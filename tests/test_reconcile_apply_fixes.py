@@ -1,12 +1,3 @@
-"""``reconcile.apply_fixes`` tests for the GitHub-state drift kinds.
-
-Split out of ``tests/test_reconcile.py`` (issue #1559, Track-1):
-label transitions, state finalization, reconcile-event payloads, and
-the generic fix machinery. The session/throttle/salvage lanes live in
-``tests/test_reconcile_drift_sessions.py``; the mergequeue and
-aviator lanes in their own subject modules.
-"""
-
 from __future__ import annotations
 
 import json
@@ -56,10 +47,6 @@ def test_apply_fixes_closed_unmerged_pr_removes_active_labels() -> None:
 
 
 def test_apply_fixes_issue_active_label_no_open_pr_adds_ready_label(tmp_path: Path) -> None:
-    """Issue #417 AC(b): mop-up --fix must add the ready label back, not only
-    remove the stale active one, so the issue actually becomes dispatchable
-    again instead of being left with no state-machine label at all.
-    """
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[_issue(30, [config.labels.in_progress])])
     state = empty_state()
@@ -87,7 +74,6 @@ def test_apply_fixes_issue_active_label_no_open_pr_adds_ready_label(tmp_path: Pa
 
 
 def test_apply_fixes_issue_active_label_with_open_pr() -> None:
-    """Issue #515: the --fix path must repair labels and update state status."""
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[_pr(3, "OPEN", head_ref="agent/issue-30-x")],
@@ -96,13 +82,6 @@ def test_apply_fixes_issue_active_label_with_open_pr() -> None:
     state = empty_state()
     state["issues"]["30"] = {
         "number": 30,
-        # Issue #1092: was "rework_requested", which now corroborates the
-        # needs_rework label and correctly suppresses the rule. The status is
-        # incidental scaffolding for this test -- its subject is the --fix
-        # APPLY path, not which statuses qualify -- so it is retargeted to a
-        # genuinely-stale status rather than the assertion being relaxed.
-        # test_detect_drift_skips_issue_whose_status_corroborates_the_label
-        # pins the behaviour that displaced it.
         "status": "dispatch_failed",
         "worker_pid": 12345,
     }
@@ -118,20 +97,11 @@ def test_apply_fixes_issue_active_label_with_open_pr() -> None:
 
     assert (30, config.labels.needs_rework) in gh.labels_removed
     assert (30, config.labels.pr_open) in gh.labels_added
-    # Issue #515 (generalized): PASSIVE_OPEN_STATUS -- not "approved" -- is
-    # the status this repair mirrors, instead of implying a review verdict
-    # was recorded. Distinct from the active "reviewing" review() writes
-    # (#955).
     assert new_state["issues"]["30"]["status"] == PASSIVE_OPEN_STATUS
     assert "worker_pid" not in new_state["issues"]["30"]
 
 
 def test_apply_fixes_terminal_state_stale_emits_reconcile_event_with_content() -> None:
-    """The generic unfixable-kind fallback in `apply_fixes` (precedented by
-    `snapshot_truncated`/`escalated_labels_converged`) must emit a
-    `"reconcile"` event whose payload carries the specific kind and the
-    parked issue's number -- asserting on content, not just that some event
-    fired."""
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[])
     state = empty_state()
@@ -153,7 +123,6 @@ def test_apply_fixes_terminal_state_stale_emits_reconcile_event_with_content() -
     assert payload["kind"] == "terminal_state_stale"
     assert payload["issue_number"] == 894
     assert "5.0 day" in payload["detail"]
-    # No GitHub label mutation for an alert-only kind.
     assert gh.labels_added == []
     assert gh.labels_removed == []
 
@@ -204,21 +173,12 @@ def test_apply_fixes_merged_outside_orchestrator_transitions_labels() -> None:
     new_state = apply_fixes(gh, state, drift, config)
 
     assert (10, config.labels.done) in gh.labels_added
-    # Issue #215: merged transition removes ALL other workflow labels, not just active
     for label in sorted(config.labels.workflow_labels - {config.labels.done}):
         assert (10, label) in gh.labels_removed
     assert new_state["prs"]["1"]["status"] == "merged"
 
 
 def test_apply_fixes_merged_outside_orchestrator_stamps_and_preserves_merged_at() -> None:
-    """Issue #747: ``apply_fixes`` must stamp ``merged_at`` when a PR transitions
-    non-merged -> merged via the ``merged_outside_orchestrator`` drift fix, and
-    must preserve an existing ``merged_at`` unchanged when the PR is already
-    recorded as merged. The latter is the issue-still-active re-run path, where
-    ``detect_drift`` re-emits the drift item even though state status is already
-    ``'merged'`` (see reconcile.detect_drift: ``state_status != "merged" or
-    issue_still_active``); the ``merged_at`` guard stops that re-run from
-    back-dating the original observation time."""
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[])
     drift = [
@@ -231,22 +191,15 @@ def test_apply_fixes_merged_outside_orchestrator_stamps_and_preserves_merged_at(
         )
     ]
 
-    # Genuine transition: prior status is not 'merged' -> merged_at is stamped.
     state = empty_state()
     state["prs"]["1"] = {"status": "reviewing"}
     new_state = apply_fixes(gh, state, drift, config)
     assert new_state["prs"]["1"]["status"] == "merged"
     stamped = new_state["prs"]["1"].get("merged_at")
     assert stamped is not None
-    assert stamped  # non-empty ISO 8601 timestamp
-    # The stamp is a real 'Z'-suffixed utc_now() value, not a stale literal.
+    assert stamped
     assert stamped.endswith("Z")
 
-    # Re-run where the PR is already recorded as merged (the issue-still-active
-    # path, where detect_drift re-emits the drift despite status == 'merged'):
-    # the original merged_at must be preserved unchanged, never back-dated.
-    # Derived from the real clock (one day in the past) so no date-window
-    # filter can ever rot this seed.
     original_merged_at = (
         (datetime.now(UTC) - timedelta(days=1))
         .replace(microsecond=0)
@@ -303,7 +256,6 @@ def test_apply_fixes_state_pr_missing_on_github_drops_entry() -> None:
 
 
 def test_apply_fixes_state_active_status_issue_closed_finalizes_state_and_labels() -> None:
-    """Issue #259: apply_fixes sets status closed and removes active labels."""
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[],
@@ -321,7 +273,6 @@ def test_apply_fixes_state_active_status_issue_closed_finalizes_state_and_labels
 
 
 def test_apply_fixes_state_active_status_issue_closed_idempotent() -> None:
-    """Issue #259: re-running reconcile on a finalized issue is a no-op."""
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[],
@@ -359,7 +310,6 @@ def test_apply_fixes_appends_reconcile_event() -> None:
 
 
 def test_apply_fixes_handles_quote_containing_label() -> None:
-    """Structured remove_labels means quote characters in label names don't parse ambiguously."""
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[])
     state = empty_state()
@@ -381,7 +331,6 @@ def test_apply_fixes_handles_quote_containing_label() -> None:
 
 
 def test_apply_fixes_clears_stale_dispatch_pending_claims() -> None:
-    """apply_fixes must clear stale dispatch_pending claims from state."""
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[])
     state = empty_state()
@@ -403,13 +352,11 @@ def test_apply_fixes_clears_stale_dispatch_pending_claims() -> None:
 
     new_state = apply_fixes(gh, state, drift, config)
 
-    # The stale claim should be removed from state
     assert "123" not in new_state["issues"]
-    assert "123" in state["issues"]  # Original state unchanged
+    assert "123" in state["issues"]
 
 
 def test_apply_fixes_snapshot_truncated_emits_reconcile_event() -> None:
-    """Issue #259 review: a truncated snapshot produces a warning event."""
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[])
     state = empty_state()
@@ -431,9 +378,7 @@ def test_apply_fixes_snapshot_truncated_emits_reconcile_event() -> None:
 
 
 def test_apply_fixes_multi_item_with_one_failed_label_write() -> None:
-    """Issue #125: apply_fixes should record failure when one label write fails."""
     config = OrchestratorConfig()
-    # Simulate a failed remove for one label
     gh = FakeGitHub(
         prs=[],
         issues=[],
@@ -441,7 +386,6 @@ def test_apply_fixes_multi_item_with_one_failed_label_write() -> None:
     )
     state = empty_state()
 
-    # Create multiple drift items
     drift = [
         DriftItem(
             kind="closed_unmerged_pr_active_labels",
@@ -466,30 +410,24 @@ def test_apply_fixes_multi_item_with_one_failed_label_write() -> None:
 
     new_state = apply_fixes(gh, state, drift, config)
 
-    # Both items should have been processed
     assert (20, config.labels.pr_open) in gh.labels_removed
     assert (20, config.labels.reviewing) in gh.labels_removed
     assert (30, config.labels.in_progress) in gh.labels_removed
 
-    # Check that the failure was recorded in the event
     reconcile_events = [e for e in new_state["events"] if e["kind"] == "reconcile"]
     assert len(reconcile_events) == 2
 
-    # The first event should have label_write_failed recorded
     first_event = reconcile_events[0]
     assert first_event["payload"]["kind"] == "closed_unmerged_pr_active_labels"
     assert "label_write_failed: true" in first_event["payload"]["fix_actions"]
 
-    # The second event should not have label_write_failed (it succeeded)
     second_event = reconcile_events[1]
     assert second_event["payload"]["kind"] == "issue_active_label_no_open_pr"
     assert "label_write_failed" not in " ".join(second_event["payload"]["fix_actions"])
 
 
 def test_apply_fixes_transition_failure_recorded_in_event() -> None:
-    """Issue #125: apply_fixes should record transition outcome when it fails."""
     config = OrchestratorConfig()
-    # Simulate a failed add during transition
     gh = FakeGitHub(
         prs=[],
         issues=[],
@@ -510,7 +448,6 @@ def test_apply_fixes_transition_failure_recorded_in_event() -> None:
 
     new_state = apply_fixes(gh, state, drift, config)
 
-    # Check that the transition outcome was recorded in the event
     reconcile_events = [e for e in new_state["events"] if e["kind"] == "reconcile"]
     assert len(reconcile_events) == 1
 
@@ -524,10 +461,6 @@ def test_apply_fixes_transition_failure_recorded_in_event() -> None:
 def test_apply_fixes_merged_pr_reaps_review_checkout_and_clears_dispatch_state(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """Issue #494: a PR merged externally while a reviewer dispatch is still
-    in-flight must have its isolated review checkout removed and its
-    review-dispatch state cleared during mop-up --fix.
-    """
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[_pr(1, "MERGED", head_ref="agent/issue-10-x")],
@@ -577,17 +510,12 @@ def test_apply_fixes_merged_pr_reaps_review_checkout_and_clears_dispatch_state(
     assert new_state["prs"]["1"]["reviewer_pid"] is None
     assert new_state["prs"]["1"]["reviewer_process_start_time"] is None
 
-    # Original state is never mutated in place.
     assert state["prs"]["1"]["review_dispatch_status"] == "review_dispatch_dispatched"
 
 
 def test_apply_fixes_merged_pr_defers_reap_while_reviewer_alive(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """Issue #504: a PR merged externally while its reviewer is alive must not
-    have its review checkout removed, dispatch claim cleared, or issue labels
-    transitioned until the reviewer exits.
-    """
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[_pr(1, "MERGED", head_ref="agent/issue-10-x")],
@@ -640,7 +568,6 @@ def test_apply_fixes_merged_pr_defers_reap_while_reviewer_alive(
     ]
     assert drift
 
-    # Live reviewer: defer the reap.
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: True)
     new_state = apply_fixes(gh, state, drift, config, repo_root=tmp_path)
 
@@ -650,7 +577,6 @@ def test_apply_fixes_merged_pr_defers_reap_while_reviewer_alive(
     assert new_state["prs"]["1"]["review_dispatch_status"] == "review_dispatch_dispatched"
     assert new_state["prs"]["1"]["status"] == "reviewing"
 
-    # Dead reviewer: proceed with the reap.
     removed_calls.clear()
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: False)
     new_state = apply_fixes(gh, state, drift, config, repo_root=tmp_path)
@@ -664,10 +590,6 @@ def test_apply_fixes_merged_pr_defers_reap_while_reviewer_alive(
 def test_apply_fixes_closed_unmerged_pr_defers_reap_while_reviewer_alive(
     monkeypatch, tmp_path: Path
 ) -> None:
-    """Issue #504: a PR closed without merging while its reviewer is alive
-    must not have its review checkout removed, dispatch claim cleared, or
-    active labels stripped until the reviewer exits.
-    """
     config = OrchestratorConfig()
     gh = FakeGitHub(
         prs=[_pr(2, "CLOSED", head_ref="agent/issue-20-x")],
@@ -720,7 +642,6 @@ def test_apply_fixes_closed_unmerged_pr_defers_reap_while_reviewer_alive(
     ]
     assert drift
 
-    # Live reviewer: defer the reap.
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: True)
     new_state = apply_fixes(gh, state, drift, config, repo_root=tmp_path)
 
@@ -728,7 +649,6 @@ def test_apply_fixes_closed_unmerged_pr_defers_reap_while_reviewer_alive(
     assert gh.labels_removed == []
     assert new_state["prs"]["2"]["review_dispatch_status"] == "review_dispatch_dispatched"
 
-    # Dead reviewer: proceed with the reap.
     removed_calls.clear()
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: False)
     new_state = apply_fixes(gh, state, drift, config, repo_root=tmp_path)
@@ -741,11 +661,6 @@ def test_apply_fixes_closed_unmerged_pr_defers_reap_while_reviewer_alive(
 
 
 def test_apply_fixes_dual_writes_reconcile_event_to_events_db(tmp_path: Path) -> None:
-    """``apply_fixes`` must pass ``state_path`` through to ``append_event`` --
-    without it, every reconcile fix (including aviator_stale_blocked re-queues)
-    is invisible to events.db and only survives in the capped 200-entry ring
-    in state.json (found via job-cannon audit: 39 merged_outside_orchestrator
-    fixes recorded in state.json, zero in events.db)."""
     config = OrchestratorConfig()
     gh = FakeGitHub(prs=[], issues=[])
     state = empty_state()
@@ -772,19 +687,6 @@ def test_apply_fixes_dual_writes_reconcile_event_to_events_db(tmp_path: Path) ->
 
 
 def test_apply_fixes_has_no_dry_run_parameter() -> None:
-    """Issue #1051: ``apply_fixes`` must NOT accept a ``dry_run`` parameter.
-
-    The dry-run invariant for ``mop-up --fix`` is enforced at a single point --
-    the ``if fix and not dry_run and drift:`` gate in ``_reconcile_locked``
-    (workflow.py), which short-circuits before ``apply_fixes`` is ever called.
-    Adding a ``dry_run`` parameter to ``apply_fixes`` would create unreachable
-    dead code: the caller guarantees ``dry_run`` is False on every code path
-    that reaches ``apply_fixes``, so any ``dry_run``-conditional branch inside
-    it can never fire from a real CLI invocation. This test locks in the
-    single-point-of-enforcement design so the dead-code pattern is not
-    reintroduced (e.g. by a PR that threads ``dry_run`` into ``apply_fixes``
-    without also restructuring the caller gate to let it through).
-    """
     import inspect
 
     sig = inspect.signature(apply_fixes)

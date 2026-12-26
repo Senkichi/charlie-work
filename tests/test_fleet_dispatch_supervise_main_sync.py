@@ -1,5 +1,3 @@
-"""main-sync runs as a pass step in ``run_fleet_supervise`` (docs/specs/main-sync.md)."""
-
 from __future__ import annotations
 
 from pathlib import Path

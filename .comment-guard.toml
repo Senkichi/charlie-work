@@ -1,0 +1,2 @@
+[prose]
+directive_patterns = ['write-gate-exempt\(issue=', 'event-consumer:']

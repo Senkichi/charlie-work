@@ -1,10 +1,3 @@
-"""Needs-me rows for the Now model: Operator queue, human-needed PRs, alarms, stale sources.
-
-Commands use only subcommands that exist in ``cli.py`` (``verdict``, ``unescalate``,
-``fleet resume``);
-``tests/test_dashboard_now_model.py`` parses each through ``cli.build_parser``.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -28,13 +21,10 @@ from .sources import _parse_utc
 
 _SEVERITY_RANK = {"anomaly": 0, "action": 1, "warn": 2}
 
-# ``verdict --decision`` choices (cli.py); left as a placeholder because the decision is
-# the operator's judgment call -- the row must not pre-answer it.
 _DECISION_PLACEHOLDER = "<approved|request_changes|blocked>"
 
 
 def _cli(repo: RepoRead, *args: str) -> str:
-    """A copy-paste ``charlie`` command targeting ``repo`` (``--repo`` is a global flag)."""
     return join_command(["charlie", "--repo", repo.repo_root, *args])
 
 
@@ -67,7 +57,6 @@ def needs_me_items(
             title = str(issue.get("title") or "")
             if number is None:
                 if labels.operator_queue in have or labels.human_needed in have:
-                    # Never coerce to #0: a command aimed at issue 0 looks valid and is wrong.
                     items.append(
                         NeedsMeItem(
                             "alarm",
@@ -103,8 +92,6 @@ def needs_me_items(
                             repo.key,
                             age(number),
                             f"Human needed: PR #{pr} (issue #{number}) awaits an operator verdict",
-                            # Recording the verdict is the remedy; unescalate only voids a
-                            # valid verdict and re-reviews from scratch, so it is secondary.
                             f"{_cli(repo, 'verdict', '--pr', str(pr), '--decision')} "
                             f"{_DECISION_PLACEHOLDER}",
                             True,
@@ -126,9 +113,6 @@ def needs_me_items(
                         )
                     )
     for item in sources.foreman_items:
-        # The item's own ``command`` is the foreman's suggested remedy; without
-        # one the remedy is to answer the item, prefilled with the recommended
-        # option index when the foreman marked one.
         command = item.command
         if command is None:
             choose = str(item.recommended) if item.recommended is not None else "<answer>"
@@ -210,8 +194,6 @@ def needs_me_items(
                     False,
                 )
             )
-    # Group (the decision), then anomalies before actions before warnings; oldest first
-    # within a tier (unknown ages last), then repo, issue number, reason as tie-breaks.
     return tuple(
         sorted(
             (replace(i, group=_group(i)) for i in items),
@@ -228,11 +210,9 @@ def needs_me_items(
 
 
 def _group(item: NeedsMeItem) -> str:
-    """The decision the operator makes for ``item`` (single point of grouping)."""
     if item.kind == "operator_queue":
         return "Operator queue"
     if item.kind == "human_needed":
-        # A PR parked for a verdict is a different decision than a bare issue.
         return "Awaiting your verdict" if item.secondary_command else "Human needed"
     if item.kind == "foreman_item":
         return "Foremen"
@@ -240,7 +220,6 @@ def _group(item: NeedsMeItem) -> str:
 
 
 def group_summaries(items: Sequence[NeedsMeItem]) -> tuple[GroupSummary, ...]:
-    """One summary per group, in display order; oldest = max known row age."""
     out: list[GroupSummary] = []
     for name in NEEDS_ME_GROUPS:
         rows = [i for i in items if i.group == name]

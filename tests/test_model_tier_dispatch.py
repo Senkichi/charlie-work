@@ -1,11 +1,3 @@
-"""TIS-CW-6: a ``model:<tier>`` label routes a worker launch through the real launch gate.
-
-The chain is sonnet (primary) -> swe-2 (devin) -> opus. An issue labelled
-``model:opus`` launches on the opus entry in both the fresh and the rework
-lane; an unlabelled one launches on the primary (the fleet's default tier); a
-tier the chain cannot serve launches on the normal chain and says why.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -70,7 +62,6 @@ def _app(
 
 
 def _spy(fake_host) -> list[tuple[AdapterSettings, SessionRequest]]:
-    """Fake ``dispatch_sessions`` that writes the sidecar a real launch would."""
     calls: list[tuple[AdapterSettings, SessionRequest]] = []
 
     def _fake(_repo_root, _manifest, _results, settings, requests):
@@ -108,7 +99,6 @@ def _run(app: OrchestratorApp, lane: str) -> Any:
 
 
 def _launched(calls: list[tuple[AdapterSettings, SessionRequest]]) -> dict[int, tuple[str, str]]:
-    """Issue number -> the (harness, model) its launch pins, read from the adapter carriers."""
     out = {}
     for settings, request in calls:
         model = (
@@ -126,7 +116,6 @@ def _events(app: OrchestratorApp, kind: str) -> list[dict[str, Any]]:
 
 @LANES
 def test_model_opus_label_launches_on_the_opus_entry(tmp_path: Path, fake_host, lane: str) -> None:
-    """The rollout step 5 canary, in miniature."""
     calls = _spy(fake_host)
     app = _app(tmp_path, lane)
     result = _run(app, lane)
@@ -134,7 +123,6 @@ def test_model_opus_label_launches_on_the_opus_entry(tmp_path: Path, fake_host, 
     [payload] = _events(app, "worker_model_tier_selected")
     assert (payload["tier"], payload["numbers"], payload["chain_index"]) == ("opus", [123], 2)
     assert (payload["harness"], payload["model"]) == OPUS.key
-    # Routing is not a quota fallback, and nothing fell back.
     assert _events(app, "role_fallback_selected") == []
     assert _events(app, "worker_model_tier_fallback") == []
     sidecar = role_quota_ledger.sidecar_path_for(app._layout.sessions_dir, OPUS.harness, 123)
@@ -202,8 +190,6 @@ def test_a_restricted_tier_falls_back_to_the_normal_chain(tmp_path: Path, fake_h
 def test_a_mixed_batch_launches_each_tier_on_its_entry_and_keeps_one_manifest(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """The boundary launch stays paced at the configured stagger -- recorded,
-    never slept out (the pacing test asserts the number; this test only records)."""
     sleeps: list[float] = []
     monkeypatch.setattr("charlie_work.worker_launch_gate.time.sleep", sleeps.append)
     calls = _spy(fake_host)
@@ -225,7 +211,6 @@ def test_a_mixed_batch_launches_each_tier_on_its_entry_and_keeps_one_manifest(
 def test_a_mixed_batch_paces_the_launch_between_tier_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
-    """The tier split must not drop the launch stagger at the group boundary."""
     import dataclasses
 
     calls = _spy(fake_host)

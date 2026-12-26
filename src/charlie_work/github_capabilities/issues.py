@@ -1,21 +1,3 @@
-"""Issues capability: issue read/close and dependency surface (Track 2, #1585).
-
-Cluster F of the design doc's capability segmentation (Section 3.1):
-``close_issue``, ``issue_view``, ``issue_list``, ``issue_dependencies``,
-``are_issues_open``.
-
-Track 2, issue #1591; design doc Section 5, L07: all five Cluster F members
-move here verbatim. ``are_issues_open`` and ``issue_view`` move together as a
-unit (the must-not-split constraint): ``are_issues_open``'s thread-pool
-fallback builds a closure that calls ``self.issue_view`` inside the pool, so
-``issue_view`` must live on the same collaborator for that call to resolve on
-``self`` (the ``Issues`` instance) rather than crossing a thread boundary back
-through the owner delegate. ``issue_dependencies`` calls
-``self._graphql_issue_dependencies``/``self._graphql_issue_states``, which stay
-on the owner until L09 and resolve through ``CapabilityCollaborator.__getattr__``
-either way, so they do NOT move in this leaf.
-"""
-
 from __future__ import annotations
 
 import logging
@@ -23,17 +5,6 @@ from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
-# ``ci_fleet.github.GitHubError`` is imported directly here, not re-derived
-# through ``charlie_work.github`` or ``_base.py``: ``close_issue``,
-# ``are_issues_open`` and ``issue_dependencies`` (moved below) catch it, and
-# identity matters -- ``github.py``'s own load-bearing comment on its
-# ``GitHubError`` re-export (Track 2, issue #1585) explains why a local
-# re-declaration would be a structurally-identical but *unrelated* exception
-# type that no existing ``except GitHubError`` handler would catch.
-# ``ci_fleet.github`` has no dependency on ``charlie_work``, so importing it
-# directly here carries no circular-import risk (unlike ``charlie_work.github``
-# itself, which imports ``github_capabilities`` before its own definitions are
-# ready). Mirrors ``pull_requests.py``'s L06 precedent for the same reasoning.
 from ci_fleet.github import GitHubError
 
 from .. import layout
@@ -59,57 +30,19 @@ from .unresolved_issue_baseline import settle_reported
 from ..instrumentation import log_event
 
 if TYPE_CHECKING:
-    # Runtime import would cycle (github.py imports this module to build the
-    # GitHubLike union); ``get_github_issue_dependencies``'s ``gh: GitHubLike``
-    # annotation is a bare string under ``from __future__ import annotations``
-    # and is never evaluated, so the TYPE_CHECKING-only import is all it needs.
-    # ``GitHub`` is needed only for ``Issues.__init__``'s ``owner`` annotation
-    # (mirroring ``_base.py``'s own TYPE_CHECKING-only import) and is equally
-    # unevaluated.
     from charlie_work.github import GitHub, GitHubLike
 
 logger = logging.getLogger(__name__)
 
-# Module-level constants for gh --json field lists, moved verbatim from
-# ``github.py`` alongside ``issue_list``/``issue_view`` (Track 2, issue #1591;
-# design doc Section 5, L07). ``issue_list``'s body references
-# ``ISSUE_LIST_FIELDS`` and ``issue_view``'s body references
-# ``ISSUE_VIEW_FIELDS`` as bare globals, so both must be bound in this module's
-# globals. Re-exported through ``github_capabilities/__init__.py`` and
-# re-imported into ``github.py`` (nothing there uses them directly anymore
-# now that ``validate_field_lists`` moved to ``transport.py`` in L09, but
-# ``doctor.py``/``test_github.py``/``test_doctor.py`` still read them via
-# ``charlie_work.github.ISSUE_LIST_FIELDS``/``ISSUE_VIEW_FIELDS``) and
-# directly into ``transport.py`` (Track 2, issue #1593; design doc Section 5,
-# L09), which imports them from here rather than re-deriving a second copy --
-# the same re-export pattern already used for
-# ``PR_LIST_FIELDS``/``LABEL_LIST_FIELDS``.
 ISSUE_LIST_FIELDS = "number,title,url,body,labels,author,createdAt,updatedAt,state"
 ISSUE_VIEW_FIELDS = (
     "number,title,url,body,labels,assignees,author,comments,createdAt,updatedAt,state"
 )
 
-# Fan-out width for the per-issue ``issue_view`` fallback in
-# ``are_issues_open`` (issue #870). Moved verbatim from ``github.py`` alongside
-# ``are_issues_open`` (Track 2, issue #1591; design doc Section 5, L07). No
-# other ``github.py`` consumer referenced this constant (only ``are_issues_open``
-# did), so it is relocated *without* a re-export -- mirroring ``pull_requests.py``'s
-# private ``_PR_URL_RE``.
-#
-# The network round trip dominates each per-issue state check (~1-7s observed),
-# so this is a fan-out width, not a CPU budget -- picked to keep well clear of
-# GitHub's secondary rate limits while still cutting a serial N x ~2s loop down
-# substantially.
 _MAX_ISSUE_STATE_WORKERS = 8
 
 
 def _current_repo_slug(gh: Any) -> str | None:
-    """``owner/name`` of ``gh``'s repo, or None when it cannot be determined.
-
-    Test doubles have no ``_repo_owner_name``; a failed remote lookup is a
-    ``GitHubError``. Either way the caller treats a qualified dependency as
-    foreign (see ``make_blocker``), which is the fail-closed direction.
-    """
     try:
         owner, name = gh._repo_owner_name()
     except (AttributeError, GitHubError, TypeError, ValueError):
@@ -119,38 +52,6 @@ def _current_repo_slug(gh: Any) -> str | None:
 
 # why: re-exported into charlie_work.github so legacy import and patch paths resolve here.
 def get_github_issue_dependencies(gh: GitHubLike, issue_number: int) -> list[int]:
-    """Fetch GitHub's native issue dependencies (blocked_by relationships).
-
-    Uses the GitHub API to check for issue dependencies. Tolerates 404/410 errors
-    for repos that don't have the feature enabled. Returns an empty list on any
-    error (fail-open for compatibility).
-
-    Issue #2005: a dependency that lives in another repository is returned as
-    a ``CrossRepoBlocker`` (an ``int`` qualified by its ``owner/name``); a
-    same-repo dependency stays a plain ``int``.
-
-    Successful resolutions (a real dependency list, including a legitimate
-    empty one, and the 404/410 "feature not available" case) are cached in
-    ``gh``'s pass-scoped ``_list_cache`` keyed ``("issue_dependencies",
-    issue_number)`` -- issue #870 found this call, made once per ready issue
-    with zero caching, serial and uncached, was the single largest cost of
-    `fleet status` (~140s of a ~184s run for 62 issues). Transient failures
-    are deliberately NOT cached: caching a fail-open `[]` would silently
-    erase a real dependency edge for the rest of this pass, which is a
-    correctness change, not just a performance one -- so a transient error
-    is retried on the next lookup within the same pass instead of being
-    locked in.
-
-    Args:
-        gh: GitHub client instance. Duck-typed test doubles without a
-            ``_list_cache`` attribute (several exist in tests/test_charlie_work.py,
-            predating this cache) are tolerated -- caching is simply skipped
-            for them rather than raising.
-        issue_number: The issue number to check dependencies for
-
-    Returns:
-        List of issue numbers that block this issue via GitHub's native API
-    """
     cache = getattr(gh, "_list_cache", None)
     cache_key = ("issue_dependencies", issue_number)
     if cache is not None:
@@ -177,19 +78,10 @@ def get_github_issue_dependencies(gh: GitHubLike, issue_number: int) -> list[int
         )
         return []
     elif isinstance(value, dict):
-        # 404/410 error response — feature not available on this repo. This
-        # is a stable, successful resolution (not a transient error), so it's
-        # safe and correct to cache.
         if cache is not None:
             cache[cache_key] = []
         return []
     elif isinstance(value, list):
-        # Extract issue numbers from the dependency list — a real, successful
-        # resolution, cached.
-        # Issue #2005: a dependency in another repo keeps its repo identity
-        # (``CrossRepoBlocker``) instead of collapsing to a bare number.
-        # The current repo is resolved only if some dependency is qualified
-        # (it costs a ``git remote`` call on a cold cache).
         current_repo: str | None = None
         current_repo_resolved = False
         deps: list[int] = []
@@ -205,7 +97,6 @@ def get_github_issue_dependencies(gh: GitHubLike, issue_number: int) -> list[int
             cache[cache_key] = deps
         return deps
     else:
-        # Unexpected type — fail open with warning. Not cached.
         logger.warning(
             "GitHub dependencies API returned unexpected type %s for issue #%d - treating as no dependencies",
             type(value),
@@ -216,8 +107,6 @@ def get_github_issue_dependencies(gh: GitHubLike, issue_number: int) -> list[int
 
 @runtime_checkable
 class IssuesLike(Protocol):
-    """Structural interface for issue read/close/write/dependency operations."""
-
     def close_issue(self, number: int) -> bool: ...
 
     def issue_view(self, number: int, *, fields: str | None = None) -> dict[str, Any]: ...
@@ -234,69 +123,11 @@ class IssuesLike(Protocol):
 
 
 class Issues(CapabilityCollaborator):
-    """Issue read/close/dependency capability collaborator.
-
-    ``are_issues_open`` and ``issue_view`` move together (the must-not-split
-    constraint): ``are_issues_open``'s thread-pool fallback closure calls
-    ``self.issue_view``, which -- because ``issue_view`` is now a real lexical
-    method on this collaborator -- resolves on ``self`` (the ``Issues``
-    instance) rather than crossing the thread boundary back through the owner
-    delegate. A class-level ``monkeypatch.setattr(GitHub, "issue_view", ...)``
-    therefore no longer intercepts that specific internal call (it does still
-    intercept external ``gh.issue_view(...)`` calls via the delegate); this
-    interception-path relocation is disclosed in the L07 PR body.
-
-    ``issue_dependencies`` calls ``self._graphql_issue_dependencies`` /
-    ``self._graphql_issue_states`` (transport internals staying on the owner
-    until L09) and, in its fallback, the module-level
-    ``get_github_issue_dependencies`` relocated above. ``are_issues_open``
-    likewise calls ``self._graphql_issue_states`` on the owner. Several bodies
-    also reference module-level bare globals relocated alongside them:
-    ``issue_list`` uses ``_LIST_LIMIT`` (from ``._base``) and
-    ``ISSUE_LIST_FIELDS``; ``issue_view`` uses ``ISSUE_VIEW_FIELDS``;
-    ``are_issues_open`` uses ``_MAX_ISSUE_STATE_WORKERS`` and
-    ``ThreadPoolExecutor``; ``close_issue``/``are_issues_open``/
-    ``issue_dependencies`` catch ``GitHubError`` (imported directly from
-    ``ci_fleet.github`` -- see this module's import block). Design doc Section
-    3.3 covers only ``self.<attr>`` forwarding, not bare-global runtime symbols
-    in moved bodies; this is the same disclosed design-gap resolution that
-    recurs identically in L04/L05/L06.
-    """
-
     def __init__(self, owner: GitHub) -> None:
         super().__init__(owner)
-        # Issue #1933 rework: per-number edge baseline for the
-        # ``github_issue_state_partial_fallback`` telemetry event -- the
-        # set of issue numbers already reported as unresolved by a batch
-        # observation. A number leaves the set only when a later batch
-        # positively resolves it; an unrelated clean batch (one that never
-        # named the stale number) leaves the set untouched, so a persistent
-        # stale blocker fires once instead of once per batch observation.
-        # The earlier single-frozenset signature did reset on any unrelated
-        # clean batch, and with multiple are_issues_open calls per pass
-        # (github_ops_blockers prefetch, backlog_reachability per-issue,
-        # blocker_cycles) the same stale blocker refired every pass.
-        # Lives on the collaborator instance, NOT in ``_list_cache``:
-        # ``_list_cache`` is cleared every pass
-        # (``repo_meta.invalidate_list_cache``), so cache-resident state
-        # could never dedupe the event even within one instance's
-        # lifetime.
-        # Issue #2901: this set is no longer the source of truth. The fleet
-        # supervisor builds a fresh GitHub per repo on every pass
-        # (``fleet_dispatch.fleet_loop``), so an instance-lifetime baseline
-        # was empty at the start of each pass and a persistent stale blocker
-        # reported once per pass (2,081 rows in a week in one consumer
-        # repo). The durable baseline is the per-repo sidecar owned by
-        # ``unresolved_issue_baseline``; this set is only the degraded-mode
-        # fallback ``are_issues_open`` uses when that sidecar cannot be
-        # written. An instance attribute never lands in ``vars(Issues)`` --
-        # ``github_delegation._routable_members`` only yields class-level
-        # callables -- so adding it changes neither ``_ROUTES`` nor
-        # ``GitHub``'s surface.
         self._partial_fallback_reported: set[int] = set()
 
     def issue_list(self, labels=None, state=None) -> list[dict[str, Any]]:
-        # Normalize labels for caching and arg building; support legacy str signature.
         if isinstance(labels, str):
             label_tuple = (labels,)
         elif labels is None:
@@ -311,10 +142,6 @@ class Issues(CapabilityCollaborator):
 
         label_str = ", ".join(label_tuple) if label_tuple else "all"
         if effective_state == "open" and rest_issue_list_enabled():
-            # Issue #2443: ONE paged REST read of every open issue per pass
-            # (ETag-cached, so an unchanged repo pays only 304s); every
-            # label-specific query is a local filter over it. A REST failure
-            # falls back to the GraphQL read below, per call, with an event.
             base_key = ("issue_list", "open", ())
             failed_key = ("issue_list", "open", "rest_failed")
             all_open = self._list_cache.get(base_key)
@@ -324,8 +151,6 @@ class Issues(CapabilityCollaborator):
                 except GitHubError as exc:
                     logger.warning("REST open-issue list failed, using GraphQL: %s", exc)
                     emit_fallback(self, exc)
-                    # Per-pass marker: one REST attempt and one event per pass,
-                    # not one per label query (the cache is cleared each pass).
                     self._list_cache[failed_key] = True
                 else:
                     self._list_cache[base_key] = all_open
@@ -365,12 +190,6 @@ class Issues(CapabilityCollaborator):
         return result if isinstance(result, dict) else {}
 
     def close_issue(self, number: int) -> bool:
-        """Close an issue. Idempotent — returns True even if already closed.
-
-        PATCHes the issue state. Returns True on success, False on failure.
-        Never raises — per-issue failures are reported as values and must not
-        abort a batch operation.
-        """
         try:
             send_text(
                 self,
@@ -383,13 +202,6 @@ class Issues(CapabilityCollaborator):
             return False
 
     def _foreign_blocker_is_open(self, blocker: CrossRepoBlocker) -> bool:
-        """Open/closed state of a cross-repo blocker, in the blocker's own repo.
-
-        Fail closed (issue #2005): any lookup failure or unrecognised payload
-        counts as open, so an unverifiable prerequisite keeps blocking. Only a
-        definite ``state`` is cached (pass-scoped ``_list_cache``), so a
-        failure is retried on the next lookup rather than locked in.
-        """
         cache_key = ("issue_open", blocker.repo, int(blocker))
         cached = self._list_cache.get(cache_key)
         if cached is not None:
@@ -413,27 +225,6 @@ class Issues(CapabilityCollaborator):
         return is_open
 
     def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
-        """Check which of the given issue numbers are currently open.
-
-        Returns a set of issue numbers that are open. Issues that don't exist
-        or are closed are not included in the result. This is used for the
-        dependency gate to check if blocker issues are still open.
-
-        Per-issue-number results are cached in the pass-scoped ``_list_cache``
-        (keyed ``("issue_open", number)``). Cache misses are first resolved in
-        a single batched GraphQL query (one subprocess for the whole set). The
-        batch tolerates per-node failures (issue #1933): numbers the batch
-        could not resolve come back absent from its result, and the parallel
-        per-``issue_view`` fallback runs over exactly those numbers rather
-        than the whole set. Only a whole-query failure still falls back for
-        every uncached number.
-
-        Args:
-            issue_numbers: List of issue numbers to check
-
-        Returns:
-            Set of issue numbers that are currently open
-        """
         if not issue_numbers:
             return set()
 
@@ -441,7 +232,6 @@ class Issues(CapabilityCollaborator):
         uncached: list[int] = []
         for number in issue_numbers:
             if isinstance(number, CrossRepoBlocker):
-                # Issue #2005: resolved in its own repo, never by bare number.
                 if self._foreign_blocker_is_open(number):
                     open_issues.add(number)
                 continue
@@ -471,21 +261,6 @@ class Issues(CapabilityCollaborator):
             unresolved = [number for number in uncached if number not in states]
             fresh: frozenset[int] = frozenset()
             if not batch_failed:
-                # Per-number edge tracking: a number this batch positively
-                # resolved leaves the baseline, so a later re-stale of that
-                # number is a fresh edge. Numbers this batch never named leave
-                # it untouched -- an unrelated clean batch must NOT reset the
-                # baseline (the round-2 review finding: with multiple
-                # are_issues_open calls per pass, clearing on any clean batch
-                # refired the same stale blocker every pass). Whole-batch
-                # failures neither emit nor disturb the baseline.
-                #
-                # The baseline is durable (issue #2901): the fleet supervisor
-                # rebuilds this client every pass, so an instance-local set
-                # re-reported a persistent stale number on every one of them.
-                # ``settle_reported`` returns the numbers that were not yet
-                # in the sidecar baseline -- or ``None`` when the sidecar is
-                # unusable, in which case the instance-local set decides.
                 state_path = circuit_breaker_state_path(self.runtime, self.repo_root)
                 durable_fresh = settle_reported(
                     layout.issue_state_unresolved_path(state_path.parent),
@@ -516,7 +291,6 @@ class Issues(CapabilityCollaborator):
                             {"unresolved": unresolved, "requested": len(uncached)},
                         )
 
-                # Fallback to the previous parallel per-issue view fetch.
                 def _fetch_state(number: int) -> tuple[int, bool]:
                     try:
                         issue = self.issue_view(number)
@@ -535,15 +309,6 @@ class Issues(CapabilityCollaborator):
         return open_issues
 
     def issue_dependencies(self, issue_numbers: list[int]) -> dict[int, list[int]]:
-        """Fetch GitHub-native blocked-by relationships for a list of issues.
-
-        Uses a single batched GraphQL query (or a small number of chunked
-        queries for large backlogs) instead of one REST API call per issue.
-        Mirrors the fail-open contract of ``get_github_issue_dependencies``:
-        if the batched query cannot be built or fails, falls back to the
-        original per-issue REST calls and returns whatever was successfully
-        resolved.
-        """
         if not issue_numbers:
             return {}
 
@@ -555,8 +320,6 @@ class Issues(CapabilityCollaborator):
                 exc_info=True,
             )
 
-        # Fallback to the original per-issue REST endpoint, preserving the
-        # warm-cache contract for callers that later call get_github_issue_dependencies.
         result: dict[int, list[int]] = {}
         for number in issue_numbers:
             deps = get_github_issue_dependencies(self, number)
@@ -564,17 +327,6 @@ class Issues(CapabilityCollaborator):
         return result
 
     def create_issue(self, title: str, body: str, labels: Sequence[str] = ()) -> int | None:
-        """Create a GitHub issue. Returns the new issue number, or ``None``.
-
-        Written for the foreman's Apply step (issue #3116, ADR-0010); nothing
-        calls it yet. Errors come back as values -- ``None`` on a transport
-        failure, on a secret-guard refusal, or in dry-run (a mutation returns
-        the failure value, not a fake number -- unlike ``pr_create``'s
-        historical ``0``, a made-up issue number is worse than no number).
-        The outbound secret guard (issue #1505) scans title and body before
-        anything leaves the process, exactly as ``pr_create`` does.
-        ``labels`` pass through verbatim: no label string is invented here.
-        """
         if self.dry_run:
             return None
         try:
@@ -585,8 +337,6 @@ class Issues(CapabilityCollaborator):
                 state_dir=getattr(self.runtime, "state_dir", None),
             )
         except OutboundBodyGuardError as exc:
-            # Fail closed in this surface's vocabulary: a guard that cannot
-            # run is a guard that cannot pass text through.
             logger.warning("gh issue create refused: %s", exc)
             return None
         if matches:
@@ -619,15 +369,6 @@ class Issues(CapabilityCollaborator):
         return number
 
     def edit_issue_body(self, number: int, body: str) -> bool:
-        """Replace issue ``number``'s body. Returns True on success.
-
-        The ``amend_issue`` counterpart of ``create_issue`` (issue #3116,
-        ADR-0010); PATCHes the issue's ``body`` field only. ``False`` on a
-        transport failure, a secret-guard refusal, or in dry-run -- the same
-        failure vocabulary as ``create_issue``. The guard scans the outgoing
-        body first: an edited body lands in the same visible edit history
-        the #694 incident made unrecoverable.
-        """
         if self.dry_run:
             return False
         try:

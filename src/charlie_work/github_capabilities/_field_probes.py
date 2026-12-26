@@ -1,13 +1,3 @@
-"""Schema probes behind ``Transport.validate_field_lists`` (ADR-0006, B13).
-
-Each registered field list becomes one cheap request (``first:1`` for a list,
-``number:0`` for a view) sent through the guarded transport. GitHub validates a
-GraphQL selection before it executes anything, so an unknown field comes back
-as an ``undefinedField`` error naming it, while a clean schema answers a
-``number:0`` view with NOT_FOUND. ``probe_verdict`` reads that outcome as a
-value; the caller decides whether to raise.
-"""
-
 from __future__ import annotations
 
 import re
@@ -26,22 +16,12 @@ from .pull_requests import MERGED_PR_LIST_FIELDS, PR_LIST_FIELDS, PR_VIEW_FIELDS
 Probe = JsonRead | RunListRead | RestRequest
 
 _FIELD_IN_MESSAGE = re.compile(r"Field '([^']+)'")
-# Statuses that say GitHub (or our access to it) is unavailable, never that a field was
-# rejected: 0 = no HTTP exchange, 401 = bad/expired token, 403 = primary or secondary
-# rate limit or a permission gap, 404 = repository not visible, 429 = rate limited.
 _UNAVAILABLE_STATUSES = (0, 401, 403, 404, 429)
 _UNMAPPED = re.compile(r"^unknown (?:--json|run) field\(s\)(?: for [a-z]+)?: (.+)$")
 
 
 @dataclass(frozen=True)
 class ProbeVerdict:
-    """What one probe proved: ``rejected`` fields, a transport ``skip``, or a ``detail``.
-
-    Only ``rejected`` is evidence that a configured field list is wrong. ``skip`` (GitHub
-    unavailable: transport failure, auth, quota) and a bare ``detail`` (inconclusive) are
-    both non-evidence, so the caller must not turn either into a startup error (#1833).
-    """
-
     rejected: tuple[str, ...] | None = None
     skip: bool = False
     detail: str = ""
@@ -50,7 +30,6 @@ class ProbeVerdict:
 def field_list_probes(
     reconcile_pr_fields: str, reconcile_issue_fields: str
 ) -> list[tuple[str, str, Probe]]:
-    """``(constant name, fields, probe)`` for every registered list."""
     return [
         (
             "ISSUE_LIST_FIELDS",
@@ -113,7 +92,6 @@ def _rejected_fields(response: Response) -> tuple[str, ...]:
 
 
 def probe_verdict(outcome: Outcome) -> ProbeVerdict:
-    """Read one probe's outcome. All-default (``ProbeVerdict()``) means the list is valid."""
     if isinstance(outcome, TransportFailure):
         if outcome.kind is not FailureKind.ADAPTER_DEFECT:
             return ProbeVerdict(skip=True, detail=failure_text(outcome))
@@ -121,7 +99,7 @@ def probe_verdict(outcome: Outcome) -> ProbeVerdict:
         if unmapped:
             return ProbeVerdict(rejected=tuple(n.strip() for n in unmapped.group(1).split(",")))
         if outcome.detail.startswith("no "):
-            return ProbeVerdict()  # a view of #0 answered with no node: the schema accepted it
+            return ProbeVerdict()
         return ProbeVerdict(detail=failure_text(outcome))
     if outcome.ok:
         return ProbeVerdict()

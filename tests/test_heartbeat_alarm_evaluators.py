@@ -1,14 +1,3 @@
-"""Exact-value tests for the pure alarm evaluators (``charlie_work.heartbeat_alarms``
-and ``heartbeat_alarms_fleet``): ``now``/``baseline`` injected, boundaries at the
-thresholds, and a real-writer round trip (``log_event`` -> events.db rows ->
-``eval_*``) so the row shape the readers pass is the shape the writer produces.
-
-File name note: deliberately not test_heartbeat_alarms.py -- that basename would make
-test_dormant_fleet_marking demand a rollback_path marker, but the leaf is not a
-rollback island: scripts/heartbeat_*.py consume it (guarded import) and the
-dashboard will import it from src/.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -48,9 +37,6 @@ class _Report:
         self.lines.append(("anomaly", check, detail))
 
 
-# --- parse_iso / new_event_rows / Finding / emit -----------------------------
-
-
 def test_parse_iso_handles_z_none_and_garbage() -> None:
     assert ha.parse_iso("2026-10-01T12:00:00Z") == NOW
     assert ha.parse_iso(None) is None
@@ -82,11 +68,8 @@ def test_emit_maps_severity_to_report_lines() -> None:
     assert rep.lines == [("ok", "a", "facts"), ("warn", "b", "w"), ("anomaly", "c", "z")]
 
 
-# --- event evaluators ---------------------------------------------------------
-
-
 def test_error_events_ok_when_nothing_new() -> None:
-    rows = [(_iso(BASE), "self_deploy_alarm")]  # exactly at baseline -> not new
+    rows = [(_iso(BASE), "self_deploy_alarm")]
     assert ha.eval_error_events("o/r", rows, BASE) == ha.Finding(
         "error-events o/r", "o/r", "ok", "", "error_rows=1 new_since_last_beat=0"
     )
@@ -203,9 +186,6 @@ def test_mergequeue_stalled_lists_new_prs_only() -> None:
     assert ha.eval_mergequeue_stalled("o/r", rows[3:], BASE).severity == "ok"
 
 
-# --- freshness evaluators: boundary at the threshold ---------------------------
-
-
 def test_loop_pass_freshness_boundary_is_strictly_greater() -> None:
     ha_min = haf.LOOP_PASS_STALE_MINUTES
     at = _iso(NOW - timedelta(minutes=ha_min))
@@ -254,7 +234,6 @@ def _hb(**kw: object) -> dict[str, object]:
 
 
 def test_supervisor_heartbeat_threshold_is_twice_pass_timeout() -> None:
-    # threshold = 2 * 1800s = 60m: exactly 60m old is still OK, 61m is stale.
     ok = haf.eval_supervisor_heartbeat(_hb(), NOW)
     assert (ok.severity, ok.facts) == (
         "ok",
@@ -275,11 +254,9 @@ def test_supervisor_heartbeat_exited_cleanly_variant_and_fallbacks() -> None:
     assert f.detail.startswith(
         "supervisor exited cleanly at E but has not restarted in 300m (threshold=60m)"
     )
-    # no max_pass_runtime_seconds -> full_pass_interval_seconds (300s -> 10m threshold)
     data = _hb(full_pass_interval_seconds=300)
     del data["max_pass_runtime_seconds"]
     assert "pass_timeout=300s" in haf.eval_supervisor_heartbeat(data, NOW).detail
-    # neither -> default 1800
     del data["full_pass_interval_seconds"]
     assert haf.eval_supervisor_heartbeat(data, NOW).facts.endswith("pass_timeout=1800s")
 
@@ -310,9 +287,6 @@ def test_wedge_kill_loop_lookback_boundary_is_inclusive() -> None:
     assert haf.eval_wedge_kill_loop([older], NOW).facts == (
         "total_events=1 recent=0 lookback_hours=24"
     )
-
-
-# --- notify digest -------------------------------------------------------------
 
 
 def _res(**payload: object) -> tuple[str, str]:
@@ -375,9 +349,6 @@ def test_notify_digest_probe_failures_are_anomalies() -> None:
     assert g.severity == "anomaly" and "does not exist" in g.detail
 
 
-# --- real-writer round trips ---------------------------------------------------
-
-
 def _rows(db: Path, sql: str, params: tuple = ()) -> list[tuple]:
     conn = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True)
     try:
@@ -392,8 +363,6 @@ def test_log_event_rows_feed_the_evaluators(tmp_path: Path) -> None:
     log_event(state, "supervisor_wedge_loop", {"n": 3}, repo="o/r")
     log_event(state, "ci_headroom_unavailable", {"reason": "stale"}, repo="o/r")
     db = tmp_path / "events.db"
-    # Written "now" by the real writer: new relative to an old baseline,
-    # and stale relative to a future one.
     past = datetime.now(timezone.utc) - timedelta(hours=1)
     future = datetime.now(timezone.utc) + timedelta(hours=1)
 
@@ -414,7 +383,6 @@ def test_log_event_rows_feed_the_evaluators(tmp_path: Path) -> None:
     assert f.severity == "anomaly" and f.facts == "total_events=1 recent=1 lookback_hours=24"
 
     errors = _rows(db, "SELECT ts, kind FROM events WHERE level = 'error'")
-    # Only supervisor_wedge_loop is error-level among the three events written above.
     assert errors == [(errors[0][0], "supervisor_wedge_loop")]
     assert ha.eval_error_events("o/r", errors, past).facts == (
         "error_rows=1 new_since_last_beat=1"
@@ -437,9 +405,6 @@ def test_supervisor_heartbeat_file_round_trip(tmp_path: Path) -> None:
         "ok",
         "last_beat=5m ago pid=7 exited_at=None pass_timeout=1800s",
     )
-
-
-# --- leaf contract ---------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -481,7 +446,6 @@ _IO_METHODS = {"read_text", "read_bytes", "open", "write_text", "write_bytes"}
 
 
 def _clock_or_io_calls(tree: ast.AST) -> list[str]:
-    """Call nodes that read a clock or touch the filesystem/database."""
     found: list[str] = []
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
@@ -506,7 +470,6 @@ def _clock_or_io_calls(tree: ast.AST) -> list[str]:
 
 
 def test_clock_io_detector_flags_known_positives() -> None:
-    """Positive control: the AST walk must catch each forbidden shape."""
     snippets = [
         "datetime.datetime.now()",
         "datetime.now()",

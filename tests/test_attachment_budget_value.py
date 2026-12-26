@@ -1,16 +1,3 @@
-"""Tests for issue #1460: attachment-budget dispatch clause.
-
-Mirrors ``tests/test_module_map.py``'s fail-soft pattern:
-
-* Baseline absent -> empty clause, no warning event (this feature is
-  opt-in per repo, gated purely on `.attachment-budgets/` presence, with
-  the legacy `.attachment-budgets.json` still honored).
-* Baseline present and structurally valid -> the static placement clause,
-  containing the ``check-file`` command a worker is told to run.
-* Baseline present but malformed -> empty clause plus a
-  ``worker_attachment_budget_failed`` warning event in events.db.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -70,9 +57,6 @@ def test_marker_valid_yields_nonempty_clause_with_check_file(tmp_path: Path) -> 
 def test_marker_valid_clause_instructs_worker_to_post_advisories_comment(
     tmp_path: Path,
 ) -> None:
-    """Issue #1466: the dispatch clause must instruct the worker to publish
-    the advisories PR comment with the stable marker line, so the review-
-    packet builder's PR-comment channel has something to read."""
     from charlie_work.attachment_contracts.hook_entry import ADVISORY_COMMENT_MARKER
 
     baseline_doc = generate((), generated_by="test", generated_at="2026-08-25T00:00:00Z", floor=1)
@@ -85,8 +69,6 @@ def test_marker_valid_clause_instructs_worker_to_post_advisories_comment(
         "dispatch clause must tell the worker to start the advisories PR "
         "comment with the stable marker line"
     )
-    # The clause must name the schema fields so the worker posts the right
-    # shape -- not a free-form comment the builder cannot parse.
     for field in ("severity", "file", "identity", "message", "redirect", "timestamp"):
         assert field in value, f"dispatch clause must name the `{field}` schema field"
 
@@ -108,8 +90,6 @@ def test_marker_malformed_yields_empty_clause_and_warning_event(tmp_path: Path) 
 
 
 def test_marker_wrong_schema_version_yields_empty_clause_and_warning(tmp_path: Path) -> None:
-    """A structurally-valid meta.json that fails the loader's own version
-    check (TamperError) must also be treated as malformed."""
     import json
 
     meta_path = tmp_path / BASELINE_DIRNAME / "meta.json"
@@ -125,8 +105,6 @@ def test_marker_wrong_schema_version_yields_empty_clause_and_warning(tmp_path: P
 
 
 def test_legacy_file_marker_still_activates_clause(tmp_path: Path) -> None:
-    """Pre-#1839 checkouts carry only `.attachment-budgets.json`; the
-    marker gate must still find and validate it."""
     baseline_doc = generate((), generated_by="test", generated_at="2026-08-25T00:00:00Z", floor=1)
     (tmp_path / ".attachment-budgets.json").write_text(dumps(baseline_doc), encoding="utf-8")
     app = _app(tmp_path)

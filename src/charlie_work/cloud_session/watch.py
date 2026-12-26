@@ -1,36 +1,3 @@
-"""The local stand-in process for one cloud session.
-
-The fleet tracks a worker by a local process: its pid, its log, its worktree
-and the outcome file it leaves there. A cloud session has none of those on
-the fleet host, so this process supplies them. It starts the session, waits
-for the outcome the session pushes, brings the session's commits into the
-local worktree, writes the outcome file a local worker would have written,
-and exits. Nothing downstream of the launch needs to know the work ran
-elsewhere.
-
-Every failure ends as an exit code from the set below and a marker line in
-the log; nothing escapes as a traceback. Exit codes:
-
-- 0: the session's outcome was delivered to the worktree
-- 3: no cloud session was created
-- 4: the session's outcome was unusable or never matched the work branch
-- 5: a branch could not be published or mirrored into the worktree
-- 6: no outcome arrived before the deadline
-- 7: this process failed on the host (an unwritable record or outcome file,
-  an unreadable prompt, an unexpected error)
-- 8: release-only mode could not tell the recorded session to stop, or could
-  not record it as finished; the record stays open for the next attempt
-
-argparse exits 2 on a usage error. Run as
-``python -m charlie_work.cloud_session.watch`` with the worktree as the
-working directory. With ``--release-only`` it instead stops the issue's
-recorded session and removes its branches, from any directory: the fleet
-starts that process when it reaps a watcher that died before its session
-finished, naming that session with ``--expect-session`` and ``--expect-attempt``.
-Release-only exits 0 when the session was released, when there is none, and
-when a newer attempt has replaced it.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -61,17 +28,8 @@ EXIT_TIMEOUT = 6
 EXIT_WATCHER_ERROR = 7
 EXIT_STOP_UNDELIVERED = 8
 
-# The first line a starting watcher logs. The failure classifier reads a
-# claude-cloud log with no such line as a watcher that never ran (a launch
-# prefix that failed, an import error) and moves the role chain off the cloud
-# harness, as it does for MARK_UNAVAILABLE.
 WATCHER_BANNER = "CLOUD_WATCHER_START"
 
-# Log markers. The failure classifier keys on MARK_UNAVAILABLE to move the
-# role chain off the cloud harness for a while, so only a failure to reach
-# or prepare the cloud side (clearing and publishing the aux branches, the
-# session start) carries it. The classifier reads only the end of the log, so
-# ``_log_unavailable`` writes the marker line after any detail it echoes.
 MARK_UNAVAILABLE = "CLOUD_UNAVAILABLE"
 MARK_BRANCH_REJECTED = "CLOUD_BRANCH_REJECTED"
 MARK_OUTCOME_INVALID = "CLOUD_OUTCOME_INVALID"
@@ -79,18 +37,10 @@ MARK_TIMEOUT = "CLOUD_SESSION_TIMEOUT"
 MARK_WATCHER_ERROR = "CLOUD_WATCHER_ERROR"
 MARK_STOP_UNDELIVERED = "CLOUD_STOP_UNDELIVERED"
 
-# Outcomes a session reports without pushing work: the local outcome file
-# carries them as written, with no ``pr_created`` added.
 _NO_PUSH_OUTCOMES = ("blocked", VERIFIED_NO_CHANGES_OUTCOME)
 
-# Polls to wait for the work branch to show the head the outcome names, or
-# for the outcome branch to become readable. The session pushes its work
-# first, so one extra poll covers replication lag.
 HEAD_SETTLE_POLLS = 2
 
-# How much of a failed start's echoed output (the fire endpoint's response body,
-# or a git error) reaches the log. The end is kept: a limit or error message is
-# usually last.
 ECHO_TAIL_CHARS = 1500
 
 
@@ -106,10 +56,7 @@ class WatchConfig:
     max_session_minutes: float = 120.0
     session_label: str = "fleet"
     allow_public_repo: bool = False
-    # Read by the launcher, whose environment has the ``gh`` login this process's
-    # sanitised worker environment lacks; ``None`` leaves the lookup to this process.
     repo_visibility: str | None = None
-    # The branch already has a pull request, so the outcome carries no title.
     rework: bool = False
 
 
@@ -122,7 +69,6 @@ def _now_iso() -> str:
 
 
 def _send_stop(driver: CloudDriver, session_id: str, repo: Path, env: Mapping[str, str]) -> bool:
-    """True when the stop message was delivered, or when there is no session to stop."""
     if not session_id:
         return True
     try:
@@ -132,12 +78,6 @@ def _send_stop(driver: CloudDriver, session_id: str, repo: Path, env: Mapping[st
 
 
 def _log_unavailable(log: Callable[[str], None], reason: str, detail: str = "") -> None:
-    """Log the last ``ECHO_TAIL_CHARS`` of ``detail``, then the unavailable marker line.
-
-    The marker goes last so that neither a long echo nor a later log line can
-    push it out of the end of the log, which is all the failure classifier
-    reads: callers log nothing after it.
-    """
     if detail:
         log(detail[-ECHO_TAIL_CHARS:])
     log(f"{MARK_UNAVAILABLE}: {reason}")
@@ -160,13 +100,6 @@ def _delete_session_branches(
     log: Callable[[str], None],
     env: Mapping[str, str],
 ) -> None:
-    """Remove a session's branches; while its stop is undelivered, only the prompt branch.
-
-    A session that may still be running can push its outcome after the branch
-    was removed, and nothing would remove it again. The record stays unfinished
-    then, so the release that delivers the stop removes the outcome branch too.
-    The prompt branch always goes: a session that finds it missing stops.
-    """
     branches = (prompt_branch, outcome_branch) if stopped else (prompt_branch,)
     _delete_branches(repo, branches, log, env)
 
@@ -178,12 +111,6 @@ def _withdraw_work_branch(
     log: Callable[[str], None],
     env: Mapping[str, str],
 ) -> None:
-    """Delete the work branch this run created, unless origin's tip is no longer ``pushed_head``.
-
-    Without a session the branch holds only the base commit, and the fallback
-    worker the launch moves to publishes its own. A branch that already existed
-    before this run is never touched: it may hold an earlier attempt's work.
-    """
     try:
         tip = aux_branch.remote_heads(repo, [branch], env=env).get(branch)
     except aux_branch.AuxBranchError as exc:
@@ -207,11 +134,6 @@ def _save_state(path: Path, record: state.CloudSessionState, log: Callable[[str]
 def _finish_state(
     path: Path, recorded: state.CloudSessionState, log: Callable[[str], None]
 ) -> state.CloudSessionState | None:
-    """Record ``recorded`` as finished unless the file has moved on to another session.
-
-    Returns the record the file holds afterwards (None when it holds none), or
-    ``recorded`` itself, still unfinished, when the file could not be written.
-    """
     try:
         settled = state.save_finished(path, recorded)
     except (OSError, StateLockBusy) as exc:
@@ -225,7 +147,6 @@ def _finish_state(
 def _held_elsewhere(
     record: state.CloudSessionState, session_id: str | None, attempt: int | None
 ) -> bool:
-    """Whether ``record`` is not the session and attempt named; a name left None matches any."""
     return (session_id is not None and record.session_id != session_id) or (
         attempt is not None and record.attempt != attempt
     )
@@ -233,8 +154,6 @@ def _held_elsewhere(
 
 @dataclass(frozen=True)
 class _Release:
-    """What a release found: the record, and whether its session is known to be stopped."""
-
     record: state.CloudSessionState | None
     stopped: bool = True
 
@@ -250,25 +169,6 @@ def release_session(
     expected_session_id: str | None = None,
     expected_attempt: int | None = None,
 ) -> state.CloudSessionState | None:
-    """Stop the issue's recorded session if it never finished, and remove its branches.
-
-    The single place a cloud session is let go of: the watcher calls it before
-    starting a new attempt, and the fleet calls it when it reaps a dead
-    watcher. Returns the recorded state, or None when the issue has none. The
-    state comes back finished only once the stop was delivered (or none was
-    needed) and the record was saved; otherwise it stays unfinished on disk
-    and the next call tries again. Until the stop is delivered only the prompt
-    branch is removed (see ``_delete_session_branches``). Safe to call any
-    number of times.
-
-    With ``expected_session_id`` and ``expected_attempt`` the call acts only on
-    that session: a record that holds another one (a newer attempt began after
-    the caller looked) is returned untouched, with nothing stopped or removed.
-    The finished record is likewise saved only while the file still holds the
-    session acted on, under the record's lock (see ``state.save_finished``), so
-    a newer attempt's record is never overwritten; the call then returns what
-    the file holds, which is None when it holds nothing any more.
-    """
     return _release(
         sessions_dir,
         issue_number,
@@ -317,7 +217,6 @@ def _release(
 
 
 def _age_seconds(started_at: str) -> float:
-    """Seconds since the ISO timestamp ``started_at``; 0 when it cannot be read."""
     try:
         started = datetime.fromisoformat(started_at)
     except ValueError:
@@ -330,16 +229,6 @@ def _age_seconds(started_at: str) -> float:
 def _stop_earlier_session(
     cfg: WatchConfig, driver: CloudDriver, env: Mapping[str, str], log: Callable[[str], None]
 ) -> int | None:
-    """Release any earlier session for this issue; return this launch's attempt number.
-
-    None when the earlier session's stop was not delivered and the session can
-    still be running: it started less than ``max_session_minutes`` plus one poll
-    interval ago, the longest a watcher waits on it. The record is left as it is,
-    so the reap's release and the next attempt retry the stop, and the caller
-    logs the unavailable marker. A session older than that is taken as gone: its
-    branches are removed and the new attempt replaces its record. An unreadable
-    start time counts as recent.
-    """
     released = _release(
         cfg.sessions_dir,
         cfg.issue_number,
@@ -377,13 +266,6 @@ def _refuses_public_repo(
     visibility: Callable[[Path, Mapping[str, str]], str | None],
     log: Callable[[str], None],
 ) -> bool:
-    """Whether the repo may not carry the worker prompt; logs the unavailable marker if so.
-
-    The prompt branch is readable by anyone when the repo is public, so a public
-    repo needs ``cloud.allow_public_repo``; with it the repo is not looked up.
-    The visibility is the launcher's when it gave one, else looked up here. One
-    that cannot be read, or is none of ``VISIBILITIES``, refuses too.
-    """
     if cfg.allow_public_repo:
         return False
     found = cfg.repo_visibility or visibility(cfg.worktree, env)
@@ -427,12 +309,6 @@ def run(
     log: Callable[[str], None] = print,
     visibility: Callable[[Path, Mapping[str, str]], str | None] = _lookup_visibility,
 ) -> int:
-    """Drive one cloud session to an outcome. Returns the process exit code.
-
-    ``env`` is the environment of every child process the run starts (git, the
-    claude CLI, ``gh``); it must hold no secret. ``visibility`` looks the
-    repo's visibility up for the public-repo check when ``cfg`` carries none.
-    """
     repo = cfg.worktree
     attempt = _stop_earlier_session(cfg, driver, env, log)
     if attempt is None or _refuses_public_repo(cfg, env, visibility, log):
@@ -452,9 +328,6 @@ def run(
             return EXIT_BRANCH
         log(f"{MARK_BRANCH_REJECTED}: could not publish {cfg.branch}: {exc}")
         return EXIT_BRANCH
-    # The outcome branch is cleared because a stale one would be read as this
-    # session's result. The prompt branch is published with force=True, so a
-    # stale one cannot reject the push.
     if not aux_branch.delete_branch(repo, outcome_branch, env=env):
         _log_unavailable(log, f"could not clear {outcome_branch} before starting")
         return EXIT_BRANCH
@@ -523,7 +396,6 @@ def run(
         return code
 
     def mirror_branch() -> str | None:
-        """Fast-forward the worktree to the work branch; None, after logging, when it cannot."""
         try:
             return aux_branch.fast_forward(repo, cfg.branch, env=env)
         except aux_branch.AuxBranchError as exc:
@@ -539,7 +411,6 @@ def run(
     unsettled = 0
 
     def decide(heads: Mapping[str, str]) -> int | None:
-        """The exit code once the outcome branch holds a usable outcome; None while unsettled."""
         nonlocal unsettled
         text = aux_branch.read_file_branch(repo, outcome_branch, OUTCOME_FILENAME, env=env)
         if text is None:
@@ -605,16 +476,11 @@ def run(
         sleep(cfg.poll_seconds)
 
 
-# Arguments that only a process starting a session requires, and only one releasing
-# a session uses. Start mode requires its own and refuses the release ones. Release
-# mode requires only ``repo_root`` and refuses nothing: it ignores the start ones,
-# except ``fire_token_env``, which it uses to drop the token from its environment.
 _START_ARGUMENTS = ("branch", "prompt_path", "trigger_id", "fire_token_env")
 _RELEASE_ARGUMENTS = ("repo_root", "expect_session", "expect_attempt", "log_file")
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """The command line of both modes; each mode's own arguments are checked by ``main``."""
     parser = argparse.ArgumentParser(prog="charlie_work.cloud_session.watch")
     parser.add_argument("--issue", type=int, required=True)
     parser.add_argument("--sessions-dir", type=Path, required=True)
@@ -663,7 +529,6 @@ def _flag(name: str) -> str:
 
 
 def _check_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
-    """Exit with a usage error unless ``args`` fits the mode ``--release-only`` selects."""
     required, refused = (
         (("repo_root",), ()) if args.release_only else (_START_ARGUMENTS, _RELEASE_ARGUMENTS)
     )
@@ -676,8 +541,6 @@ def _check_arguments(parser: argparse.ArgumentParser, args: argparse.Namespace) 
 
 
 def _file_log(path: Path) -> Callable[[str], None]:
-    """A log appending timestamped lines to ``path``; a line that cannot be written is dropped."""
-
     def log(line: str) -> None:
         try:
             with path.open("a", encoding="utf-8") as handle:
@@ -689,17 +552,7 @@ def _file_log(path: Path) -> Callable[[str], None]:
 
 
 def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
-    """Release the issue's session from the repo root.
-
-    Exits 0 for a record that is absent, finished, or holds a session or
-    attempt other than ``--expect-session`` and ``--expect-attempt`` name: a
-    newer attempt owns the issue's session then.
-    """
-    # The reap's ``_release_env`` already strips the token; this covers a release run
-    # by hand and a stored release command without ``--fire-token-env``. Drop it
-    # before any child process starts.
     take_variable(os.environ, args.fire_token_env or "")
-    # A release starts no session, so the trigger id and token variable go unused.
     driver = ClaudeCloudRoutine("", "", tuple(args.claude_command))
     released = release_session(
         args.sessions_dir,
@@ -719,8 +572,6 @@ def _release_only(args: argparse.Namespace, log: Callable[[str], None]) -> int:
 
 
 def _watch(args: argparse.Namespace, log: Callable[[str], None]) -> int:
-    # The token goes to the driver and out of this process's environment before
-    # any child process starts: a launch prefix put it here for the fire alone.
     token = take_variable(os.environ, args.fire_token_env)
     cfg = WatchConfig(
         issue_number=args.issue,
@@ -754,8 +605,6 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.release_only:
             return _release_only(args, log)
-        # The leading newline keeps the banner on a line of its own when a launch
-        # prefix left the log mid-line; the classifier only accepts a whole line.
         log("\n" + WATCHER_BANNER)
         return _watch(args, log)
     except Exception as exc:

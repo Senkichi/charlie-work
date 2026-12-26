@@ -1,10 +1,3 @@
-"""GitHub-rate and runner-check tests for ``scripts/heartbeat_check.py``.
-
-Split out of ``tests/test_heartbeat_check.py`` (issue #1556, Track-1):
-``check_github_rate`` ok/low/failure paths and ``check_runners``
-Windows-gated ok/anomaly paths.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path

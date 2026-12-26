@@ -1,5 +1,3 @@
-"""Gate-episode boundaries for the local merge gate's relaunch counters."""
-
 from __future__ import annotations
 
 import tempfile
@@ -180,10 +178,6 @@ def test_repeated_stale_pairing_escalates_at_resync_bound(
     assert first["outcome"] == "suite_launched"
     assert first["reason"] == "new"
 
-    # The per-resync increment is pinned by the below-bound row above; seed
-    # the early part of the episode, then let the counter climb through the
-    # final two real resync cycles instead of replaying every cycle's git
-    # arrange on the Windows CI host.
     _seed_counters(app, resync=LOCAL_SUITE_GATE_MAX_RESYNCS - 2, orphan=0, infra=0)
     for cycle in (1, 2):
         _defer_green_pairing(app, lane_repo)

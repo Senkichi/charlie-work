@@ -1,5 +1,3 @@
-"""Round-4 HttpAdapter hygiene: no leaked connection, no escaping InvalidURL."""
-
 from __future__ import annotations
 
 from http.client import InvalidURL

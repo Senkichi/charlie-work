@@ -1,5 +1,3 @@
-"""PowerShell quoting for copied commands: unit cases plus a real PowerShell round-trip."""
-
 from __future__ import annotations
 
 import base64
@@ -47,13 +45,6 @@ def _powershell() -> str | None:
 
 @pytest.fixture(scope="module")
 def powershell_round_trip() -> subprocess.CompletedProcess[str]:
-    """The real powershell.exe round-trip, run once per module in ``setup``.
-
-    The spawn is environment cost, not code under test: the test ledger's
-    slow-test median reads the ``call`` phase only, and a cold PS 5.1 launch on a
-    fresh runner is several seconds of CLR warm-up before any quoting is
-    exercised.
-    """
     exe = _powershell()
     if exe is None:
         pytest.skip("powershell.exe not available")
@@ -88,5 +79,4 @@ def test_round_trip_through_real_powershell(
     assert run.returncode == 0, run.stderr
     lines = run.stdout.splitlines()
     got = [tuple(int(n) for n in ln.split(",")) if ln else () for ln in lines]
-    # One line per argument, including the empty-string argument.
     assert got == [tuple(ord(c) for c in a) for a in HOSTILE]

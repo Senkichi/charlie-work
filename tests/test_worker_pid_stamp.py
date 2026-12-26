@@ -1,5 +1,3 @@
-"""Unit tests for ``worker_pid_stamp.stamp_worker_process``."""
-
 from __future__ import annotations
 
 from types import SimpleNamespace

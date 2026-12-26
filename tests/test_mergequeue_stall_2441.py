@@ -1,5 +1,3 @@
-"""Issue #2441: ``mergequeue_stalled`` alarm and the missing-``.aviator/config.yml`` warning."""
-
 from __future__ import annotations
 
 import logging
@@ -21,7 +19,6 @@ from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, save_state
 from charlie_work.workflow import OrchestratorApp
 
-# Fixture: PR 169 of a fleet repo entered the queue at ~04:42Z on 2026-10-06 and never merged.
 QUEUED_AT = datetime(2026, 10, 6, 4, 42, 30, tzinfo=UTC)
 ENTRY = {
     "number": 169,
@@ -44,7 +41,6 @@ def _since(now: datetime, **over: Any) -> datetime | None:
 
 
 def test_alarm_would_have_fired_for_pr_169_at_0643z() -> None:
-    # Queued 04:42:30Z + 2h = 06:42:30Z: silent just before, fires by 06:43Z.
     assert _since(datetime(2026, 10, 6, 6, 42, 0, tzinfo=UTC)) is None
     assert _since(datetime(2026, 10, 6, 6, 43, 0, tzinfo=UTC)) == QUEUED_AT
 
@@ -53,7 +49,7 @@ def test_alarm_would_have_fired_for_pr_169_at_0643z() -> None:
     "over",
     [
         {"mergequeue_label": None},
-        {"pr_labels": set()},  # label gone: merged, reverted or dequeued
+        {"pr_labels": set()},
         {"pr_entry": {**ENTRY, "status": "pr_open"}},
         {"pr_entry": {**ENTRY, "mergequeue_since": None}},
         {"pr_entry": {**ENTRY, "mergequeue_since": "garbage"}},
@@ -104,12 +100,10 @@ def test_emits_once_per_episode_and_again_for_a_requeue(
         QUEUED_AT.isoformat()
     )
 
-    # Later passes of the same episode stay silent.
     _set_now(monkeypatch, datetime(2026, 10, 6, 9, 0, tzinfo=UTC))
     assert not mergequeue_stall.alarm_if_stalled(app, _pr(), load_state(state_file)["prs"]["169"])
     assert len(query_events(state_file, kind="mergequeue_stalled")) == 1
 
-    # A new episode (head moved -> since re-stamped) alarms again once overdue.
     state = load_state(state_file)
     state["prs"]["169"]["mergequeue_since"] = datetime(2026, 10, 6, 9, 1, tzinfo=UTC).isoformat()
     save_state(state_file, state)
@@ -129,9 +123,6 @@ def test_no_event_without_the_label_or_under_dry_run(
     app.dry_run = True
     assert not mergequeue_stall.alarm_if_stalled(app, _pr(), entry)
     assert query_events(state_file, kind="mergequeue_stalled") == []
-
-
-# --- config-load warning ----------------------------------------------------
 
 
 def _repo(tmp_path: Path, *, label: str | None, aviator: bool) -> Path:
@@ -165,7 +156,7 @@ def test_load_warns_when_mergequeue_label_set_without_aviator_config(
 
     with caplog.at_level(logging.WARNING, logger="charlie_work.global_config"):
         config = _load(repo, tmp_path)
-        _load(repo, tmp_path)  # second load: warned once per process
+        _load(repo, tmp_path)
 
     assert config.auto_merge.mergequeue_label == "mergequeue"
     hits = [r for r in caplog.records if ".aviator/config.yml" in r.getMessage()]

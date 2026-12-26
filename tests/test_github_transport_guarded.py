@@ -1,10 +1,3 @@
-"""GuardedTransport through its public interface (ADR-0006).
-
-Everything is driven at the ``Adapter`` seam with scripted fakes
-(``tests/_fake_transport.py``); sleep, jitter and the clock are injected, so
-nothing here touches the network, a subprocess or real time.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -49,9 +42,6 @@ def _kinds(state: Path, kind: str) -> list[dict]:
     return [e for e in query_events(state, kind=kind)]
 
 
-# -- routing and placeholders -------------------------------------------------
-
-
 def test_http_is_the_default_and_fills_placeholders_with_the_token() -> None:
     guard, http, gh, _ = build_guard(http=FakeAdapter("http", [ok({"n": 7})]))
     out = guard.send(GET_PR)
@@ -59,7 +49,7 @@ def test_http_is_the_default_and_fills_placeholders_with_the_token() -> None:
     (call,) = http.calls
     assert call.request == RestRequest.of("GET", "repos/octo/hello/pulls/7")
     assert call.token == "tok-1"
-    assert gh.api_requests == []  # gh only ever answered `auth token`
+    assert gh.api_requests == []
 
 
 def test_unresolvable_owner_repo_is_a_value_not_a_raise() -> None:
@@ -76,9 +66,6 @@ def test_cli_requests_always_go_to_gh() -> None:
     assert isinstance(out, Response) and out.body == "Logged in"
     assert http.calls == []
     assert gh.requests[-1] == CliRequest(CliCommand.AUTH_STATUS)
-
-
-# -- kill switch --------------------------------------------------------------
 
 
 def test_kill_switch_forces_gh_and_emits_no_fallback_event(tmp_path: Path) -> None:
@@ -110,9 +97,6 @@ def test_kill_switch_is_read_live_per_call() -> None:
     assert guard.send(GET_PR).json() == {"via": "http"}  # type: ignore[union-attr]
     runtime.gh_transport = "gh"
     assert guard.send(GET_PR).json() == {"via": "gh"}  # type: ignore[union-attr]
-
-
-# -- per-call fallback --------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -179,17 +163,11 @@ def test_http_error_statuses_never_fall_back(status: int) -> None:
 
 def test_no_token_anywhere_falls_back_to_gh() -> None:
     gh = FakeAdapter("gh", [ok({"via": "gh"})], token=None)
-    # `gh auth token` hits the script (consuming entry 0, which is not a token);
-    # the resolved token is empty, so the guard reports TOKEN_UNAVAILABLE and
-    # falls back for the API request itself.
     gh.script = [Response(1, (), "not logged in", "gh", returncode=1), ok({"via": "gh"})]
     guard, http, _, _ = build_guard(gh=gh, runtime=Runtime(gh_max_retries=0))
     out = guard.send(GET_PR)
     assert isinstance(out, Response) and out.json() == {"via": "gh"}
     assert http.calls == []
-
-
-# -- dry run ------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -225,9 +203,6 @@ def test_dry_run_does_not_touch_the_breaker_or_the_budget() -> None:
     assert guard.budget.value.windows == ()
 
 
-# -- GraphQL errors inside a 200 ---------------------------------------------
-
-
 def test_graphql_errors_in_a_200_are_a_response_that_is_not_ok() -> None:
     body = '{"data": null, "errors": [{"message": "Could not resolve", "type": "NOT_FOUND"}]}'
     from charlie_work.github_transport import GraphQLError
@@ -239,7 +214,7 @@ def test_graphql_errors_in_a_200_are_a_response_that_is_not_ok() -> None:
     assert isinstance(out, Response)
     assert out.status == 200 and not out.ok
     assert out.graphql_errors[0].type == "NOT_FOUND"
-    assert len(http.calls) == 1  # not retried, not fallen back
+    assert len(http.calls) == 1
     assert gh.api_requests == []
 
 
@@ -252,9 +227,6 @@ def test_graphql_rate_limited_error_in_a_200_is_retried_for_queries() -> None:
     out = guard.send(QUERY)
     assert isinstance(out, Response) and out.ok
     assert len(http.calls) == 2 and sleeps.delays == [1.0]
-
-
-# -- retry --------------------------------------------------------------------
 
 
 def test_reads_retry_transient_statuses_with_exponential_backoff() -> None:
@@ -313,18 +285,15 @@ def test_long_call_uses_the_long_timeout() -> None:
     assert [c.timeout for c in http.calls] == [120.0, 30.0]
 
 
-# -- 401 re-resolve -----------------------------------------------------------
-
-
 def test_a_401_re_resolves_the_token_once_and_resends() -> None:
     http = FakeAdapter("http", [ok({"message": "Bad credentials"}, status=401), ok({"n": 1})])
     gh = _gh(token="tok-1")
     guard, _, _, _ = build_guard(http=http, gh=gh)
-    out = guard.send(POST_COMMENT)  # safe for a mutation: a 401 was not applied
+    out = guard.send(POST_COMMENT)
     assert isinstance(out, Response) and out.ok
     assert len(http.calls) == 2
     token_calls = [r for r in gh.requests if isinstance(r, CliRequest)]
-    assert len(token_calls) == 2  # initial resolve + the re-resolve
+    assert len(token_calls) == 2
 
 
 def test_the_token_is_cached_across_calls() -> None:
@@ -334,9 +303,6 @@ def test_the_token_is_cached_across_calls() -> None:
     guard.send(GET_PR)
     guard.send(GET_PR)
     assert len([r for r in gh.requests if isinstance(r, CliRequest)]) == 1
-
-
-# -- deadline -----------------------------------------------------------------
 
 
 def test_a_spent_pass_deadline_aborts_before_any_adapter_call() -> None:
@@ -371,9 +337,6 @@ def test_set_pass_deadline_exceeded_installs_the_predicate_later() -> None:
         guard.send(GET_PR)
 
 
-# -- rate-limit accounting ----------------------------------------------------
-
-
 def test_every_response_feeds_the_rate_budget() -> None:
     headers = {
         "X-RateLimit-Limit": "5000",
@@ -400,9 +363,6 @@ def test_a_gh_adapter_response_is_accounted_the_same_way() -> None:
     assert guard.budget.value.windows[0].remaining == 10
 
 
-# -- circuit breaker ----------------------------------------------------------
-
-
 def _breaker(threshold: int = 2) -> CircuitBreakerState:
     return CircuitBreakerState(failure_threshold=threshold, cooldown_seconds=60)
 
@@ -413,7 +373,7 @@ def test_breaker_counts_the_final_outcome_once_per_logical_call(tmp_path: Path) 
     guard, _, _, _ = build_guard(
         http=http, breaker=breaker, runtime=Runtime(gh_max_retries=2), state_path=_state(tmp_path)
     )
-    guard.send(GET_PR)  # three attempts, ONE breaker failure
+    guard.send(GET_PR)
     assert len(http.calls) == 3
     assert breaker.consecutive_failures == 1
 
@@ -458,7 +418,7 @@ def test_breaker_closes_after_a_successful_probe_and_emits_closed(tmp_path: Path
     )
     guard.send(GET_PR)
     assert len(_kinds(_state(tmp_path), "github_circuit_opened")) == 1
-    now["t"] = 11.0  # cooldown elapsed: one probe is admitted
+    now["t"] = 11.0
     assert guard.send(GET_PR).ok  # type: ignore[union-attr]
     assert len(_kinds(_state(tmp_path), "github_circuit_closed")) == 1
 

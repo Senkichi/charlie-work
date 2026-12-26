@@ -1,11 +1,4 @@
-"""Merge pytest-split ``.test_durations`` files from every shard (DD-4).
-
-Each shard restored the same baseline and rewrote it with its own fresh
-timings, so a plain dict union would let the last shard's stale copy of a
-test overwrite another shard's fresh value. The merge therefore starts from
-the baseline and overlays only the entries a shard changed or added.
-Exit 1 (and no write) when a shard file is unreadable or not a JSON object.
-"""
+"""Merge pytest-split ``.test_durations`` files from every shard (DD-4)."""
 
 from __future__ import annotations
 

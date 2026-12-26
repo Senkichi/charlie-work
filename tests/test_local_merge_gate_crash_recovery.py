@@ -1,5 +1,3 @@
-"""Issue #3844: full-pass recovery of the local merge gate's post-merge crash window."""
-
 from __future__ import annotations
 
 import tempfile
@@ -57,9 +55,6 @@ def _arm_crash_before_merged_save(
         nonlocal armed
         if armed:
             armed = False
-            # Save order on the green path: result write, suite-ok event,
-            # terminal merged write. Crashing before the third save leaves the
-            # git merge complete but the record approved.
             journal.crash_before(3)
         return real_merge_approved(self)
 

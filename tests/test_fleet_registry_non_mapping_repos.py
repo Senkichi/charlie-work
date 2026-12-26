@@ -68,8 +68,6 @@ def test_fleet_loop_survives_non_mapping_repos(
 def test_touch_repo_rewrites_non_mapping_repos(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # touch_repo refuses repo roots under the system temp dir (issue 1372);
-    # point that guard somewhere else so the tmp_path repo can register.
     monkeypatch.setattr(fleet_registry, "_get_temp_dir", lambda: str(tmp_path / "not-temp"))
     fleet_dir = tmp_path / "fleet"
     _write_fleet(fleet_dir, [])

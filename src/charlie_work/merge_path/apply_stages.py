@@ -1,12 +1,3 @@
-"""Stage 1-3 effects of the live **Merge path**.
-
-Each function applies one effect a decision asked for and returns what the next
-gather needs (a refetched ``Opening``, a sync outcome, a rework label error). All
-state writes go through the ``WriteGate``; helpers that already own their writes
-(``_update_approval_head``, the ``_request_*_rework`` routers, the infra
-remediation) are called unchanged as app methods.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -26,15 +17,6 @@ from .render import render_live_head_moved
 def carry_forward(
     app: Any, ports: MergePathPorts, write_gate: WriteGate, opening: Opening
 ) -> Opening | None:
-    """Approved, head moved, patch-id/signature carried: re-stamp the approval, refetch.
-
-    Returns the opening with the refetched PR and verdict and the admission the
-    second ``decide_admission`` call (``observed_carry_forward``) answers.
-
-    Returns ``None`` when ``_update_approval_head`` refuses because the on-disk
-    verdict changed after the opening read it (issue #2205): the approval is NOT
-    re-stamped, and the caller ends the pass without merging.
-    """
     write_gate = require_write_gate(write_gate)
     check = opening.carry_check
     pr_number = opening.facts.pr_number
@@ -76,7 +58,6 @@ def carry_forward(
 
 
 def re_review(app: Any, ports: MergePathPorts, write_gate: WriteGate, opening: Opening) -> Any:
-    """Head moved since approval and not carried: stamp the PR for re-review, report it."""
     write_gate = require_write_gate(write_gate)
     adm = opening.admission
     facts = opening.facts
@@ -127,11 +108,6 @@ def re_review(app: Any, ports: MergePathPorts, write_gate: WriteGate, opening: O
 
 
 def sync_branch(app: Any, read: BranchRead, opening: Opening) -> tuple[BranchGate, Opening] | None:
-    """Apply the branch sync the gate requested; re-run the branch decision with its outcome.
-
-    Returns ``None`` when the synced head's approval carry is refused because the
-    on-disk verdict changed underneath it (issue #2205); the caller ends the pass.
-    """
     gate = read.gate
     if not gate.request_sync:
         return gate, opening
@@ -166,7 +142,6 @@ def sync_branch(app: Any, read: BranchRead, opening: Opening) -> tuple[BranchGat
 def route_cross_pr_revert(
     app: Any, opening: Opening, verdict: RevertVerdict, reason: str | None, results: EffectResults
 ) -> EffectResults:
-    """Cross-PR revert detected on a bound, not-yet-routed issue: request rework."""
     if not verdict.route:
         return results
     return replace(
@@ -185,7 +160,6 @@ def record_containment(
     pr_number: int,
     warnings: tuple[str, ...],
 ) -> None:
-    """Report-only audit event for operator-containment warnings in the diff."""
     write_gate = require_write_gate(write_gate)
     if not warnings:
         return
@@ -207,11 +181,6 @@ def deescalate_human_merge(
     pr_number: int,
     issue_number: int,
 ) -> None:
-    """The human-merge label is gone: lift the policy escalation it caused (issue #1598).
-
-    The decision saw a snapshot; the write re-checks under the lock, so a
-    concurrent writer that already changed the entry wins.
-    """
     write_gate = require_write_gate(write_gate)
     state_file = app.paths.state_file
     key = str(issue_number)

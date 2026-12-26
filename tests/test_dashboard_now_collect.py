@@ -1,11 +1,3 @@
-"""``collect_sources_read`` on a synthetic fleet dir (not through the ``_read()`` fixture).
-
-The Now-model tests inject every ``SourcesRead`` field by hand, which hid that the real
-collector never filled caps, busy listeners, ``done_24h``, reviewers or ages. These tests
-build a fleet with the real writers (``touch_repo``, ``log_event``, ``record_loop_pass``,
-``run_rollup``) and the layered config files, then collect for real.
-"""
-
 from __future__ import annotations
 
 import json
@@ -86,8 +78,6 @@ def test_caps_come_from_the_layered_config(fleet) -> None:
 
     assert (read.global_worker_cap, read.global_review_cap) == (4, 6)
     alpha, beta = _repo(read, "owner/alpha"), _repo(read, "owner/beta")
-    # alpha's own file wins; beta (no file) inherits the GLOBAL layer's 7, which a
-    # single-file read of the repo config would miss.
     assert (alpha.worker_cap, alpha.review_cap) == (5, 4)
     assert beta.worker_cap == 7 and beta.review_cap is not None
 
@@ -100,8 +90,8 @@ def test_unreadable_repo_config_is_unknown_not_a_default_cap(fleet) -> None:
 
     beta = _repo(read, "owner/beta")
     assert (beta.worker_cap, beta.review_cap) == (None, None)
-    assert _repo(read, "owner/alpha").worker_cap is not None  # control: alpha loads
-    assert read.global_worker_cap == 4  # the readable repo speaks for the fleet layer
+    assert _repo(read, "owner/alpha").worker_cap is not None
+    assert read.global_worker_cap == 4
 
 
 def test_empty_fleet_leaves_everything_unknown(tmp_path: Path) -> None:
@@ -126,7 +116,7 @@ def test_escalation_ages_from_state_json(fleet) -> None:
         4: NOW - timedelta(hours=2),
         5: NOW - timedelta(hours=3),
     }
-    assert _repo(read, "owner/beta").escalated_since == ()  # no state.json
+    assert _repo(read, "owner/beta").escalated_since == ()
 
 
 def test_reviewers_live_unknown_is_none_and_measured_idle_is_zero(fleet) -> None:
@@ -140,17 +130,16 @@ def test_reviewers_live_unknown_is_none_and_measured_idle_is_zero(fleet) -> None
 
     read = fleet.collect()
 
-    assert _repo(read, "owner/alpha").reviewers_live == 1  # only the live pid
-    assert _repo(read, "owner/beta").reviewers_live == 0  # measured: nobody reviewing
+    assert _repo(read, "owner/alpha").reviewers_live == 1
+    assert _repo(read, "owner/beta").reviewers_live == 0
     fleet.state_json("owner/beta", "{torn")
-    assert _repo(fleet.collect(), "owner/beta").reviewers_live is None  # unreadable != 0
+    assert _repo(fleet.collect(), "owner/beta").reviewers_live is None
 
 
 def _runners(root: Path, names: dict[str, str]) -> None:
     for name, repo in names.items():
         d = root / name
         d.mkdir(parents=True)
-        # The runner writes .runner as UTF-8 with a BOM.
         (d / ".runner").write_text(
             json.dumps({"agentName": name, "gitHubUrl": f"https://github.com/{repo}"}),
             encoding="utf-8-sig",
@@ -175,7 +164,6 @@ def test_runner_busy_from_runner_health_and_runner_files(fleet, tmp_path: Path) 
     _managed(fleet, root)
     _health(fleet, NOW - timedelta(seconds=60))
 
-    # zz-9 has no .runner file under the root, so it is attributed to no repo.
     assert fleet.collect().runner_busy == {"owner/alpha": 1, "owner/beta": 0}
 
 
@@ -184,7 +172,7 @@ def test_stale_runner_health_is_unknown_not_idle(fleet, tmp_path: Path) -> None:
     _runners(root, {"a-1": "owner/alpha"})
     _managed(fleet, root)
     _health(fleet, NOW - timedelta(seconds=60))
-    assert fleet.collect().runner_busy == {"owner/alpha": 1}  # control: fresh is read
+    assert fleet.collect().runner_busy == {"owner/alpha": 1}
     assert fleet.collect(NOW + timedelta(hours=3)).runner_busy == {}
 
 
@@ -197,7 +185,7 @@ def test_runner_discovery_ignores_entries_resolving_outside_the_root(
     link, target = root / "linked", outside / "b-1"
     try:
         link.symlink_to(target, target_is_directory=True)
-    except OSError:  # no symlink privilege: a junction (the real Windows hazard) needs none
+    except OSError:
         made = subprocess.run(
             ["cmd", "/c", "mklink", "/J", str(link), str(target)], capture_output=True, check=False
         )
@@ -206,7 +194,6 @@ def test_runner_discovery_ignores_entries_resolving_outside_the_root(
     _managed(fleet, root)
     _health(fleet, NOW - timedelta(seconds=60))
 
-    # Control: a-1 (inside) is attributed; b-1 is only reachable through the escaping link.
     assert fleet.collect().runner_busy == {"owner/alpha": 1}
 
 
@@ -216,7 +203,6 @@ def _merge(fleet: Fleet, ts: datetime, kind: str, issue: int, pr: int) -> None:
 
 
 def _rollup(fleet: Fleet) -> None:
-    # The rollup requires every registered source DB, the global one included.
     fleet.emit(fleet.hb, NOW - timedelta(minutes=1), "runner_allocation", {"targets": []})
     fleet.emit(fleet.states["owner/beta"], NOW - timedelta(minutes=1), "noop", {})
     assert rollup.run_rollup(rollup.rollup_sources(str(fleet.dir)), NOW).errors == ()
@@ -224,21 +210,20 @@ def _rollup(fleet: Fleet) -> None:
 
 def test_done_24h_counts_distinct_merges_from_dashboard_db(fleet) -> None:
     recent = NOW - timedelta(minutes=5)
-    _merge(fleet, NOW - timedelta(hours=30), "merge_succeeded", 1, 10)  # outside the window
+    _merge(fleet, NOW - timedelta(hours=30), "merge_succeeded", 1, 10)
     _merge(fleet, NOW - timedelta(hours=2), "merge_succeeded", 2, 20)
     _merge(fleet, recent, "merge_succeeded", 3, 30)
-    _merge(fleet, recent, "finalize_externally_merged", 3, 30)  # same merge, second kind
+    _merge(fleet, recent, "finalize_externally_merged", 3, 30)
     _rollup(fleet)
 
     assert fleet.collect().done_24h == 2
 
 
 def test_done_24h_unknown_without_or_behind_dashboard_db(fleet) -> None:
-    assert fleet.collect().done_24h is None  # no dashboard.db yet: unknown, not 0
+    assert fleet.collect().done_24h is None
     _merge(fleet, NOW - timedelta(minutes=5), "merge_succeeded", 3, 30)
     _rollup(fleet)
     assert fleet.collect().done_24h == 1
-    # A rollup that has not run for hours would under-count silently: unknown instead.
     assert fleet.collect(NOW + timedelta(hours=3)).done_24h is None
 
 
@@ -253,7 +238,7 @@ def _passes(fleet: Fleet, gaps: list[int]) -> None:
 
 
 def test_observed_pass_cadence_drives_the_stale_threshold(fleet) -> None:
-    _passes(fleet, [500] * 17 + [1100] * 3)  # nearest-rank p90 of 20 gaps = 1100
+    _passes(fleet, [500] * 17 + [1100] * 3)
 
     read = fleet.collect()
 
@@ -272,7 +257,6 @@ def test_p90_is_nearest_rank() -> None:
 
 
 def test_supervisor_rule_comes_from_the_shared_alarm_leaf() -> None:
-    """The dashboard and heartbeat_check share one rule: no local copy of the numbers."""
     from charlie_work import heartbeat_alarms_fleet as leaf
 
     assert now_cadence.SUPERVISOR_HEARTBEAT_STALE_MULTIPLIER is (

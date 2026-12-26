@@ -1,5 +1,3 @@
-"""Fresh ``dispatch --dry-run`` reads operator claims from its state snapshot."""
-
 from __future__ import annotations
 
 import sys

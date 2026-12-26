@@ -1,5 +1,3 @@
-"""Tests for the typed, read-only fleet registry reader."""
-
 from __future__ import annotations
 
 import ast

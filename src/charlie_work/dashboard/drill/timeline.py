@@ -1,10 +1,3 @@
-"""Issue and PR drill-downs: one lifecycle timeline from ``dashboard.db`` plus current state.
-
-The two views share one reader. ``issue_drill`` follows an issue and every PR the history
-links to it; ``pr_drill`` follows a PR and the issue the history (or, failing that, the
-snapshot) maps it to, so a PR page also shows the dispatch that preceded the PR.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -45,7 +38,6 @@ _LABELS = {
 _REVIEW = frozenset(
     {"review_claimed", "verdict_approved", "verdict_request_changes", "verdict_blocked"}
 )
-# Shown from the escalations table (it carries the reason); the milestone only feeds stages.
 _ESCALATION_MILESTONES = frozenset({"escalated", "unescalated"})
 
 
@@ -122,11 +114,6 @@ def _prs_for_issue(db: sqlite3.Connection, repo: str, issue: int) -> tuple[int, 
 
 
 def _scope(issue: int | None, prs: tuple[int, ...], strict_pr: bool) -> tuple[str, list]:
-    """WHERE fragment (after ``source = ?``) selecting an item's rows in PR-carrying tables.
-
-    An issue view takes every row naming the issue or one of its PRs. A PR view takes rows
-    naming the PR plus the issue's PR-less rows (its dispatch), never a sibling PR's.
-    """
     clauses: list[str] = []
     args: list = []
     if prs:
@@ -145,7 +132,6 @@ def _entry(ts, tz, category, label, detail, kind, approx, issue, pr) -> Timeline
 
 
 def _entries(db: sqlite3.Connection, repo: str, scope: str, args: list, issue, tz):
-    """``(timeline entries, milestone rows)``; the rows also feed the stage computation."""
     tail = f"ORDER BY ts, src_id, seq LIMIT {_ROW_LIMIT}"
     ms = db.execute(
         "SELECT ts, issue, pr, milestone, event_kind, approx FROM issue_milestones"
@@ -171,12 +157,11 @@ def _entries(db: sqlite3.Connection, repo: str, scope: str, args: list, issue, t
         f" WHERE source = ? AND {scope} {tail}",
         [repo, *args],
     ):
-        # `reason` is the stable token; `detail` is the human-readable message (issue #2476).
         out.append(
             _entry(ts, tz, "review", "Review verdict missed", detail or reason,
                    "review_verdict_missed", False, i, pr)
         )  # fmt: skip
-    if issue is not None:  # worker exits carry an issue number only (no PR column)
+    if issue is not None:
         for ts, kind, health in db.execute(
             "SELECT ts, failure_kind, worker_health FROM worker_exits"
             f" WHERE source = ? AND issue = ? {tail}",
@@ -187,7 +172,7 @@ def _entries(db: sqlite3.Connection, repo: str, scope: str, args: list, issue, t
                 _entry(ts, tz, "worker", "Worker exited", text, "session_exited",
                        False, issue, None)
             )  # fmt: skip
-    out.sort(key=lambda e: e.ts)  # stable: same-second rows keep their derivation order
+    out.sort(key=lambda e: e.ts)
     return out, ms
 
 
@@ -251,7 +236,6 @@ def issue_drill(
     tz: tzinfo | None = None,
     labels: LabelConfig | None = None,
 ) -> IssueDrill | DrillError:
-    """Lifecycle timeline, stage times and current state for ``repo`` issue ``number``."""
     return _drill("issue", repo, number, db_path, snapshot, now, tz, labels)
 
 
@@ -265,5 +249,4 @@ def pr_drill(
     tz: tzinfo | None = None,
     labels: LabelConfig | None = None,
 ) -> IssueDrill | DrillError:
-    """Same, keyed by PR ``number``; ``issue`` on the result is the issue it maps to."""
     return _drill("pr", repo, number, db_path, snapshot, now, tz, labels)

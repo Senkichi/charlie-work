@@ -1,26 +1,3 @@
-"""Regression tests for the issue #1366 heartbeat event consumers.
-
-``scripts/heartbeat_check.py`` gained two new checks that give the previously
-consumer-less event kinds ``draft_pr_blocked`` and
-``venv_editable_anchor_violation`` their first automated readers:
-
-* ``check_draft_pr_blocked_events`` -- per-repo, periodic surfacing (WARN) of
-  draft-blocked PR parks, alongside the other stuck-state detectors.
-* ``check_supervisor_venv_refusal`` -- fleet-level, real-alert (ANOMALY) path
-  for the supervisor's venv-anchor hard refusal (issue #974), running next to
-  ``check_supervisor_heartbeat`` in the supervisor-health section.
-
-These tests live in their own module rather than ``tests/test_heartbeat_check.py``
-because that module is at its attachment-contracts ceiling (180 members > 152
-baseline); the contract redirects new test growth to a non-saturated sibling
-rather than bumping the baseline. The helpers below are self-contained copies
-of the small fixtures ``test_heartbeat_check.py`` uses (``_iso``,
-``_make_repo``, ``_write_events_db``) rather than a cross-test-module import,
-so this module's correctness never depends on another test file's private
-internals -- the same independence property ``test_heartbeat_check.py`` itself
-maintains against ``test_event_kind_consumers.py``.
-"""
-
 from __future__ import annotations
 
 import sqlite3
@@ -34,7 +11,6 @@ from _script_loader import load_script_module
 
 
 def _load_heartbeat_check() -> ModuleType:
-    """Load scripts/heartbeat_check.py as a module without adding scripts to sys.path."""
     path = Path(__file__).parent.parent / "scripts" / "heartbeat_check.py"
     return load_script_module(path, "heartbeat_check")
 
@@ -45,13 +21,6 @@ def hb() -> ModuleType:
 
 
 def _iso(minutes_ago: float = 0.0, *, base: datetime | None = None) -> str:
-    """Return an ISO-8601 UTC timestamp `minutes_ago` before `base`.
-
-    `base` defaults to the real wall clock, sampled here. Mirrors
-    ``test_heartbeat_check.py``'s ``_iso`` so the new-since-last-beat windows
-    below derive test timestamps from the real clock the same way the
-    production ``baseline`` comparison does.
-    """
     reference = base if base is not None else datetime.now(timezone.utc)
     ts = reference - timedelta(minutes=minutes_ago)
     return ts.replace(microsecond=0).isoformat().replace("+00:00", "Z")
@@ -70,13 +39,6 @@ def _write_events_db(
     state_dir: Path,
     rows: list[tuple[str, str] | tuple[str, str, str]] | None = None,
 ) -> Path:
-    """Create an events.db next to state.json with the production `events` schema.
-
-    Mirrors ``test_heartbeat_check.py``'s ``_write_events_db`` by hand rather
-    than importing the package, since heartbeat_check.py deliberately avoids
-    that import (see ``fleet_dir``'s docstring) and these checks must be
-    tested the same way.
-    """
     state_dir.mkdir(parents=True, exist_ok=True)
     db_path = state_dir / "events.db"
     conn = sqlite3.connect(str(db_path))
@@ -109,24 +71,9 @@ def _write_events_db(
     return db_path
 
 
-# ---------------------------------------------------------------------------
-# check_draft_pr_blocked_events (issue #1366)
-#
-# Mirrors the check_infra_blocked_events coverage: a missing or unreadable
-# events.db is an anomaly (this check cannot vouch for a repo it cannot
-# read), and the ok/warn branching follows the production precedence -- a
-# ``draft_pr_blocked`` row newer than baseline is a WARN (passive, periodic
-# surfacing, never flips the exit code); otherwise OK with the row-count
-# facts. A draft-blocked PR is a state to surface, not a fleet emergency.
-# ---------------------------------------------------------------------------
-
-
 def test_check_draft_pr_blocked_events_anomaly_when_db_missing(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """A missing events.db is an anomaly, matching check_infra_blocked_events:
-    this check's job is to surface draft-blocked parks, and a registered repo
-    with no events.db is a repo this check cannot vouch for."""
     repo = _make_repo(hb, tmp_path)
     repo.state_dir.mkdir(parents=True, exist_ok=True)
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -172,8 +119,6 @@ def test_check_draft_pr_blocked_events_anomaly_when_db_unreadable(
 def test_check_draft_pr_blocked_events_ok_when_no_relevant_events(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """An events.db with only unrelated kinds (no draft_pr_blocked) yields OK
-    with the row-count facts."""
     repo = _make_repo(hb, tmp_path)
     _write_events_db(
         repo.state_dir,
@@ -191,9 +136,6 @@ def test_check_draft_pr_blocked_events_ok_when_no_relevant_events(
 def test_check_draft_pr_blocked_events_warn_when_blocked_since_baseline(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """A ``draft_pr_blocked`` row newer than baseline surfaces as a WARN
-    without setting ``anomaly`` -- a draft-blocked PR is a state to surface
-    periodically, not a fleet emergency (issue #1366 operator comment)."""
     repo = _make_repo(hb, tmp_path)
     _write_events_db(repo.state_dir, [(_iso(1), "draft_pr_blocked", "warning")])
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -205,9 +147,6 @@ def test_check_draft_pr_blocked_events_warn_when_blocked_since_baseline(
 
 
 def test_check_draft_pr_blocked_events_excludes_old_rows(hb: ModuleType, tmp_path: Path) -> None:
-    """Rows older than baseline are excluded from the new-since-last-beat
-    count, matching the check_error_events/check_infra_blocked_events
-    old-row-exclusion convention."""
     repo = _make_repo(hb, tmp_path)
     _write_events_db(repo.state_dir, [(_iso(60), "draft_pr_blocked", "warning")])
     baseline = datetime.now(timezone.utc) - timedelta(minutes=5)
@@ -219,26 +158,9 @@ def test_check_draft_pr_blocked_events_excludes_old_rows(hb: ModuleType, tmp_pat
     assert report.lines[-1].startswith("OK ")
 
 
-# ---------------------------------------------------------------------------
-# check_supervisor_venv_refusal (issue #1366)
-#
-# The supervisor's venv-anchor refusal (issue #974) is a hard safety gate: a
-# silent refusal stalls the whole supervisor with nothing but a log line as
-# evidence. This check is the real-alert path -- a new
-# ``venv_editable_anchor_violation`` event since the last beat is an ANOMALY
-# (flips the exit code), not a passive WARN. The event is logged to a
-# per-repo events.db, so the check scans every registered repo and aggregates
-# into one fleet-level alert. A repo with no events.db is skipped (no refusal
-# to find), not flagged -- supervisor liveness is vouched for separately by
-# check_supervisor_heartbeat.
-# ---------------------------------------------------------------------------
-
-
 def test_check_supervisor_venv_refusal_ok_when_no_relevant_events(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """Repos with events.db but no venv violation rows yield OK with the
-    scanned-repo count."""
     repo = _make_repo(hb, tmp_path)
     _write_events_db(
         repo.state_dir,
@@ -254,7 +176,6 @@ def test_check_supervisor_venv_refusal_ok_when_no_relevant_events(
 
 
 def test_check_supervisor_venv_refusal_ok_when_no_repos(hb: ModuleType) -> None:
-    """An empty fleet scans zero repos and yields OK -- no refusal to find."""
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
     report = hb.Report()
     hb.check_supervisor_venv_refusal(report, [], baseline)
@@ -265,11 +186,7 @@ def test_check_supervisor_venv_refusal_ok_when_no_repos(hb: ModuleType) -> None:
 def test_check_supervisor_venv_refusal_skips_repo_with_no_db(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """A repo with no events.db is skipped, not flagged -- this check looks
-    for an actual refusal event, and a repo that has never been supervised
-    has none to find."""
     repo = _make_repo(hb, tmp_path)
-    # deliberately no events.db created
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
     report = hb.Report()
     hb.check_supervisor_venv_refusal(report, [repo], baseline)
@@ -280,9 +197,6 @@ def test_check_supervisor_venv_refusal_skips_repo_with_no_db(
 def test_check_supervisor_venv_refusal_anomaly_when_violation_since_baseline(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """A ``venv_editable_anchor_violation`` row newer than baseline is an
-    ANOMALY that flips the exit code -- the real-alert path the operator
-    comment reserved for this kind (issue #1366)."""
     repo = _make_repo(hb, tmp_path)
     _write_events_db(repo.state_dir, [(_iso(1), "venv_editable_anchor_violation", "error")])
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -296,8 +210,6 @@ def test_check_supervisor_venv_refusal_anomaly_when_violation_since_baseline(
 def test_check_supervisor_venv_refusal_aggregates_across_repos(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """A refusal in any one repo surfaces as a single fleet-level ANOMALY
-    naming the offending repo; a clean repo does not dilute the alert."""
     repo_a = hb.RepoInfo(
         slug="owner/repo-a",
         repo_root=tmp_path / "a",
@@ -321,8 +233,6 @@ def test_check_supervisor_venv_refusal_aggregates_across_repos(
 
 
 def test_check_supervisor_venv_refusal_excludes_old_rows(hb: ModuleType, tmp_path: Path) -> None:
-    """A violation older than baseline is excluded -- it was already surfaced
-    on the beat that followed the refusal, not a fresh refusal now."""
     repo = _make_repo(hb, tmp_path)
     _write_events_db(repo.state_dir, [(_iso(60), "venv_editable_anchor_violation", "error")])
     baseline = datetime.now(timezone.utc) - timedelta(minutes=5)

@@ -1,28 +1,3 @@
-"""The Now page (spec section 4): a window-filling dashboard in reading order.
-
-Needs you (left, tall) -> Progress chart (top right) -> Pipeline -> Capacity. Source health
-is a pill in the header, not a ledger row. The panels live in ``now_needs`` /
-``now_progress`` / ``now_flow`` / ``now_capacity``; this module owns the frame, the banners
-and the htmx target.
-
-Pure: ``render_now`` / ``render_fragment`` take a ``ModelState`` (and the progress chart's
-data) and return HTML. Every dynamic value goes through ``html.escape`` (``now_fmt.esc``).
-The page carries no inline script, no inline style attribute and no ``<style>`` block (CSP
-``script-src 'self'; style-src 'self'``): layout lives in ``/static/now.css`` (shared frame)
-and ``/static/now-page.css``, behaviour in ``/static/dashboard.js`` and ``/static/now.js``.
-
-The whole ``#now`` region is the htmx swap target. It replaces itself (``outerHTML``) on
-every poll; the body is never swapped, so page scroll stays put, and every focusable
-control carries a stable ``id`` so htmx restores focus to it after the swap. UI state
-(active needs group, open rows, metric, range, drawers) lives in the URL hash, owned by
-``now.js``, and is re-applied after each swap.
-
-Announcements live OUTSIDE the swap target: server banners carry no ``role="alert"``
-(a re-inserted alert is re-announced on every poll); they carry ``data-alert`` and
-dashboard.js speaks a banner once, when the set of banners changes. ``#client-status``
-is the stable polite region where dashboard.js shows "Not updating" when polls fail.
-"""
-
 from __future__ import annotations
 
 import json
@@ -40,10 +15,6 @@ from .now_needs import render_needs
 from .now_progress import render_progress
 from .routes import routed
 
-# htmx runs under a strict CSP (no inline style, no eval). Settling "style" would copy a
-# style attribute that a browser extension (or a test driver hiding the caret) put on an
-# old element onto its swapped twin, which the CSP blocks on every poll; eval and inline
-# script tags are disabled because nothing here needs them.
 HTMX_CONFIG = json.dumps(
     {
         "includeIndicatorStyles": False,
@@ -80,7 +51,6 @@ def _fresh_chip(f: RepoFreshness) -> str:
 
 
 def freshness_strip(model: NowModel) -> str:
-    """Last-pass chip per repo (shared by every drill-down header; Now uses the health pill)."""
     chips = "".join(_fresh_chip(f) for f in model.freshness)
     return (
         '<div class="fresh" aria-label="Last loop pass per repo"><span class="label">Last pass'
@@ -133,7 +103,6 @@ def render_fragment(
     stalled: str | None = None,
     progress: ProgressResult | None = None,
 ) -> str:
-    """The ``#now`` region: the htmx poll target and the body of the full page."""
     open_tag = (
         f'<div id="now" class="shell" hx-get="/now/fragment" data-poll="{int(poll_seconds)}" '
         f'hx-trigger="every {int(poll_seconds)}s" hx-swap="outerHTML">'

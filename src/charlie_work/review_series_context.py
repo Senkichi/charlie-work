@@ -1,5 +1,3 @@
-"""Series-context derivation for review prompts (issue #3825)."""
-
 from __future__ import annotations
 
 import re
@@ -136,7 +134,6 @@ def _is_open(issue: Mapping[str, Any]) -> bool:
 
 
 def issue_may_be_series(issue: Mapping[str, Any]) -> bool:
-    """Whether an issue carries enough series shape to justify an open-issue scan."""
     return _series_identity(issue) is not None
 
 
@@ -144,12 +141,6 @@ def build_series_context(
     issue: Mapping[str, Any],
     open_issues: Iterable[Mapping[str, Any]],
 ) -> SeriesContext | None:
-    """Build the review-time series context from the already-open issue list.
-
-    Ordering and same-series membership come from the units' own ordinal
-    declarations. A body-listed unit is never enough to override those
-    declarations; when both ordinals are known, a non-later unit is excluded.
-    """
     identity = _series_identity(issue)
     current_number = _int_or_none(issue.get("number"))
     if identity is None or current_number is None:

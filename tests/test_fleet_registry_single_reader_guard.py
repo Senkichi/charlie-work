@@ -1,51 +1,3 @@
-"""Single-reader guard for the fleet registry (issue #3481).
-
-Only the registry modules may read ``fleet.json``. Every other reader site
-must be allowlisted as permanent or unconverted, and every construction of
-``OrchestratorApp`` must be one of the exact scopes listed here.
-
-Scanned set: every ``.py`` under ``src/charlie_work/``. ``source_files``
-enumerates the tree and ``parsed`` parses candidates through
-``tests/_src_ast.py``. The byte prefilter reads each file but skips decoding
-and parsing it unless the file contains one of the lexical scan cues: a
-reader name, a quoted ``fleet.json`` literal, or a possible
-``OrchestratorApp`` construction (the name followed by ``(``, with
-whitespace and comments tolerated).
-
-A reader site is an ``ast.Name`` id or ``ast.Attribute`` attr equal to
-``_load_registry``, ``fleet_registry_path`` or ``FLEET_REGISTRY_FILENAME``;
-an ``ImportFrom`` alias that binds one of those names under an ``as`` name
-(a plain import without ``as`` is not a site); or a string constant equal to
-``"fleet.json"`` that is not a docstring. A site's scope is ``<path relative
-to the repository root>::<qualname>``, where qualname is the enclosing class
-and def names joined by ``.``, or ``<module>``.
-
-Sites in these registry modules are allowed:
-
-* ``src/charlie_work/registered_repos.py``
-* ``src/charlie_work/fleet_registry.py``
-* ``src/charlie_work/fleet_registry_touch.py``
-* ``src/charlie_work/layout.py``
-
-Permanent sites, left alone on purpose:
-
-* ``src/charlie_work/ci_fleet_env_strip.py::_registered_repos`` -- the path labels an error; no content read remains.
-* ``src/charlie_work/merge_preflight_hook.py::_load_fleet_roots`` -- the hook must not import the hub's loader.
-* ``src/charlie_work/dashboard/sources.py::fleet_sources`` and ``src/charlie_work/dashboard/sources.py::load_repos`` -- the dashboard is read-only (ADR-0008).
-* ``src/charlie_work/doctor.py::_check_fleet_dir_virtualization`` -- compares a file name, reads nothing.
-* ``src/charlie_work/fleet_dispatch.py::fleet_loop`` -- hands fleet.json's path to the stale-entry prune and the last_seen writer; reads through the typed registry.
-
-Unconverted sites, with the conversion that removes each:
-
-* ``src/charlie_work/fleet_dispatch.py::_typed_registry`` -- transitional until its patching tests are converted outside this series.
-
-The exact ``OrchestratorApp`` builders:
-
-* ``src/charlie_work/cli.py::build_app`` -- one repo from the working tree, not the registry.
-* ``src/charlie_work/cli.py::run_fleet_review_queue``, ``src/charlie_work/cli.py::run_fleet_operator_queue`` and ``src/charlie_work/fleet_status.py::_fleet_status_repo`` -- the three read-only commands.
-* ``src/charlie_work/fleet_lanes.py::_run_fleet_reap_sweep`` -- keeps its own construction by decision.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -72,8 +24,6 @@ READER_NAMES = frozenset({"_load_registry", "fleet_registry_path", "FLEET_REGIST
 READER_NAME_BYTES = tuple(name.encode("ascii") for name in READER_NAMES)
 FLEET_JSON_LITERAL_BYTES = (b'"fleet.json"', b"'fleet.json'")
 
-# Python permits whitespace between a callable and its opening parenthesis;
-# inside brackets, newlines and comments may separate them too.
 APP_CONSTRUCTION_PREFILTER = re.compile(rb"\bOrchestratorApp\b(?:\s|#[^\n]*(?:\n|$))*\(")
 
 PERMANENT_SITES: dict[str, str] = {
@@ -120,8 +70,6 @@ APP_BUILDERS: dict[str, str] = {
 
 @dataclass(frozen=True)
 class ReaderSite:
-    """One raw-registry reader site, with the scope key the allowlists use."""
-
     path: str
     line: int
     scope: str
@@ -152,7 +100,6 @@ def _body_without_docstring(
 
 
 def _scan_tree(tree: ast.Module, rel_path: str) -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
-    """Find reader sites and ``OrchestratorApp`` construction scopes in one tree."""
     sites: list[ReaderSite] = []
     app_builders: set[str] = set()
 
@@ -203,12 +150,10 @@ def _scan_tree(tree: ast.Module, rel_path: str) -> tuple[tuple[ReaderSite, ...],
 
 
 def _find_reader_sites(tree: ast.Module, rel_path: str) -> tuple[ReaderSite, ...]:
-    """The reader-site half of ``_scan_tree``; shared by the package scan and self-test."""
     return _scan_tree(tree, rel_path)[0]
 
 
 def _may_contain_scan_subject(data: bytes) -> bool:
-    """Whether raw source bytes can contain a scan subject."""
     if any(token in data for token in READER_NAME_BYTES):
         return True
     if any(token in data for token in FLEET_JSON_LITERAL_BYTES):
@@ -238,7 +183,6 @@ def _scan_package() -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
 
 @pytest.fixture(scope="module")
 def package_scan() -> tuple[tuple[ReaderSite, ...], frozenset[str]]:
-    """The one package scan, charged to setup rather than the ledger-timed call phase."""
     return _scan_package()
 
 

@@ -1,9 +1,3 @@
-"""Worker-prompt rendering and template-dir override/fallback.
-
-Split out of ``tests/test_charlie_work.py`` (issue #1554,
-Track-1 wave 8/8).
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -105,15 +99,6 @@ def test_missing_repo_local_template_falls_back_to_package(tmp_path: Path) -> No
 def test_app_prompts_dir_override_wins_for_worker_prompt(tmp_path: Path) -> None:
     override_dir = tmp_path / "orchestrator-prompts"
     override_dir.mkdir()
-    # The override must carry the no-merge contract markers (issue #714),
-    # the conventional-commit title instruction (issue #715), the
-    # execution-contract escalation trigger (issue #717), the widened
-    # containment clause markers (issue #1010), and the scratch-file
-    # $TMPDIR rule (issue #1780):
-    # _write_worker_prompt's post-render guards reject a flat override that
-    # drops any of these. ``$$TMPDIR`` escapes to a literal ``$TMPDIR`` in
-    # rendered output -- a bare ``$TMPDIR`` in template source is an
-    # unsupplied placeholder and fails render-time validation.
     (override_dir / "worker.md").write_text(
         "REPO-LOCAL #$issue_number\n\n"
         "## No-merge contract\n\n"

@@ -1,6 +1,3 @@
-"""Expectation tables for ``tests/test_review_claim_decide.py``."""
-
-# stage x timestamp age x liveness x caps; expectations written out per row.
 CLAIMABLE_ROWS = [
     ("none", 4, False, "below", True),
     ("none", 4, False, "attempt", False),

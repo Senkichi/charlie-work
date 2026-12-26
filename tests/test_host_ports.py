@@ -90,8 +90,8 @@ def test_fake_process_probe_mirrors_primitive_semantics() -> None:
 
     probe = FakeProcessProbe({10: 5.0, 11: None})
     assert probe.is_alive(10, 5.0) is True
-    assert probe.is_alive(10, 6.0) is False  # recycled pid
-    assert probe.is_alive(10, None) is True  # indeterminate -> fail-open
+    assert probe.is_alive(10, 6.0) is False
+    assert probe.is_alive(10, None) is True
     assert probe.is_alive(11, 7.0) is True
     assert probe.is_alive(99) is False
     assert probe.is_alive(None) is False
@@ -148,9 +148,6 @@ def test_fake_session_counter_reaches_review_fleet_gate(fake_host) -> None:
 
 
 def test_real_session_counter_late_binds_to_existing_patch_targets(monkeypatch) -> None:
-    """Issue #2235: the Real resolves the lane counter and the fleet walkers
-    through their owning modules at call time, so patches on the primitives
-    themselves keep intercepting."""
     from pathlib import Path
 
     from charlie_work import live_session_count
@@ -206,11 +203,6 @@ def test_real_session_counter_session_pids_late_binds(monkeypatch) -> None:
 
 
 def test_fleet_live_workers_reaches_fleet_registry_patch(monkeypatch) -> None:
-    """Issue #2235: the Real resolves ``fleet_registry.count_fleet_live_sessions``
-    through the owning module at call time -- a patch against the
-    ``fleet_registry`` name must still reach callers going through the port
-    (the supervise self-deploy deferral).
-    """
     from charlie_work.host import REAL
 
     monkeypatch.setattr(
@@ -238,7 +230,7 @@ def test_app_default_host_reads_current_at_access_time(fake_host, tmp_path) -> N
     app = _app(tmp_path)
     assert app.host is host.REAL
     probe = FakeProcessProbe({4242: 1.0})
-    fake_host(probe=probe)  # installed AFTER the app was built
+    fake_host(probe=probe)
     assert app.host.probe is probe
 
 
@@ -290,8 +282,6 @@ def test_real_review_launcher_returns_errors_as_values(monkeypatch) -> None:
 
 
 def test_fake_worker_launcher_scripts_outcomes_and_records_calls(tmp_path) -> None:
-    """Issue #2229: a callable outcome takes the ``dispatch_sessions``
-    signature so an existing dispatch fake drops in unchanged."""
     from charlie_work.adapters import SessionDispatchResult, SessionRequest
     from charlie_work.host.fakes import FakeWorkerLauncher
 
@@ -319,7 +309,6 @@ def test_fake_worker_launcher_scripts_outcomes_and_records_calls(tmp_path) -> No
     assert fake.calls == [
         (tmp_path, tmp_path / "m.json", tmp_path / "r.json", settings, [request])
     ]
-    # A ``str`` outcome fails every request through the worker error seam.
     fake = FakeWorkerLauncher(["launch failed: boom"])
     results = fake.launch(tmp_path, tmp_path / "m.json", tmp_path / "r.json", settings, [request])
     assert results[0].ok is False and results[0].error == "launch failed: boom"
@@ -328,10 +317,6 @@ def test_fake_worker_launcher_scripts_outcomes_and_records_calls(tmp_path) -> No
 def test_real_worker_launcher_late_binds_and_returns_errors_as_values(
     monkeypatch, tmp_path
 ) -> None:
-    """Issues #2229/#2235: ``RealWorkerLauncher`` resolves
-    ``adapters.dispatch_sessions`` at call time (so a patch on the adapters
-    name keeps intercepting) and converts a raise into per-request failure
-    values plus ``launch_failed`` events."""
     from charlie_work.adapters import AdapterSettings, SessionRequest
     from charlie_work.instrumentation import query_events
     from charlie_work.paths import runtime_paths
@@ -363,7 +348,6 @@ def test_real_worker_launcher_late_binds_and_returns_errors_as_values(
     assert events[0]["payload"]["issue_number"] == 2
     assert events[0]["payload"]["role"] == "worker"
 
-    # And a patched success path is intercepted through the same late binding.
     monkeypatch.setattr(
         "charlie_work.adapters.dispatch_sessions",
         lambda *a, **_k: ["sentinel"],
@@ -374,13 +358,6 @@ def test_real_worker_launcher_late_binds_and_returns_errors_as_values(
 
 
 def test_fake_host_clock_reaches_state_predicates(fake_host) -> None:
-    """Issue #2233: ``state.py``'s wall-clock reads must resolve through
-    ``host.current().clock`` so ``fake_host(clock=...)`` can freeze them.
-
-    The frozen instant sits in the wall-clock future, so every predicate
-    discriminates between the two clocks: under the unfixed code the
-    ``past`` timestamps still read as upcoming and each assertion flips.
-    """
     from charlie_work import state
 
     frozen = datetime(2031, 3, 4, 5, 6, 7, tzinfo=UTC)
@@ -407,11 +384,6 @@ def test_fake_host_clock_reaches_state_predicates(fake_host) -> None:
 
 
 def test_fake_host_clock_reaches_due_schedulers(fake_host) -> None:
-    """Issue #2233: the periodic-pass due-checks extracted from ``state.py``
-    into ``periodic_pass_schedule.py`` are the same wall-clock family --
-    they must resolve through the port or a frozen clock cannot gate the
-    matching ``_maybe_*`` schedulers (which already read ``self.host``).
-    """
     from charlie_work import state
 
     frozen = datetime(2031, 3, 4, 5, 6, 7, tzinfo=UTC)
@@ -426,10 +398,6 @@ def test_fake_host_clock_reaches_due_schedulers(fake_host) -> None:
 
 
 def test_fake_host_clock_stamps_reconcile_schedule(fake_host, tmp_path) -> None:
-    """Issue #2233: ``_maybe_reconcile_drift``'s cadence stamp must be a
-    port-clock reading, not the wall clock -- the armed ``next_reconcile_at``
-    must be exactly ``frozen + interval_minutes``.
-    """
     from _dispatch_fixtures import _reconcile_pass_app
     from charlie_work.state import load_state
 

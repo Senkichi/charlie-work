@@ -1,5 +1,4 @@
 # ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
-"""``charlie dashboard {rollup,now}`` through the real ``cli.main`` (tmp fleet dir)."""
 
 from __future__ import annotations
 
@@ -25,7 +24,7 @@ def test_rollup_prints_result_and_writes_only_dashboard_db(fleet, capsys) -> Non
     rc, out = _run(capsys, "--fleet-dir", str(fleet.dir), "dashboard", "rollup")
     assert rc == 0 and out["ok"] is True
     data = out["data"]
-    assert data["ingested"] == 25  # 19 alpha + 2 beta + 4 fleet handled events
+    assert data["ingested"] == 25
     assert data["errors"] == [] and data["error"] is None and data["db_rebuilt"] is False
     assert {s["source"]: s["ingested"] for s in data["sources"]} == {
         ALPHA: 19,
@@ -43,7 +42,7 @@ def test_now_builds_model_from_local_sources_without_findings(fleet, capsys) -> 
     rc, out = _run(capsys, "--fleet-dir", str(fleet.dir), "dashboard", "now")
     assert rc == 0 and out["ok"] is True
     data = out["data"]
-    assert len(data["freshness"]) == 2  # both registered repos, snapshots unreadable
+    assert len(data["freshness"]) == 2
     assert all(item.get("kind") != "alarm" for item in data["needs_me"])
     assert data["generated_at"].endswith("+00:00")
 
@@ -56,7 +55,7 @@ def test_disabled_kill_switch_refuses_both_commands(fleet, capsys) -> None:
         assert out["message"] == (
             "dashboard is disabled (dashboard.enabled: false in the fleet config)"
         )
-    assert not fleet.sources().db_path.exists()  # refusal happens before any write
+    assert not fleet.sources().db_path.exists()
 
 
 def test_invalid_dashboard_config_is_an_error_value(fleet, capsys) -> None:
@@ -96,9 +95,6 @@ def test_local_iso_renders_the_same_instant_in_the_given_zone() -> None:
 
 def test_history_carries_local_bucket_times_alongside_utc(fleet, capsys) -> None:
     assert _run(capsys, "--fleet-dir", str(fleet.dir), "dashboard", "rollup")[0] == 0
-    # The fixture's event clock is pinned, so `--days` must be sized from the
-    # real clock's drift behind it: a hardcoded window rots once it no longer
-    # reaches the pinned events and the catalogue goes empty (nightly break 13).
     drift_days = (datetime.now(UTC) - NOW).days + 2
     _, out = _run(
         capsys, "--fleet-dir", str(fleet.dir), "dashboard", "history", "--days", str(drift_days)
@@ -112,4 +108,4 @@ def test_history_carries_local_bucket_times_alongside_utc(fleet, capsys) -> None
                     expected = datetime.fromisoformat(utc.replace("Z", "+00:00")).astimezone()
                     assert local == expected.isoformat()
                     checked += 1
-    assert checked > 0  # the comparison above ran against real points, not an empty catalogue
+    assert checked > 0

@@ -1,13 +1,3 @@
-"""Decision logging (implementation plan section 8).
-
-Each emitted record has top-level ``schema: "freecode/decision/1"``, ``ts`` (UTC
-ISO8601), and ``event_type``. Additional keys are payload fields (scrubbed).
-
-Stable ``event_type`` strings and required payload fields are documented in
-``docs/decision_events_schema.md``. Do not rename event types or
-payload keys without a schema bump and changelog entry.
-"""
-
 from __future__ import annotations
 
 import json
@@ -31,8 +21,6 @@ def _now_iso() -> str:
 
 @dataclass(frozen=True)
 class DecisionEvent:
-    """Structured routing / policy decision (no secrets, no prompts)."""
-
     event_type: str
     payload: Mapping[str, Any] = field(default_factory=dict)
 
@@ -50,8 +38,6 @@ class DecisionEvent:
 
 
 def configure_decision_logging(*, audit_hmac_seed: bytes | None = None) -> None:
-    """Configure process-local durable decision logging."""
-
     global _DEFAULT_SINK
     base = JsonlFileSink(logs_dir())
     _DEFAULT_SINK = (
@@ -65,8 +51,6 @@ def reset_decision_logging_for_tests() -> None:
 
 
 def emit_decision(event: DecisionEvent, sink: Any | None = None) -> None:
-    """Emit a schema-versioned, redacted decision record."""
-
     record = event.to_record()
     line = json.dumps(record, sort_keys=True, default=str)
     target = sink if sink is not None else _default_sink()
@@ -77,7 +61,6 @@ def emit_decision(event: DecisionEvent, sink: Any | None = None) -> None:
             target.write(line + "\n")
     else:
         print(line, file=sys.stderr, flush=True)
-    # Preserve the legacy stderr stream for local tooling even when durable logging is active.
     if sink is not None:
         return
     if target is not None:
@@ -96,8 +79,6 @@ def _default_sink() -> Any | None:
 
 
 def drained_test_decisions() -> list[dict[str, Any]]:
-    """Test helper: return accumulated decisions and clear buffer."""
-
     out = list(_DECISIONS)
     _DECISIONS.clear()
     return out

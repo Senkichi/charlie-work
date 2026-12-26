@@ -1,16 +1,3 @@
-"""Tests for ``prompt_skills``: when a worker prompt may name slash-command skills.
-
-The skills are not a property of the harness. They exist only where the consumer ships
-``<dir>/<name>/SKILL.md`` in a directory the harness loads skills from; a worker in a
-repo that ships none gets ``Skill "create-branch" not found`` back after being told the
-skill exists. ``active_prompt_variants`` therefore returns ``("skills",)`` only when the
-harness loads skills AND the repo ships every skill the loop declares.
-
-Which skills the loop needs is derived from the ``Available skills`` bullet list in the
-overlay (``declared_skills``), so the declaration and the loop text cannot drift apart.
-The guard tests at the bottom enforce exactly that.
-"""
-
 from __future__ import annotations
 
 import re
@@ -32,8 +19,6 @@ from charlie_work.prompts import TEMPLATE_DIR, render_prompt
 
 SKILLS_OVERLAY_DIR = TEMPLATE_DIR / "worker_sections" / SKILLS_VARIANT
 
-# A backticked slash-command token: `/commit`, `/create-branch`. Paths such as
-# `/dev/null` do not match (the closing backtick must follow the first segment).
 SLASH_SKILL = re.compile(r"`/([a-z0-9][a-z0-9-]*)`")
 
 DEVIN = "devin-shell"
@@ -60,7 +45,6 @@ _RENDER_VALUES = {
 
 
 def _ship(root: Path, skill_dir: str, names: tuple[str, ...]) -> None:
-    """Make ``root`` ship ``<skill_dir>/<name>/SKILL.md`` for each name."""
     for name in names:
         skill = root / skill_dir / name
         skill.mkdir(parents=True, exist_ok=True)
@@ -68,26 +52,13 @@ def _ship(root: Path, skill_dir: str, names: tuple[str, ...]) -> None:
 
 
 def _override_declaration(root: Path, body: str) -> Path:
-    """A repo-local prompt dir whose skills overlay declares ``body``."""
     overlay = root / "worker_sections" / SKILLS_VARIANT
     overlay.mkdir(parents=True)
     (overlay / "available_skills.md").write_text(body, encoding="utf-8")
     return root
 
 
-# ---------------------------------------------------------------------------
-# declared_skills: the derivation and its positive control
-# ---------------------------------------------------------------------------
-
-
 def test_declared_skills_are_the_six_loop_skills_in_order() -> None:
-    """Positive control: the bullet parser finds exactly what the overlay lists, so an
-    empty tuple elsewhere is a verdict on the repo and not on a broken parser.
-
-    cw#1771: ``create-pr`` was dropped from the declaration -- workers never open
-    the PR themselves (see ``push_pr_outcome.md``), so a skill for it is never
-    provisioned or needed.
-    """
     assert declared_skills() == (
         "create-branch",
         "commit",
@@ -120,11 +91,6 @@ def test_declared_skills_deduplicate_and_ignore_non_bullets(tmp_path: Path) -> N
     )
 
     assert declared_skills((override,)) == ("one",)
-
-
-# ---------------------------------------------------------------------------
-# provisioned_skills
-# ---------------------------------------------------------------------------
 
 
 def test_provisioned_skills_unions_names_across_dirs(tmp_path: Path) -> None:
@@ -173,10 +139,6 @@ def test_nested_skill_directories_are_not_provisioned(tmp_path: Path) -> None:
 
     assert provisioned_skills(tmp_path, (".devin/skills",)) == frozenset()
 
-
-# ---------------------------------------------------------------------------
-# active_prompt_variants: the decision matrix
-# ---------------------------------------------------------------------------
 
 _ALL = declared_skills()
 
@@ -258,13 +220,11 @@ def test_skills_in_an_unrelated_dir_do_not_count(tmp_path: Path, stray_dir: str)
 def test_declaration_is_derived_so_a_repo_local_one_changes_the_requirement(
     tmp_path: Path,
 ) -> None:
-    """The set the repo must ship is whatever the overlay declares, not a constant."""
     prompt_dir = _override_declaration(tmp_path / "prompts", "- `/only-one` - the sole skill\n")
     repo = tmp_path / "repo"
     _ship(repo, ".devin/skills", ("only-one",))
 
     assert active_prompt_variants(DEVIN, repo, (prompt_dir,)) == (SKILLS_VARIANT,)
-    # The same repo does not satisfy the package's own (six-skill) declaration.
     assert active_prompt_variants(DEVIN, repo) == ()
 
 
@@ -275,11 +235,6 @@ def test_empty_declaration_never_activates_the_variant(tmp_path: Path) -> None:
 
     assert declared_skills((prompt_dir,)) == ()
     assert active_prompt_variants(DEVIN, repo, (prompt_dir,)) == ()
-
-
-# ---------------------------------------------------------------------------
-# Registry-derived matrix and invariant
-# ---------------------------------------------------------------------------
 
 
 def test_registry_pins_the_observed_skill_dirs() -> None:
@@ -313,7 +268,6 @@ def test_harness_capabilities_is_frozen_and_defaults_to_no_skill_dirs() -> None:
 
 
 def test_every_skill_loading_harness_activates_from_each_of_its_dirs(tmp_path: Path) -> None:
-    """Derived from the registry, not from a list of harness names."""
     checked = 0
     for name, caps in sorted(HARNESS_REGISTRY.items()):
         for index, skill_dir in enumerate(caps.skill_dirs):
@@ -335,17 +289,11 @@ def test_every_harness_without_skill_dirs_gets_the_plain_loop(tmp_path: Path) ->
         assert active_prompt_variants(name, tmp_path) == (), name
 
 
-# ---------------------------------------------------------------------------
-# Guards: loop text cannot use an undeclared skill; every declared skill is used
-# ---------------------------------------------------------------------------
-
-
 def _overlay_files() -> list[Path]:
     return sorted(path for path in SKILLS_OVERLAY_DIR.rglob("*") if path.is_file())
 
 
 def test_overlay_directory_is_found_and_not_empty() -> None:
-    """Positive control for the guards below: the glob sees the overlay files."""
     names = {path.name for path in _overlay_files()}
 
     assert "available_skills.md" in names
@@ -372,8 +320,6 @@ def test_every_slash_token_in_the_skills_render_is_declared(template: str) -> No
 
 
 def test_every_declared_skill_is_referenced_by_the_skills_loop_text() -> None:
-    """The converse: a bullet nobody uses would make the prompt demand a skill the loop
-    never invokes."""
     loop_text = "\n".join(
         path.read_text(encoding="utf-8")
         for path in _overlay_files()

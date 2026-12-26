@@ -1,11 +1,3 @@
-"""Issue #2316: a required check no static job name spells is a warning, not an error,
-when a workflow posts the context itself or names a job by expression.
-
-The merge gate (``checks.py``) matches the PR's *real* check runs exactly; the
-doctor cross-check can only read static ``jobs.<id>.name`` values. A plain stale
-name must still fail.
-"""
-
 from __future__ import annotations
 
 import shutil
@@ -29,8 +21,6 @@ from _doctor_fixtures import (
     _write_workflow_named,
 )
 
-# A job that folds lint into the test job and reports the old lint context
-# itself, so branch protection and the queue config keep the "lint" name.
 _POSTING_WORKFLOW = (
     "jobs:\n"
     "  test:\n"
@@ -44,8 +34,6 @@ _POSTING_WORKFLOW = (
     "            -f name=lint -f head_sha=${{ github.sha }} -f conclusion=success\n"
 )
 
-# A kill-switch path renames a standalone job so its skipped run cannot shadow
-# the required context: the real name only exists at run time.
 _EXPRESSION_WORKFLOW = (
     "jobs:\n"
     "  test:\n"
@@ -58,7 +46,6 @@ _EXPRESSION_WORKFLOW = (
 
 
 def _run(tmp_path: Path, required: tuple[str, ...], monkeypatch: pytest.MonkeyPatch):
-    # Pin gh-on-PATH so overall ``ok`` depends only on the config under test.
     monkeypatch.setattr(shutil, "which", lambda name: "/fake/gh" if name == "gh" else None)
     config = _config(auto_merge=AutoMergeConfig(required_checks=required))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -71,9 +58,6 @@ def _hard_failures(checks: list[DoctorCheck]) -> list[str]:
     return [c.name for c in checks if not c.ok and c.severity == "error"]
 
 
-# -- is_check_run_post ---------------------------------------------------------
-
-
 @pytest.mark.parametrize(
     "run_text",
     [
@@ -82,16 +66,12 @@ def _hard_failures(checks: list[DoctorCheck]) -> list[str]:
         "gh api repos/o/r/check-runs -X POST -f name=lint",
         "gh api repos/o/r/check-runs -XPOST -f name=lint",
         "gh api repos/o/r/check-runs --method post -f name=lint",
-        # No explicit method: gh defaults to POST once any parameter is added.
         "gh api repos/o/r/check-runs -f name=lint -f head_sha=abc",
         "gh api repos/o/r/check-runs -F name=lint",
         "gh api repos/o/r/check-runs --raw-field name=lint",
         "gh api repos/o/r/check-runs --input body.json",
-        # Backslash continuations join into one logical command.
         "gh api repos/o/r/check-runs \\\n  --method POST \\\n  -f name=lint",
-        # The command is not the first line of the script.
         "set -euo pipefail\necho start\ngh api repos/o/r/check-runs --method POST -f name=x\n",
-        # Expression-valued repo segment.
         "gh api repos/${{ github.repository }}/check-runs --method POST -f name=lint",
     ],
 )
@@ -104,26 +84,18 @@ def test_is_check_run_post_detects_posting_shapes(run_text: str) -> None:
     [
         "",
         "pytest -q",
-        # A read: no parameters, so gh defaults to GET.
         "gh api repos/o/r/commits/abc/check-runs",
         "gh api repos/o/r/check-runs --jq '.check_runs[].name'",
-        # Explicit non-POST method wins over parameters (parameters become the query string).
         "gh api repos/o/r/check-runs --method GET -f name=lint",
         "gh api repos/o/r/check-runs -X GET -f name=lint",
-        # POSTs, but not to the check-runs API.
         "gh api repos/o/r/statuses/abc --method POST -f state=success",
         "gh api repos/o/r/issues/1/comments -f body=hi",
-        # Mentions check-runs but is not a gh api call.
         "echo 'see check-runs docs' --method POST",
-        # The method flag and endpoint are on different commands.
         "gh api repos/o/r/check-runs\ngh api repos/o/r/issues --method POST -f title=t",
     ],
 )
 def test_is_check_run_post_ignores_non_posting_shapes(run_text: str) -> None:
     assert is_check_run_post(run_text) is False
-
-
-# -- is_expression_name --------------------------------------------------------
 
 
 def test_is_expression_name_only_for_template_expressions() -> None:
@@ -133,9 +105,6 @@ def test_is_expression_name_only_for_template_expressions() -> None:
     assert is_expression_name("costs $5 {{not an expression}}") is False
     assert is_expression_name(None) is False
     assert is_expression_name(7) is False
-
-
-# -- scan_dynamic_check_sources ------------------------------------------------
 
 
 def test_scan_names_the_file_and_job_for_each_shape(tmp_path: Path) -> None:
@@ -175,8 +144,6 @@ def test_scan_without_workflows_or_with_broken_yaml(tmp_path: Path) -> None:
 
 
 def test_scan_tolerates_odd_job_and_step_shapes(tmp_path: Path) -> None:
-    # jobs.<id> that is not a mapping, steps that are not a list, a step that is
-    # not a mapping, and a non-string ``run`` must not raise.
     _write_workflow(
         tmp_path,
         "jobs:\n"
@@ -186,9 +153,6 @@ def test_scan_tolerates_odd_job_and_step_shapes(tmp_path: Path) -> None:
     )
 
     assert scan_dynamic_check_sources(tmp_path) == DynamicCheckSources()
-
-
-# -- run_doctor: the severity decision -----------------------------------------
 
 
 def test_doctor_warns_when_a_step_posts_the_required_check(
@@ -227,8 +191,6 @@ def test_doctor_warns_when_a_job_name_is_an_expression(
 def test_doctor_still_errors_on_a_plain_stale_name(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # No check-runs POST and no expression name anywhere: the stale name is a
-    # real mismatch the exact-match merge gate would report missing forever.
     _write_workflow(
         tmp_path,
         "jobs:\n  test:\n    name: Tests passed\n    runs-on: ubuntu-latest\n"
@@ -248,8 +210,6 @@ def test_doctor_still_errors_on_a_plain_stale_name(
 def test_doctor_downgrade_does_not_mask_a_static_name_match(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # The downgrade qualifies only the no-match branch: a required name that
-    # matches a static job stays a plain pass even in a repo with a posting step.
     _write_workflow(tmp_path, _POSTING_WORKFLOW)
 
     _, by_name, _ = _run(tmp_path, ("Tests passed",), monkeypatch)
@@ -261,9 +221,6 @@ def test_doctor_downgrade_does_not_mask_a_static_name_match(
 def test_doctor_tolerance_only_match_stays_an_error_despite_dynamic_shapes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # #1508's stale-suffix case is not "unverifiable": the matched job is static
-    # and has no matrix, so the suffixed name can never be produced. A posting
-    # step elsewhere in the repo must not soften it.
     _write_workflow(tmp_path, _POSTING_WORKFLOW)
 
     ok, by_name, checks = _run(tmp_path, ("Tests passed (windows-latest)",), monkeypatch)

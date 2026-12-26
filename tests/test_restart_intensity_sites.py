@@ -1,31 +1,3 @@
-"""Characterize every Restart-intensity cap comparison as ``main`` reads it.
-
-The pinned sites are:
-
-* Rework blocked-environment, no-op, and death-loop pre-checks, plus the
-  successful-launch comparison in ``orchestration/state_dispatch_rework.py``'s
-  ``_dispatch_rework_impl``;
-* the dead-worker's Rework restore and pre-review route in
-  ``dead_worker_sweep/effects_rework.py``;
-* the blocked-environment and generic-failure launch recorder branches in
-  ``worker_launch_outcome.py``;
-* fresh-dispatch ``dispatch_failed`` exclusion in ``dispatch_exclusions.py``;
-* the no-open-PR reclaim in ``dead_worker_sweep/decide_dead_sessions.py``'s
-  ``redispatch_verdict``;
-* orphan no-PR redispatch in ``dead_worker_sweep/decide_redispatch.py``'s
-  ``decide_redispatch_cap``.
-
-``dead_worker_sweep/decide_reap.py`` reuses the same config value as a throttle
-re-arm budget, but that is not Restart intensity and is deliberately absent.
-
-Already pinned elsewhere and not duplicated here:
-``tests/test_rework_restore_single_stamp.py``,
-``tests/test_rework_restore_windowed_death_history.py``,
-``tests/test_rework_zero_cap_pin.py``,
-``tests/test_fresh_dry_run_dispatch_blocked.py``, and
-``tests/test_charlie_work_dispatch_rework_caps.py::test_dispatch_rework_launch_at_redispatch_cap_keeps_launched_worker_entry``.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -509,7 +481,6 @@ def test_launch_death_restore_cycles_stamp_once_and_reach_the_death_loop_prechec
 def test_redispatch_verdict_escalates_a_throttle_death_over_the_cap(
     windowed: int, expected: bool
 ) -> None:
-    # Issue #3589: a provider-throttle death never trips this cap.
     assert THROTTLE_KIND in PROVIDER_THROTTLE_FAILURE_KINDS
     verdict = redispatch_verdict(
         recent_stamps(windowed),
@@ -579,9 +550,6 @@ def test_launch_stamp_uses_the_host_clock_and_death_credit_uses_the_wall_clock(
     ],
 )
 def test_zero_cap_reading(tmp_path: Path, fake_host, case: str) -> None:
-    # The Rework no-op and death-loop pre-checks are unreachable at cap 0 because
-    # the blocked-environment pre-check (0 >= 0) fires first; tests/test_rework_zero_cap_pin.py
-    # already pins that reading.
     if case.startswith("restore-"):
         redispatch = 0 if case == "restore-empty" else 1
         rig = make_rework_rig(

@@ -1,16 +1,3 @@
-"""The dead-worker sweep's pure decision entry: ``decide(facts, observed) -> SweepPlan``.
-
-The sweep is a decide -> apply -> decide-again loop. Each phase (``pre``,
-``lock``, ``post``) is a generator flow that yields *requests* (effects whose
-result the decision needs) and *commits* (effects whose content is already
-decided). ``decide`` replays the flow from the start against ``observed`` (the
-results of every request the shell has run so far); the first request with no
-result ends the round, so a plan carries at most one request plus the commits
-that precede it. Commits are a growing prefix: the shell applies only the new
-suffix. ``decide`` reads no clock, filesystem, GitHub or state -- only its
-arguments -- so the decision table is unit-testable through this one function.
-"""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -35,12 +22,10 @@ from .decide_with_pr import with_pr_flow
 from .model import LockOutcome, OpenPrForBranch, PreOutcome, SweepFacts, SweepPlan, UpdateIssue
 
 
-class PhaseOrderError(ValueError):
-    """A later phase was decided before its predecessor's flow completed."""
+class PhaseOrderError(ValueError): ...
 
 
 def _live_handoff_flow(facts: SweepFacts, pre: PreOutcome) -> Flow:
-    """#1867: stamp routed outcomes and open the PR for declared live handoffs."""
     locked_issues = (facts.locked or {}).get("issues") or {}
     for number, candidate in pre.pr_already_open.items():
         entry = locked_issues.get(str(number))
@@ -104,7 +89,6 @@ def _live_handoff_flow(facts: SweepFacts, pre: PreOutcome) -> Flow:
 
 
 def lock_flow(facts: SweepFacts, pre: PreOutcome) -> Flow:
-    """The in-lock classification of every dead dispatched worker."""
     if pre.early_exit:
         return LockOutcome((), (), (), ())
     locked = facts.locked or {}

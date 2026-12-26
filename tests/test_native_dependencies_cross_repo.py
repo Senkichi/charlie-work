@@ -1,11 +1,3 @@
-"""Issue #2005: cross-repo native blockers must not alias onto same-numbered local issues.
-
-Drives the real ``GitHub`` client over a scripted fake transport, so the whole
-path (REST blocked_by parse -> ``are_issues_open`` -> ``_get_open_blockers_for_issue``)
-is exercised. Payload shape follows GitHub's REST ``blocked_by`` response
-(issue objects carrying ``repository_url``).
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -19,14 +11,12 @@ from charlie_work.github import get_github_issue_dependencies
 from charlie_work.github_capabilities.cross_repo_blockers import CrossRepoBlocker
 from charlie_work.github_transport import GraphQLRequest
 
-# ``make_github`` pins the local slug to octo/hello.
 LOCAL = "octo/hello"
 FOREIGN = "octo/elsewhere"
 API = "https://api.github.com/repos"
 
 
 def _install(tmp_path: Path, *, blocked_by: list[dict], states: dict[str, dict]):
-    """Fake REST: blocked_by list plus per-route issue JSON (absent route = 404)."""
     calls: list[str] = []
 
     def handler(request):
@@ -54,9 +44,6 @@ def _local_states(**kw: str) -> dict[str, dict]:
 
 
 def test_open_foreign_blocker_blocks_even_if_same_number_local_is_closed(tmp_path):
-    # Only the foreign repo's #60 is open. Every other lookup (graphql, and the
-    # per-issue ``issue view`` of local #60 -- the old bug's target) resolves
-    # as failed/closed in this fake, so a bare-number resolution reads closed.
     states = {f"repos/{FOREIGN.lower()}/issues/60": {"state": "open"}}
     gh, _ = _install(tmp_path, blocked_by=[_foreign_dep()], states=states)
     assert gh.are_issues_open([60]) == set()
@@ -129,7 +116,6 @@ def test_blocker_cycles_excludes_cross_repo_blockers():
             return {459: [CrossRepoBlocker(459, FOREIGN), 12]}
 
     declared = declared_blockers_by_issue(Gh(), [{"number": 459, "body": ""}])
-    # A foreign #459 must not become a self-loop on the local #459.
     assert declared == {459: {12}}
 
 
@@ -141,7 +127,6 @@ def test_repo_from_repository_url_rejects_malformed(url):
 
 
 def _install_graphql(tmp_path: Path, nodes: list[dict]):
-    """Fake transport whose batched GraphQL dependency query succeeds with ``nodes``."""
     calls: list[str] = []
 
     def handler(request):
@@ -173,7 +158,6 @@ def test_graphql_dependencies_keep_repo_identity_and_warm_cache(tmp_path):
     assert isinstance(deps[0], CrossRepoBlocker)
     assert not isinstance(deps[1], CrossRepoBlocker)
 
-    # The cache was warmed, so are_issues_open resolves both without refetching.
     calls.clear()
     assert gh.are_issues_open(deps) == set(deps)
     assert calls == []

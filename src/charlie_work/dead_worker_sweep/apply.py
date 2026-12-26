@@ -1,19 +1,3 @@
-"""The dead-worker sweep's apply shell: ``run_orphan_sweep``.
-
-The shell owns every side effect. For each phase (``pre``, ``lock``, ``post``) it
-loops: ask ``decide`` what to do given the results observed so far, apply the new
-commits, run the one request the plan still needs, record its result, decide
-again. ``decide`` is pure and replays from the start every round, so the shell
-only has to keep the observed-results map and the count of commits it has
-already applied.
-
-Two gates protect the loop. A *plan violation* (the commit prefix changed
-between rounds, or a request illegal in the phase) aborts the phase; a request
-that comes back unchanged (``no_progress``) does the same. Both log an
-error-level event and end the sweep. A lock-phase abort still saves the commits
-already applied (their network effects are done); pre and post phases save nothing.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -46,8 +30,6 @@ from .ports import SweepPorts, ports_from_workflow
 
 logger = logging.getLogger(__name__)
 
-# Far above any real sweep (a handful of requests per dead worker); a backstop
-# against a decide/apply loop that never converges, not a tuning knob.
 MAX_ROUNDS_PER_PHASE = 5000
 
 PLAN_VIOLATION_KIND = "dead_worker_sweep_plan_violation"
@@ -62,8 +44,7 @@ _LEGAL: dict[str, tuple[type, ...]] = {
 }
 
 
-class SweepAborted(Exception):
-    """A phase gate tripped; the sweep ends without saving anything further."""
+class SweepAborted(Exception): ...
 
 
 @dataclass
@@ -77,7 +58,6 @@ def _abort(ctx: SweepContext, kind: str, phase: str, detail: str) -> SweepAborte
     logger.error("dead-worker sweep %s in %s phase: %s", kind, phase, detail)
     ctx.write_gate.log_event(
         # event-consumer: audit-only -- a sweep abort is a decide-module bug; the error-level
-        # row is the audit record and the ``logger.error`` above is the alert
         kind=kind,
         payload={"phase": phase, "detail": detail[:500]},
         level="error",
@@ -93,7 +73,7 @@ def _run_phase(run: _Run, facts: SweepFacts, sweep_events: list[Any]) -> None:
     for _round in range(MAX_ROUNDS_PER_PHASE):
         try:
             plan = decide(facts, run.observed)
-        except PhaseOrderError as exc:  # a decide bug: abort loudly like any other gate
+        except PhaseOrderError as exc:
             raise _abort(ctx, PLAN_VIOLATION_KIND, phase, f"PhaseOrderError: {exc}") from exc
         if tuple(plan.commits[: len(applied)]) != tuple(applied):
             raise _abort(ctx, PLAN_VIOLATION_KIND, phase, "commit prefix changed between rounds")
@@ -124,7 +104,7 @@ def _run_phase(run: _Run, facts: SweepFacts, sweep_events: list[Any]) -> None:
 def _facts(run: _Run, phase: Phase, locked: Any) -> SweepFacts:
     base = run.base_facts
     stamp = run.ctx.ports.utc_now()
-    run.ctx.stamp = stamp  # handlers that write stamps (credit) share the phase's stamp
+    run.ctx.stamp = stamp
     return SweepFacts(
         phase=phase,
         now=base.now,
@@ -159,7 +139,6 @@ def run_orphan_sweep(
     fleet_dir_override: str | None = None,
     ports: SweepPorts | None = None,
 ) -> None:
-    """Detect and handle orphaned workers (same contract as the original sweep)."""
     write_gate = require_write_gate(write_gate)
     ports = ports or ports_from_workflow()
 
@@ -212,18 +191,16 @@ def _run_sweep(run: _Run) -> None:
     ctx = run.ctx
     _run_phase(run, _facts(run, "pre", None), [])
     if FetchOpenPrs() not in run.observed:
-        return  # the pre flow early-exited: nothing dead, nothing to hand off
+        return
 
     with ctx.ports.state_lock(ctx.state_file):
         ctx.state = ctx.ports.load_state(ctx.state_file)
-        pre_classification.persist_pre_classified(ctx)  # #2274: stamp + cooldown, once
+        pre_classification.persist_pre_classified(ctx)
         locked = copy.deepcopy(ctx.state)
         sweep_events: list[Any] = []
         try:
             _run_phase(run, _facts(run, "lock", locked), sweep_events)
         finally:
-            # Also on SweepAborted: ``OpenPrForBranch`` / ``AdvanceToPrOpen`` already hit
-            # GitHub, so the committed prefix must reach state.json or the two diverge.
             ctx.state = stalled_review_reap._append_sweep_events(
                 ctx.state,
                 sweep_events,

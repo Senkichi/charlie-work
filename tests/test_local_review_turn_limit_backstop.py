@@ -1,5 +1,3 @@
-"""The Local path honours the max_consecutive_turn_limit_misses backstop."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -83,7 +81,7 @@ def test_local_path_escalates_at_turn_limit_miss_backstop(
     result = app._local_dispatch_reviewers()
 
     launched_prs = {x["pr"] for x in result["launched"]}
-    assert 8 in launched_prs  # control: the healthy record is still dispatched
+    assert 8 in launched_prs
     assert 7 not in launched_prs
     assert 7 not in launches
     assert result["escalated"] == [7]

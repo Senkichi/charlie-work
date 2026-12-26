@@ -1,10 +1,3 @@
-"""Golden pins for one composite Reconcile round.
-
-These characterization tests pin the current four-detector round and the
-cost of its repeated list reads so the reconcile-readonly series can change
-the gathering shape without silently changing behavior.
-"""
-
 from __future__ import annotations
 
 import copy
@@ -428,8 +421,6 @@ def test_fixing_reconcile_pass_list_read_counts(
 
     result = app.reconcile(fix=True)
 
-    # The per-round snapshot reads each list once per round; the verify round
-    # gathers again after the repairs.
     assert counts == {"prs": 2, "issues": 2}
     assert result.data["drift_before"] == 21
     assert gh.commit_check_runs_calls == [

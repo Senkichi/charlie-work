@@ -1,11 +1,3 @@
-"""``NotifyMessage`` sinks and the foreman's item notify pass (issue #3121).
-
-``emit_message`` delivers the generic payload (title/body/command) through the
-same four sinks as ``emit_digest``; ``notify_unnotified_items`` sends each open
-item once, stamping ``notified_at`` on success and leaving the item unstamped —
-so the next pass retries — on failure.
-"""
-
 from __future__ import annotations
 
 import json
@@ -90,13 +82,10 @@ def test_emit_message_desktop_toast_carries_command(monkeypatch) -> None:
 
 
 def test_emit_message_failing_disabled_and_unknown_sinks() -> None:
-    # A failing sink is an error value, never a raise.
     result = emit_message(NotifyConfig(enabled=True, sink="file", file_path=""), _message())
     assert not result.ok and result.error
-    # Disabled is a quiet no-op.
     result = emit_message(NotifyConfig(enabled=False, sink="file"), _message())
     assert result.ok and result.error == "notify disabled"
-    # An unknown sink is a value too.
     result = emit_message(NotifyConfig(enabled=True, sink="pager"), _message())
     assert not result.ok and "unknown sink" in result.error
 
@@ -118,9 +107,7 @@ def test_notify_unnotified_items_sends_each_item_once(tmp_path: Path) -> None:
         "foreman g1: decision it-1",
         "foreman g1: report it-2",
     }
-    # A decision without its own command tells the operator how to answer.
     assert lines[0]["command"] == "charlie gang intervene g1 it-1 --choose 1"
-    # Stamped items never send twice.
     assert all(item.notified_at for item in load_items(root))
     outcome = notify_unnotified_items(root, config)
     assert outcome.value.sent == () and outcome.value.failed == ()
@@ -138,7 +125,6 @@ def test_notify_unnotified_items_sink_failure_retries_next_pass(tmp_path: Path) 
     assert outcome.value.sent == ()
     assert outcome.value.failed and outcome.value.failed[0][0] == "it-1"
     assert load_items(root)[0].notified_at is None
-    # The next pass with a working sink delivers the backlog.
     out = tmp_path / "sent.jsonl"
     outcome = notify_unnotified_items(
         root, NotifyConfig(enabled=True, sink="file", file_path=str(out))

@@ -1,21 +1,3 @@
-"""Shared reap-time Sidecar failure writer.
-
-When a dead Worker or Reviewer is reaped, this module reads its Sidecar,
-classifies the death from the log tail, writes ``failure_kind`` back, and
-notes a restricting death in the Quota ledger. It runs at reap time rather
-than launch time, so it lives beside ``adapter_fate_profile.py`` rather than
-in ``adapter_launch/``.
-
-Log-tail classification runs before the caller's fallback: a provider
-throttle or authentication failure carries its own cooldown and must win over
-a generic ``stalled`` fallback, while an unrecognized tail uses the fallback.
-Completion is ground truth rather than a heuristic (issue #656): a Terminal
-record proving this pid exited 0 with a worker outcome means the log tail is
-completion prose, so it is not searched for failure signatures. Harness-auth
-classification (issue #2810) is additionally withheld when its kill switch is
-off or when the Terminal record cannot show a non-zero exit for this pid.
-"""
-
 from __future__ import annotations
 
 import json
@@ -37,13 +19,6 @@ def record_sidecar_failure(
     session_completed: bool = False,
     now: datetime | None = None,
 ) -> tuple[str | None, str | None]:
-    """Classify one dead session and write its Sidecar's ``failure_kind``.
-
-    Returns ``(failure_kind, throttled_until_iso)``. The first element is
-    ``None`` when the Sidecar is absent, unreadable, not a mapping, the harness
-    has no Sidecar, or no classification or fallback resolves; the second is only
-    non-``None`` when log-tail classification matched a throttle signature.
-    """
     from . import adapter_fate_profile
 
     profile = adapter_fate_profile.profile_for(view_kind)
@@ -141,12 +116,6 @@ def _harness_auth_allowed(
     pid: object,
     config: OrchestratorConfig | None,
 ) -> bool:
-    """Whether ``harness_auth_failed`` may be classified for this exited session.
-
-    False when the kill switch is off, or when a terminal record for ``pid``
-    exists without a non-zero ``exit_code`` (exit 0, or an unknown exit, cannot
-    vouch for "the CLI failed to authenticate").
-    """
     if config is not None and not config.fleet.harness_auth_block_enabled:
         return False
     terminal = terminal_record_for_pid(sessions_dir, number, terminal_suffix, pid)

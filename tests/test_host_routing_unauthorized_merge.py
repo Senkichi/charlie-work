@@ -1,19 +1,3 @@
-"""Host routing in the unauthorized-merge tripwire (issue #2910, spec C2).
-
-Two orchestrators on two hosts can serve one repository. The review decision
-that covers a merged worker PR lives in the state directory of the host that
-reviewed it, so the other host can only ever read ``missing``. The tripwire must
-leave a merge whose linked issue the other host owns to that host, and must
-still fail towards reporting whenever it cannot prove that.
-
-The proof is an exact per-issue ``issue_view`` read, never the 500-capped
-``issue_list`` -- a foreign issue outside the newest-500 window is still proven.
-A PR once proven foreign is remembered durably and never re-read.
-
-Every "not reported" test has a positive control: the same merge, with the
-issue owned here (or routing off), is reported.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -44,15 +28,6 @@ _FOREIGN_KIND = "unauthorized_merge_foreign_dropped"
 
 
 class _SpyGitHub(FakeGitHub):
-    """FakeGitHub that records ``issue_view``/``issue_list`` calls and can fail them.
-
-    ``issue_list_window`` simulates the real client's ``--limit 500`` cap: when
-    set, ``issue_list`` answers only issues inside that window no matter what
-    ``self.issues`` holds, while ``issue_view`` still answers by number.
-    ``view_overrides`` returns a canned payload verbatim, for the real
-    client's failure shapes (``{}``, a mismatched ``number``, no ``labels``).
-    """
-
     def __init__(
         self,
         *,
@@ -89,8 +64,6 @@ def _config(host: str | None, *, default_host: bool = True) -> OrchestratorConfi
 
 
 def _issue(number: int, labels: set[str], *, state: str = "CLOSED") -> dict[str, Any]:
-    # CLOSED by default: GitHub closes the issue when its PR merges, so by the
-    # time the tripwire sees a merged PR its issue is normally no longer open.
     return {
         "number": number,
         "title": f"issue {number}",
@@ -117,7 +90,6 @@ def _app(
 
 
 def _recorded(paths: Any) -> tuple[list[str], list[dict[str, Any]], list[dict[str, Any]]]:
-    """(state-record PR keys, state-ring events, events.db rows) of the finding."""
     state = load_state(paths.state_file)
     record = state.get(UNAUTHORIZED_MERGE_DETECTED_KEY) or {}
     ring = [e for e in state.get("events", []) if e["kind"] == _KIND]
@@ -182,14 +154,6 @@ def test_merge_of_a_locally_owned_issue_without_a_decision_is_still_reported(
 def test_foreign_issue_outside_the_capped_issue_list_window_is_still_dropped(
     tmp_path: Path,
 ) -> None:
-    """A backlog issue outside the newest-500 window still proves foreign.
-
-    ``gh issue list`` is capped at the 500 newest issues, so a repo past that
-    cap cannot see a backlog issue through the list -- the false positive from
-    #2910 would return. The proof is ``issue_view(number)``, which has no
-    window. If the read is reverted to ``issue_list(state="all")`` this test
-    fails: the window hides the issue and the finding reports.
-    """
     gh = _SpyGitHub(issue_list_window={7})
     app, _ = _app(tmp_path, _config("workstation"), gh, [_issue(_ISSUE, {"host:macbook"})])
     assert _ISSUE not in gh.issue_list_window, "the capped window must not see the issue"
@@ -245,15 +209,6 @@ def test_a_two_host_label_issue_keeps_the_finding_on_both_hosts(
 
 
 def test_a_proven_foreign_pr_is_remembered_and_never_re_read(tmp_path: Path) -> None:
-    """The per-issue proof is paid once per PR, then recorded durably (#2910 rework).
-
-    A foreign merge is re-detected as a candidate on every pass -- it is
-    neither baselined nor acked -- so the durable record under
-    ``UNAUTHORIZED_MERGE_FOREIGN_KEY`` is what keeps the proof from costing an
-    ``issue_view`` per pass. The record survives a fresh orchestrator on the
-    same state directory, and the proof event fires once, on the pass that
-    proved it.
-    """
     config = _config("workstation")
     gh = _SpyGitHub()
     app, paths = _app(tmp_path, config, gh, [_issue(_ISSUE, {"host:macbook"})])
@@ -266,34 +221,19 @@ def test_a_proven_foreign_pr_is_remembered_and_never_re_read(tmp_path: Path) -> 
     assert record[str(_PR)]["issue"] == _ISSUE
     assert record[str(_PR)]["proven_at"]
 
-    # Second pass, same orchestrator: the durable record answers, not the API.
     assert app._detect_unauthorized_merges(merged) == []
     assert gh.issue_view_calls == [_ISSUE], "a remembered PR must not be re-read"
 
-    # A fresh orchestrator on the same state directory: still no re-read.
     gh2 = _SpyGitHub()
     gh2.issues = gh.issues
     app2 = OrchestratorApp(tmp_path, paths, config, gh2)
     assert app2._detect_unauthorized_merges(merged) == []
     assert gh2.issue_view_calls == [], "the durable record outlives the process"
 
-    # The proof event fired once, on the first pass only.
     assert len(query_events(paths.state_file, kind=_FOREIGN_KIND)) == 1
 
 
 def test_a_proven_foreign_pr_writes_nothing_in_dry_run(tmp_path: Path) -> None:
-    """``--dry-run`` drops the finding but persists no record of the proof (#2910 rework).
-
-    Modelled on
-    ``test_unauthorized_merge_baseline_arming_writes_nothing_in_dry_run``
-    (issues #609/#613/#621): a preview that recorded the proof would spend
-    the one durable ``issue_view``-free drop on data a real pass never
-    verified, and the ``unauthorized_merge_foreign_dropped`` audit event
-    would claim a proof the preview is not allowed to persist. The
-    WriteGate-routed ``_record_event``/``save_state`` make the suppression
-    structural; reverting the gated save to a raw ``_wf.save_state`` writes
-    the record under dry-run and fails this test.
-    """
     gh = _SpyGitHub()
     app, paths = _app(
         tmp_path,
@@ -312,7 +252,6 @@ def test_a_proven_foreign_pr_writes_nothing_in_dry_run(tmp_path: Path) -> None:
 
 
 def test_a_failed_proof_is_not_remembered(tmp_path: Path) -> None:
-    """An unreadable issue keeps the finding and is retried next pass."""
     gh = _SpyGitHub(fail_issue_view=True)
     app, paths = _app(tmp_path, _config("workstation"), gh, [_issue(_ISSUE, {"host:macbook"})])
 
@@ -323,7 +262,6 @@ def test_a_failed_proof_is_not_remembered(tmp_path: Path) -> None:
     assert _foreign_record(paths) == {}, "an unproven PR must not be durably exempted"
     assert _recorded(paths)[0] == [str(_PR)]
 
-    # The read recovers next pass and proves foreign then.
     gh.fail_issue_view = False
     assert app._detect_unauthorized_merges([_merged_worker_pr(_PR, _ISSUE, "sha-103")]) == []
     assert gh.issue_view_calls == [_ISSUE, _ISSUE]
@@ -331,7 +269,6 @@ def test_a_failed_proof_is_not_remembered(tmp_path: Path) -> None:
 
 
 def test_issue_view_returning_nothing_is_not_proven_foreign(tmp_path: Path) -> None:
-    """An issue the lookup cannot find keeps the finding (fail towards reporting)."""
     gh = _SpyGitHub()
     app, _ = _app(tmp_path, _config("workstation"), gh, [_issue(7, {"host:macbook"})])
 
@@ -361,16 +298,6 @@ def test_issue_view_returning_nothing_is_not_proven_foreign(tmp_path: Path) -> N
 def test_an_unproven_issue_view_payload_keeps_the_finding(
     tmp_path: Path, view_payload: dict[str, Any], case: str
 ) -> None:
-    """Real-client ``issue_view`` failure shapes must keep the finding (#2910 rework).
-
-    Both production ``issue_view`` implementations signal a failed read by
-    returning ``{}``, never by raising, and a payload that names a different
-    issue or omits the labels list is equally unproven. The host is
-    deliberately NON-default (``macbook``): there the labels-less payload is
-    the sharp case -- read naively it is "unlabelled", and an unlabelled
-    issue belongs to the default host, so the missing-``labels`` shape would
-    be positive foreign proof conjured out of a malformed read.
-    """
     gh = _SpyGitHub(view_overrides={_ISSUE: view_payload})
     app, paths = _app(tmp_path, _config("macbook", default_host=False), gh, [])
 
@@ -383,7 +310,6 @@ def test_an_unproven_issue_view_payload_keeps_the_finding(
 
 
 def test_with_routing_off_the_finding_is_reported_exactly_as_before(tmp_path: Path) -> None:
-    """``dispatch.host`` unset: a ``host:`` label on the issue changes nothing and costs no read."""
     config = _config(None)
     gh = _SpyGitHub()
     app, paths = _app(tmp_path, config, gh, [_issue(_ISSUE, {"host:macbook"})])
@@ -411,7 +337,6 @@ def test_with_routing_off_the_finding_is_reported_exactly_as_before(tmp_path: Pa
 def test_pr_that_links_no_issue_stays_in_scope_without_an_issue_read(tmp_path: Path) -> None:
     gh = _SpyGitHub()
     app, paths = _app(tmp_path, _config("workstation"), gh, [_issue(_ISSUE, {"host:macbook"})])
-    # Worker-prefixed branch with no issue number and a body with no closing keyword.
     unlinked = {
         **_merged_worker_pr(_PR, _ISSUE, "sha-103"),
         "headRefName": "agent/issue-hotfix",

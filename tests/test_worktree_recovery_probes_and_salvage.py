@@ -20,41 +20,28 @@ from charlie_work.worktree import (
 
 
 def test_recovery_transient_fetch_failure_via_probe_aborts(tmp_path: Path) -> None:
-    """Issue #110: Transient fetch failure via _remote_branch_exists probe should abort, not fall through.
-
-    When the _remote_branch_exists probe fails (network/auth error), the dispatch should abort
-    with an error instead of falling through to the fetch-fallback path (which would delete
-    the local worktree and branch). This test exercises the actual recovery= path, not the
-    pre-existing rework=True fetch-raise branch.
-    """
     remote_repo = tmp_path / "remote"
     _init_repo(remote_repo)
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
-    # Simulate a killed-before-push session: create branch locally but don't push
     branch_name = "agent/issue-110-transient-probe"
     recovery_record = {"branch_name": branch_name, "status": "dispatched"}
     info1 = create_worktree(repo_root, branch_name, base_ref="HEAD")
 
-    # Verify worktree exists locally
     assert info1.path.exists()
     assert (info1.path / "README.md").exists()
 
-    # Break the origin remote to simulate a transient network error
     _git(repo_root, "remote", "set-url", "origin", "file:///nonexistent/path")
 
-    # Recovery dispatch should abort with probe failure, NOT fall through to fetch-fallback
     with pytest.raises(
         RuntimeError, match="Failed to probe remote branch.*transient network or auth error"
     ):
         create_worktree(repo_root, branch_name, base_ref="HEAD", recovery=recovery_record)
 
-    # Verify the local worktree and branch still exist (not deleted by fallback)
     assert info1.path.exists()
     assert (info1.path / "README.md").exists()
 
-    # Verify the branch still exists
     result = subprocess.run(
         ["git", "branch", "--list", branch_name],
         cwd=repo_root,
@@ -64,7 +51,6 @@ def test_recovery_transient_fetch_failure_via_probe_aborts(tmp_path: Path) -> No
     )
     assert branch_name in result.stdout
 
-    # Clean up
     _git(repo_root, "remote", "set-url", "origin", str(remote_repo))
     remove_worktree(repo_root, info1.path)
 
@@ -72,24 +58,16 @@ def test_recovery_transient_fetch_failure_via_probe_aborts(tmp_path: Path) -> No
 def test_fresh_dispatch_dirty_worktree_with_broken_remote_refuses_to_reset(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #257: A dirty worktree must be refused even if the remote is broken.
-
-    The salvage path is no longer used; the guard should refuse to reset before
-    any push is attempted and leave the worktree intact.
-    """
     remote_repo = tmp_path / "remote"
     _init_repo(remote_repo)
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
-    # Create a worktree with dirty changes
     branch_name = "agent/issue-110-salvage-fail"
     info1 = create_worktree(repo_root, branch_name, base_ref="HEAD")
 
-    # Add uncommitted changes
     (info1.path / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
 
-    # Verify dirty state
     status_result = subprocess.run(
         ["git", "status", "--porcelain"],
         cwd=info1.path,
@@ -99,55 +77,35 @@ def test_fresh_dispatch_dirty_worktree_with_broken_remote_refuses_to_reset(
     )
     assert status_result.stdout.strip()
 
-    # Break the origin remote to simulate push failure
     _git(repo_root, "remote", "set-url", "origin", "file:///nonexistent/path")
 
-    # Fresh dispatch should refuse to reset the dirty worktree without trying to push.
     _force_capture_failure(monkeypatch)
     with pytest.raises(WorktreeUnsafeError, match="worktree has uncommitted source work"):
         create_worktree(repo_root, branch_name, base_ref="HEAD")
 
-    # Verify the worktree still exists (not removed)
     assert info1.path.exists()
-    # Verify the dirty file is still there
     assert (info1.path / "dirty.txt").read_text(encoding="utf-8") == "uncommitted\n"
 
-    # Clean up
     _git(repo_root, "remote", "set-url", "origin", str(remote_repo))
     remove_worktree(repo_root, info1.path, force=True)
 
 
 def test_dirty_probe_failure_refuses_to_reset(tmp_path: Path) -> None:
-    """Issue #257: Failed dirty-probe should be treated as dirty and refused.
-
-    When git status --porcelain fails (index lock, corruption, permissions),
-    the guard should refuse to reset rather than risk discarding work. Per
-    the issue #288 follow-up review (PR #314), this is raised as the distinct
-    ``WorktreeProbeFailedError`` rather than ``WorktreeUnsafeError`` — a probe
-    failure is transient contention, not a confirmed-dirty worktree, so the
-    launch shim must classify it under a separate failure_kind that does not
-    escalate to a human on first occurrence.
-    """
     remote_repo = tmp_path / "remote"
     _init_repo(remote_repo)
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
-    # Create a worktree with dirty changes
     branch_name = "agent/issue-110-dirty-probe-fail"
     info1 = create_worktree(repo_root, branch_name, base_ref="HEAD")
 
-    # Add uncommitted changes
     (info1.path / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
 
-    # Monkeypatch run_captured to simulate a failed git status probe
     import charlie_work.worktree
 
     original_run_captured = charlie_work.worktree.run_captured
 
     def mock_run_captured(*args: object, **kwargs: object) -> object:
-        # If this is a git status --porcelain=v2 call, return a failure. Matches
-        # by prefix since the flag carries a mode suffix ("--porcelain=v2").
         if (
             isinstance(args[0], list)
             and "status" in args[0]
@@ -166,31 +124,16 @@ def test_dirty_probe_failure_refuses_to_reset(tmp_path: Path) -> None:
     charlie_work.worktree.run_captured = mock_run_captured
 
     try:
-        # Fresh dispatch should refuse to reset because the probe could not confirm
-        # the worktree is clean — but as a distinct exception type from a
-        # confirmed-dirty worktree (see WorktreeProbeFailedError docstring).
         with pytest.raises(WorktreeProbeFailedError, match="worktree status probe failed"):
             create_worktree(repo_root, branch_name, base_ref="HEAD")
 
-        # Verify the worktree still exists (not removed)
         assert info1.path.exists()
-        # Verify the dirty file is still there
         assert (info1.path / "dirty.txt").read_text(encoding="utf-8") == "uncommitted\n"
     finally:
         charlie_work.worktree.run_captured = original_run_captured
 
 
 def test_local_tip_probe_failure_refuses_to_reset(tmp_path: Path) -> None:
-    """Issue #1011: the confirmed data-loss path. When the local-tip
-    ``git rev-parse --verify -q`` probe fails for a reason OTHER than a
-    confirmed-absent ref (index lock, AV-held handle, transient I/O error --
-    simulated here as a "not a git repository" failure, exit 128), a fresh
-    branch that was never created still has no worktree directory to trip
-    the dirty check, so this is the pre-fix code's only way in: before this
-    fix, ANY non-ok probe result fell through to ``return None`` --
-    "nothing to lose" -- and authorized discarding unpushed commits. It must
-    now raise ``WorktreeProbeFailedError`` (refuse) instead.
-    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     branch_name = "agent/issue-1011-probe-fail"
@@ -223,14 +166,6 @@ def test_local_tip_probe_failure_refuses_to_reset(tmp_path: Path) -> None:
 
 
 def test_absent_ref_still_returns_none_not_a_permanent_refusal(tmp_path: Path) -> None:
-    """Issue #1011's other failure direction: a branch that genuinely does
-    not exist (never dispatched, or already cleaned up) must still resolve
-    to ``None`` ("nothing to lose") through the real ``git`` binary -- not
-    mocked, unlike the probe-failure test above. Getting this backwards (
-    treating every non-ok ``rev-parse --verify`` as a refusal) would make
-    every legitimately-absent branch permanently un-reclaimable, leaking a
-    worktree/reclaim slot forever.
-    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -239,15 +174,8 @@ def test_absent_ref_still_returns_none_not_a_permanent_refusal(tmp_path: Path) -
 
 
 def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Path) -> None:
-    """Issue #141: _salvage_worktree with origin, non-main default, worktree has commit.
-
-    This is test 1a of the differentiating pair: origin exists, default branch is 'master'
-    (not 'main'), and the worktree has one commit beyond origin/master. Salvage should
-    return non-None because there is work to preserve.
-    """
     from charlie_work.worktree import _salvage_worktree
 
-    # Create a remote repo with 'master' as the default branch
     remote_repo = tmp_path / "remote"
     remote_repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -287,11 +215,9 @@ def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Pat
         text=True,
     )
 
-    # Clone the remote repo
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
-    # Set up origin/HEAD to point to origin/master
     subprocess.run(
         ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"],
         cwd=repo_root,
@@ -300,7 +226,6 @@ def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Pat
         text=True,
     )
 
-    # Create a worktree with a commit beyond origin/master
     branch_name = "agent/issue-141-salvage-with-commit"
     worktrees_dir = _default_worktrees_dir(repo_root)
     worktrees_dir.mkdir(parents=True, exist_ok=True)
@@ -313,7 +238,6 @@ def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Pat
         text=True,
     )
 
-    # Add a commit to the worktree (so it has unpushed commits)
     (worktree_path / "file1.txt").write_text("partial work\n", encoding="utf-8")
     subprocess.run(
         ["git", "add", "file1.txt"],
@@ -330,7 +254,6 @@ def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Pat
         text=True,
     )
 
-    # Verify the branch does NOT exist on origin (killed-before-push scenario)
     ls_remote_result = subprocess.run(
         ["git", "ls-remote", "origin", f"refs/heads/{branch_name}"],
         cwd=repo_root,
@@ -340,14 +263,11 @@ def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Pat
     )
     assert not ls_remote_result.stdout.strip()
 
-    # Call _salvage_worktree directly
     salvage_ref = _salvage_worktree(repo_root, worktree_path, branch_name)
 
-    # Should return a salvage ref (not None) because there are unpushed commits
     assert salvage_ref is not None
     assert salvage_ref.startswith("salvage/")
 
-    # Verify the salvage ref was created locally
     salvage_refs = subprocess.run(
         ["git", "show-ref"],
         cwd=repo_root,
@@ -357,23 +277,12 @@ def test_salvage_worktree_with_origin_non_main_default_with_commit(tmp_path: Pat
     assert salvage_refs.returncode == 0
     assert "salvage/" in salvage_refs.stdout or "refs/salvage/" in salvage_refs.stdout
 
-    # Clean up
     remove_worktree(repo_root, worktree_path, force=True, branch=branch_name)
 
 
 def test_salvage_worktree_with_origin_non_main_default_clean(tmp_path: Path) -> None:
-    """Issue #141: _salvage_worktree with origin, non-main default, clean worktree.
-
-    This is test 1b of the differentiating pair: origin exists, default branch is 'master'
-    (not 'main'), and the worktree is CLEAN (exactly at origin/master tip). Salvage should
-    return None because there is nothing to preserve.
-
-    This is the REAL mutation gate: a hardcoded "main" (or any wrong ref) makes merge-base
-    fail → safe-default True → non-None → this test FAILS.
-    """
     from charlie_work.worktree import _salvage_worktree
 
-    # Create a remote repo with 'master' as the default branch
     remote_repo = tmp_path / "remote"
     remote_repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -413,11 +322,9 @@ def test_salvage_worktree_with_origin_non_main_default_clean(tmp_path: Path) -> 
         text=True,
     )
 
-    # Clone the remote repo
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
-    # Set up origin/HEAD to point to origin/master
     subprocess.run(
         ["git", "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master"],
         cwd=repo_root,
@@ -426,7 +333,6 @@ def test_salvage_worktree_with_origin_non_main_default_clean(tmp_path: Path) -> 
         text=True,
     )
 
-    # Create a worktree exactly at origin/master tip (clean)
     branch_name = "agent/issue-141-salvage-clean"
     worktrees_dir = _default_worktrees_dir(repo_root)
     worktrees_dir.mkdir(parents=True, exist_ok=True)
@@ -439,7 +345,6 @@ def test_salvage_worktree_with_origin_non_main_default_clean(tmp_path: Path) -> 
         text=True,
     )
 
-    # Verify the worktree is clean (no commits beyond origin/master)
     merge_base_result = subprocess.run(
         ["git", "merge-base", "HEAD", "origin/master"],
         cwd=worktree_path,
@@ -460,9 +365,6 @@ def test_salvage_worktree_with_origin_non_main_default_clean(tmp_path: Path) -> 
         f"Expected clean worktree, got {commit_count} commits beyond merge-base"
     )
 
-    # Verify that merge-base with "main" (the hardcoded bug) would FAIL
-    # This is the mutation gate: if the code uses "main" instead of "origin/master",
-    # merge-base will fail and the test should catch it
     merge_base_main_result = subprocess.run(
         ["git", "merge-base", "HEAD", "main"],
         cwd=worktree_path,
@@ -473,26 +375,16 @@ def test_salvage_worktree_with_origin_non_main_default_clean(tmp_path: Path) -> 
         "merge-base with 'main' should fail in a 'master' repo"
     )
 
-    # Call _salvage_worktree directly
     salvage_ref = _salvage_worktree(repo_root, worktree_path, branch_name)
 
-    # Should return None because the worktree is clean
     assert salvage_ref is None
 
-    # Clean up
     remove_worktree(repo_root, worktree_path, force=True, branch=branch_name)
 
 
 def test_salvage_worktree_no_origin_conservative(tmp_path: Path) -> None:
-    """Issue #141: _salvage_worktree with no origin returns non-None conservatively.
-
-    When there is no origin remote, there is no authoritative default-branch tip to compare
-    against. The salvage logic conservatively assumes there are unpushed commits to preserve
-    work. This is an intentional, documented trade-off.
-    """
     from charlie_work.worktree import _salvage_worktree
 
-    # Create a repo with 'master' as the default branch (no origin)
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -532,7 +424,6 @@ def test_salvage_worktree_no_origin_conservative(tmp_path: Path) -> None:
         text=True,
     )
 
-    # Create a worktree with commits
     branch_name = "agent/issue-141-salvage-no-origin"
     worktrees_dir = _default_worktrees_dir(repo_root)
     worktrees_dir.mkdir(parents=True, exist_ok=True)
@@ -545,7 +436,6 @@ def test_salvage_worktree_no_origin_conservative(tmp_path: Path) -> None:
         text=True,
     )
 
-    # Add a commit to the worktree
     (worktree_path / "file1.txt").write_text("partial work\n", encoding="utf-8")
     subprocess.run(
         ["git", "add", "file1.txt"],
@@ -562,17 +452,13 @@ def test_salvage_worktree_no_origin_conservative(tmp_path: Path) -> None:
         text=True,
     )
 
-    # Verify no origin remote exists
     assert not _has_origin_remote(repo_root)
 
-    # Call _salvage_worktree directly
     salvage_ref = _salvage_worktree(repo_root, worktree_path, branch_name)
 
-    # Should return a salvage ref (not None) due to conservative no-origin default
     assert salvage_ref is not None
     assert salvage_ref.startswith("salvage/")
 
-    # Verify the salvage ref was created locally
     salvage_refs = subprocess.run(
         ["git", "show-ref"],
         cwd=repo_root,
@@ -582,5 +468,4 @@ def test_salvage_worktree_no_origin_conservative(tmp_path: Path) -> None:
     assert salvage_refs.returncode == 0
     assert "salvage/" in salvage_refs.stdout or "refs/salvage/" in salvage_refs.stdout
 
-    # Clean up
     remove_worktree(repo_root, worktree_path, force=True, branch=branch_name)

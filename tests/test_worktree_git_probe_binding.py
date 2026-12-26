@@ -1,5 +1,3 @@
-"""Regression tests for ``worktree.py``'s ``git_probes`` binding."""
-
 from __future__ import annotations
 
 from pathlib import Path

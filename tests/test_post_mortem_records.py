@@ -1,10 +1,3 @@
-"""Post-mortem sidecar record tests.
-
-Split out of ``tests/test_post_mortem.py`` (issue #1567, Track 1):
-``merge_attempt_snapshot`` ref folding/appending/no-op paths and
-``read_post_mortem`` corrupt/absent sidecar degradation.
-"""
-
 from __future__ import annotations
 
 import json
@@ -26,16 +19,7 @@ from charlie_work.post_mortem import (
 )
 
 
-# ---------------------------------------------------------------------------
-# merge_attempt_snapshot
-# ---------------------------------------------------------------------------
-
-
 def test_merge_attempt_snapshot_folds_ref_into_existing_sidecar(tmp_path: Path) -> None:
-    """merge_attempt_snapshot must attach the ref name/ahead-count to an
-    existing post-mortem sidecar without corrupting message_nodes (a prior
-    draft used asdict()+reconstruct, which silently turned MessageNode
-    instances into plain dicts - see attempt_refs merge bug fix)."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
@@ -62,7 +46,6 @@ def test_merge_attempt_snapshot_folds_ref_into_existing_sidecar(tmp_path: Path) 
     assert len(after.attempts) == 1
     assert after.attempts[0].ref == "refs/charlie/attempts/issue-42/attempt-1"
     assert after.attempts[0].ahead_of_main == 3
-    # message_nodes must survive untouched, still typed as MessageNode.
     assert after.message_nodes == before.message_nodes
     assert all(isinstance(n, MessageNode) for n in after.message_nodes)
 
@@ -70,12 +53,6 @@ def test_merge_attempt_snapshot_folds_ref_into_existing_sidecar(tmp_path: Path) 
 def test_merge_attempt_snapshot_appends_without_overwriting_prior_attempts(
     tmp_path: Path,
 ) -> None:
-    """A sidecar can outlive more than one redispatch attempt before it is
-    next read/rotated — a second merge_attempt_snapshot call must append a
-    second AttemptAttachment, not overwrite the first one (issue #261 F4:
-    the prior implementation used dataclasses.replace on singular
-    attempt_ref/attempt_ahead_of_main fields, silently losing the first
-    attempt's ref)."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(db_path, nodes=[])
     config = _config_with_db(db_path)
@@ -106,8 +83,6 @@ def test_merge_attempt_snapshot_appends_without_overwriting_prior_attempts(
 
 
 def test_merge_attempt_snapshot_noop_when_no_sidecar_exists(tmp_path: Path) -> None:
-    """No existing post-mortem sidecar -> nothing to attach to -> no-op,
-    never creates a sidecar out of thin air."""
     sessions_dir = tmp_path / "sessions"
     snapshot = AttemptSnapshot(
         ref_name="refs/charlie/attempts/issue-1/attempt-1",
@@ -121,8 +96,6 @@ def test_merge_attempt_snapshot_noop_when_no_sidecar_exists(tmp_path: Path) -> N
 
 
 def test_merge_attempt_snapshot_noop_when_ref_name_is_none(tmp_path: Path) -> None:
-    """A snapshot with no ref (nothing was preserved) must not touch an
-    existing sidecar."""
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(db_path, nodes=[])
     config = _config_with_db(db_path)
@@ -137,11 +110,6 @@ def test_merge_attempt_snapshot_noop_when_ref_name_is_none(tmp_path: Path) -> No
 
     after = read_post_mortem(sessions_dir, worker.issue_number)
     assert after == before
-
-
-# ---------------------------------------------------------------------------
-# read_post_mortem: corrupt sidecar never raises
-# ---------------------------------------------------------------------------
 
 
 def test_read_post_mortem_corrupt_json_returns_none(tmp_path: Path) -> None:

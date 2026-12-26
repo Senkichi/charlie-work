@@ -1,25 +1,3 @@
-"""The branch's ``_legacy_*`` guard paths reproduce origin/main's literal outputs.
-
-The monotone tests (``test_markdown_guard_monotone.py``) prove the composed
-guards are never weaker than the ``_legacy_*`` functions -- but that is only as
-good as those functions being origin/main. A later "simplification" of a legacy
-body (say, dropping the backtick-in-info rejection) would keep every
-"composed >= legacy" property green while the baseline quietly loosened.
-
-This file anchors the baseline to the real thing, two independent ways:
-
-* ``markdown_legacy_golden.json`` -- origin/main's masked text, masked line
-  sets, match keys and verdict labels over the regression corpora, produced by
-  running origin/main's code (``regen_markdown_legacy_golden.py``);
-* pinned hashes of each ``_legacy_*`` function body (docstring, comments and
-  its own name stripped): the two that are verbatim origin/main are compared to
-  origin/main's own hash from the table, the three adapted ones are pinned.
-
-Both name the origin/main commit they were generated from (``origin_main_sha``
-in the table). Regenerate only when origin/main's guard behaviour legitimately
-changes or a corpus changes -- never to silence a failure.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -42,18 +20,11 @@ _SRC = Path(rescue_review.__file__).resolve().parent
 _GOLDEN = corpus.load_golden()
 _CODE = {"approved": "a", "request_changes": "r", "blocked": "b", "none": "n"}
 
-# Branch-adapted legacy helpers (NOT verbatim origin/main, so no origin/main hash
-# exists for them): main's `_mask_example_secret_fences` state machine recording
-# line indices instead of blanking in place, and the two views derived from it.
-# Their behaviour is anchored by the golden table (masked text / line set); the
-# hash makes an edit to the body a deliberate act. Each was verified against
-# the golden table generated from origin/main@`origin_main_sha`.
 _ADAPTED_PINS = {
     "outbound_body_guard._legacy_example_secret_line_indices": "065bc454c7998ced",
     "outbound_body_guard._legacy_mask_ranges": "f4ce68c9f7c653dd",
     "outbound_body_guard._legacy_masked_text": "28e9c0795a703994",
 }
-# branch `_legacy_*` name -> the origin/main function it must equal verbatim.
 _VERBATIM = {
     "verdict_parsing._legacy_extract_verdict_from_text": (
         "verdict_parsing._extract_verdict_from_text"
@@ -84,16 +55,6 @@ def _changed_lines(original: str, masked: str) -> list[int]:
 
 
 def _outbound_mismatch(texts: list[str], table: dict[str, Any]) -> str | None:
-    """First text whose legacy masked text / line set / match keys differ from main's.
-
-    The (masked sha, match keys) pair depends only on the masked text, and the
-    corpus is heavily duplicate-masked (about half of the 6174 secret texts
-    mask to a string already seen), so the pair is memoized per masked text
-    within one call: with the cache the scan runs 3164 times, not 6174
-    (ledger #3037). Nothing is carried across calls -- the control tests
-    below rerun the same corpora under different constants and must observe
-    the real scan.
-    """
     row_cache: dict[str, tuple[str, list[list[str | int]]]] = {}
     for text, index in zip(texts, table["index"], strict=True):
         row = table["unique"][index]
@@ -121,7 +82,6 @@ def test_golden_table_names_the_origin_main_commit_it_was_generated_from() -> No
 
 
 def test_golden_corpora_are_the_ones_the_table_was_generated_over() -> None:
-    """Editing a chunk list without regenerating the table must fail loudly."""
     assert _GOLDEN["fingerprints"] == {
         "verdict": corpus.corpus_fingerprint(corpus.verdict_corpus()),
         "outbound": corpus.corpus_fingerprint(corpus.outbound_corpus()),
@@ -130,7 +90,6 @@ def test_golden_corpora_are_the_ones_the_table_was_generated_over() -> None:
 
 
 def test_golden_table_is_not_vacuous() -> None:
-    """Positive controls: the table records non-trivial main behaviour of every kind."""
     labels = _GOLDEN["verdict_labels"]
     assert set(labels["primary"]) == set("arbn")
     assert set(labels["cross_family"]) >= set("arn")
@@ -159,9 +118,6 @@ def test_legacy_outbound_mask_and_match_keys_match_origin_main(name: str) -> Non
     assert _outbound_mismatch(texts, _GOLDEN[name]) is None
 
 
-# --- the golden comparison can actually fail (controls) ----------------------------
-
-
 @pytest.fixture
 def _restore_legacy_constants() -> Iterator[None]:
     saved = (
@@ -179,7 +135,6 @@ def _restore_legacy_constants() -> Iterator[None]:
 
 @pytest.mark.usefixtures("_restore_legacy_constants")
 def test_control_loosened_verdict_fence_regex_is_detected() -> None:
-    # Dropping DOTALL: a multi-line JSON body no longer matches.
     verdict_parsing._VERDICT_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]*)\s*\n(.*?)```")
     codes = _GOLDEN["verdict_labels"]["primary"]
     assert _verdict_mismatch(_legacy_extract_verdict_from_text, codes) is not None
@@ -195,9 +150,6 @@ def test_control_wider_fence_indent_is_detected() -> None:
 def test_control_different_exempt_info_string_is_detected() -> None:
     outbound_body_guard._EXAMPLE_FENCE_INFO = "example-secrets"
     assert _outbound_mismatch(corpus.outbound_corpus(), _GOLDEN["outbound"]) is not None
-
-
-# --- source pins ---------------------------------------------------------------------
 
 
 def _hash(module: str, function: str) -> str:
@@ -222,11 +174,8 @@ def test_adapted_legacy_functions_are_pinned() -> None:
 
 
 def test_every_legacy_function_in_src_is_pinned() -> None:
-    """Derived from the source tree, so a NEW `_legacy_*` function cannot skip the pins."""
     found = set()
     for path in sorted(_SRC.glob("*.py")):
-        # A `def _legacy_*` cannot exist without the literal text, so files
-        # lacking the marker skip the (much pricier) parse.
         if "_legacy_" not in source_text(path):
             continue
         tree = parsed(path)

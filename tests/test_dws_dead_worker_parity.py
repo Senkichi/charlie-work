@@ -1,11 +1,3 @@
-"""Characterization coverage for the dead-worker sweep's dead-session decisions.
-
-These tests pin the sweep's write behavior for the dead-Worker cases Reconcile's
-weaker copy was intended to cover. They deliberately exercise
-``dead_worker_sweep.dead_sessions.classify_dead_sessions`` directly so the suite
-survives deletion of the legacy Reconcile-side copy.
-"""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -110,7 +102,6 @@ def _run_dead_worker(
     issue_entry: dict[str, Any] | None = None,
     fleet_dir_override: str | None = None,
 ) -> tuple[list[dict[str, Any]], Path, Path]:
-    """Arrange the issue's state and dead devin sidecar, then run the sweep."""
     paths = runtime_paths(repo_root, config.runtime.state_dir)
     _write_initial_state(paths, issue_entry)
     sessions_dir = resolved_layout(config, repo_root).sessions_dir
@@ -159,7 +150,6 @@ def _issue_entry(state_file: Path) -> dict[str, Any]:
 
 
 def test_parity_no_open_pr_throttle_death_returns_to_ready(tmp_path: Path) -> None:
-    """Reconcile records dead_worker_failure_kind, provider_throttle_detected (source reconcile_apply_fixes), and session_failed_relabeled as reconcile events."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -188,7 +178,6 @@ def test_parity_no_open_pr_throttle_death_returns_to_ready(tmp_path: Path) -> No
 def test_parity_no_open_pr_plain_exit_returns_to_ready_and_counts_a_restart(
     tmp_path: Path,
 ) -> None:
-    """Reconcile records session_failed_relabeled as a reconcile event and records no Restart."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -217,7 +206,6 @@ def test_parity_no_open_pr_plain_exit_returns_to_ready_and_counts_a_restart(
 def test_parity_restart_intensity_cap_escalates_where_reconcile_returns_to_ready(
     tmp_path: Path,
 ) -> None:
-    """Reconcile returns the issue to Ready with session_failed_relabeled because it has no Restart intensity cap."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -252,7 +240,6 @@ def test_parity_restart_intensity_cap_escalates_where_reconcile_returns_to_ready
 
 
 def test_parity_deterministic_failure_escalates(tmp_path: Path) -> None:
-    """Reconcile records session_failed_escalated as a reconcile event for the same worker_blocked arrangement."""
     repo_root = _repo(tmp_path)
     worktree_path = repo_root / "worktree"
     now = datetime.now(UTC).isoformat()
@@ -299,7 +286,6 @@ def test_parity_deterministic_failure_escalates(tmp_path: Path) -> None:
 
 
 def test_parity_open_pr_leaves_labels_alone(tmp_path: Path) -> None:
-    """Reconcile records dead_worker_failure_kind and provider_throttle_detected but does not relabel."""
     config = OrchestratorConfig()
     repo_root = _repo(tmp_path)
     gh = _gh(config, repo_root)
@@ -335,7 +321,6 @@ def test_parity_open_pr_leaves_labels_alone(tmp_path: Path) -> None:
 
 
 def test_parity_unpushed_commits_are_salvaged(tmp_path: Path, wt_scratch: Path) -> None:
-    """Reconcile records session_unpublished_work_salvaged as a reconcile event."""
     _remote, repo_root = _init_bare_remote_and_clone(wt_scratch / "repo")
     worktree_path, original_branch = _setup_completed_worktree(repo_root, ISSUE_NUMBER)
     if original_branch != BRANCH:
@@ -371,7 +356,6 @@ def test_parity_unpushed_commits_are_salvaged(tmp_path: Path, wt_scratch: Path) 
 def test_parity_cross_repo_title_escalates_where_reconcile_returns_to_ready(
     tmp_path: Path, wt_scratch: Path
 ) -> None:
-    """Reconcile returns the issue to Ready because it has no cross-repo scope check."""
     config = OrchestratorConfig()
     _remote, repo_root = _init_bare_remote_and_clone(wt_scratch / "repo")
     _git(
@@ -421,7 +405,6 @@ def test_parity_cross_repo_title_escalates_where_reconcile_returns_to_ready(
 
 
 def test_parity_labelless_issue_takes_the_park_path(tmp_path: Path, monkeypatch) -> None:
-    """Reconcile emits nothing and never consults the Park path."""
     import charlie_work.dead_worker_sweep.dead_sessions_reclaim as reclaim
 
     config = OrchestratorConfig()

@@ -1,9 +1,3 @@
-"""``charlie runners shadow-status`` journal/prologue reconciliation.
-
-Split out of ``tests/test_cli.py`` (issue #1561, Track 1) -- bodies are
-verbatim relocations; shared fakes live in ``tests/_cli_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -23,19 +17,9 @@ from charlie_work.paths import runtime_paths
 from charlie_work.command_result import CommandResult
 
 
-# --------------------------------------------------------------------------
-# runners shadow-status (issue #909)
-# --------------------------------------------------------------------------
-
-
 def _shadow_status_setup(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> tuple[Path, Path, argparse.Namespace]:
-    """Wire find_repo_root/load_layered_config to a fresh tmp repo + fleet dir.
-
-    Returns (repo_root, fleet_directory, args) so callers can write directly
-    to the exact paths the command under test will read.
-    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     fleet_directory = tmp_path / "fleet"
@@ -53,9 +37,6 @@ def _allocation_state_file(repo_root: Path) -> Path:
 
 
 def _write_allocation_event(state_file: Path, *, source: str, actuating_planner: str) -> None:
-    """Append one runner_allocation event, matching runner_allocation_pass.py's
-    real payload shape (source/actuating_planner live inside the payload, not
-    as columns -- issue #909 trap 1)."""
     log_event(
         state_file,
         "runner_allocation",
@@ -80,13 +61,6 @@ def _journal_record(
     changes: list[Any] | None = None,
     shadow_changes: list[Any] | None = None,
 ) -> dict[str, Any]:
-    """One diff-journal record, matching ci_fleet.diff_journal's write shape.
-
-    By default the shadow plan mirrors the live plan's changes so an
-    ``agreed=True`` record is internally consistent. ``shadow_changes`` can be
-    set independently to simulate a planner disagreement about the kind of
-    change a pass emits.
-    """
     live_changes = changes or []
     shadow = shadow_changes if shadow_changes is not None else list(live_changes)
     return {
@@ -125,15 +99,6 @@ def _write_journal(fleet_directory: Path, records: list[dict[str, Any]]) -> Path
 def test_run_runners_shadow_status_reports_not_found_for_missing_stores(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Neither store exists yet: both must be reported as explicitly missing.
-
-    A silent empty result is exactly the failure #909 exists to prevent -- an
-    operator must be able to tell "nothing recorded yet" apart from "the
-    report is broken and came back empty". Also asserts the command does not
-    create either store as a side effect of looking for it: sqlite3.connect()
-    creates an empty file on open, which would make a "read-only reporter"
-    a lie the first time it runs against a fresh repo.
-    """
     repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
 
     result = cli.run_runners_shadow_status(args)
@@ -155,7 +120,6 @@ def test_run_runners_shadow_status_reports_not_found_for_missing_stores(
 def test_run_runners_shadow_status_actuating_from_latest_prologue_row(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """actuating must reflect the LATEST source=prologue row, not the first."""
     repo_root, _fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     state_file = _allocation_state_file(repo_root)
     _write_allocation_event(state_file, source="prologue", actuating_planner="legacy")
@@ -171,17 +135,6 @@ def test_run_runners_shadow_status_actuating_from_latest_prologue_row(
 def test_run_runners_shadow_status_newer_cli_row_is_pending_not_actuating(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Trap 2 (#909): a newer source='cli' row must never read as confirmation.
-
-    Exact scenario the issue names: an operator flips config and runs a
-    dry-run ``charlie runners allocate`` (source='cli') naming the new
-    planner, but the supervisor caches config at startup and is still
-    actuating the old one until it respawns. 'actuating' must stay 'legacy'
-    -- the cli row must appear only in the separate, explicitly-pending
-    field. Discriminates against a naive "most recent runner_allocation
-    event regardless of source" implementation, which would report 'new'
-    here instead.
-    """
     repo_root, _fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     state_file = _allocation_state_file(repo_root)
     _write_allocation_event(state_file, source="prologue", actuating_planner="legacy")
@@ -203,13 +156,6 @@ def test_run_runners_shadow_status_newer_cli_row_is_pending_not_actuating(
 def test_run_runners_shadow_status_older_cli_row_is_not_surfaced_as_pending(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A stale cli pre-check must not resurface once the supervisor catches up.
-
-    Inverse of the trap-2 test: the cli row is written FIRST (the dry-run
-    pre-check) and a prologue row confirming the supervisor already picked up
-    the same planner is written after. Once that has happened, the old cli
-    row is history, not a pending change, and must not be shown as one.
-    """
     repo_root, _fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     state_file = _allocation_state_file(repo_root)
     _write_allocation_event(state_file, source="cli", actuating_planner="new")
@@ -224,16 +170,6 @@ def test_run_runners_shadow_status_older_cli_row_is_not_surfaced_as_pending(
 def test_run_runners_shadow_status_change_streak_excludes_noop_passes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The load-bearing streak counts only passes that emitted a real change.
-
-    ``live_plan`` is a dict (keys budget/budget_reason/changes/notes/targets)
-    that is always truthy -- a naive ``if record.get("live_plan")`` check
-    would count every no-op pass as "real" and this test would see
-    change_agreement_streak == {"streak": 5, "total": 5}, identical to the
-    all-passes streak, which defeats the entire point of reporting it
-    separately. Only ``live_plan["changes"]`` (a list) says whether a pass
-    actually emitted a change.
-    """
     _repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     real_change = [{"repo": "x/y", "runner": "r-1", "action": "start", "reason": "test"}]
     _write_journal(
@@ -259,7 +195,6 @@ def test_run_runners_shadow_status_change_streak_excludes_noop_passes(
 def test_run_runners_shadow_status_streaks_break_on_disagreement(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Both streaks are the TRAILING agreed run, and a disagreement resets it."""
     _repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     change = [{"repo": "x/y", "runner": "r-1", "action": "start", "reason": "test"}]
     _write_journal(
@@ -280,12 +215,6 @@ def test_run_runners_shadow_status_streaks_break_on_disagreement(
 def test_run_runners_shadow_status_gate_uses_real_ci_fleet_evaluate(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """The gate verdict is ci_fleet's real §6.3 evaluate(), not a fabricated field.
-
-    Proven by using REQUIRED_STREAK's real value (200): 3 agreed passes must
-    NOT open the gate. A fabricated/hardcoded ``ok: True`` would pass this
-    test's shape but fail this specific assertion.
-    """
     from ci_fleet.shadow_gate import REQUIRED_STREAK
 
     _repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
@@ -326,19 +255,6 @@ def test_main_dispatches_runners_shadow_status(monkeypatch: pytest.MonkeyPatch) 
 def test_main_runners_shadow_status_renders_pending_planner_and_note_ordering(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """End-to-end through the real ``main()`` render path, not just ``result.data``.
-
-    The nine data-level tests above never exercise the ~40-line print block --
-    ``test_main_dispatches_runners_shadow_status`` takes the not-found branch
-    with ``data={}``. The single line whose *absence* is issue #909's actual
-    failure mode ("configured, not yet in effect") had zero assertions
-    covering it before this test. This drives the real ``cli.main()`` with a
-    prologue+cli event pair and a journal, then asserts on the rendered text:
-    the pending planner line is present and names the right planner, the
-    actuating line names the old one (never the pending one), and the
-    load-bearing-gap qualifier note prints *after* "GATE" -- proving the fix
-    for the advisor finding that "GATE OPEN" used to be the last word.
-    """
     repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     state_file = _allocation_state_file(repo_root)
     _write_allocation_event(state_file, source="prologue", actuating_planner="legacy")
@@ -377,12 +293,6 @@ def test_main_runners_shadow_status_renders_pending_planner_and_note_ordering(
 def test_run_runners_shadow_status_by_action_counts_individual_changes(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Per-action streak/total counts individual changes, not passes.
-
-    A single pass can emit several start decisions; each one exercises the
-    provisioning path. The split must expose that granularity, not collapse it
-    to one per pass.
-    """
     _repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     park = [{"repo": "x/y", "runner": "r-1", "action": "park", "reason": "test"}]
     starts = [
@@ -411,12 +321,6 @@ def test_run_runners_shadow_status_by_action_counts_individual_changes(
 def test_run_runners_shadow_status_by_action_trailing_streak_per_action(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """Each action's streak breaks when a change of that action disagrees.
-
-    The trailing suffix of changed passes that all agreed is still one suffix,
-    but a pass that does not contain a given action does not extend that
-    action's trailing count, even if the overall streak continues.
-    """
     _repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     park = [{"repo": "x/y", "runner": "r-1", "action": "park", "reason": "test"}]
     start = [{"repo": "x/y", "runner": "r-1", "action": "start", "reason": "test"}]
@@ -441,12 +345,6 @@ def test_run_runners_shadow_status_by_action_trailing_streak_per_action(
 def test_run_runners_shadow_status_by_action_skips_disputed_action_label(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A record where the planners disagree about the action is not bucketed.
-
-    The live planner says ``start`` for a runner, the shadow says ``park`` for
-    the same runner. That disagreement is the finding, so the record must not
-    be counted toward either action's total or streak.
-    """
     _repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     live_start = [{"repo": "x/y", "runner": "r-1", "action": "start", "reason": "test"}]
     shadow_park = [{"repo": "x/y", "runner": "r-1", "action": "park", "reason": "test"}]
@@ -470,7 +368,6 @@ def test_run_runners_shadow_status_by_action_skips_disputed_action_label(
 def test_main_runners_shadow_status_renders_action_split_and_zero_note(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The CLI renders each action with its streak and a note when 0/0."""
     repo_root, fleet_directory, args = _shadow_status_setup(monkeypatch, tmp_path)
     state_file = _allocation_state_file(repo_root)
     _write_allocation_event(state_file, source="prologue", actuating_planner="new")
@@ -495,17 +392,6 @@ def test_main_runners_shadow_status_renders_action_split_and_zero_note(
 
 
 def test_runners_shadow_status_command_does_not_import_cli_at_module_level() -> None:
-    """``runners_shadow_status_command`` must not import ``cli`` at module scope.
-
-    Issue #3248 decision 4: ``cli`` imports this module at module scope to wire
-    the parser and dispatch, so a module-level ``from .cli import ...`` in the
-    command module would be circular. ``bootstrap_command`` is imported inside
-    ``run_runners_shadow_status`` instead. This parses the module's own source
-    and fails on any import reaching ``charlie_work.cli`` outside a function or
-    class body -- ``def``/``class`` stop the walk, exactly the boundary the lazy
-    import lives behind. A module-scope ``try:``/``if:`` still executes at
-    import, so the walk descends into those.
-    """
     import charlie_work
 
     module_path = Path(charlie_work.__path__[0]) / "runners_shadow_status_command.py"
@@ -529,7 +415,7 @@ def test_runners_shadow_status_command_does_not_import_cli_at_module_level() -> 
                     names.append(node.module)
                 elif node.module == "charlie_work":
                     names.extend(f"charlie_work.{a.name}" for a in node.names if a.name == "cli")
-            elif node.module == "cli":  # relative: from .cli import ...
+            elif node.module == "cli":
                 names.append(".cli")
         for child in ast.iter_child_nodes(node):
             names.extend(cli_imports(child))

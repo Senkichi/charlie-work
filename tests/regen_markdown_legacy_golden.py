@@ -1,21 +1,3 @@
-"""Regenerate ``markdown_legacy_golden.json`` from a real origin/main checkout.
-
-Not a test (no ``test_`` prefix). The golden table is the literal output of
-origin/main's markdown guards over the regression corpora in
-``markdown_guard_corpus.py``; ``test_markdown_guard_monotone.py`` compares the
-branch's ``_legacy_*`` paths against it. Regenerate ONLY when the corpora
-change or when origin/main's own guard behaviour legitimately changes -- never
-to make a failing comparison pass.
-
-    git archive --format=tar <ORIGIN_MAIN_SHA> src | tar -x -C <dir>
-    PYTHONPATH=<dir>/src uv run --no-sync python tests/regen_markdown_legacy_golden.py \
-        --main-src <dir>/src --main-sha <ORIGIN_MAIN_SHA>
-
-The script refuses to run unless ``charlie_work`` resolves under ``--main-src``
-and that tree predates ``markdown_guard`` (positive control that the branch was
-not imported by mistake).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -106,8 +88,6 @@ def main() -> None:
         "verdict_labels": verdicts,
         "outbound": outbound_table(outbound_texts),
         "secret": outbound_table(secret_texts),
-        # Normalised-source hashes of the origin/main functions the branch keeps
-        # verbatim under a `_legacy_` name.
         "verbatim_function_hashes": {
             "verdict_parsing._extract_verdict_from_text": corpus.source_hash(
                 main_pkg / "verdict_parsing.py", "_extract_verdict_from_text"
@@ -131,7 +111,6 @@ def main() -> None:
         "outbound_body_guard._FENCE_OPEN_RE": obg._FENCE_OPEN_RE.pattern,
         "outbound_body_guard._EXAMPLE_FENCE_INFO": obg._EXAMPLE_FENCE_INFO,
     }
-    # One line per top-level key: compact (the index arrays are large) yet diffable.
     body = ",\n".join(
         f"{json.dumps(key)}:{json.dumps(golden[key], sort_keys=True, separators=(',', ':'))}"
         for key in sorted(golden)

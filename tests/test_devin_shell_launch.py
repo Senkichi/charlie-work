@@ -1,13 +1,3 @@
-"""Launch-path tests for ``devin_shell.launch_devin_session``.
-
-Split out of ``tests/test_devin_shell.py`` (issue #1542, Track-1 pilot):
-worktree cwd, env merging and caps, sidecar writes, the rework flag,
-process start-time capture, the shared-venv junction reuse default, and
-the venv_source / worker_env / materialize_dirs / start_new_session
-parity surface with claude-code. The launch failure/retry error-record
-paths live in ``tests/test_devin_shell_launch_failures.py``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -40,10 +30,6 @@ from charlie_work.worktree import (
 def test_launch_cwd_is_worktree_not_repo_root(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Workers must run inside an isolated per-issue worktree, not in repo_root.
-
-    Concurrent workers sharing repo_root fight over one checkout (competing
-    `git checkout -b`, index mutations, test artifacts)."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -53,7 +39,6 @@ def test_launch_cwd_is_worktree_not_repo_root(
     worktree_calls: list[dict] = []
     _install_fake_create_worktree(monkeypatch, tmp_path, calls=worktree_calls)
 
-    # Script writes its cwd to stdout so we can verify it.
     cwd_script = tmp_path / "echo_cwd.py"
     cwd_script.write_text(
         "import os, sys\nsys.stdout.write(os.getcwd() + '\\n')\nsys.stdout.flush()\n",
@@ -72,22 +57,18 @@ def test_launch_cwd_is_worktree_not_repo_root(
     assert record.error is None
     assert record.pid is not None
 
-    # worktree creation must have been called
     assert len(worktree_calls) == 1
     assert worktree_calls[0]["branch"] == "agent/issue-55-test"
     assert worktree_calls[0]["repo_root"] == repo_root
 
-    # worktree_path in record must not be repo_root
     assert record.worktree_path != str(repo_root), (
         "launch cwd should be the worktree, not repo_root"
     )
-    assert record.worktree_path  # non-empty
+    assert record.worktree_path
 
-    # The sidecar must also record worktree_path
     sidecar = json.loads((sessions_dir / "issue-55.json").read_text(encoding="utf-8"))
     assert sidecar["worktree_path"] == record.worktree_path
 
-    # Give the subprocess a moment, then verify it actually ran in the worktree
     deadline = time.time() + 5
     while time.time() < deadline:
         log_text = Path(record.log_path).read_text(encoding="utf-8")
@@ -103,16 +84,6 @@ def test_launch_cwd_is_worktree_not_repo_root(
 def test_launch_devin_session_worker_env_overrides_sanitize_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """worker_env overrides sanitize_env: operator-provided VIRTUAL_ENV wins.
-
-    This is a mutation gate for the merge order in launch_devin_session:
-    the current order is {**sanitize_env(...), **worker_env}, so worker_env
-    clobbers sanitized keys. If the order is inverted (worker_env first,
-    sanitize_env clobbering it), this test fails.
-
-    The fixture uses with_venv=True so sanitize_env actively SETS VIRTUAL_ENV
-    (instead of POP-ing it), making the merge order sensitive.
-    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -121,11 +92,8 @@ def test_launch_devin_session_worker_env_overrides_sanitize_env(
 
     _install_fake_create_worktree(monkeypatch, tmp_path, with_venv=True)
 
-    # Set a VIRTUAL_ENV in the orchestrator's environment (which sanitize_env
-    # would normally strip). Then provide an explicit override via worker_env.
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/venv")
 
-    # Script writes VIRTUAL_ENV to stdout so we can verify it
     env_probe_script = tmp_path / "env_probe.py"
     env_probe_script.write_text(
         "import os, sys\nsys.stdout.write(os.environ.get('VIRTUAL_ENV', '<unset>') + '\\n')\nsys.stdout.flush()\n",
@@ -145,7 +113,6 @@ def test_launch_devin_session_worker_env_overrides_sanitize_env(
     assert record.error is None
     assert record.pid is not None
 
-    # Give the subprocess a moment, then verify VIRTUAL_ENV in the log
     deadline = time.time() + 5
     while time.time() < deadline:
         log_text = Path(record.log_path).read_text(encoding="utf-8")
@@ -153,14 +120,12 @@ def test_launch_devin_session_worker_env_overrides_sanitize_env(
             break
         time.sleep(0.05)
     log_text = Path(record.log_path).read_text(encoding="utf-8").strip()
-    # worker_env VIRTUAL_ENV override wins over sanitize_env's stripping
     assert log_text == "/custom/override/venv"
 
 
 def test_launch_devin_session_records_default_xdist_cap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #646: with no ambient/config cap, the sidecar records the safe default."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -182,7 +147,7 @@ def test_launch_devin_session_records_default_xdist_cap(
 
     assert record.error is None
     assert record.xdist_cap == "2"
-    assert record.uv_no_sync is None  # no .venv in this fake worktree
+    assert record.uv_no_sync is None
 
     payload = json.loads((sessions_dir / "issue-141.json").read_text(encoding="utf-8"))
     assert payload["xdist_cap"] == "2"
@@ -192,7 +157,6 @@ def test_launch_devin_session_records_default_xdist_cap(
 def test_launch_devin_session_worker_env_pytest_cap_override_wins(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Issue #646: an explicit worker_env cap must win over the ambient env and default."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -244,10 +208,9 @@ def test_launch_writes_sidecar_json_with_expected_fields(
     assert record.command == (sys.executable, str(script), str(prompt_path), "123")
     assert record.error is None
     assert record.pid is not None
-    assert record.started_at  # non-empty ISO-ish timestamp
+    assert record.started_at
     assert record.log_path == str(sessions_dir / "issue-123.log")
-    assert record.worktree_path  # non-empty
-    # Regression guard: empty strings should not appear in the rendered command
+    assert record.worktree_path
     assert "" not in record.command
 
     sidecar_path = sessions_dir / "issue-123.json"
@@ -261,8 +224,6 @@ def test_launch_writes_sidecar_json_with_expected_fields(
     assert payload["error"] is None
     assert payload["worktree_path"] == record.worktree_path
 
-    # Non-blocking: launch_devin_session must not have waited for the
-    # subprocess (which sleeps 0.2s) — give it a moment then check the log.
     deadline = time.time() + 5
     while time.time() < deadline and not Path(record.log_path).read_text(encoding="utf-8"):
         time.sleep(0.05)
@@ -273,13 +234,6 @@ def test_launch_writes_sidecar_json_with_expected_fields(
 def test_launch_devin_session_passes_rework_flag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The rework flag should be passed through to create_worktree.
-
-    Issue #2950: the spawn seam is faked. Left real, this test spawned the real
-    ``devin`` CLI on a host that has it, and on a host without it (CI) paid for
-    the launch-failure teardown's ``git`` subprocesses -- neither is what it
-    asserts on. ``record.error is None`` proves each launch reached the seam.
-    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -290,7 +244,6 @@ def test_launch_devin_session_passes_rework_flag(
     _install_fake_create_worktree(monkeypatch, tmp_path, calls=worktree_calls)
     _install_fake_popen_worker(monkeypatch)
 
-    # Test with rework=False (default)
     plain = launch_devin_session(
         1,
         "agent/issue-1",
@@ -300,7 +253,6 @@ def test_launch_devin_session_passes_rework_flag(
         rework=False,
     )
 
-    # Test with rework=True
     rework = launch_devin_session(
         2,
         "agent/issue-2",
@@ -318,11 +270,6 @@ def test_launch_devin_session_passes_rework_flag(
 def test_launch_captures_process_start_time(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The launch path must capture process_start_time at spawn time.
-
-    This test goes through the real launch path and asserts the resulting record's
-    process_start_time is not None. Mutation gate: forcing spawn capture to None MUST fail it.
-    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -341,7 +288,6 @@ def test_launch_captures_process_start_time(
         command_template=(sys.executable, str(script), "{prompt_path}", "{issue_number}"),
     )
 
-    # The record must have a captured process_start_time
     assert record.process_start_time is not None, (
         "launch_devin_session must capture process_start_time at spawn time"
     )
@@ -353,7 +299,6 @@ def test_launch_captures_process_start_time(
 def test_launch_devin_session_passes_venv_source_to_create_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """venv_source should be passed through to create_worktree."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -366,7 +311,6 @@ def test_launch_devin_session_passes_venv_source_to_create_worktree(
     venv_source = tmp_path / "shared-venv"
     venv_source.mkdir()
 
-    # Hermetic: use sys.executable instead of real devin binary
     launch_devin_session(
         123,
         "agent/issue-123-venv",
@@ -382,7 +326,6 @@ def test_launch_devin_session_passes_venv_source_to_create_worktree(
 
 
 def test_devin_config_default_venv_source_is_none() -> None:
-    """Issue #112: devin-shell must default to isolated per-worktree venvs."""
     assert DevinConfig().venv_source is None
     assert OrchestratorConfig().devin.venv_source is None
 
@@ -390,10 +333,6 @@ def test_devin_config_default_venv_source_is_none() -> None:
 def test_devin_shell_reuse_unlinks_shared_venv_junction_and_isolates_imports(
     tmp_path: Path,
 ) -> None:
-    """Issue #112: devin-shell reuse with venv_source=None must unlink a pre-existing
-    .venv junction so a raw `python -c "import <pkg>"` resolves inside the worktree's
-    own isolated venv, not the shared venv's stale .pth target.
-    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -405,15 +344,12 @@ def test_devin_shell_reuse_unlinks_shared_venv_junction_and_isolates_imports(
     other_src.mkdir(parents=True)
     (other_src / "job_finder.py").write_text("# other\n", encoding="utf-8")
 
-    # Pre-seed the shared venv with an editable .pth pointing at another worktree,
-    # simulating the last `uv sync` having been run from worktree A.
     pth = shared_venv / "Lib" / "site-packages" / "_editable_impl_job_finder.pth"
     pth.parent.mkdir(parents=True)
     pth.write_text(str(other_src) + "\n", encoding="utf-8")
 
     branch_name = "agent/issue-112-isolated"
 
-    # Pre-PR default: create the worktree with a shared-venv junction.
     info1 = create_worktree(
         repo_root,
         branch_name,
@@ -427,8 +363,6 @@ def test_devin_shell_reuse_unlinks_shared_venv_junction_and_isolates_imports(
     prompt_path = tmp_path / "prompt.md"
     prompt_path.write_text("x", encoding="utf-8")
 
-    # Fake devin CLI: create a local venv in the worktree, install an editable .pth
-    # pointing at the worktree's own src, and run `python -c "import job_finder"`.
     probe_script = tmp_path / "probe_devin.py"
     probe_script_content = "\n".join(
         [
@@ -475,7 +409,6 @@ def test_devin_shell_reuse_unlinks_shared_venv_junction_and_isolates_imports(
     )
     probe_script.write_text(probe_script_content, encoding="utf-8")
 
-    # Re-dispatch with the new default (venv_source=None) via the devin-shell code path.
     record = launch_devin_session(
         112,
         branch_name,
@@ -491,7 +424,6 @@ def test_devin_shell_reuse_unlinks_shared_venv_junction_and_isolates_imports(
     assert record.pid is not None
     assert record.worktree_path == str(info1.path)
 
-    # Wait for the probe to finish and assert the import resolved inside the worktree.
     deadline = time.time() + 30
     log_path = Path(record.log_path)
     while time.time() < deadline:
@@ -509,17 +441,14 @@ def test_devin_shell_reuse_unlinks_shared_venv_junction_and_isolates_imports(
         f"import did not resolve inside the worktree: {log_text!r}"
     )
 
-    # The shared venv's stale .pth must remain untouched and still point to A.
     assert pth.read_text(encoding="utf-8").strip() == str(other_src)
 
-    # Cleanup
     remove_worktree(repo_root, info1.path, force=True, branch=branch_name)
 
 
 def test_launch_devin_session_injects_worker_env(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """worker_env should be merged into the process environment."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -528,7 +457,6 @@ def test_launch_devin_session_injects_worker_env(
 
     _install_fake_create_worktree(monkeypatch, tmp_path)
 
-    # Script that writes an env var to a file
     env_script = tmp_path / "env_probe.py"
     env_script.write_text(
         "import os, sys\n"
@@ -552,7 +480,6 @@ def test_launch_devin_session_injects_worker_env(
     assert record.error is None
     assert record.pid is not None
 
-    # Wait for the subprocess to finish WRITING, not merely to create the file.
     probe_path = Path(record.worktree_path) / "env-probe.txt"
     read_worker_marker(probe_path, expected="test-value")
 
@@ -560,7 +487,6 @@ def test_launch_devin_session_injects_worker_env(
 def test_launch_devin_session_passes_materialize_dirs_to_create_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """materialize_dirs should be passed through to create_worktree."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -570,7 +496,6 @@ def test_launch_devin_session_passes_materialize_dirs_to_create_worktree(
     worktree_calls: list[dict] = []
     _install_fake_create_worktree(monkeypatch, tmp_path, calls=worktree_calls)
 
-    # Hermetic: use sys.executable instead of real devin binary
     launch_devin_session(
         456,
         "agent/issue-456-materialize",
@@ -588,7 +513,6 @@ def test_launch_devin_session_passes_materialize_dirs_to_create_worktree(
 def test_launch_devin_session_includes_start_new_session_on_posix(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """launch_devin_session should include start_new_session=True on POSIX systems."""
     from unittest.mock import patch
 
     repo_root = tmp_path / "repo"
@@ -599,13 +523,11 @@ def test_launch_devin_session_includes_start_new_session_on_posix(
 
     _install_fake_create_worktree(monkeypatch, tmp_path)
 
-    # Capture the kwargs passed to subprocess.Popen
     popen_kwargs: dict = {}
     original_popen = subprocess.Popen
 
     def capture_popen(*args, **kwargs):
         popen_kwargs.update(kwargs)
-        # Return a fake process that exits immediately
         return original_popen([sys.executable, "-c", "pass"], **kwargs)
 
     with patch("subprocess.Popen", side_effect=capture_popen):
@@ -618,10 +540,6 @@ def test_launch_devin_session_includes_start_new_session_on_posix(
             command_template=(sys.executable, "-c", "pass"),
         )
 
-    # Worker spawns use hidden_console_kwargs: CREATE_NEW_CONSOLE plus a
-    # STARTUPINFO with wShowWindow=SW_HIDE so descendants inherit a hidden
-    # console. Policy A survival flags (DETACHED_PROCESS, CREATE_BREAKAWAY_FROM_JOB)
-    # are out of scope for issue #360.
     if os.name != "nt":
         assert popen_kwargs.get("start_new_session") is True
         assert "creationflags" not in popen_kwargs

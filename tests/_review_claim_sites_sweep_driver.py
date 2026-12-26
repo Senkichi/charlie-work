@@ -1,11 +1,3 @@
-"""Sweep/outage/verdict arrange-and-drive helpers for Review claim cases.
-
-These cases cover the Review claim write sites reached through
-``_run_review_reap_sweeps`` and ``_reap_review_verdicts``. The dispatch and
-packet cases live in ``tests/_review_claim_sites_driver.py``; this split keeps
-both helpers under the file-size ratchet.
-"""
-
 from __future__ import annotations
 
 import json
@@ -103,7 +95,6 @@ def _run_sweep(
 
 
 def sweep_throttled_counted(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the throttled dead-Sidecar branch whose turn-limit work is counted."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -118,7 +109,6 @@ def sweep_throttled_counted(tmp_path: Path, fake_host: Callable[..., Any]) -> Cl
 
 
 def sweep_throttled_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the throttled dead-Sidecar rollback/refund branch."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -129,7 +119,6 @@ def sweep_throttled_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> Cla
 
 
 def sweep_unreadable_counted(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the persistently unreadable-log counted-failure branch."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -140,7 +129,6 @@ def sweep_unreadable_counted(tmp_path: Path, fake_host: Callable[..., Any]) -> C
 
 
 def sweep_unreadable_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the transient unreadable-log rollback/refund branch."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -151,7 +139,6 @@ def sweep_unreadable_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> Cl
 
 
 def sweep_harness_auth_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the harness-authentication rollback/refund branch."""
     fixture = Path(__file__).parent / "fixtures" / "claude_code_auth_failed_stream.jsonl"
     return _run_sweep(
         tmp_path,
@@ -163,7 +150,6 @@ def sweep_harness_auth_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> 
 
 
 def sweep_not_throttled(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the definitive non-throttle dead-Sidecar counted-failure branch."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -174,7 +160,6 @@ def sweep_not_throttled(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimS
 
 
 def outage_within_bound(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the provider-api-error rollback/refund branch inside the bound."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -185,7 +170,6 @@ def outage_within_bound(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimS
 
 
 def outage_past_bound(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the provider-api-error counted branch past the bound."""
     return _run_sweep(
         tmp_path,
         fake_host,
@@ -196,7 +180,6 @@ def outage_past_bound(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSit
 
 
 def sweep_stale_pending(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the Sidecar-less stale pending-claim branch."""
     app = _sweep_app(tmp_path)
     _seed_remote_pr(
         app,
@@ -213,7 +196,6 @@ def sweep_stale_pending(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimS
 
 
 def sweep_stale_dispatched(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the Sidecar-less stale dispatched-claim branch."""
     app = _sweep_app(tmp_path)
     _seed_remote_pr(
         app,
@@ -232,7 +214,6 @@ def sweep_stale_dispatched(tmp_path: Path, fake_host: Callable[..., Any]) -> Cla
 
 
 def sweep_unclaimed_packet(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the stale never-claimed review-packet branch."""
     app = _sweep_app(tmp_path)
     prompt_path = app.paths.prs / f"pr-{PR}" / "review-prompt.md"
     packet_dt = datetime.fromisoformat(PACKET_AGE.replace("Z", "+00:00"))
@@ -284,7 +265,6 @@ def _run_verdict_reap(
 
 
 def verdict_missed_turn_limit(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive the turn-limit verdict-miss write in ``_reap_review_verdicts``."""
     return _run_verdict_reap(
         tmp_path,
         fake_host,
@@ -300,7 +280,6 @@ def verdict_missed_turn_limit(tmp_path: Path, fake_host: Callable[..., Any]) -> 
 
 
 def verdict_recorded(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
-    """Drive ``record_verdict`` through ``_reap_review_verdicts``."""
     verdict_log = (
         "Final verdict:\n```json\n{\n"
         '  "decision": "request_changes",\n'
@@ -326,7 +305,6 @@ def verdict_recorded(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSite
 def deploy_interrupted(
     tmp_path: Path, fake_host: Callable[..., Any], monkeypatch: Any
 ) -> ClaimSiteResult:
-    """Drive the deploy-interrupted rollback/refund in ``_reap_review_verdicts``."""
     app, reviews_dir = _reap_app(tmp_path)
     _make_dead_review_sidecar(reviews_dir, PR, "no verdict\n", started_at=SEED_STARTED_AT)
     _write_review_events(reviews_dir, PR, turns=3, tool_calls=2)

@@ -1,11 +1,3 @@
-"""Regression coverage for issue #1006.
-
-Issue #1006: three call sites in ``workflow.py`` pass a possibly-``None`` value
-into a non-Optional parameter. The fix makes the invariants structural and
-removes the pyright ``reportArgumentType`` findings, without using ``cast`` or
-``# type: ignore``.
-"""
-
 from __future__ import annotations
 
 import json
@@ -32,11 +24,6 @@ def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
 
 
 def test_none_not_in_deterministic_escalation_failure_kinds() -> None:
-    """The two ``reason = failure_kind if terminal_failure else ...`` sites in
-    ``workflow.py`` would pass ``None`` into ``_escalate_issue(..., reason: str)``
-    if ``None`` were ever a member of this set. Pin the invariant explicitly so
-    future edits to the set cannot silently reopen the type hole.
-    """
     assert None not in DETERMINISTIC_ESCALATION_FAILURE_KINDS
 
 
@@ -51,29 +38,6 @@ def test_none_not_in_deterministic_escalation_failure_kinds() -> None:
 def test_orphan_salvage_repo_root_guard(
     repo_root_value: Any, is_valid_path: bool, tmp_path: Path, monkeypatch
 ) -> None:
-    """The no-open-PR orphan salvage path narrows ``repo_root`` to ``Path | None``.
-
-    ``getattr(gh, "repo_root", None)`` is not statically typed, so a non-``Path``
-    value is treated the same as ``None``. Since worker-fate rule 9, a missing
-    or invalid repo root means no git evidence can be gathered, and per
-    ``wf-design.md`` section 4 ("An unknown value never proves a push") the
-    worker's self-reported push is not credited: ``_open_pr_for_orphaned_branch``
-    is never called for these cases.
-
-    The invalid cases also serve as a guard test: if the fate ever credited the
-    self-report without git evidence, the patched helper below would be called
-    (and raise for a non-``Path``). The ``path`` case verifies the real ``Path``
-    is passed through and the worker branch is salvaged into a passively-opened
-    PR.
-
-    worker-fate rule 9 (design doc Sec 9): the ``path`` case needs a real
-    pushed branch -- admission into the pushed-branch salvage lane now
-    requires git-confirmed evidence, not the worker's bare self-report, so
-    ``repo_root`` must point at an actual repo with the branch actually ahead
-    of base for ``resolve_fate`` to reach ``PushedWithoutPr`` at all. The
-    ``none``/``string`` cases are unaffected: they were never meant to reach
-    real git evidence, only to prove the ``isinstance`` narrowing.
-    """
     import subprocess
 
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
@@ -220,16 +184,12 @@ def test_orphan_salvage_repo_root_guard(
         repo_root: Any,
         **kwargs: Any,
     ) -> tuple[int | None, str | None, Any]:
-        # Record every invocation first, before any guard logic, so the test can
-        # assert the actual value that reached the helper.
         calls.append(repo_root)
         if repo_root is not None and not isinstance(repo_root, Path):
             raise AssertionError(
                 f"_open_pr_for_orphaned_branch called with non-Path repo_root: {repo_root!r}"
             )
         if repo_root is None:
-            # Mirror the real helper's None handling: it returns an error so the
-            # caller follows the existing salvage-failure drift path.
             return (None, "repo_root is required to open a salvage PR", None)
         if not repo_root.exists():
             raise AssertionError(
@@ -248,20 +208,12 @@ def test_orphan_salvage_repo_root_guard(
     state = load_state(state_file)
     issue_state = state["issues"][str(issue_number)]
 
-    # cw#1273: this specific reason now emits its own kind
-    # (pr_create_failed_branch_stranded) instead of the generic
-    # orphaned_worker_drift, after the bounded outer retry exhausted.
     drift_events = [
         e
         for e in state.get("events", [])
         if e.get("kind") == "pr_create_failed_branch_stranded"
         and e.get("payload", {}).get("reason") == "dead_worker_branch_pushed_pr_create_failed"
     ]
-    # cw#1771 steps 4-6: this scenario's worker_outcome confirms
-    # push_succeeded=True/pr_created=False, so a successful open now emits the
-    # honestly-named additive ``worker_handoff_pr_opened`` kind rather than
-    # the anomaly-path ``orphaned_worker_opened_pr`` (which stays reserved for
-    # the no-outcome-file, ahead-count-only case).
     handoff_events = [
         e for e in state.get("events", []) if e.get("kind") == "worker_handoff_pr_opened"
     ]
@@ -284,12 +236,6 @@ def test_orphan_salvage_repo_root_guard(
         assert issue_state["status"] == PASSIVE_OPEN_STATUS
         assert issue_state["pr_number"] == 101
     else:
-        # wf-design.md section 4: "An unknown value never proves a push."
-        # Without a usable repo_root no git evidence can exist, so the
-        # worker's bare self-report (push_succeeded=True) is not credited:
-        # the fate resolves to Crashed, the PR-open helper is never
-        # attempted, and the issue is relabelled for redispatch instead of
-        # being held as pr-create drift.
         assert calls == []
         assert len(handoff_events) == 0
         assert len(opened_events) == 0

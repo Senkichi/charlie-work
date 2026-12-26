@@ -1,12 +1,3 @@
-"""The per-action-type handlers of the Apply engine (issue #3119).
-
-Split out of ``apply.py``: one ``_<type>`` function per action type, each
-returning a ``_Verdict``, plus ``_process`` — the dispatcher ``apply_turn``
-calls once per action. Every handler runs the same pipeline: charter repo
-authority → bounds → type-specific checks → effect — and a refusal is a
-verdict value, never an exception.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -60,10 +51,6 @@ def _file_issue(run: _Run, action: FileIssueAction, index: int) -> _Verdict:
     if refusal is not None:
         return _refused(refusal)
 
-    # Idempotent create runs before the bounds: a crash between create and
-    # record replays into this search, and the already-filed issue must
-    # report applied — a bound refusal here would falsely cascade "the
-    # action for key k was refused" to every dependent.
     existing_number = run.marker_map.get((run.turn_id, action.key))
     if existing_number is not None:
         if run.dry_run:
@@ -210,8 +197,6 @@ def _amend_issue(run: _Run, action: AmendIssueAction) -> _Verdict:
     if run.dry_run:
         return _applied(f"would amend #{action.number}", issue_number=action.number)
 
-    # Labels, marker and openness are re-read live immediately before the
-    # effect: an operator edit between check and write still refuses.
     _, refusal = _live_authored(run, action.number)
     if refusal is not None:
         return _refused(refusal)
@@ -245,8 +230,6 @@ def _withdraw_issue(run: _Run, action: WithdrawIssueAction, index: int) -> _Verd
     _, refusal = _live_authored(run, action.number)
     if refusal is not None:
         return _refused(refusal)
-    # Per the design: the Ready label goes first, then the close carries the
-    # reason as a comment — an unarmed-then-closed issue can never dispatch.
     # write-gate-exempt(issue=3119): the foreman Apply engine has no write_gate receiver; apply_issue_labels is itself the issue-#2226 label-write seam.
     label_result = apply_issue_labels(
         run.gh,
@@ -303,9 +286,6 @@ def _raise_item(run: _Run, action: RaiseItemAction) -> _Verdict:
     item_id = f"{run.turn_id}:{action.key}"
     if run.dry_run:
         return _applied(f"would raise {action.kind} item {item_id}", item_id=item_id)
-    # For a report the question field carries the report body; options and
-    # recommended are forwarded regardless so the item store's own per-kind
-    # validation refuses a shape that doesn't fit the kind.
     result = create_item(
         run.foreman_root,
         kind=action.kind,
@@ -342,7 +322,6 @@ def _delete_memory(run: _Run, action: DeleteMemoryAction) -> _Verdict:
 
 
 def _propose_done_item(run: _Run, action: ProposeDoneAction, index: int) -> _Verdict:
-    """The no-``done_when`` fallback: done becomes a decision item (design §8.3)."""
     item_id = f"{run.turn_id}:propose-done:{index}"
     if run.dry_run:
         return _applied(f"would raise done-confirmation item {item_id}", item_id=item_id)
@@ -392,12 +371,8 @@ def _propose_done(run: _Run, action: ProposeDoneAction, index: int) -> _Verdict:
             status = f"exited {result.returncode}"
         tail = _output_tail(result)
         reason = f"done_when.check {status} ({argv})"
-        # The tail rides the refusal into the next briefing's refused section.
         return _refused(f"{reason}: {tail}" if tail else reason)
 
-    # A pass moves the foreman to done and raises a final report — report
-    # first so a failed state write leaves an active foreman that can
-    # re-propose (the check re-runs; the report item id dedupes a replay).
     report_id = f"{run.turn_id}:done-report:{index}"
     report = create_item(
         run.foreman_root,
@@ -442,4 +417,4 @@ def _process(run: _Run, action: Action, index: int) -> _Verdict:
         return _delete_memory(run, action)
     if isinstance(action, ProposeDoneAction):
         return _propose_done(run, action, index)
-    return _refused(f"unknown action type {type(action).__name__}")  # unreachable
+    return _refused(f"unknown action type {type(action).__name__}")

@@ -1,5 +1,3 @@
-"""The watcher refuses to publish a worker prompt on a public repo unless config allows it."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping

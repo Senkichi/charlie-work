@@ -1,10 +1,3 @@
-"""Unit tests for the generic config validator (ADR-0007): markers, messages, hooks.
-
-Decision tables: each row is (field value -> accepted) or (field value -> exact
-message). No real config section is exercised here; the fixtures below are the
-only classes carrying markers.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -74,7 +67,7 @@ class Sec:
     rel: Annotated[str, RelativePath] = "a/b"
     env: Annotated[dict[str, str], Typed] = field(default_factory=dict)
     depth: Annotated[int, NonNeg, Note("blocked-ready-issue count; see #1768")] = 0
-    free: int = 0  # unannotated: never checked
+    free: int = 0
     inner: Inner = field(default_factory=Inner)
     lenient: Annotated[Inner, LenientMapping] = field(default_factory=Inner)
     entries: tuple[Entry, ...] = ()
@@ -93,7 +86,6 @@ def err(**raw: object) -> str:
     return str(info.value)
 
 
-# --------------------------------------------------------------- render_got
 @pytest.mark.parametrize(
     ("value", "kind", "expected"),
     [
@@ -108,10 +100,9 @@ def err(**raw: object) -> str:
 )
 def test_render_got_table(value, kind, expected):
     assert render_got(value, kind) == expected
-    assert len(render_got(value, kind)) <= 89  # 80 cap plus " (type)" suffix at most
+    assert len(render_got(value, kind)) <= 89
 
 
-# ------------------------------------------------ scalar decision table
 ACCEPT = [
     {"count": 0},
     {"count": 7},
@@ -137,7 +128,7 @@ ACCEPT = [
     {"maybe": "s"},
     {"maybe": False},
     {"names": ["a", "b"]},
-    {"count": None},  # non-Optional scalar null: the derived class-level rule applies
+    {"count": None},
     {"limit": None},
 ]
 
@@ -184,7 +175,7 @@ REJECT = [
         "sec.cmd[0]: expected placeholders from {path}, {prompt}, "
         "got malformed placeholder in '{prompt' (expected '}' before end of string)",
     ),
-    ({"pattern": "("}, None),  # message text comes from re.error; checked separately
+    ({"pattern": "("}, None),
     ({"rel": "/abs"}, "sec.rel: expected relative path without '..', got '/abs'"),
     ({"rel": "a/../b"}, "sec.rel: expected relative path without '..', got 'a/../b'"),
     ({"rel": "a\\..\\b"}, "sec.rel: expected relative path without '..', got 'a\\\\..\\\\b'"),
@@ -233,30 +224,17 @@ class NullSec:
 
 
 def test_none_is_omitted_so_default_applies():
-    """Name pinned (kept: the collect-only gate keys on it). Body since #2116
-    (issue #2116): a non-Optional scalar knob never builds ``None``.
-
-    Derived class-level rule (single enforcement point in ``validate_section``):
-    an explicit ``key: null`` on a scalar field whose annotation has no ``None``
-    member builds the field's declared default, as if ``NullIsDefault`` were
-    derived from the annotation. A consumer such as
-    ``resume_exec_rejected_review`` (``review_exec_rejection_max_resumes``)
-    therefore cannot compare ``None`` against an ``int``. Optional scalars
-    (``maybe``) and non-scalar kinds keep design P2's preserved ``None``.
-    """
-    assert build(count=None).count == 0  # Annotated[int, NonNeg] = 0
-    assert build(limit=None).limit == 1  # Positive = 1 (falsy-default never built None either)
+    assert build(count=None).count == 0
+    assert build(limit=None).limit == 1
     assert build(flag=None).flag is False and build(label=None).label == "x"
-    assert build(maybe=None).maybe is None  # Optional scalar: null stays None
-    assert build(inner=None).inner is None  # nested section field: null stays None
-    assert build(env=None).env is None  # non-scalar mapping kind: null stays None
+    assert build(maybe=None).maybe is None
+    assert build(inner=None).inner is None
+    assert build(env=None).env is None
 
 
 def test_derived_null_rule_yields_to_explicit_markers():
-    """An explicit ``NotNull``/``NullIsDefault`` marker keeps precedence over the
-    class-level derivation; an absent key still builds the default (unchanged)."""
     built = validate_section(NullSec, {"plain": None, "normalized": None}, path="sec")
-    assert built.plain is True and built.normalized == 7  # both take the default
+    assert built.plain is True and built.normalized == 7
     assert validate_section(NullSec, {}, path="sec") == NullSec()
 
 
@@ -269,7 +247,6 @@ def test_raw_is_not_mutated_and_lists_become_tuples():
     assert sec.entries == (Entry("n", 2),)
 
 
-# ------------------------------------------------------------ keys and nesting
 def test_unknown_keys_message_lists_sorted_valid_keys():
     text = err(zeta=1, alpha=2)
     assert text == (
@@ -335,7 +312,6 @@ def test_unannotated_field_is_never_checked_but_lists_stay_lists():
     assert build(free={"a": 1}).free == {"a": 1}
 
 
-# ------------------------------------------------------------- FieldRules
 @dataclass(frozen=True)
 class Plain:
     n: int = 0
@@ -356,7 +332,6 @@ def test_field_rules_refine_fields_of_an_unannotated_class():
         validate_section(Holder, {"plain": {"s": ""}}, path="h")
     with pytest.raises(FieldError, match=r"^h\.plain\.n: expected int, got 'x' \(str\)$"):
         validate_section(Holder, {"plain": {"n": "x"}}, path="h")
-    # fields without a rule stay unchecked
     assert (
         validate_section(Holder, {"plain": {"flag": "whatever"}}, path="h").plain.flag
         == "whatever"
@@ -387,7 +362,6 @@ class Opaque:
     x: Annotated[frozenset[int], Typed] = frozenset()
 
 
-# --------------------------------------------------------- construction errors
 @dataclass(frozen=True)
 class Strict:
     a: Annotated[int, NonNeg] = 0
@@ -427,7 +401,6 @@ def test_post_init_field_error_gets_the_section_prefix_and_direct_use_does_not()
         Strict(b=11)
 
 
-# ------------------------------------------------------------------ hooks
 @dataclass(frozen=True)
 class Cross:
     floor: int = 0
@@ -446,7 +419,7 @@ class Other:
 
 
 @dataclass(frozen=True)
-class Ext:  # stands in for a class we cannot edit
+class Ext:
     lo: int = 0
 
 
@@ -524,7 +497,6 @@ def test_hooks_recurse_into_nested_sections(branch, message):
     assert str(info.value) == message
 
 
-# ------------------------------------------------ host-wide + grammar helpers
 def test_host_wide_sections_derived_from_root_field_metadata():
     assert cv.host_wide_sections(Root) == frozenset({"ext"})
     assert cv.host_wide_sections(NestedRoot) == frozenset()
@@ -552,7 +524,6 @@ def test_host_wide_sections_are_derived_from_root_field_markers():
     )
 
 
-# ------------------------------------------------------------- marker tables
 @pytest.mark.parametrize(
     ("marker", "value", "expected"),
     [
@@ -585,7 +556,6 @@ def test_config_error_is_shared_with_config_module():
 
 
 def test_every_field_rules_key_names_a_real_field():
-    """Catches a renamed ci_fleet / section field at CI time, not at a live load."""
     hints_root = config_mod.OrchestratorConfig
     for f in fields(hints_root):
         if f.metadata.get("provenance"):
@@ -609,17 +579,14 @@ def _section_classes(root: type) -> list[type]:
 
 
 def test_every_section_class_annotation_resolves_with_supported_markers():
-    """Fails in CI, not at a live load, if a marked annotation is unsupported."""
     classes = _section_classes(config_mod.OrchestratorConfig)
-    assert len(classes) > 10  # positive control: the walk actually found sections
+    assert len(classes) > 10
     for cls in classes:
         for spec in cv.field_specs(cls):
             cv._check_compat(spec, spec.markers, cls)
 
 
-# ------------------------------------------------------ single point of enforcement
 def _hand_written_checks(fn) -> list[str]:
-    """``isinstance`` calls and ``raise ConfigError(...)`` inside ``fn`` (what ADR-0007 bans)."""
     tree = ast.parse(textwrap.dedent(inspect.getsource(fn)))
     found = []
     for node in ast.walk(tree):
@@ -637,8 +604,6 @@ def _hand_written_checks(fn) -> list[str]:
 
 
 def test_guard_detects_hand_written_checks():
-    """Positive control: the AST guard below would fail on the pre-migration shape."""
-
     def legacy(data):
         if not isinstance(data, dict):
             raise ConfigError("config section 'x' key 'y' must be an int")
@@ -647,5 +612,4 @@ def test_guard_detects_hand_written_checks():
 
 
 def test_build_config_from_data_has_no_hand_written_validation():
-    """Section rules live in field metadata; the router only routes (ADR-0007)."""
     assert _hand_written_checks(config_mod.build_config_from_data) == []

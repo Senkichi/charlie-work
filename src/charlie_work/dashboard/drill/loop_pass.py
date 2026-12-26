@@ -1,12 +1,3 @@
-"""Loop-pass drill-down: the ordered event sequence of one correlation id, from one events.db.
-
-``instrumentation.events_by_correlation_id`` opens the database through ``_get_db`` (the
-read-write writer path, which creates the file), so it is not used here. This runs the same
-``WHERE correlation_id = ? ORDER BY id`` query over a ``?mode=ro`` connection that
-``sources.open_events_ro`` opens. The path is taken from the fleet registry entry for the
-slug, never built from the request.
-"""
-
 from __future__ import annotations
 
 import json
@@ -37,11 +28,6 @@ def _scalar(value: Any) -> str:
 
 
 def payload_preview(raw: Any) -> str:
-    """Compact ``key=value`` summary of an event payload, never the whole blob.
-
-    Control characters are removed and the result is cut at ``PREVIEW_CHARS``; nested values
-    show only their size. The text is plain: the renderer escapes it for HTML.
-    """
     try:
         payload = json.loads(raw) if isinstance(raw, (str, bytes)) else raw
     except ValueError:
@@ -70,7 +56,7 @@ def _summary(
             (cid,),
         ).fetchone()
     except sqlite3.Error:
-        return None, None, None, None  # an older events.db without loop_passes: events alone
+        return None, None, None, None
     if row is None:
         return None, None, None, None
     return row[0], row[1], None if row[2] is None else bool(row[2]), row[3]
@@ -99,7 +85,6 @@ def pass_drill(
     *,
     tz: tzinfo | None = None,
 ) -> PassDrill | DrillError:
-    """Every event of one loop pass of ``slug`` in insertion order (read-only)."""
     if (bad := check_slug(slug)) is not None:
         return bad
     if not valid_correlation_id(correlation_id):

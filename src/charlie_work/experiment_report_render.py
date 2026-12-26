@@ -1,12 +1,3 @@
-"""Text rendering for the per-PR experiment read-out (issue #1701).
-
-Extracted from ``experiment_report.py`` under the repo's 800-line module
-cap.  :func:`render_text` turns the report dict produced by
-:func:`charlie_work.experiment_report.build_report` into the command's
-human-readable output.  The JSON shape is the report dict itself; this
-module only formats it, so a rendering change never alters the data.
-"""
-
 from __future__ import annotations
 
 from typing import Any, Mapping
@@ -29,7 +20,6 @@ def _fmt_value(entry: Mapping[str, Any]) -> str:
 
 
 def render_text(report: Mapping[str, Any]) -> str:
-    """Render the report dict as the command's human-readable output."""
     lines: list[str] = []
     w = report["window"]
     window_bits = []

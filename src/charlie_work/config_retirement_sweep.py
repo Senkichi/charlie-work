@@ -1,27 +1,3 @@
-"""Fleet-wide deprecated-config-key retirement sweep (issue #1976).
-
-Once per fleet pass, ``run_config_retirement_sweep`` checks every entry in
-``config_deprecations.DEPRECATED_CONFIG_KEYS`` against every config layer of
-every registered repo -- the user-global fleet layer plus each repo's
-``orchestrator.config.yaml`` (whether it is a tracked file or an untracked
-local profile). Presence is derived from the raw layer files, never from
-events: a repo that still sets the key but has not run a pass recently is
-still a user. The sweep fails closed: a layer that exists but cannot be
-parsed, and a registered repo whose ``repo_root`` is missing or unreachable,
-both count as *unproven* rather than absent, and hold the quiet window
-(forbid arming) until they read cleanly again.
-
-Per key, a fleet-dir sidecar (``config_retirement_state.json``) records the
-first pass the key was observed absent everywhere; reappearance resets that
-timestamp. Once the ``runtime.config_retirement_quiet_days`` window elapses
-with the key still absent, the sweep marks the registry's ``removal_issue``
-Ready through the normal label edge (``config_retirement_ready``), posts one
-comment naming the repos and layers checked plus the quiet-window start, and
-records ``config_key_retirement_armed``. If the key reappears after arming,
-the sweep records ``config_key_retirement_regressed`` and comments again but
-leaves the label alone -- a worker may already be running.
-"""
-
 from __future__ import annotations
 
 import datetime
@@ -56,7 +32,6 @@ logger = logging.getLogger(__name__)
 
 
 def _iso(dt: datetime.datetime) -> str:
-    """ISO-8601 UTC timestamp matching the fleet event-store convention."""
     return dt.astimezone(datetime.UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
@@ -73,12 +48,6 @@ def _parse_iso(text: Any) -> datetime.datetime | None:
 
 
 def _load_retirement_state(path: Path) -> dict[str, dict[str, Any]]:
-    """Load the retirement sidecar's ``keys`` map. Missing/corrupt is empty.
-
-    Starting fresh on corruption re-opens the quiet window rather than
-    arming on stale data -- the safe direction, same as the capacity-
-    starvation sidecar loader this mirrors (issue #763).
-    """
     if not path.exists():
         return {}
     try:
@@ -98,7 +67,6 @@ def _load_retirement_state(path: Path) -> dict[str, dict[str, Any]]:
 
 
 def _save_retirement_state(path: Path, keys: dict[str, dict[str, Any]]) -> None:
-    """Atomically persist the retirement sidecar (temp file + ``replace()``)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     warn_fleet_dir_virtualization_on_write(
         path.parent, context="writing config_retirement_state.json"
@@ -109,22 +77,12 @@ def _save_retirement_state(path: Path, keys: dict[str, dict[str, Any]]) -> None:
 
 @dataclass(frozen=True)
 class _LayerSlot:
-    """One config-layer file the sweep inspects for a registered key."""
-
-    repo: str | None  # repo_key, or None for the shared fleet-global layer
-    layer: str  # "user-global" | "repo-tracked" | "repo-untracked-local"
+    repo: str | None
+    layer: str
     path: Path
 
 
 def _repo_layer_kind(repo_root: Path, path: Path, run_git: Callable[..., Any]) -> str:
-    """Classify a repo config layer as ``repo-tracked`` or ``repo-untracked-local``.
-
-    The distinction matters for retirement: a tracked file needs a committed
-    change to drop the key, while an untracked local profile is a single
-    machine's residue. ``git ls-files --error-unmatch`` is the verdict --
-    it fails on untracked files and on non-git roots alike, and both mean
-    "not tracked", which is the correct bucket either way.
-    """
     try:
         rel = path.relative_to(repo_root)
     except ValueError:
@@ -143,29 +101,11 @@ def _enumerate_layer_slots(
     fleet_dir_override: str | None,
     run_git: Callable[..., Any],
 ) -> tuple[list[_LayerSlot], list[dict[str, str]]]:
-    """Every (repo, layer, path) slot the selected ``RegisteredRepo`` values feed this pass.
-
-    Returns ``(slots, blocked)``. The user-global fleet layer is host-wide --
-    one slot for the whole pass. Repo layers come from ``config_layer_paths``,
-    the pairing ``load_layered_config`` itself resolves through, so the sweep
-    cannot drift away from the loader's real source set (issue #1976's "not a
-    single file" requirement).
-
-    *blocked* is one unreadable-layer record per registered repo whose layers
-    cannot even be enumerated: no ``repo_root`` on the entry, or a
-    ``repo_root`` that is missing/unreachable on disk. Absence of the key is
-    unprovable for such a repo -- its config file could still set it -- so
-    each record feeds the same fail-closed ``unreadable`` channel as an
-    unparseable file and blocks arming until the registry entry is repaired
-    or pruned (the #1372 stale-entry path owns that lifecycle).
-    """
     slots: list[_LayerSlot] = [
         _LayerSlot(None, "user-global", layout.global_config_path(override=fleet_dir_override))
     ]
     blocked: list[dict[str, str]] = []
     for repo in selected:
-        # Issue #2754: a retired repo is out of the fleet, so its config
-        # layers must not block (or arm) a deprecated-key retirement.
         if repo.read_retired():
             continue
         repo_root = repo.repo_root
@@ -202,21 +142,12 @@ def _enumerate_layer_slots(
             fleet_dir_override=fleet_dir_override,
         ):
             if layer == "user-global":
-                continue  # the host-wide slot was already enumerated once
+                continue
             slots.append(_LayerSlot(repo.key, _repo_layer_kind(repo_root, path, run_git), path))
     return slots, blocked
 
 
 def _scan_layer(slot: _LayerSlot) -> tuple[list[DeprecatedConfigKey], str | None]:
-    """Read one layer file; return ``(found_keys, error)``.
-
-    An absent file is a clean miss, not an error -- the slot was still
-    "checked". A file that exists but cannot be read or parsed is an error:
-    the sweep cannot prove the key absent from it, which must block arming
-    (fail closed). ``exists()`` itself is inside the try because it raises
-    (rather than returning False) on EACCES and unrepresentable paths --
-    those are unproven-absence too, not a clean miss.
-    """
     try:
         if not slot.path.exists():
             return [], None
@@ -236,7 +167,6 @@ def _issue_labels(view: dict[str, Any]) -> set[str]:
 
 
 def _post_comment(gh: Any, issue_number: int, body: str) -> bool:
-    """Post one issue comment via a temp body file. Best-effort."""
     try:
         with tempfile.TemporaryDirectory(prefix="charlie-retire-") as tmp:
             body_path = Path(tmp) / "comment.md"
@@ -306,7 +236,6 @@ def _process_key(
     dry_run: bool,
     now: datetime.datetime,
 ) -> dict[str, Any]:
-    """Advance one registry entry's retirement state; return its summary."""
     dotted = entry.dotted
     findings = presence.get(dotted, [])
     blocked_by = unreadable.get(dotted, [])
@@ -321,8 +250,6 @@ def _process_key(
     if findings:
         rec["last_present"] = findings
         if rec.get("armed_at"):
-            # Reappeared after arming: record and comment once per episode,
-            # but never strip Ready -- a worker may already be running.
             summary["regressed"] = True
             if not rec.get("regression_reported_at") and not dry_run:
                 _post_comment(gh, entry.removal_issue, _regression_comment(entry, findings))
@@ -339,22 +266,16 @@ def _process_key(
                 )
                 rec["regression_reported_at"] = _iso(now)
         else:
-            rec["absent_since"] = None  # reappearance resets the quiet clock
+            rec["absent_since"] = None
         return summary
 
-    # Absent from every readable layer this pass.
     if not rec.get("armed_at"):
         rec["regression_reported_at"] = None
         if blocked_by:
-            # A layer exists but could not be read: absence is unproven, so
-            # the quiet clock cannot advance (fail closed).
             rec["absent_since"] = None
             return summary
         absent_since = _parse_iso(rec.get("absent_since"))
         if absent_since is None:
-            # First clean pass: record the window start and fall through so
-            # quiet_days=0 -- the documented "retire on the first clean pass"
-            # opt-out -- arms immediately (elapsed 0 >= 0).
             rec["absent_since"] = _iso(now)
             absent_since = now
         elapsed_days = (now - absent_since).total_seconds() / 86400.0
@@ -363,7 +284,6 @@ def _process_key(
             if dry_run and elapsed_days >= quiet_days:
                 summary["would_arm"] = True
             return summary
-        # Window elapsed: consult the removal issue before acting.
         try:
             view = gh.issue_view(entry.removal_issue)
         except Exception as exc:  # noqa: BLE001 — unreadable issue: try again next pass
@@ -376,12 +296,9 @@ def _process_key(
         state = str(view.get("state") or "").lower()
         label_names = _issue_labels(view)
         if state == "closed":
-            # Closed removal issue: do nothing, and do not pretend it armed.
             summary["issue_closed"] = True
             return summary
         if labels.ready in label_names:
-            # Already marked Ready by another path: adopt it in the sidecar
-            # (regression tracking needs the flag) without re-posting.
             rec["armed_at"] = _iso(now)
             summary["armed"] = True
             summary["adopted_existing_label"] = True
@@ -396,7 +313,7 @@ def _process_key(
             repo="fleet",
         )
         if result.outcome.name == "PARTIAL_FAILURE":
-            return summary  # retry next pass rather than recording a false arm
+            return summary
         _post_comment(
             gh,
             entry.removal_issue,
@@ -418,8 +335,6 @@ def _process_key(
             },
         )
     elif not dry_run:
-        # Armed and still absent: clear the per-episode regression marker so
-        # a later reappearance reports as a fresh episode.
         rec["regression_reported_at"] = None
     return summary
 
@@ -437,21 +352,6 @@ def run_config_retirement_sweep(
     now: datetime.datetime | None = None,
     run_git: Callable[..., Any] = run_captured,
 ) -> dict[str, Any]:
-    """Run the deprecated-key retirement sweep once for this fleet pass.
-
-    Reads every registered repo's config layers (user-global plus the repo's
-    own file, tracked or untracked) for each key in ``registry``. ``gh`` /
-    ``github`` identify the orchestrator's own repo, where ``removal_issue``
-    lives: pass ``gh`` directly (tests), or ``github`` as the real-client
-    constructor for ``github_client_for`` (the same injection seam the lane
-    path uses). ``labels``/``quiet_days`` default from ``config`` -- the
-    fleet pass's own layered config -- so a host can retune the window via
-    ``runtime.config_retirement_quiet_days``.
-
-    Returns a summary dict with per-key findings plus an ``attention`` list
-    of digest entries for anything operator-visible (armed / regressed /
-    errors). Never raises: a failing sweep must not break the fleet pass.
-    """
     resolved_now = now if now is not None else datetime.datetime.now(datetime.UTC)
     effective = config if config is not None else OrchestratorConfig()
     if quiet_days is None:
@@ -475,8 +375,6 @@ def run_config_retirement_sweep(
                 github=github or GitHub,
                 dry_run=dry_run,
             )
-        # All registered repos, not the pass's --repos subset: a filtered pass
-        # must still see a repo where the key remains set.
         selected = read_fleet_registry(fleet_dir_override).select()
         slots, blocked = _enumerate_layer_slots(
             selected, fleet_dir_override=fleet_dir_override, run_git=run_git
@@ -485,9 +383,6 @@ def run_config_retirement_sweep(
         presence: dict[str, list[dict[str, str]]] = {}
         unreadable: dict[str, list[dict[str, str]]] = {}
         checked: list[dict[str, str]] = []
-        # Repos whose layers could not even be enumerated (missing
-        # ``repo_root`` / unreachable root) block every registered key from
-        # arming -- absence is unproven there (fail closed).
         for record in blocked:
             for entry in registry:
                 unreadable.setdefault(entry.dotted, []).append(dict(record))
@@ -549,12 +444,6 @@ def run_config_retirement_sweep(
                 )
         summary["checked"] = checked
         if not dry_run:
-            # Per-pass presence record: where each registered key is still
-            # set (or that it is absent everywhere), which layers were
-            # checked, and the armed flag. This is the sweep's "report where
-            # the key is still set" channel -- ``config_key_deprecated_read``
-            # only fires on config loads, while this reflects the sweep's own
-            # file-level view of every registered repo.
             # write-gate-exempt(issue=1976): same out-of-wave fleet sweep shape as the armed/regressed log_event calls above.
             log_event(
                 fleet_state_path,

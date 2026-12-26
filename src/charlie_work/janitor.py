@@ -1,22 +1,3 @@
-"""Deterministic, non-LLM pre-review gate ("janitor" pattern).
-
-Every LLM review costs real money. The janitor runs BEFORE review-packet
-generation and short-circuits obviously-not-ready PRs (draft, closed,
-conflicting, failing required checks, missing linked issue, empty body, no
-tests/rationale mention) so no review tokens are spent on them. Research
-consensus (per the internal extraction dossier, "Deterministic, non-LLM
-verification before spending review budget") is to verify cheap, concrete
-signals before ever routing to the adversarial LLM reviewer.
-
-The `run_janitor` gate functions themselves are pure: no I/O, no ``gh``
-calls. The caller (``workflow.review``) already fetches ``pr`` (``gh pr
-view`` JSON) and ``checks`` (``gh pr checks`` JSON) for packet generation, so
-it feeds that same data in here first. The module as a whole is not pure,
-however: `_check_no_op_rework`, `_get_unpushed_commit_info`, and
-`check_operator_containment` shell out to `git` via `run_captured` to
-compare worktree/branch state against the PR diff.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -52,21 +33,16 @@ from charlie_work.unified_diff import iter_diff_files  # noqa: F401  (deliberate
 if TYPE_CHECKING:
     from charlie_work.config import OrchestratorConfig, TestAdequacyConfig
 
-# Builtin names that should not be treated as external constants in assertions.
 _BUILTIN_NAMES = frozenset(name for name in dir(builtins) if not name.startswith("_"))
 
 logger = logging.getLogger(__name__)
 
 
-# Case-insensitive word-boundary regex for tests/rationale markers.
-# Matches whole words only to avoid false positives like "test" in "latest".
 _TESTS_OR_RATIONALE_RE = re.compile(
     r"\b(?:tests?|tested?|testing|verified?|verification|rationale|no tests because)\b",
     flags=re.IGNORECASE,
 )
 
-# Single source of truth for conventional-commit types.
-# This tuple must match the documented types in CONTRIBUTING.md and prompts/worker.md.
 CONVENTIONAL_COMMIT_TYPES = frozenset(
     {"feat", "fix", "refactor", "docs", "test", "chore", "perf", "ci"}
 )
@@ -75,7 +51,6 @@ _CONVENTIONAL_COMMIT_RE = re.compile(
     r"^(" + "|".join(sorted(CONVENTIONAL_COMMIT_TYPES)) + r")(\(|:|!)"
 )
 
-# External API/library call patterns: heuristic, warning-only, and intentionally broad.
 _LINE_EXTERNAL_API_RE = re.compile(
     r"""
     \bgh\s+api\b | \bcurl\b | \bwget\b
@@ -88,7 +63,6 @@ _LINE_EXTERNAL_API_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
-# Multi-line gh.run / self.run / subprocess.run(["gh", "api", ...) calls.
 _MULTILINE_API_CALL_RE = re.compile(
     r"""
     # gh.run(["api", ...]) or self.run(["api", ...]) or any <x>.run(["api", ...])
@@ -101,15 +75,12 @@ _MULTILINE_API_CALL_RE = re.compile(
     re.IGNORECASE | re.VERBOSE,
 )
 
-# Typed GitHub request constructions.
 _REQUEST_CONSTRUCTION_RE = re.compile(
     r"\b(?:RestRequest(?:\.of)?|GraphQLRequest\.of|JsonRead|RunListRead|CliRequest)\s*\("
 )
 
-# Path segment that identifies a vendored test fixture directory.
 _FIXTURE_PATH_RE = re.compile(r"fixtures?[/\\]", re.IGNORECASE)
 
-# Evidence in the PR body that the real external API/library shape was verified.
 _LIVE_PAYLOAD_EVIDENCE_RE = re.compile(
     r"(?:"
     r"\bverbatim move from\s+\S+\.py:\d+|"
@@ -119,26 +90,21 @@ _LIVE_PAYLOAD_EVIDENCE_RE = re.compile(
     re.IGNORECASE,
 )
 
-# Oversized-diff warning threshold: additions + deletions above this line
-# count flags the PR as a warning (not a block) for reviewer awareness.
 _OVERSIZED_DIFF_THRESHOLD = 1500
 
-# PR dict keys read by janitor gate functions.
-# This is the single source of truth for what fields the janitor needs from PR data.
-# All keys here must be present in github.PR_VIEW_FIELDS or the corresponding gate will be silently disabled.
 JANITOR_PR_KEYS = frozenset(
     {
-        "isDraft",  # _check_draft
-        "state",  # _check_state
-        "mergeable",  # _check_mergeable
-        "isCrossRepository",  # _check_linked_issue, _check_base_movement
-        "headRefName",  # _check_linked_issue, _check_base_movement, _check_no_op_rework
-        "baseRefName",  # _check_no_op_rework
-        "body",  # _check_body
-        "title",  # _check_title_conventional
-        "additions",  # _check_diff_size
-        "deletions",  # _check_diff_size
-        "mergeStateStatus",  # _check_base_movement
+        "isDraft",
+        "state",
+        "mergeable",
+        "isCrossRepository",
+        "headRefName",
+        "baseRefName",
+        "body",
+        "title",
+        "additions",
+        "deletions",
+        "mergeStateStatus",
     }
 )
 
@@ -152,92 +118,22 @@ class JanitorVerdict:
     is_check_failure_block: bool = False
     rerun_run_ids: tuple[int, ...] = ()
     check_rerun_attempts: dict[str, Any] = field(default_factory=dict)
-    # Infra-failed (CANCELLED/INFRA_FAILURE/TIMED_OUT) required-check auto-rerun
-    # and escalation (issue #841). is_infra_failure_block mirrors
-    # is_check_failure_block: True only when an infra-failed required check is
-    # the SOLE janitor blocker this pass. Consumers must branch on this
-    # structured flag, never on the failure-message text (same rule as the
-    # is_draft_only_block/is_no_op_rework flags below).
     is_infra_failure_block: bool = False
     infra_rerun_run_ids: tuple[int, ...] = ()
     infra_rerun_attempts: dict[str, Any] = field(default_factory=dict)
-    # Infra-failed required checks that will NOT be retried this pass, either
-    # because every failing run id has exhausted auto_merge.infra_rerun_attempt_cap
-    # or because no run id could be parsed at all. Non-empty here together with
-    # is_infra_failure_block is the caller's signal to escalate to a human --
-    # there is no code-fix rework path for an infra failure.
     infra_definitive_failed: tuple[str, ...] = ()
-    # Issue #1383: required checks that failed because of a fleet-wide
-    # infrastructure condition (Actions budget/runner outage), reclassified
-    # at the check-ingestion data boundary before the janitor gate runs.
-    # is_infra_blocked_block mirrors is_infra_failure_block: True only when
-    # an infra_blocked required check is the SOLE janitor blocker this pass.
-    # Consumers must branch on this structured flag, never on the
-    # failure-message text. Distinct from is_infra_failure_block (#841,
-    # per-PR CANCELLED/INFRA_FAILURE/TIMED_OUT): infra_blocked is escalated
-    # once per window across passes, never per-PR, and never routed to
-    # rework or auto-rerun.
     infra_blocked_checks: tuple[str, ...] = ()
     is_infra_blocked_block: bool = False
-    # Structured flag for _check_no_op_rework's finding (either variant:
-    # patch-id or head-SHA unchanged since the last request_changes verdict).
-    # Consumers must branch on this, never on the failure-message text.
     is_no_op_rework: bool = False
-    # Issue #1116: the no-op rework check was deliberately skipped because the
-    # recorded request_changes verdict is stale-CI (its only findings cite
-    # required checks that are all green now — is_stale_ci_verdict). An
-    # unchanged diff is EXPECTED under a contaminated verdict, and failing the
-    # gate on it would permanently block the packet rebuild the fresh review
-    # needs. Consumers must branch on this flag, never on the warning text.
     no_op_check_skipped_stale_ci: bool = False
-    # Structured flags for _check_draft's finding (issue #818). is_draft is
-    # true whenever GitHub reports the PR as a draft, regardless of any other
-    # failure. is_draft_only_block is true only when draft is the SOLE janitor
-    # failure -- i.e. every other gate (checks, mergeable, linked issue, body,
-    # ...) already passed -- which is the "otherwise ready" condition workflow
-    # review() uses to decide whether auto-readying the PR is safe. Consumers
-    # must branch on these flags, never on the failure-message text.
     is_draft: bool = False
     is_draft_only_block: bool = False
-    # Required check names GitHub has reported as missing from the check list
-    # (CheckSummary.missing) -- distinct from failed_required_checks (a check
-    # that ran and failed). Consumers must branch on this structured field,
-    # never on the "Required check(s) missing" failure-message text, to
-    # decide whether a gh Actions query for the head SHA is warranted.
-    # Observed on a sibling repo 2026-08-06/07: GitHub Actions silently created no workflow
-    # run for pushed heads; detection added so the janitor gate distinguishes
-    # "CI never started" from "CI failed".
     missing_required_checks: tuple[str, ...] = ()
-    # Issue #1133: True only when "Required check(s) missing" is the SOLE
-    # janitor failure -- every other gate (state, mergeable, failed checks,
-    # linked issue, body, draft, no-op-rework, ...) already passed. This is
-    # the transient population: a brand-new PR whose required checks simply
-    # haven't reported yet, which self-heals within one CI cycle. Distinct
-    # from the durable "CI never started" case, which is detected separately
-    # by _detect_ci_run_never_created and recorded as
-    # ``ci_run_never_created_head`` on the PR state. Consumers must branch on
-    # this structured flag, never on the failure-message text -- same rule as
-    # is_draft_only_block/is_check_failure_block above.
     is_missing_checks_only_block: bool = False
     has_failures_besides_missing_checks: bool = False
 
 
 def _calculate_patch_id(diff: str) -> str:
-    """Calculate a stable patch-id from a diff.
-
-    Feeds the unified diff to ``git patch-id --stable`` and returns the
-    resulting SHA-1. This is the canonical plumbing for content-identical
-    detection: it ignores metadata (index hashes, file modes) and hunk
-    line-number offsets that change on base-update merges but do not affect
-    the actual content.
-
-    Args:
-        diff: The unified diff string (e.g., from `git diff` or `gh pr diff`)
-
-    Returns:
-        A stable patch-id string, or empty string when the diff contains no
-        real hunks, is empty/whitespace-only, or when ``git patch-id`` fails.
-    """
     if not diff or not diff.strip() or "@@" not in diff:
         return ""
 
@@ -259,34 +155,6 @@ def _calculate_patch_id(diff: str) -> str:
 
 @dataclass(frozen=True)
 class DiffContentSignature:
-    """Normalized content signature of a unified diff (issue #414, tier 2).
-
-    ``git patch-id --stable`` hashes hunk content INCLUDING context lines, so
-    it is unstable whenever the merge-base moves — which happens on every
-    ordinary main advance, not just sibling-PR hunk drift. This signature is
-    the tier-2 fallback: it captures only the ordered ``+``/``-`` content
-    lines (excluding the ``+++``/``---`` file-marker lines and the
-    ``@@ ... @@`` hunk headers, both of which carry line-number offsets that
-    shift on every rebase without the actual change moving) plus the set of
-    changed file paths (from ``diff --git`` headers, which never carry line
-    numbers). Two diffs with an identical signature carried the same actual
-    change regardless of where main had advanced to when either was taken.
-
-    ``changed_lines`` is ORDERED and compared with ``==``: a reordering of
-    hunks/lines is a real semantic change and must not compare equal.
-    ``changed_files`` is a set: file order in the diff is not meaningful.
-
-    ``has_binary`` flags whether any file's diff body was a binary section
-    (``Binary files ... differ`` or ``GIT binary patch``). A binary payload
-    emits no ``+``/``-`` content lines at all, so two diffs touching the
-    SAME path with genuinely DIFFERENT binary content would otherwise
-    produce an identical ``changed_lines``/``changed_files`` signature —
-    the signature is blind to content it never saw. Callers must treat
-    ``has_binary`` as an eligibility gate (fail closed to stale whenever
-    set on either side of a comparison), not fold it into the ``==``
-    content check.
-    """
-
     changed_lines: tuple[str, ...]
     changed_files: frozenset[str]
     has_binary: bool = False
@@ -294,20 +162,6 @@ class DiffContentSignature:
 
 @dataclass(frozen=True)
 class CarryForwardCheck:
-    """Result of comparing a recorded review verdict's content against the
-    live PR diff (issues #411/#412 tier 1, #414 tier 2).
-
-    ``tier`` is ``"patch-id"`` when the live diff's stable patch-id matches
-    the recorded ``reviewed_patch_id`` outright (issue #412's fast path),
-    ``"line-content"`` when the patch-ids differed — which happens on every
-    ordinary main advance, since the merge-base moves — but the ordered
-    ``+``/``-`` line stream and changed-file set are identical to what was
-    recorded at review time (issue #414), or ``None`` when neither tier
-    establishes content identity: the caller must treat the verdict as
-    stale. ``live_patch_id``/``live_signature`` are always populated when the
-    live diff is fetched, so a carrying-forward caller can persist the fresh baseline.
-    """
-
     tier: str | None
     live_patch_id: str
     live_signature: DiffContentSignature
@@ -318,13 +172,6 @@ class CarryForwardCheck:
 
 
 def _diff_content_signature(diff: str) -> DiffContentSignature:
-    """Derive a :class:`DiffContentSignature` from a unified diff string.
-
-    Pure string parsing — no subprocess, no git required — so this never
-    fails; an empty or unparseable diff simply yields an empty signature
-    (``changed_lines=()``, ``changed_files=frozenset()``, ``has_binary=False``),
-    which compares equal only to another empty signature.
-    """
     changed_lines: list[str] = []
     changed_files: set[str] = set()
     has_binary = False
@@ -352,7 +199,7 @@ def _diff_content_signature(diff: str) -> DiffContentSignature:
 
 @dataclass(frozen=True)
 class TestAdequacyFacts:
-    __test__ = False  # Prevent pytest from collecting this as a test class
+    __test__ = False
 
     added_product_loc: int
     added_test_loc: int
@@ -365,7 +212,7 @@ class TestAdequacyFacts:
 
 @dataclass(frozen=True)
 class TestAdequacyVerdict:
-    __test__ = False  # Prevent pytest from collecting this as a test class
+    __test__ = False
 
     ok: bool
     failures: tuple[str, ...]
@@ -385,42 +232,6 @@ def run_janitor(
     issue_labels: set[str] | None = None,
     pr_commits: Sequence[Mapping[str, Any]] | None = None,
 ) -> JanitorVerdict:
-    """Run deterministic pre-review checks over ``pr``/``checks`` data.
-
-    Missing keys in ``pr`` never raise: `gh` omits fields depending on the
-    flags used to fetch it, so an absent key is treated as "unknown" and the
-    check that depends on it is skipped rather than failed.
-
-    ``review_decision`` is the recorded review-decision mapping for this PR
-    (``prs/pr-N/review-decision.json`` content). It feeds two narrow
-    exceptions to the no-op rework check:
-
-    * the issue #1116 stale-CI skip: when the verdict is a non-escalated
-      request_changes whose findings all cite required checks that are
-      green now (``is_stale_ci_verdict``), the no-op rework check is
-      skipped so the gate can pass and the packet/fresh-review machinery
-      can run. ``None`` (or any non-stale decision) preserves the
-      existing behavior — the predicate fails closed on red, pending,
-      missing, or unavailable checks;
-    * the issue #1939 body-change escape inside ``_check_no_op_rework``:
-      an unchanged patch-id/head is satisfied (not a no-op) when the PR
-      body's hash differs from the verdict's ``reviewed_body_sha256``
-      baseline — a body-only rework produces no code delta by
-      construction. A missing baseline or a ``pr`` without a ``body``
-      key fails closed.
-
-    ``pr_commits`` (issue #2281): the PR's REST ``pulls/{n}/commits``
-    list, fetched only when ``no_op_escape_needs_pr_commits`` says the
-    escape in ``_check_no_op_rework`` is live; ``None`` fails closed.
-
-    ``issue_labels`` (issue #1598) is the set of live labels on the PR's
-    bound issue, when the caller already has them. When provided and any
-    label in ``config.dispatch.human_merge_labels`` is present, a warning
-    (not a failure) is appended so the review packet surfaces that the PR
-    will require a human merge. Review, rework, and label lifecycle continue
-    as today — this is informational only. ``None`` (the default) preserves
-    the existing behavior.
-    """
     failures: list[str] = []
     warnings: list[str] = []
     failed_required_checks: tuple[str, ...] = ()
@@ -435,10 +246,6 @@ def run_janitor(
     is_draft = _check_draft(pr, failures)
     _check_state(pr, failures)
     _check_mergeable(pr, failures)
-    # Marker to isolate exactly what _check_required_checks contributes below,
-    # so is_infra_failure_block (issue #841) can tell "infra_failed is the only
-    # required-checks-derived failure" apart from a co-occurring missing/
-    # unavailable check, without parsing failure-message text.
     pre_required_checks_len = len(failures)
     _check_required_checks(summary, failures, warnings)
     required_checks_added = len(failures) - pre_required_checks_len
@@ -447,9 +254,6 @@ def run_janitor(
     _check_title_conventional(pr, warnings)
     _check_diff_size(pr, warnings)
     _check_base_movement(pr, config, warnings)
-    # Issue #1598: informational warning (not a failure) when the bound
-    # issue carries a configured human-merge label. Review continues as
-    # today; the merge gate in merge_ready is the enforcement point.
     _check_human_merge_labels(config, issue_labels, warnings)
 
     if pr_diff is not None:
@@ -458,15 +262,7 @@ def run_janitor(
     if pr_diff is not None and pr_diff.strip():
         warnings.extend(check_stub_tests(pr_diff, config.test_adequacy))
 
-    # Only run no-op rework check if repo_root is provided (needed for worktree enrichment)
     is_no_op_rework = False
-    # Issue #1116: under a stale-CI verdict an unchanged diff is the expected
-    # outcome of rework, not a worker no-op — the recorded findings only cite
-    # required checks that are green now, so there was nothing to change.
-    # Failing the gate here would permanently block the packet rebuild (and
-    # therefore the fresh review) for this PR. is_stale_ci_verdict fails
-    # closed: red/pending/missing checks, an escalated or prose-bearing
-    # verdict, or a missing summary all leave the no-op check active.
     no_op_check_skipped_stale_ci = (
         review_decision is not None
         and summary is not None
@@ -492,28 +288,10 @@ def run_janitor(
 
     is_check_failure_block = bool(failed_required_checks) and not failures
 
-    # Issue #1133: mirror the "*_only_block" pattern for the transient
-    # "Required check(s) missing" case. ``failures`` here still excludes the
-    # "Required check(s) failed" message (appended below) but DOES include the
-    # "Required check(s) missing" message (appended in _check_required_checks
-    # above) -- so ``len(failures) == 1`` with non-empty ``missing_required_checks``
-    # means the missing-checks failure is the sole blocker. Co-occurring
-    # unavailable/infra-failed checks, draft, merge conflict, body, etc. all
-    # lengthen ``failures`` and disqualify this flag, correctly leaving them
-    # in the durable (dead) population.
     is_missing_checks_only_block = (
         bool(missing_required_checks) and not failed_required_checks and len(failures) == 1
     )
 
-    # issue #841: mirror is_check_failure_block for infra-failed required
-    # checks. `failures` at this point still excludes the "Required check(s)
-    # failed" message (appended below) but DOES include
-    # _check_required_checks' own infra_failed/missing/unavailable messages --
-    # `required_checks_added` isolates exactly that contribution so this is
-    # True only when infra_failed is non-empty, no missing/unavailable check
-    # co-occurs (which would inflate required_checks_added past 1), no
-    # genuine code failure co-occurs, and nothing else in `failures` (draft,
-    # state, mergeable, linked issue, body, no-op-rework) is set.
     non_required_checks_failures = len(failures) - required_checks_added
     is_infra_failure_block = (
         summary is not None
@@ -524,15 +302,6 @@ def run_janitor(
         and not summary.infra_blocked
         and non_required_checks_failures == 0
     )
-    # Issue #1383: mirror is_infra_failure_block for infra_blocked required
-    # checks (fleet-wide billing/runner outage). True only when
-    # infra_blocked is non-empty and is the SOLE janitor blocker -- no
-    # genuine code failure, no per-PR infra_failed/missing/unavailable
-    # co-occurrence, and nothing else in `failures`. Mutually exclusive with
-    # is_infra_failure_block (each excludes the other's bucket) so a
-    # co-occurring infra_failed + infra_blocked combination disqualifies
-    # both flags, correctly leaving the PR in the durable blocked population
-    # for the caller's general handling rather than silently picking one.
     infra_blocked_checks = summary.infra_blocked if summary is not None else ()
     is_infra_blocked_block = (
         summary is not None
@@ -544,10 +313,6 @@ def run_janitor(
         and non_required_checks_failures == 0
     )
 
-    # Flake-aware debounce (issue #391): if the only blocker is failed required
-    # checks, decide which runs get a one-time auto-rerun vs which are already
-    # retried and therefore definitive. The actual gh run rerun call lives in
-    # workflow.review; run_janitor stays pure and just returns the classification.
     rerun_run_ids: tuple[int, ...] = ()
     check_rerun_attempts: dict[str, Any] = {}
     infra_rerun_run_ids: tuple[int, ...] = ()
@@ -565,9 +330,6 @@ def run_janitor(
         rerun_run_ids = debounce.rerun_run_ids
         check_rerun_attempts = debounce.check_rerun_attempts
 
-        # Infra-failure auto-rerun + escalation (issue #841): same debounce
-        # shape as above, but over CANCELLED/INFRA_FAILURE/TIMED_OUT checks,
-        # which have no code-fix rework path -- see classify_infra_failures.
         infra_debounce = classify_infra_failures(
             checks,
             required,
@@ -583,10 +345,6 @@ def run_janitor(
     if failed_required_checks:
         failures.append(f"Required check(s) failed: {', '.join(failed_required_checks)}")
 
-    # "Otherwise ready" (issue #818): draft is the ONLY failure once every
-    # other gate above (state, mergeable, required checks, linked issue,
-    # body, no-op-rework, ...) has had its say. A real failing check or any
-    # other janitor failure lengthens `failures` and disqualifies auto-ready.
     is_draft_only_block = is_draft and len(failures) == 1
 
     return JanitorVerdict(
@@ -618,21 +376,6 @@ def _unwind_skipped_rerun_attempts(
     head_key: str,
     skipped_run_ids: set[int],
 ) -> dict[str, Any]:
-    """Return ``infra_rerun_attempts`` with each ``skipped_run_ids``
-    pre-increment undone, without mutating the caller's map.
-
-    ``classify_infra_failures`` increments the per-head counter for every
-    eligible run id before the driver decides what to do with it. An id
-    this pass deferred without dispatching -- the containing run still
-    reads in progress on probe -- must not keep that increment: the
-    bounded attempt is spent only when ``gh run rerun`` is actually
-    called, so persisting the map unmodified would march a skipped run
-    toward cap exhaustion (and early escalation) on attempts it never
-    spent. Entries emptied by the unwind are dropped so the persisted map
-    matches what the classifier would have produced had the run never
-    been eligible this pass. Map shape mirrors the classifier's:
-    ``{head_sha: {check_name: {run_id_str: count}}}``.
-    """
     if not skipped_run_ids or not head_key:
         return infra_rerun_attempts
     head_attempts = infra_rerun_attempts.get(head_key)
@@ -667,7 +410,6 @@ def _unwind_skipped_rerun_attempts(
 
 
 def _check_draft(pr: dict[str, Any], failures: list[str]) -> bool:
-    """Detect a draft PR. Returns True iff the draft failure was appended."""
     if "isDraft" not in pr:
         return False
     if bool(pr.get("isDraft")):
@@ -705,10 +447,6 @@ def _check_required_checks(
             f"CI never ran (infrastructure failure): {', '.join(summary.infra_failed)}"
         )
     if summary.infra_blocked:
-        # Issue #1383: a fleet-wide infra block (billing/runner outage) is a
-        # gate failure (the PR cannot merge while the infra is down) but is
-        # NOT routed to rework -- the caller branches on
-        # is_infra_blocked_block to hold the PR and emit a distinct event.
         failures.append(
             f"Required check(s) infra-blocked (billing/runner outage): "
             f"{', '.join(summary.infra_blocked)}"
@@ -724,17 +462,6 @@ def _check_linked_issue(
 ) -> None:
     if not config.review.require_issue_link:
         return
-    # Issue #1229 scoping decision: this call site is deliberately NOT
-    # threaded through branch_issue_validator. It only tests whether
-    # ``linked_issue_number`` resolves to *any* issue number (branch name,
-    # title, or body closing keyword) -- the resolved number itself is
-    # discarded. This is a pre-merge gate that verifies the PR author declared
-    # an issue link; a stale branch-name number still indicates that intent,
-    # and no issue-label transition or state write keys off the value here.
-    # A stale binding's only effect is that the "No linked issue found"
-    # failure is not raised -- the pre-#1229 behavior -- which is the safe
-    # (fail-open) direction for a gate whose false positive would block a PR
-    # for the wrong reason.
     if (
         linked_issue_number(
             pr,
@@ -783,22 +510,13 @@ def _check_diff_size(pr: dict[str, Any], warnings: list[str]) -> None:
 def _check_base_movement(
     pr: dict[str, Any], config: OrchestratorConfig, warnings: list[str]
 ) -> None:
-    """Check if the PR's base has moved since the branch was created.
-
-    Only applies to same-repo PRs with the configured branch prefix (agent PRs).
-    Fork PRs and non-prefix branches are excluded to avoid false positives on
-    external contributions or unrelated branches.
-    """
-    # Skip fork PRs entirely
     if pr.get("isCrossRepository"):
         return
 
-    # Only check PRs with the configured branch prefix
     head = str(pr.get("headRefName") or "")
     if not head.startswith(config.dispatch.branch_prefix):
         return
 
-    # Check mergeStateStatus for BEHIND indication
     merge_status = pr.get("mergeStateStatus")
     if merge_status == "BEHIND":
         warnings.append("Base branch has moved since branch (mergeStateStatus=BEHIND)")
@@ -809,14 +527,6 @@ def _check_human_merge_labels(
     issue_labels: set[str] | None,
     warnings: list[str],
 ) -> None:
-    """Append a warning when the bound issue carries a configured human-merge label.
-
-    Issue #1598. Informational only — never a failure. Review, rework, and
-    label lifecycle continue as today; the merge gate in ``merge_ready`` is
-    the enforcement point. The janitor surfaces the marker early so the
-    reviewer packet and any operator looking at the verdict can see the PR
-    will require a human merge even before approval.
-    """
     if not config.dispatch.human_merge_labels or issue_labels is None:
         return
     present = sorted(set(config.dispatch.human_merge_labels) & issue_labels)
@@ -834,22 +544,12 @@ def _check_external_api_fixtures(
     config: OrchestratorConfig,
     warnings: list[str],
 ) -> None:
-    """Warn when the diff adds an external API/library call without live-payload evidence.
-
-    The check is heuristic: it looks for added lines exercising ``gh api``, HTTP
-    client libraries, or typed request constructions in product files, then requires
-    either a vendored fixture file in the diff or explicit evidence in the PR body.
-    Test files and exempt files are excluded; fixture files are detected by a
-    ``fixtures/`` path segment. A request moved unchanged is cleared by
-    ``verbatim move from <path>.py:<line>`` in the PR body.
-    """
     body = str(pr.get("body") or "")
     if _LIVE_PAYLOAD_EVIDENCE_RE.search(body):
         return
 
     added_calls: list[str] = []
     fixture_added = False
-    # Reuses test_adequacy path globs even when test_adequacy.enabled is False.
     test_globs = config.test_adequacy.test_path_globs
     exempt_globs = config.test_adequacy.exempt_path_globs
 
@@ -896,7 +596,6 @@ def _check_external_api_fixtures(
 
 
 def _call_match_repr(match: re.Match) -> str:
-    """Return a concise, single-line representation of an API-call regex match."""
     text = match.group(0)
     if "\n" in text:
         text = text.splitlines()[0].strip() + "..."
@@ -918,52 +617,18 @@ def _check_no_op_rework(
     pr_commits: Sequence[Mapping[str, Any]] | None = None,
     test_adequacy: TestAdequacyConfig,
 ) -> bool:
-    """Check if the PR has actual content changes since a request_changes verdict.
-
-    When a PR has a request_changes verdict, compare the current patch-id
-    against the reviewed_patch_id from that verdict. If they match, the
-    rework produced no actual content changes (no-op rework).
-
-    This is superior to head SHA comparison because base-update merges can
-    advance the head SHA without changing the actual diff content (issue #222).
-
-    Falls back to head SHA comparison if patch-id is not available (for backwards
-    compatibility with old verdicts).
-
-    Two escapes satisfy the gate without a diff delta -- the #1939 body
-    change and the #2281 exemption claim -- each failing closed on a
-    missing baseline.
-
-    Returns True when a no-op-rework failure was appended (any variant), so
-    ``run_janitor`` can expose the finding as the structured
-    ``JanitorVerdict.is_no_op_rework`` flag instead of consumers matching on
-    failure-message text.
-    """
     if not pr_state:
         return False
 
-    # Issue #1362 Stage 1: the "was the last verdict request_changes" gate must
-    # read the file-first review_decision mapping (run_janitor's own
-    # ``review_decision`` param, already resolved by callers via
-    # ``self._review_decision(pr_number)``), never ``pr_state["decision"]``
-    # directly -- otherwise a crash between the file write and the state write
-    # leaves this check acting on stale state.json (the #1340 divergence class).
     decision = (review_decision or {}).get("decision")
     if decision != "request_changes":
         return False
 
-    # Issue #1939: a body-only rework produces no code delta, so a changed
-    # PR body satisfies the gate; the comparison lives in
-    # no_op_rework_body._body_rework_escape_warning (extracted per the
-    # file-size ratchet). No baseline or no ``body`` key fails closed.
     body_escape_warning = _body_rework_escape_warning(pr, pr_state, review_decision)
     if body_escape_warning is not None:
         warnings.append(body_escape_warning)
         return False
 
-    # Issue #2281: a `<marker>` exemption trailer on an (usually empty)
-    # commit is the adequacy gate's own remedy but produces no diff delta;
-    # the decision lives in no_op_rework_body beside the #1939 escape.
     trailer_escape_warning = _trailer_exempt_escape_warning(
         pr, pr_state, review_decision, pr_commits, test_adequacy
     )
@@ -971,7 +636,6 @@ def _check_no_op_rework(
         warnings.append(trailer_escape_warning)
         return False
 
-    # Primary check: compare patch-ids when both are available
     reviewed_patch_id = pr_state.get("reviewed_patch_id")
     if reviewed_patch_id and pr_diff is not None:
         current_patch_id = _calculate_patch_id(pr_diff)
@@ -981,7 +645,6 @@ def _check_no_op_rework(
                 f"the rework produced no actual content changes"
             )
 
-            # Enrich with unpushed-commit count if worktree exists
             head_ref = pr.get("headRefName")
             if head_ref:
                 try:
@@ -1013,26 +676,8 @@ def _check_no_op_rework(
 
             failures.append(failure_msg)
             return True
-        # Patch-id check ran (no match) — skip SHA fallback
         return False
 
-    # Fallback: head SHA comparison (only when patch-id check could not run)
-
-    # Issue #1362 Stage 3: this reads ``pr_state["reviewed_head_sha"]``
-    # directly rather than through ``review_decision``/``resolve_decision_payload``
-    # (unlike the ``decision`` gate just above). That is now safe to read as
-    # *cache*: ``reviewed_head_sha`` is refreshed from the file at the start
-    # of every already-tracked PR's ``loop()`` evaluation
-    # (``_refresh_pr_decision_cache`` -- skipped only for a PR not yet present
-    # in ``state["prs"]``, and a PR in that state is passed to this function
-    # as ``pr_state={}``/``None``, which the ``if not pr_state: return False``
-    # guard at the top of this function already rejects before execution
-    # ever reaches this fallback) and by each of the four writer-adjacent
-    # mirrors, so it can no longer lag the file the way it could before
-    # Stage 3 introduced that invariant. Reading
-    # ``pr_state`` here directly (rather than threading a second
-    # ``review_decision``-shaped parameter through every ``_check_no_op_rework``
-    # caller) is deliberate, not an oversight left over from Stage 1.
     reviewed_head_sha = pr_state.get("reviewed_head_sha")
     if not reviewed_head_sha:
         return False
@@ -1042,10 +687,6 @@ def _check_no_op_rework(
         return False
 
     try:
-        # Validate before the values reach any git argv: reviewed_head_sha comes
-        # from persisted state.json, which can diverge or be hand-edited over a
-        # long lifetime (issue #659). The ^ prefix in the rev-list arg currently
-        # prevents flag parsing, but this guard keeps that true after refactors.
         reviewed_head_sha = require_valid_sha(
             reviewed_head_sha, context="_check_no_op_rework reviewed_head_sha"
         )
@@ -1056,14 +697,12 @@ def _check_no_op_rework(
         warnings.append(str(exc))
         return False
 
-    # If heads match exactly, it's a no-op rework
     if current_head_sha == reviewed_head_sha:
         failure_msg = (
             f"PR head unchanged since request_changes verdict ({reviewed_head_sha}) — "
             f"the rework produced no pushed commits"
         )
 
-        # Enrich with unpushed-commit count if worktree exists
         head_ref = pr.get("headRefName")
         if head_ref:
             try:
@@ -1094,18 +733,11 @@ def _check_no_op_rework(
         failures.append(failure_msg)
         return True
 
-    # Criterion 2: detect merge-only advances (e.g., from ship-it's update_open_prs)
-    # Fetch the PR head ref and check if any non-merge commits exist since the verdict
     head_ref = pr.get("headRefName")
     base_ref = pr.get("baseRefName")
     if not head_ref:
-        # Can't check merge-only case without ref name; fall back to SHA equality check
-        # (which already passed above, so no failure here)
         return False
 
-    # Warning appended on any git-probe failure in the merge-only check below.
-    # Pre-defined so every failure path (ref validation, fetch, rev-list, parse)
-    # appends the identical message without duplicating the f-string.
     _merge_only_warning = (
         f"Could not verify whether PR head advance ({reviewed_head_sha} → {current_head_sha}) "
         f"included non-merge commits; git fetch/rev-list failed. "
@@ -1113,9 +745,6 @@ def _check_no_op_rework(
     )
 
     try:
-        # Validate ref names before they reach git argv (issue #659): head_ref is
-        # passed as a plain positional to ``git fetch origin``, so a flag-like
-        # value would be parsed as an option without this guard.
         head_ref = require_valid_ref_name(
             head_ref, context="_check_no_op_rework head_ref (merge-only)"
         )
@@ -1128,8 +757,6 @@ def _check_no_op_rework(
         warnings.append(_merge_only_warning)
         return False
 
-    # Fetch both the PR head ref and base ref from origin
-    # We need the base ref to exclude base-reachable commits from the count
     fetch_refs = [head_ref]
     if base_ref:
         fetch_refs.append(base_ref)
@@ -1141,13 +768,6 @@ def _check_no_op_rework(
     if not fetch_result.ok:
         warnings.append(_merge_only_warning)
         return False
-    # Count non-merge commits since the reviewed head, excluding base-reachable commits
-    # The ^ syntax excludes commits reachable from the given refs
-    # This counts commits that are:
-    # - Not merge commits (--no-merges)
-    # - Not in reviewed_head_sha (^reviewed_head_sha)
-    # - Not in origin/baseRefName (^origin/baseRefName if base_ref exists)
-    # - Reachable from current_head_sha (implicit in the range syntax)
     rev_list_args = ["git", "rev-list", "--no-merges", "--count", current_head_sha]
     rev_list_args.append(f"^{reviewed_head_sha}")
     if base_ref:
@@ -1168,13 +788,11 @@ def _check_no_op_rework(
         return False
 
     if non_merge_count == 0:
-        # Head advanced only by merge commits (base-update) — still a no-op
         failure_msg = (
             f"PR head advanced only by merge commits since request_changes verdict ({reviewed_head_sha} → {current_head_sha}) — "
             f"the rework produced no real work (only base-update merges)"
         )
 
-        # Enrich with unpushed-commit count if worktree exists
         unpushed_info = _get_unpushed_commit_info(head_ref, repo_root, base_ref=base_ref)
         if unpushed_info:
             failure_msg += f"; {unpushed_info}"
@@ -1190,20 +808,6 @@ def required_check_citation_names(
     decision: Mapping[str, Any] | None,
     required: Sequence[str],
 ) -> tuple[str, ...] | None:
-    """Return the required-check names a request_changes verdict cites, or None.
-
-    A verdict "cites only required checks" when it is a non-escalated
-    ``request_changes`` whose ``required_changes`` list is non-empty and EVERY
-    entry begins with a configured required-check name followed by ``:`` —
-    the shape record_review's #792 derivation produces when a reviewer's sole
-    findings were check-status observations (issue #1111: e.g.
-    ``"Tests passed: .github:18 — Process completed with exit code 1."``).
-    Check names come from ``config.auto_merge.required_checks``, never from a
-    hard-coded list. Any entry that does not match — a real code finding, free
-    prose, an empty string — makes the whole verdict non-citation (None), so
-    mixed verdicts keep their normal lifecycle. Fail-closed by construction:
-    None means "treat the verdict as substantive".
-    """
     if not decision or not required:
         return None
     if decision.get("decision") != "request_changes" or decision.get("escalated"):
@@ -1227,20 +831,6 @@ def is_stale_ci_verdict(
     decision: Mapping[str, Any] | None,
     summary: CheckSummary | None,
 ) -> bool:
-    """True when a request_changes verdict's only findings are required-check
-    citations and every required check is green right now.
-
-    This is the issue #1111 staleness predicate: a reviewer recorded
-    ``request_changes`` citing a required CI check (typically a transient
-    infra/timeout failure that flipped mid-review), the check has since
-    recovered on the same content, and the verdict therefore describes a
-    failure that no longer exists. A stale verdict must be superseded by a
-    FRESH review — never auto-approved — so callers use this only to (a)
-    re-queue the PR for review despite an unchanged patch-id and (b) suppress
-    no-op-rework counter burn while that re-review is pending. ``summary``
-    must be a live :class:`CheckSummary` over the configured required checks;
-    ``None`` (checks unavailable) fails closed to False.
-    """
     if summary is None:
         return False
     if required_check_citation_names(decision, summary.required) is None:
@@ -1253,21 +843,6 @@ def _get_unpushed_commit_info(
     repo_root: Path,
     base_ref: str | None = None,
 ) -> str | None:
-    """Check if the branch has genuinely unpushed content commits in its local worktree.
-
-    Counts only non-merge commits that are reachable from the worktree's local
-    HEAD but not from ``origin/{branch}`` (i.e. not yet pushed) and, when
-    ``base_ref`` is available, not already reachable from ``origin/{base_ref}``
-    either. Without the base-ref exclusion, a local ``git merge origin/{base_ref}``
-    (e.g. to resolve conflicts before a re-review) drags in every already-landed
-    squash-merge commit from the base branch's history and reports them as
-    "unpushed commits" even though the remote is fully caught up on real content.
-
-    Returns a message with the unpushed commit count and push remediation if
-    genuine unpushed content commits exist, None otherwise (including when the
-    only local-not-remote commits are base-update merges).
-    """
-    # Try to find the worktree for this branch
     result = run_captured(
         ["git", "worktree", "list", "--porcelain"],
         cwd=repo_root,
@@ -1276,7 +851,6 @@ def _get_unpushed_commit_info(
     if not result.ok:
         return None
 
-    # Parse worktree list to find the worktree for this branch
     worktree_path = None
     current_worktree = None
     for line in result.stdout.splitlines():
@@ -1284,7 +858,6 @@ def _get_unpushed_commit_info(
             current_worktree = Path(line[len("worktree ") :].strip())
         elif line.startswith("branch ") and current_worktree:
             branch_line = line[len("branch ") :].strip()
-            # Branch names may have refs/heads/ prefix
             if branch_line.endswith(f"/{branch}") or branch_line == f"refs/heads/{branch}":
                 worktree_path = current_worktree
                 break
@@ -1292,11 +865,6 @@ def _get_unpushed_commit_info(
     if not worktree_path or not worktree_path.exists():
         return None
 
-    # Count non-merge commits since origin/{branch}, excluding base-reachable
-    # commits. Mirrors the merge-only-advance check above: --no-merges drops
-    # base-update merge commits themselves, and ^origin/{base_ref} drops any
-    # commits those merges transitively pulled in that are already on the
-    # base branch (e.g. other PRs' squash-merge commits).
     rev_list_args = ["git", "rev-list", "--no-merges", "--count", "HEAD"]
     rev_list_args.append(f"^origin/{branch}")
     if base_ref:
@@ -1328,16 +896,6 @@ def check_test_adequacy(
     config: TestAdequacyConfig,
     commit_messages: Sequence[str] = (),
 ) -> TestAdequacyVerdict:
-    """Check test adequacy of a PR diff.
-
-    Pure function: no I/O, no ``gh`` calls, no subprocess. Never raises —
-    any exception returns an ``ok=True`` verdict with a warning.
-
-    Detects the "pure skip" failure mode (product code changed, zero test files
-    touched) deterministically, and routes the fuzzier "tests present but zero
-    recognized assertions" case to a warning for Tier 2 to judge.
-    """
-    # Default facts (all zero/empty) for exemption or parse failure
     default_facts = TestAdequacyFacts(
         added_product_loc=0,
         added_test_loc=0,
@@ -1349,7 +907,6 @@ def check_test_adequacy(
     )
 
     try:
-        # Step 1: Parse the diff using the shared hunk parser
         added_product_loc = 0
         added_test_loc = 0
         assertion_count = 0
@@ -1359,31 +916,24 @@ def check_test_adequacy(
         files_parsed = False
         for filename, is_new_file, hunk_lines in iter_diff_files(diff):
             files_parsed = True
-            # Step 2: Partition file into test/product/exempt
-            # test_path_globs wins over exempt_path_globs on overlap
             is_test = any(fnmatch.fnmatch(filename, glob) for glob in config.test_path_globs)
             is_exempt = any(fnmatch.fnmatch(filename, glob) for glob in config.exempt_path_globs)
 
             if is_test:
                 test_files_changed += 1
             elif is_exempt:
-                continue  # Skip exempt files entirely
+                continue
             else:
-                # Product file
                 pass
 
-            # Step 3: Count added lines
             file_added_loc = 0
             for line in hunk_lines:
-                # Added line: starts with '+' and not '+++'
                 if line.startswith("+") and not line.startswith("+++"):
-                    # Check if blank/comment
-                    stripped = line[1:].strip()  # Remove the '+' prefix
+                    stripped = line[1:].strip()
                     if stripped and not any(
                         stripped.startswith(prefix) for prefix in config.comment_prefixes
                     ):
                         file_added_loc += 1
-                        # Step 4: Count assertions in test files
                         if is_test:
                             if any(marker in line for marker in config.assertion_markers):
                                 assertion_count += 1
@@ -1395,15 +945,10 @@ def check_test_adequacy(
                 if file_added_loc > 0:
                     untested_product_files.append(filename)
 
-        # If no files were parsed, the diff is malformed or binary
-        # Exception: non-empty diff with no files parsed could be a rename-only diff
-        # (100% similarity, no hunk body), which should pass with 0 added lines
         if not files_parsed:
             if diff.strip() and "diff --git" in diff:
-                # Valid diff format but no hunks (e.g., rename-only)
                 return TestAdequacyVerdict(ok=True, failures=(), warnings=(), facts=default_facts)
             else:
-                # Malformed or binary diff
                 return TestAdequacyVerdict(
                     ok=True,
                     failures=(),
@@ -1411,9 +956,6 @@ def check_test_adequacy(
                     facts=default_facts,
                 )
 
-        # Step 5: Exemption check. Workers have no GitHub token and cannot
-        # edit the PR body; a commit trailer is the channel they do have
-        # (issue #2220).
         exempt_reason = exempt_reason_for_pr(
             pr.get("body") or "", commit_messages, config.exempt_marker
         )
@@ -1429,7 +971,6 @@ def check_test_adequacy(
             exempt_reason=exempt_reason,
         )
 
-        # Step 6: Verdict
         if exempt:
             return TestAdequacyVerdict(ok=True, failures=(), warnings=(), facts=facts)
 
@@ -1437,7 +978,6 @@ def check_test_adequacy(
         warnings: list[str] = []
 
         if added_product_loc >= config.min_product_lines and test_files_changed == 0:
-            # Hard fail: pure skip
             failures.append(
                 f"Product code changed ({added_product_loc} LOC added) but no test files changed. "
                 f"Untested product files: {', '.join(untested_product_files)}. "
@@ -1454,7 +994,6 @@ def check_test_adequacy(
             and assertion_count == 0
         ):
             if config.require_assertions:
-                # Hard fail: zero assertions when required
                 failures.append(
                     f"Test files changed ({test_files_changed}) but zero recognized assertions found. "
                     f"Configure assertion_markers for your assertion style or use '{config.exempt_marker} <reason>' to exempt."
@@ -1463,7 +1002,6 @@ def check_test_adequacy(
                     ok=False, failures=tuple(failures), warnings=(), facts=facts
                 )
             else:
-                # Warn: possibly hollow tests
                 warnings.append(
                     f"Test files changed ({test_files_changed}) but zero recognized assertions found. "
                     f"Tests may be hollow (over-mocked, tautological, or using custom assertion helpers). "
@@ -1475,7 +1013,6 @@ def check_test_adequacy(
         )
 
     except Exception:
-        # Never raise — return a safe default on any error
         return TestAdequacyVerdict(
             ok=True,
             failures=(),
@@ -1485,13 +1022,6 @@ def check_test_adequacy(
 
 
 def check_stub_tests(diff: str, config: TestAdequacyConfig) -> tuple[str, ...]:
-    """Flag stub tests in the PR diff.
-
-    Heuristic warnings only — they do not block the janitor gate. The three checks are:
-    1. body is only pass/.../docstring
-    2. assertion does not reference a product module from the diff
-    3. test name contains a seam keyword but the body never calls/mentions it
-    """
     warnings: list[str] = []
     try:
         product_modules: set[str] = set()
@@ -1549,7 +1079,6 @@ _HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@")
 
 
 def _module_from_path(filename: str) -> str:
-    """Convert a file path to its import-style module name, ignoring src/ layout."""
     path = filename
     if path.startswith("src/"):
         path = path[4:]
@@ -1559,15 +1088,6 @@ def _module_from_path(filename: str) -> str:
 
 
 def _reconstruct_post_image(hunk_lines: list[str]) -> tuple[list[str], list[bool]]:
-    """Build the new-file source from unified-diff hunk lines.
-
-    Returns a list of source lines and a parallel list of booleans indicating
-    whether each line was touched by the diff: added (``+``), or adjacent to a
-    deletion (``-``). Marking the post-image line just before a deletion is what
-    lets deletion-only gutting (removing assertions without adding replacement
-    lines) attribute the change to the enclosing function. The reconstruction is
-    best-effort; missing context is represented as blank lines.
-    """
     source: list[str] = []
     touched: list[bool] = []
     new_index: int | None = None
@@ -1577,9 +1097,6 @@ def _reconstruct_post_image(hunk_lines: list[str]) -> tuple[list[str], list[bool
             new_index = int(header.group(1)) - 1
             continue
         if line.startswith("-"):
-            # A deletion sits between post-image lines new_index-1 and
-            # new_index; mark the preceding line so the function that lost
-            # body lines is inspected even when nothing was added in it.
             if new_index is not None and new_index > 0:
                 mark = new_index - 1
                 if mark >= len(source):
@@ -1614,7 +1131,6 @@ def _reconstruct_post_image(hunk_lines: list[str]) -> tuple[list[str], list[bool
 
 
 def _collect_test_defined_names(tree: ast.AST) -> frozenset[str]:
-    """Collect top-level function, class, and assignment names in the test file."""
     names: set[str] = set()
     for node in tree.body:
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
@@ -1628,7 +1144,6 @@ def _collect_test_defined_names(tree: ast.AST) -> frozenset[str]:
 
 
 def _names_in_target(target: ast.AST) -> list[str]:
-    """Extract the ``Name`` ids from an assignment target."""
     if isinstance(target, ast.Name):
         return [target.id]
     if isinstance(target, (ast.Tuple, ast.List)):
@@ -1637,7 +1152,6 @@ def _names_in_target(target: ast.AST) -> list[str]:
 
 
 def _collect_import_aliases(tree: ast.AST) -> dict[str, str]:
-    """Map top-level import aliases to their fully qualified module names."""
     aliases: dict[str, str] = {}
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -1657,7 +1171,6 @@ def _collect_import_aliases(tree: ast.AST) -> dict[str, str]:
 
 
 def _collect_local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozenset[str]:
-    """Collect argument names and locally assigned names for a function."""
     names: set[str] = set()
     for arg in node.args.args + node.args.posonlyargs + node.args.kwonlyargs:
         names.add(arg.arg)
@@ -1672,7 +1185,6 @@ def _collect_local_names(node: ast.FunctionDef | ast.AsyncFunctionDef) -> frozen
 
 
 def _body_is_only_pass_ellipsis_docstring(node: ast.FunctionDef | ast.AsyncFunctionDef) -> bool:
-    """Return True if the function body is only pass/.../docstring."""
     for stmt in node.body:
         if isinstance(stmt, ast.Pass):
             continue
@@ -1689,7 +1201,6 @@ def _assertion_is_constant(
     product_modules: set[str],
     test_defined_names: frozenset[str],
 ) -> bool:
-    """Return True if any assertion in the function only references constants."""
     local_names = _collect_local_names(node)
     for child in ast.walk(node):
         if isinstance(child, ast.Assert):
@@ -1707,7 +1218,6 @@ def _assert_expr_is_constant(
     local_names: frozenset[str],
     test_defined_names: frozenset[str],
 ) -> bool:
-    """Return True if the assertion expression does not reference a product module."""
     if any(isinstance(n, ast.Call) for n in ast.walk(assert_node.test)):
         return False
     parent_map: dict[ast.AST, ast.AST] = {}
@@ -1766,7 +1276,6 @@ def _assert_expr_is_constant(
 
 
 def _attribute_root_and_attrs(node: ast.Attribute) -> tuple[ast.Name | None, list[str]]:
-    """Return the root Name of an attribute chain and the list of attributes in order."""
     attrs: list[str] = []
     current: ast.AST = node
     while isinstance(current, ast.Attribute):
@@ -1778,7 +1287,6 @@ def _attribute_root_and_attrs(node: ast.Attribute) -> tuple[ast.Name | None, lis
 
 
 def _attribute_prefixes(alias_module: str, attrs: list[str]) -> Iterator[str]:
-    """Yield the module and each attribute prefix of an attribute chain."""
     module = alias_module
     yield module
     for attr in attrs:
@@ -1789,13 +1297,11 @@ def _attribute_prefixes(alias_module: str, attrs: list[str]) -> Iterator[str]:
 def _function_seam_keywords(
     node: ast.FunctionDef | ast.AsyncFunctionDef, keywords: tuple[str, ...]
 ) -> tuple[str, ...]:
-    """Return the configured seam keywords that appear in the function name."""
     funcname = node.name.lower()
     return tuple(kw for kw in keywords if kw in funcname)
 
 
 def _body_calls_seam(node: ast.FunctionDef | ast.AsyncFunctionDef, keyword: str) -> bool:
-    """Return True if the function body contains the seam keyword in an identifier or string."""
     keyword = keyword.lower()
     for stmt in node.body:
         if (
@@ -1819,38 +1325,17 @@ def _body_calls_seam(node: ast.FunctionDef | ast.AsyncFunctionDef, keyword: str)
 
 
 def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) -> tuple[str, ...]:
-    """Check for worker edits leaked into the operator checkout.
-
-    Runs ``git status --porcelain --untracked-files=no`` at ``repo_root`` to detect
-    uncommitted changes (excluding untracked files). When dirty in the context of a
-    candidate PR, diffs dirty files against the PR's patch to distinguish:
-    - **Leaked worker edits**: files whose working-tree diff against HEAD is byte-identical
-      to the PR's diff (provably redundant leaks)
-    - **Generic dirty tree**: other dirty files (could be legitimate operator work)
-
-    Untracked files are ignored unless they are introduced by the PR diff as new files.
-
-    NOTE: If main has advanced past the PR base, hunk line numbers can shift and a genuine
-    leak may read as unrelated-dirty (false negative). This is a report-only feature and
-    acceptable degradation.
-
-    Returns a tuple of warning messages. Never modifies or deletes files.
-    """
     warnings: list[str] = []
 
-    # Check for uncommitted changes in the operator checkout (excluding untracked files)
     result = run_captured(
         ["git", "status", "--porcelain", "--untracked-files=no"],
         cwd=repo_root,
         timeout_seconds=60,
     )
     if not result.ok:
-        # If git fails, skip the check rather than blocking
         return ()
     dirty_output = result.stdout.strip()
 
-    # Parse dirty files from git status --porcelain -z (NUL-separated, robust parsing)
-    # Also check for untracked files that might be in the PR diff
     result = run_captured(
         ["git", "status", "--porcelain", "-z"],
         cwd=repo_root,
@@ -1859,11 +1344,8 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
     all_status_output = result.stdout if result.ok else ""
 
     if not dirty_output and not all_status_output:
-        # Clean tree — no containment issues
         return ()
 
-    # Parse NUL-separated records from git status --porcelain -z
-    # Format: XY filename\0 (or XY newname\0oldname\0 for renames/copies with -z)
     dirty_files: set[str] = set()
     untracked_files: set[str] = set()
 
@@ -1875,23 +1357,17 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
             if not record:
                 i += 1
                 continue
-            # Extract status (first 2 characters)
             if len(record) < 3:
                 i += 1
                 continue
             status = record[:2]
-            # Extract filename (skip the 2-character status and the space after it)
-            # The record format is: XY<space>filename
             rest_of_record = record[2:]
             if rest_of_record.startswith(" "):
                 rest_of_record = rest_of_record[1:]
 
-            # For renames (R) and copies (C) with -z, the next field is the old path
-            # Format: XY newname\0oldname\0
             if status.startswith(("R", "C")):
-                # Skip the next record (old path) and use the new name
                 filename = rest_of_record
-                i += 2  # Skip both current and next record
+                i += 2
             else:
                 filename = rest_of_record
                 i += 1
@@ -1899,19 +1375,14 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
             if not filename:
                 continue
 
-            # Track untracked files separately (status starts with ?)
             if status.startswith("?"):
                 untracked_files.add(filename)
-            # Track dirty files (modified, added, deleted, etc.)
             else:
                 dirty_files.add(filename)
 
     if not dirty_files and not untracked_files:
         return ()
 
-    # Parse the PR diff to extract hunks for each file
-    # We compare hunks directly instead of reconstructing content
-    # Split on diff --git section boundaries to avoid multi-file clobbering
     pr_file_hunks: dict[str, str] = {}
     pr_new_files: set[str] = set()
 
@@ -1920,7 +1391,6 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
         if is_new_file:
             pr_new_files.add(filename)
 
-    # Check each dirty file against the PR's hunks
     leaked_files: list[str] = []
     unrelated_dirty_files: list[str] = []
 
@@ -1930,12 +1400,10 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
             unrelated_dirty_files.append(dirty_file)
             continue
 
-        # Check if this file is in the PR diff
         if dirty_file not in pr_file_hunks:
             unrelated_dirty_files.append(dirty_file)
             continue
 
-        # Get the working-tree diff against HEAD for this file
         result = run_captured(
             ["git", "diff", "HEAD", "--", dirty_file],
             cwd=repo_root,
@@ -1946,13 +1414,10 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
             continue
         working_tree_diff = result.stdout
 
-        # Strip index/hash header lines from both diffs for comparison
-        # The header lines vary (hashes, timestamps) but the hunks should match
         def normalize_diff(diff: str) -> str:
             lines = diff.splitlines()
             normalized = []
             for line in lines:
-                # Skip header lines that vary between runs
                 if (
                     line.startswith("diff --git")
                     or line.startswith("index ")
@@ -1960,7 +1425,6 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
                     or line.startswith("+++ ")
                 ):
                     continue
-                # Skip diff metadata lines
                 if line.startswith("\\"):
                     continue
                 normalized.append(line)
@@ -1969,20 +1433,15 @@ def check_operator_containment(repo_root: Path, pr_diff: str, pr_number: int) ->
         pr_hunks_normalized = normalize_diff(pr_file_hunks[dirty_file])
         working_tree_hunks_normalized = normalize_diff(working_tree_diff)
 
-        # Compare hunks - byte-identical hunks mean leak
         if working_tree_hunks_normalized == pr_hunks_normalized:
             leaked_files.append(dirty_file)
         else:
             unrelated_dirty_files.append(dirty_file)
 
-    # Check untracked files - only warn if they're introduced by the PR diff
     for untracked_file in untracked_files:
         if untracked_file in pr_new_files:
-            # Untracked file that matches a new file in the PR - likely a leak
             leaked_files.append(untracked_file)
-        # Otherwise, ignore untracked files entirely (no warning)
 
-    # Generate warnings
     if leaked_files:
         remediation = " ".join(f"git checkout -- {f}" for f in leaked_files)
         warnings.append(

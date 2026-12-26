@@ -1,5 +1,3 @@
-"""Shared literal Now models and an HTML collector for the Now page render tests."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -141,8 +139,6 @@ class _Collect(HTMLParser):
         super().__init__(convert_charrefs=True)
         self.tags: list[tuple[str, dict[str, str | None]]] = []
         self.text: list[str] = []
-        # Bodies of <script> elements as the parser sees them, so an end tag a regex
-        # would miss (``</script >``) cannot hide an inline script from the CSP checks.
         self.script_bodies: list[str] = []
         self._in_script = False
 
@@ -172,7 +168,6 @@ def _parse(html_text: str) -> _Collect:
 
 
 def _progress() -> ProgressData:
-    """A literal chart payload: every (metric, range), whole buckets, one repo split."""
     series = []
     for metric in METRICS:
         for key, (span, bucket, _, _) in RANGES.items():

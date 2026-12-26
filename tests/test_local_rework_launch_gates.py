@@ -1,8 +1,3 @@
-"""Issue #2039: local rework dispatch applies the remote rework lane's launch gates.
-
-Split from ``test_local_lane.py`` (file-size ratchet); reuses its fixtures.
-"""
-
 from __future__ import annotations
 
 import json
@@ -34,11 +29,6 @@ def repo() -> Path:
 
 
 class TestLocalReworkLaunchGates:
-    """Issue #2039: local rework dispatch applies the remote rework lane's three
-    launch gates -- provider throttle, fleet lock, concurrency governor. Before
-    the fix a no-remote repo launched a Devin rework worker through an active
-    operator hold, uncounted against the fleet-wide cap."""
-
     _rework_pending = staticmethod(rework_pending_app)
     _spy = staticmethod(spy_dispatch_sessions)
 
@@ -73,7 +63,6 @@ class TestLocalReworkLaunchGates:
         self._assert_deferred(app, result, "provider_throttled")
 
     def test_fleet_pause_defers_local_rework(self, repo: Path, fake_host) -> None:
-        """Issue #2766: the local lane shares the permit, so a pause stops it too."""
         app = self._rework_pending(repo)
         calls = self._spy(fake_host)
         write_fleet_pause(app.fleet_dir_override, reason="shed host load")
@@ -131,7 +120,6 @@ class TestLocalReworkLaunchGates:
         self._assert_deferred(app, result, "concurrency_cap")
 
     def test_ungated_local_rework_still_launches(self, repo: Path, fake_host) -> None:
-        """Control: same state, no active gate -> the worker launches."""
         app = self._rework_pending(repo)
         calls = self._spy(fake_host)
 
@@ -142,9 +130,6 @@ class TestLocalReworkLaunchGates:
 
 
 class TestLocalReworkOperatorClaim:
-    """``charlie claim N`` hands a no-remote branch to the operator; the local
-    rework lane must skip it exactly as remote ``dispatch_rework`` does."""
-
     @staticmethod
     def _claim(app: OrchestratorApp, *, release: bool = False) -> None:
         with state_lock(app.paths.state_file):
@@ -167,7 +152,6 @@ class TestLocalReworkOperatorClaim:
         assert state["issues"]["7"]["status"] == "rework_requested"
 
     def test_released_claim_launches(self, repo: Path, fake_host) -> None:
-        """Control: the same state with the claim released launches."""
         app = rework_pending_app(repo)
         calls = spy_dispatch_sessions(fake_host)
         self._claim(app, release=True)
@@ -179,16 +163,8 @@ class TestLocalReworkOperatorClaim:
 
 
 class TestLocalReworkFleetThrottle:
-    """Issue #1993: the local rework lane honours the fleet-wide provider window
-    and the staggered resume, keyed on the selected worker adapter."""
-
     @staticmethod
     def _app_with_window(repo: Path, fleet: Path, *, minutes_ahead: int):
-        """Local rework app whose SIBLING repo (registered in the fleet) holds the window.
-
-        The window lives in another repo's state.json -- the cross-repo case the
-        per-repo permit gate cannot see, which only the fleet gate covers.
-        """
         app = rework_pending_app(repo)
         app.fleet_dir_override = str(fleet)
         adapter = fpt.worker_adapter_kind(app.config.worker.harness)
@@ -255,10 +231,6 @@ class TestLocalReworkFleetThrottle:
 
 
 class TestLocalReworkCarriesIssueLabels:
-    """TIS-CW-6: the local rework lane hands the issue's labels to the launch
-    gate, so a ``model:<tier>`` issue reworks on its tier as the remote lane
-    does. Before the fix every local rework request carried no labels."""
-
     def test_live_issue_labels_reach_the_launch(
         self, repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
     ) -> None:

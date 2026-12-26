@@ -1,18 +1,3 @@
-"""Commit appliers: turn the decided effects into state, event and label writes.
-
-``decide`` hands the shell a growing prefix of commits; ``apply_commit`` runs one
-of them. Where it writes depends on the phase:
-
-* ``pre`` -- no lock is held. Events go through a short ``state_lock`` on a fresh
-  load (the pre phase never saves ``ctx.state``).
-* ``lock`` -- inside the sweep's state lock on ``ctx.state``. Events queue on
-  ``sweep_events`` (saved once at the end of the lock); issue updates mutate
-  ``ctx.state`` in place with merge semantics (ADR-0001).
-* ``post`` -- no lock held. Every write re-loads state under a short lock. State
-  merges are not commits here: they are ``GuardedUpdate`` requests, so the flow
-  learns whether the write committed (see ``apply_requests_lock.guarded_update``).
-"""
-
 from __future__ import annotations
 
 import copy
@@ -35,10 +20,7 @@ from .model import (
 
 logger = logging.getLogger(__name__)
 
-# Commits that do network I/O; the lock phase must never carry them.
 LOCK_ILLEGAL_COMMITS = (RoutePreReviewRework, TransitionLabel)
-# Commits whose effect is an unguarded write to ``ctx.state``, which the post phase
-# never saves; its merges go through the guarded ``GuardedUpdate`` request instead.
 POST_ILLEGAL_COMMITS = (UpdateIssue, Escalate, RoutePreReviewRework)
 
 
@@ -46,7 +28,6 @@ def _emit_under_lock(ctx: SweepContext, commit: Emit) -> None:
     if commit.audit_only:
         ctx.write_gate.log_event(
             # event-consumer: audit-only -- forwards ``commit.kind`` unchanged; the consumer
-            # or audit-only justification lives at the ``emit(...)`` literal in ``decide*``
             kind=commit.kind,
             payload=dict(commit.payload),
             level=commit.level,
@@ -57,7 +38,6 @@ def _emit_under_lock(ctx: SweepContext, commit: Emit) -> None:
         state = ctx.write_gate.append_event(
             state,
             # event-consumer: audit-only -- forwards ``commit.kind`` unchanged; the consumer
-            # or audit-only justification lives at the ``emit(...)`` literal in ``decide*``
             commit.kind,
             dict(commit.payload),
             ctx.config.runtime.event_ring_size,
@@ -91,13 +71,6 @@ def _escalate(ctx: SweepContext, commit: Escalate) -> None:
 
 def _route_pre_review_rework(ctx: SweepContext, commit: RoutePreReviewRework) -> None:
     enriched = ctx.pr_views.get(commit.pr_number) or ctx.pr_by_issue[commit.issue]
-    # Issue #3025: this route runs in the lock-free pre phase, before anything has
-    # classified an orphan that has a PR (the no-PR lane classifies in ``resolve_fate``; the
-    # PR lanes classify later, under the lock). A route that passed no kind could never
-    # recognise a provider-throttle death, so the route's exemption was skipped and an
-    # approved PR was escalated on the cap. Resolve the kind here, through the pre phase's
-    # classification seam: it reuses an existing stamp, else classifies the dead worker's
-    # log and queues the stamp + cooldown for the lock phase (``persist_pre_classified``).
     classified = pre_classification.classify_before_fate(
         ctx, commit.issue, ctx.issue_entry(commit.issue)
     )
@@ -159,15 +132,10 @@ def _transition(ctx: SweepContext, commit: TransitionLabel) -> None:
 
 
 def _lock_phase_event(commit: Emit) -> tuple[str, dict[str, Any]]:
-    """The ``(kind, payload)`` pair ``_append_sweep_events`` writes at the end of the lock.
-
-    The kind is whatever literal ``decide*`` chose; ``tests/test_dws_event_kinds.py``
-    verifies those literals at their origin."""
     return (commit.kind, dict(commit.payload))
 
 
 def apply_commit(ctx: SweepContext, phase: str, commit: Any, sweep_events: list[Any]) -> None:
-    """Apply one decided commit for ``phase``."""
     if isinstance(commit, Emit):
         if phase == "lock":
             sweep_events.append(_lock_phase_event(commit))

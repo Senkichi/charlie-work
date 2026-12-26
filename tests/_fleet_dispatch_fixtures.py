@@ -1,11 +1,3 @@
-"""Shared fakes/helpers for the fleet-dispatch test modules.
-
-Hoisted verbatim out of ``tests/test_fleet_dispatch.py`` (issue #1557,
-Track 1) when that module was split into seam-named siblings -- the
-``tests/_*.py`` hoisted-fixture convention is the sanctioned import target
-for shared test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
-"""
-
 from __future__ import annotations
 
 import dataclasses
@@ -43,9 +35,6 @@ from charlie_work.supervise import SelfDeployResult
 from charlie_work.command_result import CommandResult
 
 
-#: Where the notify-digest isolation in ``_patch_self_deploy_for_fleet_tests``
-#: redirects file-sink writes, relative to the test's ``tmp_path``. Tests that
-#: need to prove the redirect happened read the digest at this location.
 ISOLATED_NOTIFY_DIGEST_REL = Path("notify") / "digest.jsonl"
 
 
@@ -67,20 +56,6 @@ def registered_repo(key: str = "owner/repo1", repo_root: Path | None = None) -> 
 
 
 class ScriptedLanes:
-    """A scripted ``LaneOpener`` for fleet-pass tests.
-
-    Every call is recorded in ``calls`` as ``(repo.key, policy)``. A repo
-    whose ``repo_root`` is absent or not a directory gets exactly the stale
-    skip ``open_lane`` returns. Otherwise the key must be present in the
-    outcome mapping: a ``Lane`` or ``LaneSkipped`` is returned unchanged; a
-    ``LaneSkip`` member builds the matching skip; an ``Exception`` becomes
-    ``OPEN_FAILED`` carrying it; another ``BaseException`` is raised; a plain
-    function is called with ``(repo, policy)`` and its return is used; any
-    other value is treated as the lane's app and wrapped in a lockless
-    ``Lane.adopt`` against ``app.gh``. The scripted opener applies no notify
-    or drain transformation to ``config``.
-    """
-
     def __init__(
         self, outcomes: Mapping[str, object], *, fleet_dir: Path, config: OrchestratorConfig
     ):
@@ -157,7 +132,6 @@ def scripted_lanes(
     fleet_dir: Path,
     config: OrchestratorConfig | None = None,
 ) -> ScriptedLanes:
-    """Build a callable scripted Lane opener; see ``ScriptedLanes``."""
     return ScriptedLanes(
         outcomes or {},
         fleet_dir=fleet_dir,
@@ -166,16 +140,6 @@ def scripted_lanes(
 
 
 class _StepClock:
-    """A deterministic fake monotonic clock for deadline tests.
-
-    Returns ``steps`` in order, then repeats ``after`` forever once
-    exhausted. Deliberately NOT tied to the exact number of ``pass_clock()``
-    calls a given code path makes internally (e.g. a per-repo lane's own
-    elapsed-time logging) -- only the calls a test cares about need an
-    explicit, distinct step; everything past that reads a constant, so an
-    unrelated extra/missing call elsewhere cannot flip the outcome.
-    """
-
     def __init__(self, steps: list[float], after: float) -> None:
         self._steps = list(steps)
         self._after = after
@@ -189,32 +153,6 @@ class _StepClock:
 
 @pytest.fixture(autouse=True)
 def _patch_self_deploy_for_fleet_tests(monkeypatch: Any, tmp_path: Path) -> dict[str, MagicMock]:
-    """Self-deploy hits the real git/uv CLI; keep fleet supervisor unit tests hermetic.
-
-    Also no-op the supervisor lifecycle instrumentation (issue #627) so existing
-    supervisor tests do not write heartbeat/events to the real fleet dir. The
-    lifecycle functions are replaced with MagicMocks keyed by name in the
-    returned dict; dedicated wiring tests request this fixture to assert the
-    calls. ``detect_prior_abnormal_exit`` defaults to ``None`` (no prior exit)
-    and ``is_exit_alertable`` defaults to ``False`` so existing tests do not
-    trip the prior-exit or alert branches.
-
-    Issue #1859: notify emissions are redirected too. ``run_fleet_supervise``
-    resolves ``notify.file_path`` from the *ambient* per-repo config at
-    ``Path.cwd()``; a relative ``file_path`` (the production spelling
-    ``.var/charlie-work/notify/digest.jsonl``) is then interpreted by
-    ``_file_sink`` against the pytest cwd, so a suite run from a checkout
-    whose own ``orchestrator.config.yaml`` enables notify appended synthetic
-    ``"test no-op"`` entries to that checkout's REAL digest file -- the leak
-    that made the dev checkout's digest look falsely alive for a month while
-    the live daemon's writer was dead. The redirect mirrors what
-    ``_patch_ci_fleet_dirty_for_hermetic_tests`` does for the real ci_fleet
-    tree: file-sink emits run for real but land in this test's ``tmp_path``
-    (under ``ISOLATED_NOTIFY_DIGEST_REL``), and the other sinks (desktop /
-    shell / webhook -- also real side effects) return ``ok`` without firing.
-    Dedicated tests that patch ``charlie_work.fleet_dispatch.emit_digest``
-    themselves still see their own double.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.self_deploy",
         lambda _repo_root, **_kwargs: SelfDeployResult(
@@ -225,15 +163,10 @@ def _patch_self_deploy_for_fleet_tests(monkeypatch: Any, tmp_path: Path) -> dict
             message="test no-op",
         ),
     )
-    # Issue #2312: the boot-time pending-sync repair runs on every supervise
-    # start and shells out to git/uv; default it to a no-op so these tests
-    # stay hermetic. Ordering tests patch it with their own mock.
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.heal_pending_sync_at_boot",
         lambda *a, **k: BootSyncRepair(),
     )
-    # docs/specs/main-sync.md: main-sync fetches and fast-forwards real registered
-    # checkouts; default it to an empty pass. Wiring tests patch it themselves.
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.run_main_sync_pass",
         lambda **_kwargs: MainSyncPassResult(),
@@ -262,14 +195,10 @@ def _patch_self_deploy_for_fleet_tests(monkeypatch: Any, tmp_path: Path) -> dict
             return NotifyResult(ok=True)
         file_path = getattr(config, "file_path", "")
         if not file_path:
-            # Nothing to redirect -- preserve the real "file_path is empty"
-            # error path, which cannot write anyway.
             return real_emit_digest(config, digest)
         try:
             redirected = dataclasses.replace(config, file_path=str(isolated_digest))
         except TypeError:
-            # A non-dataclass config cannot be repointed safely; fail closed
-            # rather than letting a real path through.
             return NotifyResult(
                 ok=False,
                 error="test isolation: notify config is not a dataclass; refusing real emit",
@@ -282,14 +211,6 @@ def _patch_self_deploy_for_fleet_tests(monkeypatch: Any, tmp_path: Path) -> dict
 
 @pytest.fixture(autouse=True)
 def _patch_ci_fleet_dirty_for_hermetic_tests(monkeypatch: Any) -> None:
-    """Fleet dispatch tests must not fail because the real ci_fleet tree is dirty.
-
-    The editable path dependency lives in a sibling checkout whose porcelain
-    state is outside these tests' control. A dirty upstream tree would force
-    every allocation-prologue test into dry-run mode and break assertions on
-    the ``dry_run`` flag. This fixture makes the guard inert; tests that need
-    to exercise the dirty path monkeypatch it explicitly.
-    """
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._ci_fleet_worktree_dirty",
         lambda _module_file=None: _CiFleetDirtyCheck(is_dirty=False),
@@ -297,7 +218,6 @@ def _patch_ci_fleet_dirty_for_hermetic_tests(monkeypatch: Any) -> None:
 
 
 def _stub_fleet_config_retirement_sweep(monkeypatch: Any) -> None:
-    """Keep fleet-pass tests focused on their lane fixture instead of the sweep's repo reads."""
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch._run_fleet_config_retirement_sweep",
         lambda *_args, **_kwargs: [],
@@ -305,16 +225,6 @@ def _stub_fleet_config_retirement_sweep(monkeypatch: Any) -> None:
 
 
 def _per_repo_runtime_paths(repo_root: Any, _state_dir: Any = None, **_kwargs: Any) -> MagicMock:
-    """RuntimePaths-shaped mock whose ``root`` is unique per repo (issue #1934).
-
-    ``fleet_loop`` lanes now run concurrently, and each lane holds its repo's
-    supervisor byte-range lock for the lane's whole duration. The older tests
-    gave every repo the same mocked ``paths.root`` -- one lock file shared by
-    every lane -- which was harmless under the serial loop but makes a second
-    live lane's nonblocking acquire fail (or flake) under the pool. Deriving
-    ``root`` from the ``repo_root`` argument keeps the real lock path live in
-    these tests while matching production's disjoint-per-repo layout.
-    """
     paths = MagicMock()
     paths.root = Path(repo_root) / ".var" / "charlie-work"
     return paths
@@ -350,12 +260,6 @@ def _active_fleet_result(dispatched: int = 1) -> CommandResult:
 def _failed_fleet_result(
     repo_messages: dict[str, str | None],
 ) -> CommandResult:
-    """A fleet pass with one or more failing repos, each carrying its own message.
-
-    Mirrors the shape ``fleet_loop`` actually returns (fleet_dispatch.py:1559-1565):
-    every repo entry gets an ``ok`` bool and a ``message`` string alongside its
-    ordinary data, regardless of pass outcome.
-    """
     repos = {key: {"ok": False, "message": message} for key, message in repo_messages.items()}
     return CommandResult(
         False,
@@ -369,14 +273,6 @@ def _mixed_fleet_result(
     errored: dict[str, str | None] | None = None,
     ok: dict[str, dict[str, Any]] | None = None,
 ) -> CommandResult:
-    """A fleet pass with explicit errored / with-conditions / ok buckets.
-
-    Mirrors the shape ``fleet_loop`` returns after issue #738: the exception
-    path sets ``errored: True`` on the result data, while non-fatal
-    ``ok=False`` conditions from ``app.loop()`` do not. This helper lets a
-    test plant each bucket independently so the headline split is exercised
-    in isolation.
-    """
     repos: dict[str, dict[str, Any]] = {}
     for key, msg in (conditions or {}).items():
         repos[key] = {"ok": False, "message": msg}
@@ -399,15 +295,6 @@ def _repair_payload(
     errored: list[int] | None = None,
     deferred: int = 0,
 ) -> dict[str, Any]:
-    """Build a payload shaped like ``OrchestratorApp._repair_escalated_labels()``.
-
-    Mirrors the real return shape (``workflow.py``'s ``_repair_escalated_labels``):
-    ``issue_numbers`` is every subject whose ``transition()`` ran (successes and
-    failures both), ``failures`` is the subset that did not fully apply, ``errored``
-    is disjoint from both (nothing was written for those), and ``deferred`` is a
-    plain count. Kept realistic rather than minimal so these tests exercise the
-    same key combinations production actually emits.
-    """
     return {
         "issue_numbers": issue_numbers or [],
         "failures": failures or [],
@@ -445,7 +332,6 @@ runtime:
 
 
 def _make_repo(tmp_path: Path, name: str, *, api_worker: str | None) -> Path:
-    """Create a repo dir with a config file. api_worker is the YAML snippet or None."""
     repo = tmp_path / name
     repo.mkdir(parents=True)
     config = repo / "orchestrator.config.yaml"
@@ -465,7 +351,6 @@ def _make_fleet_json(tmp_path: Path, fleet_dir: Path, repos: dict[str, dict[str,
 
 
 def _allocation_config(**overrides: Any) -> OrchestratorConfig:
-    """A global config with the allocation section populated."""
     return OrchestratorConfig(
         runner_allocation=RunnerAllocationConfig(**overrides),
         runner_scaling=RunnerScalingConfig(managed_root="C:/fallback-root"),
@@ -473,14 +358,12 @@ def _allocation_config(**overrides: Any) -> OrchestratorConfig:
 
 
 def _make_ci_fleet_git_repo(tmp_path: Path) -> Path:
-    """Create a minimal editable-style ci_fleet repo with a clean ``src/`` tree."""
     repo = tmp_path / "ci_fleet_repo"
     repo.mkdir()
     pkg = repo / "src" / "ci_fleet"
     pkg.mkdir(parents=True)
     (pkg / "__init__.py").write_text("# ci_fleet", encoding="utf-8")
 
-    # Use a per-test gitconfig so the commit does not depend on global config.
     gitconfig = tmp_path / "gitconfig"
     gitconfig.write_text("[user]\n\tname = Test\n\temail = test@test\n", encoding="utf-8")
     env = dict(os.environ, GIT_CONFIG_GLOBAL=str(gitconfig))

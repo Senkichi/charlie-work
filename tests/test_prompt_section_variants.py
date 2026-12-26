@@ -1,17 +1,3 @@
-"""Tests for section variants: ``worker_sections/<variant>/<stem>.md`` overlays.
-
-A variant is a subdirectory of a ``worker_sections/`` directory. While it is active,
-``<variant>/<stem>.md`` replaces ``<stem>.md``; a stem that exists only inside a variant
-directory renders as an empty string while the variant is inactive. Nothing declares
-the set of variants -- it is whatever subdirectories exist -- so the strict-render
-guard and the startup drift check must reach every variant on disk, not just the base
-set: a stale placeholder inside an overlay would otherwise stay armed until the matching
-consumer dispatches.
-
-A search dir in these tests is a directory containing ``worker_sections/``, exactly as
-``runtime.prompts_dir`` is in production.
-"""
-
 from __future__ import annotations
 
 from pathlib import Path
@@ -50,17 +36,11 @@ VALUES = {
 
 
 def _prompt_dir(root: Path, files: dict[str, str]) -> Path:
-    """A search dir whose ``worker_sections/`` holds ``files`` (keys are relative paths)."""
     for relative, text in files.items():
         path = root / "worker_sections" / relative
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(text, encoding="utf-8")
     return root
-
-
-# ---------------------------------------------------------------------------
-# section_variables: overlay resolution
-# ---------------------------------------------------------------------------
 
 
 def test_default_call_equals_the_no_variant_call() -> None:
@@ -92,8 +72,6 @@ def test_overlay_only_stem_is_empty_when_inactive_and_text_when_active(tmp_path:
 def test_repo_local_base_beats_the_package_overlay_when_the_variant_is_active(
     tmp_path: Path,
 ) -> None:
-    """The documented rule: the more specific (repo-local) override wins, even against
-    the package's own overlay for the active variant."""
     package_overlay = section_variables(variants=("skills",))["section_loop_finish_steps"]
     root = _prompt_dir(tmp_path, {"loop_finish_steps.md": "LOCAL BASE"})
 
@@ -156,11 +134,6 @@ def test_package_skills_overlay_swaps_the_loop_text() -> None:
     assert "`/test` skill" in skills["section_loop_test_skill_note"]
 
 
-# ---------------------------------------------------------------------------
-# section_variant_names: discovery
-# ---------------------------------------------------------------------------
-
-
 def test_package_skills_variant_is_discovered() -> None:
     assert "skills" in section_variant_names()
 
@@ -200,11 +173,6 @@ def test_repo_local_only_variant_overlay_stem_is_empty_until_activated(tmp_path:
     assert section_variables((root,), variants=("extra",))["section_tail"] == "EXTRA TAIL"
 
 
-# ---------------------------------------------------------------------------
-# render_prompt / unsupplied_placeholders with variants
-# ---------------------------------------------------------------------------
-
-
 def test_worker_render_differs_between_plain_and_skills_variant() -> None:
     plain = render_prompt("worker.md", VALUES, variants=())
     skills = render_prompt("worker.md", VALUES, variants=("skills",))
@@ -213,7 +181,6 @@ def test_worker_render_differs_between_plain_and_skills_variant() -> None:
     assert "## Available skills" in skills and "## Available skills" not in plain
     assert "Use `/commit` to commit your changes" in skills
     assert "Use `/commit`" not in plain
-    # The loop's own push step (the end-of-prompt push/verify instructions are shared).
     assert "10. Push your branch: `git push -u origin agent/issue-123-fix-search`." in plain
     assert "10. Use `/push` to push your branch to GitHub." in skills
     assert "10. Use `/push`" not in plain
@@ -252,7 +219,6 @@ def test_unsupplied_placeholder_in_an_overlay_is_flagged_only_under_that_variant
 
 
 def test_the_package_templates_are_clean_under_every_variant_on_disk() -> None:
-    """Control for the flagging tests: nothing is unsupplied in the shipped surface."""
     for template, keys in (("worker.md", WORKER_PROMPT_KEYS), ("rework.md", REWORK_PROMPT_KEYS)):
         for variants in ((), *((name,) for name in section_variant_names())):
             assert unsupplied_placeholders(template, keys, variants=variants) == set()
@@ -265,11 +231,6 @@ def test_strict_render_rejects_a_bogus_placeholder_in_the_active_overlay(tmp_pat
         render_prompt("worker.md", VALUES, search_dirs=(root,), variants=("skills",))
 
     assert "Issue #123" in render_prompt("worker.md", VALUES, search_dirs=(root,), variants=())
-
-
-# ---------------------------------------------------------------------------
-# workflow.check_prompt_template_drift covers variants, not just the base set
-# ---------------------------------------------------------------------------
 
 
 def _drift_errors(root: Path) -> list[PromptTemplateError]:
@@ -287,8 +248,6 @@ def test_drift_check_flags_a_bogus_placeholder_in_a_skills_overlay(tmp_path: Pat
     errors = _drift_errors(root)
 
     assert any("bogus" in error.missing for error in errors), errors
-    # The base-only check misses exactly this: the overlay is unreachable without the
-    # variant, so an implementation that skipped the variant loop would report clean.
     assert "bogus" not in unsupplied_placeholders(
         "worker.md", WORKER_PROMPT_KEYS, search_dirs=(root,)
     )

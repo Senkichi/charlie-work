@@ -1,31 +1,3 @@
-"""Enforcement test: the escalated/blocked pair must come from SINK_STATUSES.
-
-Issue #1765 finding 4: ``state_mechanical.py`` (three call sites) and
-``instrumentation_ops.py`` (one) hand-spelled ``("escalated", "blocked")``
-as a tuple literal instead of importing ``state.SINK_STATUSES`` -- the same
-"three independent call sites hardcoding a check" shape ``SINK_STATUSES``'s
-own docstring says it exists to prevent (see state.py). A fourth status
-added to the sink later would silently miss any hand-spelled literal the
-same way #1642's "blocked" missed the pre-#1765 ``== "escalated"`` checks.
-
-Built with :mod:`ast`, not a text/regex search: a regex over source text
-cannot tell a live literal from the same characters inside a comment or a
-docstring, and would need its own exclusion list to avoid false positives
-on this file and on prose like state_mechanical.py's own module docstring
-(which describes the selection query in English using that same pair).
-The AST sees comments not at all, and represents a docstring as a single
-opaque string constant -- never as a nested tuple/list/set node -- so a
-scan for actual ``ast.Tuple``/``ast.List``/``ast.Set`` nodes is exempt from
-both by construction, with no separate exclusion logic required.
-
-The two-element collection literal (list, tuple, or set -- any is an
-equally easy hand-respell) whose *string* elements are exactly
-``{"escalated", "blocked"}``, in either order, is forbidden everywhere
-except ``state.py`` itself, which defines ``SINK_STATUSES`` as exactly that
-frozenset literal on purpose (there being nothing to derive it from -- it is
-the derivation's own source).
-"""
-
 from __future__ import annotations
 
 import ast
@@ -41,8 +13,6 @@ SRC_ROOT = REPO_ROOT / "src" / "charlie_work"
 _FORBIDDEN_PAIR = frozenset({"escalated", "blocked"})
 _ALLOWED_BASENAMES = frozenset({"state.py"})
 
-# POSIX paths relative to ``src/charlie_work``, one per deleted module, kept
-# as skipped leaves so the collect-only gate sees no removed leaf.
 _RETIRED_MODULES: tuple[str, ...] = (
     "devin_terminal_record.py",
     "github_capabilities/legacy_run.py",
@@ -54,8 +24,6 @@ _RETIRED_MODULES: tuple[str, ...] = (
 
 
 def _literal_pair_findings(path: Path) -> list[int]:
-    """Return line numbers where a live ``{"escalated", "blocked"}``-shaped
-    literal (list/tuple/set of exactly those two strings) appears."""
     tree = parsed(path)
     findings: list[int] = []
     for node in ast.walk(tree):
@@ -107,12 +75,6 @@ def test_retired_module_id_is_a_skipped_leaf(monkeypatch: pytest.MonkeyPatch) ->
 
 
 def test_guard_catches_a_reintroduced_literal(tmp_path: Path) -> None:
-    """The scan itself must fail on the exact shape it is meant to catch.
-
-    Without this, a change to ``_literal_pair_findings`` that quietly stops
-    matching (e.g. an over-narrow node-type check) would leave every
-    parametrized case above vacuously green.
-    """
     sample = tmp_path / "sample.py"
     sample.write_text(
         'STATUS = "blocked"\n'
@@ -125,13 +87,6 @@ def test_guard_catches_a_reintroduced_literal(tmp_path: Path) -> None:
 
 
 def test_guard_ignores_prose_mentioning_the_pair(tmp_path: Path) -> None:
-    """A docstring/comment naming both statuses in English is not a literal.
-
-    Regression guard for the AST-vs-regex design choice explained in this
-    module's docstring: the pair only needs to be a real collection literal,
-    never a substring match, so ordinary prose referencing both statuses
-    (as state_mechanical.py's own docstrings do) must never be flagged.
-    """
     sample = tmp_path / "sample.py"
     sample.write_text(
         "def f():\n"

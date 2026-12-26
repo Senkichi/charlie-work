@@ -1,13 +1,3 @@
-"""Transport outcome values (ADR-0006).
-
-A non-2xx status is a ``Response``, not a failure: GitHub answered. So is a
-200 whose GraphQL ``errors`` array is non-empty. A ``TransportFailure`` means
-no usable answer came back. Adapters return these as values and never raise
-for network or HTTP conditions (CLAUDE.md: errors from external processes
-come back as values). The one exception allowed to cross the transport is
-``pass_deadline.PassDeadlineExceeded``, a ``BaseException`` by design.
-"""
-
 from __future__ import annotations
 
 import json
@@ -21,18 +11,18 @@ GITHUB_API_HOST = "api.github.com"
 @dataclass(frozen=True)
 class GraphQLError:
     message: str
-    type: str | None = None  # "NOT_FOUND", "RATE_LIMITED", extensions.code, ...
+    type: str | None = None
     path: tuple[str | int, ...] = ()
 
 
 @dataclass(frozen=True)
 class Response:
-    status: int  # HTTP status; 200/0 for gh-local CLI results (see returncode)
-    headers: tuple[tuple[str, str], ...]  # lower-cased names
+    status: int
+    headers: tuple[tuple[str, str], ...]
     body: str
     adapter: Literal["http", "gh", "dry_run"]
     graphql_errors: tuple[GraphQLError, ...] = ()
-    returncode: int | None = None  # only set for gh-local (CliRequest) results
+    returncode: int | None = None
 
     def header(self, name: str) -> str | None:
         wanted = name.lower()
@@ -42,7 +32,6 @@ class Response:
         return None
 
     def json(self) -> Any:
-        """Parse the body; raises ``ValueError`` on non-JSON (caller converts)."""
         return json.loads(self.body)
 
     @property
@@ -51,12 +40,12 @@ class Response:
 
 
 class FailureKind(Enum):
-    CONNECT = "connect"  # DNS/refused/TLS handshake: provably not sent
-    SENT_NO_RESPONSE = "sent_no_response"  # reset/EOF after send: a mutation may have landed
+    CONNECT = "connect"
+    SENT_NO_RESPONSE = "sent_no_response"
     TIMEOUT = "timeout"
     TOKEN_UNAVAILABLE = "token_unavailable"
-    ADAPTER_DEFECT = "adapter_defect"  # KeyError/TypeError/... inside an adapter; malformed body
-    CLI_MISSING = "cli_missing"  # gh binary absent
+    ADAPTER_DEFECT = "adapter_defect"
+    CLI_MISSING = "cli_missing"
     CIRCUIT_OPEN = "circuit_open"
 
 
@@ -75,11 +64,6 @@ def normalize_headers(pairs: Iterable[tuple[str, str]]) -> tuple[tuple[str, str]
 
 
 def parse_graphql_errors(errors: Any) -> tuple[GraphQLError, ...]:
-    """Convert a raw GraphQL ``errors`` array into typed values.
-
-    Tolerant by design: a non-list or malformed element degrades to a
-    message-only error rather than raising inside an adapter.
-    """
     if not isinstance(errors, list):
         return ()
     parsed: list[GraphQLError] = []
@@ -102,8 +86,6 @@ def parse_graphql_errors(errors: Any) -> tuple[GraphQLError, ...]:
 
 
 def graphql_errors_from_body(body: str) -> tuple[GraphQLError, ...] | None:
-    """Errors in a GraphQL response body, or ``None`` when the body is not
-    a JSON object (an adapter defect the caller must surface)."""
     try:
         parsed = json.loads(body) if body else None
     except ValueError:
@@ -114,9 +96,6 @@ def graphql_errors_from_body(body: str) -> tuple[GraphQLError, ...] | None:
 
 
 def extract_message(status: int, body: str) -> str:
-    """GitHub's own REST error message, passed through verbatim so it keeps
-    the substrings ("Bad credentials", "API rate limit exceeded", ...) the
-    repo's text classifiers match on."""
     try:
         parsed = json.loads(body) if body else None
     except ValueError:
@@ -127,8 +106,6 @@ def extract_message(status: int, body: str) -> str:
 
 
 def render_graphql_errors(errors: tuple[GraphQLError, ...]) -> str:
-    """``GraphQL: {message} ({dotted.path})`` for the first error -- gh's own
-    format, which existing text consumers match."""
     if not errors:
         return "GraphQL: unknown error"
     first = errors[0]
@@ -138,16 +115,10 @@ def render_graphql_errors(errors: tuple[GraphQLError, ...]) -> str:
 
 
 def render_legacy_error(outcome: Outcome) -> str:
-    """The single place an outcome becomes gh-shaped error text.
-
-    Returns ``""`` for a successful ``Response``. Text classifiers that still
-    read prose (``_is_not_found_gh_error``, the breaker markers) keep working
-    on this output until they are deleted with the legacy shim.
-    """
     if isinstance(outcome, Response):
         if outcome.graphql_errors:
             return render_graphql_errors(outcome.graphql_errors)
-        if outcome.status == 0:  # gh-local command failure: the body is its stderr
+        if outcome.status == 0:
             return outcome.body.strip() or f"gh exited {outcome.returncode}"
         if 200 <= outcome.status < 300:
             return ""
@@ -165,4 +136,4 @@ def render_legacy_error(outcome: Outcome) -> str:
         return f"GitHub token unavailable: {detail}"
     if kind is FailureKind.ADAPTER_DEFECT:
         return f"GitHub transport defect ({outcome.adapter}): {detail}"
-    return detail  # TIMEOUT, CIRCUIT_OPEN: the detail is already the message
+    return detail

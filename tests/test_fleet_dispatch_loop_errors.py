@@ -1,10 +1,3 @@
-"""Per-lane error isolation for ``fleet_loop``.
-
-Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1);
-shared helpers and the autouse hermeticity fixtures live in
-``tests/_fleet_dispatch_fixtures.py``.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -37,7 +30,6 @@ def test_fleet_loop_github_error_isolated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """fleet_loop isolates GitHubError from one repo and continues to others."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -79,16 +71,13 @@ def test_fleet_loop_github_error_isolated(
         lane_opener=opener,
     )
 
-    # Verify result includes both repos
     assert "repos" in result.data
     assert "owner/repo1" in result.data["repos"]
     assert "owner/repo2" in result.data["repos"]
 
-    # Verify first repo failed but second succeeded
     assert result.data["repos"]["owner/repo1"]["ok"] is False
     assert result.data["repos"]["owner/repo2"]["ok"] is True
 
-    # Verify overall result is False (one repo failed)
     assert result.ok is False
 
 
@@ -96,7 +85,6 @@ def test_fleet_loop_unclassified_exception_isolated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """fleet_loop isolates an unclassified exception from one repo and continues to others."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -127,7 +115,6 @@ def test_fleet_loop_unclassified_exception_isolated(
         fleet_dir=fleet_dir,
     )
 
-    # Run fleet_loop - should not propagate the RuntimeError
     result = fleet_loop(
         fleet_dir_override=str(fleet_dir),
         global_config=None,
@@ -139,33 +126,20 @@ def test_fleet_loop_unclassified_exception_isolated(
         lane_opener=opener,
     )
 
-    # Verify both repos are present in the result
     assert "repos" in result.data
     assert "owner/repo1" in result.data["repos"]
     assert "owner/repo2" in result.data["repos"]
 
-    # Verify repo1 failed, repo2 succeeded and was processed
     assert result.data["repos"]["owner/repo1"]["ok"] is False
     assert result.data["repos"]["owner/repo2"]["ok"] is True
     assert mock_app2.loop.call_count == 1
 
-    # Verify the failing repo's message is recorded
     assert "fleet pass error" in result.data["repos"]["owner/repo1"].get("message", "")
-    # The exception type must be part of the surfaced message (diagnosability).
     assert "RuntimeError" in result.data["repos"]["owner/repo1"]["message"]
 
-    # Issue #738: the genuine lane-crash path (this test's RuntimeError raised
-    # inside app.loop()) must set ``errored: True`` on the per-repo result data
-    # at its point of origin in fleet_loop's ``except Exception`` handler, so
-    # the supervisor headline can split "errored" from "completed with
-    # conditions". The downstream headline-split tests plant this flag via a
-    # synthetic fixture; this assertion verifies the flag is actually set by
-    # the real exception path, not just honored when present.
     assert result.data["repos"]["owner/repo1"].get("errored") is True
-    # The successful repo must not carry the marker.
     assert "errored" not in result.data["repos"]["owner/repo2"]
 
-    # Verify overall result is False (one repo failed)
     assert result.ok is False
 
 
@@ -173,26 +147,6 @@ def test_fleet_loop_config_load_error_isolated(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#6-G / G-AC4 (most important): a repo whose lane fails during startup —
-    i.e. inside ``load_layered_config`` itself, before ``OrchestratorApp`` is
-    ever constructed — must not prevent another repo's lane from running.
-
-    This is distinct from ``test_fleet_loop_unclassified_exception_isolated``
-    above, which raises inside ``app.loop()`` (config load succeeds for both
-    repos there). The real 2026-07-29 incident (``ConfigError: unknown
-    key(s) in config section 'cross_family': auto_verdict``) failed at
-    config-load time, before any per-repo app object existed — this test
-    pins isolation at that exact point. D-4 requires the per-repo ``except``
-    to keep catching this; this test would fail loudly (as a fleet-wide
-    exception) if a future change narrowed or removed it.
-
-    G-AC6: the failure happens inside ``load_layered_config``, strictly
-    before ``paths = runtime_paths(...)`` executes in the same try block, so
-    ``paths`` is genuinely unbound in repo1's except handler (not merely
-    untested) -- see the ``mock_runtime_paths.call_count`` assertion below.
-    The concrete validation exception today is ``FieldError``, a
-    ``ConfigError`` subclass.
-    """
     fleet_dir = tmp_path / "fleet"
     repo1 = _make_repo(tmp_path, "repo1", api_worker=None)
     (repo1 / "orchestrator.config.yaml").write_text(
@@ -219,9 +173,6 @@ def test_fleet_loop_config_load_error_isolated(
     )
     _stub_fleet_config_retirement_sweep(monkeypatch)
 
-    # Only one OrchestratorApp is ever constructed (for repo2) because repo1
-    # never reaches that line — mock_app_class.return_value (not a side_effect
-    # list) pins that.
     mock_runtime_paths = MagicMock(side_effect=_per_repo_runtime_paths)
     mock_app2 = MagicMock()
     mock_app2.loop.return_value = CommandResult(True, "repo2 loop complete", {})
@@ -250,24 +201,11 @@ def test_fleet_loop_config_load_error_isolated(
         lane_opener=opener,
     )
 
-    # repo1 failed at startup; repo2's lane actually ran. This is the
-    # isolation proof: only one OrchestratorApp was ever built, and its
-    # loop() was called exactly once, for the surviving repo.
     assert result.data["repos"]["owner/repo1"]["ok"] is False
     assert result.data["repos"]["owner/repo2"]["ok"] is True
     assert mock_app_class.call_count == 1
     assert mock_app2.loop.call_count == 1
 
-    # G-AC6: repo1's validation error is raised inside load_layered_config,
-    # strictly before `paths = runtime_paths(...)` is reached in that same
-    # try block. runtime_paths is therefore called exactly once (for repo2
-    # only) -- proving `paths` is genuinely unbound in repo1's except
-    # handler, not just untested. The handler itself never references
-    # `paths` (it uses `repo_root`/`entry`, both bound before the try); if a
-    # future change added a `paths.state_file` reference there, this would
-    # raise UnboundLocalError *inside* the except block, which escapes the
-    # per-repo isolation boundary entirely (D-4) instead of being caught by
-    # it -- this assertion is what pins that it never happens.
     assert mock_runtime_paths.call_count == 1
 
     message = result.data["repos"]["owner/repo1"]["message"]
@@ -275,18 +213,11 @@ def test_fleet_loop_config_load_error_isolated(
     assert "FieldError" in message
     assert "cross_family" in message
 
-    # G-AC2: the raw digest feed carries the failure even though app.loop()
-    # never ran for repo1 — _extract_attention_events() (which only runs
-    # after a successful loop()) never fires for repo1, so this event must
-    # come from the except block itself.
     digest_events = result.data["digest"]["events"]
     error_events = [e for e in digest_events if e.get("repo_key") == "owner/repo1"]
     assert len(error_events) == 1
     assert error_events[0]["type"] == "error"
 
-    # Confirm the reused "error" branch actually maps this to a real
-    # AttentionEntry (health=ERROR, already desktop-toast-eligible via
-    # _DESKTOP_SEVERITIES) rather than silently falling through.
     attention_digest = _build_fleet_attention_digest(digest_events)
     matching = [e for e in attention_digest.transitions if e.adapter_kind == "owner/repo1"]
     assert len(matching) == 1
@@ -300,32 +231,6 @@ def test_fleet_loop_real_unknown_config_key_reproduces_incident(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """#6-G / G-AC5: full reproduction of the 2026-07-29 incident.
-
-    The original incident's exact shape was an unknown key inside
-    ``cross_family:`` (``cross_family: auto_verdict`` under a version-skew
-    binary that didn't yet recognize it). The role-config Phase 2 cleanup
-    deleted the dual-accept section tolerance entirely, so a bare
-    ``cross_family:`` section is no longer specially tolerated -- it is
-    rejected as an unknown top-level section like any other bogus key, the
-    same as the original incident's exact shape would raise again today.
-    This reproduces the same class of failure (an unknown key inside a real
-    config file) via a section that has always validated its own keys
-    (``labels``), driving the real, unmocked ``load_layered_config`` to
-    raise ``ConfigError``. This proves: (a) an events.db row is recorded
-    for the failing repo (queryable via query_events(kind=
-    "fleet_pass_config_error")), (b) the fleet digest carries a matching
-    AttentionEntry, and (c) a second, healthy repo's lane still completes —
-    while a doctor check run against the failing repo's own state directory
-    surfaces the same event as a finding (see
-    test_check_recent_lane_failures_surfaces_past_event in test_doctor.py,
-    which covers the doctor half of this chain with the same event shape).
-
-    The Lane opener runs for real with explicit test ports for the machinery
-    after config load. This isolates "does the real config parser really
-    raise ConfigError for an unknown key, and does fleet_loop's except really
-    catch it" from the rest of the per-repo machinery.
-    """
     fleet_dir = tmp_path / "fleet"
     repo1 = _make_repo(tmp_path, "repo1", api_worker=None)
     (repo1 / "orchestrator.config.yaml").write_text(
@@ -385,23 +290,17 @@ def test_fleet_loop_real_unknown_config_key_reproduces_incident(
         lane_opener=opener,
     )
 
-    # (c) repo2's lane proceeded despite repo1's real ConfigError.
     assert result.data["repos"]["owner/repo1"]["ok"] is False
     assert result.data["repos"]["owner/repo2"]["ok"] is True
     assert mock_app_class.call_count == 1
     assert mock_app2.loop.call_count == 1
 
-    # G-AC6: same pre-`paths`-binding failure point as
-    # test_fleet_loop_config_load_error_isolated, this time via the real,
-    # unmocked load_layered_config raising the real ConfigError rather than
-    # a mock side_effect. runtime_paths is called exactly once (repo2 only).
     assert mock_runtime_paths.call_count == 1
 
     message = result.data["repos"]["owner/repo1"]["message"]
     assert "labels: expected known keys" in message
     assert "totally_unknown_key" in message
 
-    # (a) the failure is durably recorded to repo1's own events.db.
     state_path = layout.state_file_path(repo1_state_dir)
     recorded = query_events(state_path, kind="fleet_pass_config_error")
     assert len(recorded) == 1
@@ -409,7 +308,6 @@ def test_fleet_loop_real_unknown_config_key_reproduces_incident(
     assert recorded[0]["payload"]["repo_key"] == "owner/repo1"
     assert "totally_unknown_key" in recorded[0]["payload"]["error"]
 
-    # (b) the fleet digest carries a matching entry.
     attention_digest = _build_fleet_attention_digest(result.data["digest"]["events"])
     matching = [e for e in attention_digest.transitions if e.adapter_kind == "owner/repo1"]
     assert len(matching) == 1

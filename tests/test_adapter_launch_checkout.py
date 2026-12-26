@@ -1,5 +1,3 @@
-"""Unit contract for the shared adapter checkout launch phase."""
-
 from __future__ import annotations
 
 import inspect

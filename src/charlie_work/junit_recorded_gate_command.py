@@ -1,31 +1,3 @@
-"""CLI command layer for the recorded-vs-collected gate (issue #1621).
-
-This module is the command wrapper for
-:mod:`charlie_work.junit_recorded_gate`, following the same split as
-:mod:`charlie_work.collect_only_gate_command` and
-:mod:`charlie_work.private_slug_check_command` (subparser registration +
-file I/O + exit-code decision here; pure scanning logic in the gate module).
-
-The gate accepts a pre-written junit XML file (``--junit``) and a pre-captured
-``pytest --collect-only`` output file (``--collect``).  The CI workflow is
-responsible for running ``pytest --collect-only -q`` once and the suite with
-``--junit-xml=<file>``, then invoking this command; this keeps the command
-testable (the pure logic is tested with string fixtures; the command is tested
-with temp files) and avoids duplicating the test-runner logic that belongs in
-the CI workflow.
-
-This gate is **enforcement**: it returns ``ok=False`` when the junit
-``<testcase>`` count differs from the collected count (or when either side is
-emptily zero, or the junit document is internally inconsistent).  In CI it
-runs as a step of the already-required "Tests" job, so a failed gate blocks
-the merge with no new required-check name and no coordinated three-place
-config edit.
-
-``cli`` is imported lazily *inside* the functions that need it, for the same
-circular-import / ``-m`` guard reasons documented in
-:mod:`charlie_work.private_slug_check_command`.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -44,7 +16,6 @@ from .command_result import CommandResult
 def register_junit_recorded_check_subparser(
     subparsers: argparse._SubParsersAction,
 ) -> None:
-    """Register the ``junit-recorded-check`` subcommand on *subparsers*."""
     parser = subparsers.add_parser(
         "junit-recorded-check",
         help=(
@@ -90,11 +61,6 @@ def register_junit_recorded_check_subparser(
 
 
 def _read_file(path: Path, label: str) -> str:
-    """Read a gate input file, raising ``ConfigError`` on failure.
-
-    Fail closed (matching the collect-only / private-slug gates): a missing
-    or unreadable input is a gate failure, not a silent pass.
-    """
     from .config import ConfigError
 
     if not path.exists():
@@ -115,7 +81,6 @@ _GLOB_CHARS = frozenset("*?[")
 
 
 def _resolve_junit_paths(repo_root: Path, raw: str | list[str]) -> list[Path]:
-    """Expand ``--junit`` values; a glob with no match raises ``ConfigError``."""
     from .config import ConfigError
 
     values = [raw] if isinstance(raw, str) else list(raw)
@@ -134,20 +99,7 @@ def _resolve_junit_paths(repo_root: Path, raw: str | list[str]) -> list[Path]:
 def run_junit_recorded_check_command(
     args: argparse.Namespace,
 ) -> CommandResult:
-    """CI gate (issue #1621): fail when recorded != collected test count.
-
-    Reads the junit XML file (``--junit``) and the collect-only output file
-    (``--collect``), runs the pure comparison logic
-    (:func:`compare_recorded_vs_collected_multi`), and returns ``ok=False`` when
-    the junit ``<testcase>`` count differs from the collected count, when
-    either side is emptily zero, or when the junit document is internally
-    inconsistent.
-
-    Errors as values (per CLAUDE.md): file I/O failures come back as
-    ``CommandResult(ok=False)`` -- never raised -- so the CI step exits
-    non-zero without a Python traceback.
-    """
-    from . import cli  # deferred: see module docstring (circular-import / -m guard)
+    from . import cli
 
     ctx = cli.bootstrap_command(args)
     raw_junit = getattr(args, "junit")
@@ -174,7 +126,6 @@ def run_junit_recorded_check_command(
     result: JunitRecordedResult = compare_recorded_vs_collected_multi(junit_xmls, collect_output)
     report = render_gate_report(result)
 
-    # Write to --output file and/or $GITHUB_STEP_SUMMARY (CI rendering).
     output_path = getattr(args, "output", None)
     if output_path:
         out = ctx.repo_root / output_path
@@ -187,7 +138,7 @@ def run_junit_recorded_check_command(
             with open(step_summary, "a", encoding="utf-8") as f:
                 f.write(report + "\n")
         except OSError:
-            pass  # non-fatal: report is also on stdout
+            pass
 
     data: dict[str, Any] = {
         "junit": (

@@ -1,14 +1,3 @@
-"""A fleet.json entry that is not a JSON object is skipped and reported, never a crash.
-
-Issue 3344 made a non-mapping ``repos`` value read as an empty registry, but
-one damaged entry inside an otherwise valid ``repos`` mapping (a string, a
-list, a number or null) still reached ``entry.get`` in every registry walker
-and raised ``AttributeError``, aborting the whole Fleet pass. These tests pin
-the contract: each read skips the entry with one warning naming its key and
-the shape found, the other repos are still served, and fleet.json itself is
-left as it was.
-"""
-
 from __future__ import annotations
 
 import json
@@ -177,8 +166,6 @@ def test_fleet_snapshot_skips_non_mapping_entry(fleet: Path) -> None:
 
 @pytest.mark.parametrize("fleet", SHAPES, ids=SHAPE_IDS, indirect=True)
 def test_api_worker_fleet_report_skips_non_mapping_entry(fleet: Path) -> None:
-    # The good repo configures no api worker, so the report is None once the
-    # damaged entry is skipped instead of raising.
     assert compute_api_worker_fleet_report(fleet_dir_override=str(fleet)) is None
 
 

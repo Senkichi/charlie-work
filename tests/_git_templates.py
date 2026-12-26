@@ -1,31 +1,3 @@
-"""Per-process git repo templates behind ``_worktree_fixtures``' builders (HS-CW-4).
-
-Each builder spawns 5-12 ``git`` processes per call (~113 ms on Windows). The
-first call of a shape in a pytest process (each xdist worker is one) runs the
-builder's own fresh path into a template directory; every later call copies
-the template into the destination with ``shutil.copytree`` (~12 ms) and
-rewrites the one value the copy inherits from the template's location -- the
-``url =`` line git wrote into the config -- plus the same path inside reflog
-messages. The copy path spawns no process.
-
-Shapes: ``plain`` (``_init_repo``), ``bare`` (``_init_repo(bare=True)``),
-``ebc`` (``_init_bare_remote_and_clone``), ``plain-origin``
-(``_init_repo_with_origin``: a plain repo whose ``origin`` remote the build
-sets to a placeholder URL, rewritten per copy like the clone shapes), and
-``clone-of-<shape>`` (``_clone_repo`` from a repo this registry materialized
-that nothing has changed since: same refs, same config, same git environment).
-
-Copies of one shape share commit SHAs where fresh builds differ by
-timestamp. A test that builds two "independent" repos and pushes, fetches or
-merges between them passes ``fresh=True`` to the builder.
-
-Fail modes: a template BUILD failure (including a failed invariant) emits one
-``warnings.warn("test template disabled: <cause>")`` per process and that
-shape takes the fresh path from then on; a wrong COPY raises
-``AssertionError("git template copy mismatch: ...")`` (the test fails).
-``CI_FLEET_TEST_REUSE=off`` forces the fresh path; it is read on every call.
-"""
-
 from __future__ import annotations
 
 import atexit
@@ -43,27 +15,14 @@ from dataclasses import dataclass
 from pathlib import Path
 
 REUSE_ENV = "CI_FLEET_TEST_REUSE"
-# Written into the ``plain-origin`` template's config by ``git remote add`` at
-# build time; every copy rewrites it to the caller's URL. Chosen to be
-# ``_config_safe`` and to collide with no real remote URL.
 _ORIGIN_URL_PLACEHOLDER = "https://git-template.invalid/origin.git"
 _ENV_EXTRA = frozenset({"HOME", "USERPROFILE", "XDG_CONFIG_HOME"})
-# The ``GIT_CONFIG_*`` env ``conftest._isolate_git_env`` injects into every
-# test so spawned ``git`` gets ``core.longpaths`` on deep Windows paths.
-# ``env_fingerprint()`` covers ``GIT_*`` variables, so a fixture that warms a
-# template outside function scope must apply this same mapping or its build
-# lands under a fingerprint the call phase never looks up (issue #2565).
-# Shared, not per-use literals: do not mutate the dict in place.
 GIT_CONFIG_ENV = {
     "GIT_CONFIG_COUNT": "1",
     "GIT_CONFIG_KEY_0": "core.longpaths",
     "GIT_CONFIG_VALUE_0": "true",
 }
-# A test that points HOME/GIT_* somewhere unique would otherwise build one
-# template per test; past this many distinct environments, build fresh.
 _MAX_ENVS = 8
-# Captured at import: per-test fixtures redirect ``tempfile.gettempdir``, and a
-# template must outlive the test that happened to build it.
 _REAL_GETTEMPDIR = tempfile.gettempdir()
 _UNSAFE_CONFIG_CHARS = frozenset('#;"\t\n\r')
 
@@ -79,12 +38,6 @@ def reuse_enabled() -> bool:
 
 
 def env_fingerprint() -> EnvKey:
-    """The environment a builder's output depends on.
-
-    ``GIT_CEILING_DIRECTORIES`` is excluded: ``conftest._isolate_git_env`` points
-    it at each test's own basetemp, and it only bounds repository discovery,
-    never what ``init``/``clone``/``commit`` write.
-    """
     return tuple(
         sorted(
             (key, value)
@@ -96,7 +49,6 @@ def env_fingerprint() -> EnvKey:
 
 
 def _scratch_root() -> Path:
-    """The shallow root ``wt_scratch`` uses (``_worktree_fixtures``)."""
     roots = []
     local_appdata = os.environ.get("LOCALAPPDATA")
     if local_appdata:
@@ -108,8 +60,6 @@ def _scratch_root() -> Path:
 
 
 def _remove_tree(path: Path) -> None:
-    """``rmtree`` that clears git's read-only object files on Windows; never raises."""
-
     def _retry(func: Callable[[str], object], target: str, _exc: object) -> None:
         os.chmod(target, stat.S_IWRITE)
         func(target)
@@ -124,7 +74,6 @@ def _remove_tree(path: Path) -> None:
 
 
 def _forms(path: Path | str) -> tuple[str, str]:
-    """(native, forward-slash) spellings; git records whichever it was handed."""
     native = str(path)
     return native, native.replace("\\", "/")
 
@@ -134,7 +83,6 @@ def _config_escape(value: str) -> str:
 
 
 def _config_safe(value: str) -> bool:
-    """A value git writes unquoted, so a byte-level rewrite sees it verbatim."""
     return value == value.strip() and not (_UNSAFE_CONFIG_CHARS & set(value))
 
 
@@ -144,7 +92,6 @@ def _url_line(value: str) -> re.Pattern[bytes]:
 
 
 def _recorded_form(config: bytes, source: Path) -> int:
-    """Which spelling of ``source`` git wrote as a ``url =`` value (index into ``_forms``)."""
     for index, form in enumerate(_forms(source)):
         if _config_safe(form) and _url_line(form).search(config):
             return index
@@ -164,7 +111,6 @@ def _rewrite_url(config_path: Path, old: str, new: str) -> None:
 
 
 def _rewrite_logs(gitdir: Path, old: str, new: str) -> None:
-    """Re-point reflog messages (``clone: from <url>``) at the copy's own remote."""
     logs = gitdir / "logs"
     if not logs.is_dir():
         return
@@ -244,8 +190,6 @@ class _Template:
 
 
 class TemplateRegistry:
-    """Per-process templates keyed by ``(shape, env_fingerprint())``."""
-
     def __init__(self) -> None:
         self._templates: dict[tuple[str, EnvKey], _Template] = {}
         self._failed: set[tuple[str, EnvKey]] = set()
@@ -269,7 +213,7 @@ class TemplateRegistry:
             root = Path(tempfile.mkdtemp(prefix="tpl-", dir=_scratch_root())).resolve()
             atexit.register(_remove_tree, root)
             built = build(root)
-        except Exception as exc:  # any build failure falls back to the fresh path
+        except Exception as exc:
             self._failed.add(key)
             if not self._warned:
                 self._warned = True
@@ -300,7 +244,6 @@ _REGISTRY = TemplateRegistry()
 def init_repo(
     dst: Path, *, bare: bool, build: InitBuilder, registry: TemplateRegistry | None = None
 ) -> bool:
-    """Materialize ``_init_repo``'s shape into ``dst``; False means "take the fresh path"."""
     registry = registry or _REGISTRY
     if not reuse_enabled() or not _eligible(dst):
         return False
@@ -334,14 +277,6 @@ def init_repo(
 def init_repo_with_origin(
     dst: Path, url: str, *, build: InitBuilder, registry: TemplateRegistry | None = None
 ) -> bool:
-    """Materialize a ``plain`` repo plus an ``origin`` remote at ``url``; False
-    means "take the fresh path".
-
-    The ``git remote add`` spawn is paid once per process inside the template
-    build, against ``_ORIGIN_URL_PLACEHOLDER``; each copy then rewrites the
-    ``url =`` line to ``url`` through the same machinery the clone shapes use
-    for their per-copy remote path, so a materialized call spawns no process.
-    """
     registry = registry or _REGISTRY
     if not reuse_enabled() or not _eligible(dst) or not _config_safe(url):
         return False
@@ -376,7 +311,6 @@ def init_repo_with_origin(
 def clone_repo(
     remote: Path, dst: Path, *, build: CloneBuilder, registry: TemplateRegistry | None = None
 ) -> bool:
-    """Materialize a clone of an unchanged materialized repo; False means fresh path."""
     registry = registry or _REGISTRY
     if not reuse_enabled() or not remote.is_absolute() or not _eligible(dst):
         return False
@@ -414,7 +348,6 @@ def clone_repo(
 def bare_remote_and_clone(
     base: Path, *, build: PairBuilder, registry: TemplateRegistry | None = None
 ) -> tuple[Path, Path] | None:
-    """Materialize ``_init_bare_remote_and_clone(base)``; None means "take the fresh path"."""
     registry = registry or _REGISTRY
     remote_dst, clone_dst = base / "remote", base / "clone"
     if not reuse_enabled() or not (_eligible(remote_dst) and _eligible(clone_dst)):

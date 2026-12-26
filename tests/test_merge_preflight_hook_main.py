@@ -1,15 +1,3 @@
-"""Tests for ``charlie_work.merge_preflight_hook`` (#894).
-
-``main()`` stdin protocol (fail-open rc=0, deny payload on
-merge-shaped internals failure), ``_run_merge_check``'s
-``charlie_work.cli.main`` delegation, and the
-``.claude/settings.json`` wiring that activates the hook.
-
-Everything is mocked: no network, no real fleet.json reads, no subprocesses,
-no LLM processes. Split verbatim out of ``tests/test_merge_preflight_hook.py``
-for the Track-1 attachment-budget split (#1564).
-"""
-
 from __future__ import annotations
 
 import io
@@ -22,10 +10,6 @@ import pytest
 from charlie_work import merge_preflight_hook as hook
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-
-# ---------------------------------------------------------------------------
-# main() -- stdin protocol
-# ---------------------------------------------------------------------------
 
 
 def _run_main(
@@ -85,13 +69,7 @@ def test_main_non_merge_bash_internals_raise_rc0_no_output(
     assert out == ""
 
 
-# ---------------------------------------------------------------------------
-# _run_merge_check
-# ---------------------------------------------------------------------------
-
-
-class _FakeCliModule:
-    """Stand-in for ``charlie_work.cli`` with a patchable ``main`` attribute."""
+class _FakeCliModule: ...
 
 
 def test_run_merge_check_rc_zero_is_ok(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -140,11 +118,6 @@ def test_run_merge_check_runtime_error_denies_with_reason(
     assert "RuntimeError" in detail
 
 
-# ---------------------------------------------------------------------------
-# .claude/settings.json wiring (round-3 #1195): the hook activation itself
-# ---------------------------------------------------------------------------
-
-
 def test_claude_settings_wires_merge_preflight_hook() -> None:
     settings_path = REPO_ROOT / ".claude" / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
@@ -154,9 +127,6 @@ def test_claude_settings_wires_merge_preflight_hook() -> None:
 
     module_ref = f"-m {hook.__name__}"
     for matcher, entry in matchers.items():
-        # The Bash matcher may carry additional PreToolUse hooks (e.g. the
-        # git-push lint hook, #1309); find the merge_preflight_hook among
-        # them rather than assuming it is the only one.
         command_hooks = entry["hooks"]
         merge_hooks = [h for h in command_hooks if module_ref in h.get("command", "")]
         assert len(merge_hooks) == 1, (

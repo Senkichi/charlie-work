@@ -1,11 +1,3 @@
-"""Shared helpers for the collect-only-gate test modules (issue #1538 / #1686).
-
-The zero-cross-test-import guard requires every ``test_*.py`` file to be
-self-contained; fixtures and helpers shared between
-``test_collect_only_gate.py`` and ``test_collect_only_gate_exemption.py``
-live here (same ``tests/_*.py`` seam ``_fakes_github.py`` uses).
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -22,7 +14,6 @@ def _make_cli_args(
     output: str | None = None,
     pr: int | None = None,
 ) -> argparse.Namespace:
-    """Build the argparse namespace for ``collect-only-check``."""
     return argparse.Namespace(
         command="collect-only-check",
         base_collect=base_collect,
@@ -37,11 +28,6 @@ def _make_cli_args(
 
 
 def _apply_cli_mocks(monkeypatch, tmp_path: Path, *, gh=None, config=None) -> None:
-    """Mock ``cli.bootstrap_command`` to return a context rooted at *tmp_path*.
-
-    ``gh``/``config`` are injectable so exemption tests can control the live
-    labels query (``ctx.gh.pr_view``) and the configured label name.
-    """
     from charlie_work import cli as cli_module
 
     def mock_bootstrap(args):

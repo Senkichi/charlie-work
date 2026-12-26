@@ -1,13 +1,3 @@
-"""Tests for local_issues config wiring and the github_client_for factory boundary.
-
-Includes an AST structural guard: every path that builds an
-``OrchestratorApp``/``CommandContext`` must obtain its GitHub client from
-``github_client_for`` -- the single point that chooses between the real
-``gh``-backed client and ``LocalFileGitHub`` based on ``local_issues.enabled``.
-A function that also constructs ``GitHub(`` directly, bare, in the same scope
-silently bypasses that choice.
-"""
-
 from __future__ import annotations
 
 import ast
@@ -28,15 +18,11 @@ from charlie_work.config import (
 from charlie_work.github import GitHub
 from charlie_work.local_issues import LocalFileGitHub, github_client_for
 
-# -- 20. Config -----------------------------------------------------------------
-
 
 def test_local_issues_config_defaults() -> None:
     cfg = LocalIssuesConfig()
     assert cfg.enabled is False
     assert cfg.issues_dir == "docs/issues"
-    # Issue #2434: tracker writes commit at the end of every pass by default;
-    # the flag exists only to be turned OFF as a kill switch.
     assert cfg.commit_writes is True
 
 
@@ -63,7 +49,6 @@ def test_load_config_local_issues_section(tmp_path: Path) -> None:
 
 
 def _legacy_id(yaml_body: str, old_match: str) -> str:
-    """Pre-migration parametrize id: the collect-only gate keys leaves by it (ADR-0007)."""
     return f"{yaml_body}-{old_match}"
 
 
@@ -127,9 +112,6 @@ def test_load_config_local_issues_validation_errors(
         load_config(config_file)
 
 
-# -- 21. Factory ------------------------------------------------------------------
-
-
 def test_github_client_for_enabled_returns_local_file_github(tmp_path: Path) -> None:
     config = replace(
         OrchestratorConfig(),
@@ -144,15 +126,9 @@ def test_github_client_for_enabled_returns_local_file_github(tmp_path: Path) -> 
 
 
 def test_github_client_for_disabled_returns_github(tmp_path: Path) -> None:
-    # GitHub.__post_init__ only initializes _list_cache and constructs its
-    # capability collaborators (see github_capabilities/_base.py) -- neither
-    # does any I/O, so constructing it here needs no network monkeypatch.
     client = github_client_for(tmp_path, OrchestratorConfig(), github=GitHub, dry_run=False)
 
     assert isinstance(client, GitHub)
-
-
-# -- 22. Structural guard: no direct GitHub( next to an app constructor ------------
 
 
 _APP_BUILDER_NAMES = frozenset({"OrchestratorApp", "CommandContext"})
@@ -160,8 +136,6 @@ _BYPASS_NAME = "GitHub"
 
 
 class _ScopedCallCollector(ast.NodeVisitor):
-    """Collects ``Call`` nodes belonging to one function, not its nested functions."""
-
     def __init__(self) -> None:
         self.calls: list[ast.Call] = []
 
@@ -186,8 +160,6 @@ def _own_call_names(node: ast.AST) -> set[str]:
 
 
 def find_bypass_violations(source: str, filename: str = "<source>") -> list[str]:
-    """Return ``filename:function`` for every function calling an app builder
-    AND a bare ``GitHub(`` in its own (non-nested) body."""
     tree = parsed_source(source, filename)
     violations = []
     for node in ast.walk(tree):
@@ -229,11 +201,6 @@ def test_bypass_detector_allows_the_factory() -> None:
 
 
 def test_github_client_for_calls_the_injected_constructor(tmp_path: Path) -> None:
-    """The real-client constructor is the CALLER's name, never this module's.
-
-    ``monkeypatch.setattr(cli, "GitHub", Fake)`` is the injection seam the CLI
-    tests rely on; the factory must construct whatever it was handed.
-    """
     calls: list[dict[str, object]] = []
 
     def fake_github(**kwargs: object) -> str:

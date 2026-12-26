@@ -1,5 +1,3 @@
-"""Reliability metrics: loop passes, launch failures, throttling, self-deploys."""
-
 from __future__ import annotations
 
 import sqlite3
@@ -27,7 +25,6 @@ def _passes(db: sqlite3.Connection, q: MetricQuery, col: str) -> list[Sample]:
 
 
 def loop_pass_duration(db: sqlite3.Connection, q: MetricQuery) -> Series:
-    """Median wall time of loop passes completing per bucket."""
     samples = _passes(db, q, "elapsed_seconds")
     spec = SeriesSpec(
         "loop_pass_duration", "Loop pass duration", "seconds", "duration", ("*",),
@@ -37,7 +34,6 @@ def loop_pass_duration(db: sqlite3.Connection, q: MetricQuery) -> Series:
 
 
 def loop_pass_errors(db: sqlite3.Connection, q: MetricQuery) -> Series:
-    """Errors reported by loop passes completing per bucket."""
     samples = _passes(db, q, "error_count")
     spec = SeriesSpec(
         "loop_pass_errors", "Loop pass errors", "errors", "count", ("*",), pulse="loop_pass"
@@ -46,11 +42,6 @@ def loop_pass_errors(db: sqlite3.Connection, q: MetricQuery) -> Series:
 
 
 def launch_failures(db: sqlite3.Connection, q: MetricQuery) -> Series:
-    """Launch failures, PARTIAL: no event kind records them (follow-up filed).
-
-    Only what ``review_verdict_missed`` covers (``reason`` = ``launch_failed``) is counted;
-    ``dispatch.failures`` is not rolled up. The series is flagged ``partial``.
-    """
     rows = db.execute(
         "SELECT ts, source FROM verdict_missed"
         " WHERE reason_group = 'launch_failed' AND ts >= ? AND ts < ?",
@@ -64,7 +55,6 @@ def launch_failures(db: sqlite3.Connection, q: MetricQuery) -> Series:
 
 
 def throttles(db: sqlite3.Connection, q: MetricQuery) -> tuple[Series, ...]:
-    """Rate limits and quota exhaustion: throttle events plus rate-limited worker exits."""
     events = db.execute(
         "SELECT ts, source, event_kind FROM throttles WHERE ts >= ? AND ts < ?",
         (q.start_iso, q.end_iso),
@@ -84,7 +74,6 @@ def throttles(db: sqlite3.Connection, q: MetricQuery) -> tuple[Series, ...]:
 
 
 def self_deploys(db: sqlite3.Connection, q: MetricQuery) -> tuple[Series, ...]:
-    """Self-deploys per bucket: total, then succeeded / failed."""
     rows = db.execute(
         "SELECT ts, source, CASE ok WHEN 1 THEN 'succeeded' ELSE 'failed' END FROM deploys"
         " WHERE ts >= ? AND ts < ?",

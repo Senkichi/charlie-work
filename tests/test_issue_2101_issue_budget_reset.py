@@ -1,8 +1,3 @@
-"""Issue #2101: the auto-deescalation sweep must also reset the issue-entry
-windowed caps (``redispatch_at`` and its siblings) that gate the cleared
-escalation reason.  Split out of ``test_issue_1683_review_dispatch_deescalation``
-to keep that file under the file-size cap (#1442 ratchet)."""
-
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -28,9 +23,6 @@ from _unescalate_fixtures import _app, _events
 def test_sweep_resets_redispatch_at_for_redispatch_cap_exceeded(
     tmp_path: Path, reason: str, field: str
 ) -> None:
-    """Issue #2101: the no-op rework cap gates on the issue-entry
-    ``redispatch_at`` window, so a clear that leaves it full re-escalates on
-    the next detection. The clear must drop it and report a real reset."""
     app = _app(tmp_path)
     now = datetime.now(UTC)
     full_window = [(now - timedelta(minutes=i)).isoformat() for i in range(5)]

@@ -1,22 +1,3 @@
-"""Issue #2282: provider-throttle rework deaths never use up a rework attempt.
-
-Every test here runs the real lanes. ``OrchestratorApp.dispatch_rework`` stamps
-``redispatch_at`` and applies the caps. The orphan sweep
-(``_detect_and_handle_orphaned_workers``) recovers the dead rework session and
-classifies its death. Nothing calls a credit or record helper directly. The
-only things faked are the process launch (``dispatch_sessions``), PID liveness,
-the provider window expiring between waves (``throttled_until`` is cleared
-so the next dispatch is not held by the cooldown the death armed), and the
-kill lane's child-tree probe (``process_utils._enumerate_child_pids``: the
-stalled-session lane stops the fake pid through the real ``kill_process_tree``,
-so enumerating the children of a process that never existed would only
-measure another PowerShell spawn).
-
-Before the fix, a throttle death was not credited to ``worker_death_at``, but
-its dispatch stamp stayed in ``redispatch_at``. Every redispatch cap then read
-it as a no-op, and the third wave escalated a healthy PR (#2254 / PR #2264).
-"""
-
 from __future__ import annotations
 
 import json
@@ -64,8 +45,6 @@ def _now() -> str:
 
 
 class _Bed:
-    """One rework issue (#123) whose PR (#456) has a live ``request_changes`` verdict."""
-
     def __init__(self, tmp_path: Path) -> None:
         self.tmp_path = tmp_path
         self.config = OrchestratorConfig(
@@ -113,15 +92,6 @@ class _Bed:
         return [e for e in load_state(self.paths.state_file)["events"] if e.get("kind") == kind]
 
     def dispatch(self) -> Any:
-        """One real ``dispatch_rework`` pass; only the process launch is faked.
-
-        The stalled-session lane's stop step walks the fake dead pid's child
-        tree through a real PowerShell CIM probe the sweep runs against a process
-        that never existed -- kill mechanics, not the property any test here
-        pins -- so the child-enumeration probe reports no children. What stays
-        real is everything the assertions read: the sweep's classification, the
-        cap arithmetic, and the state/event writes.
-        """
         import dataclasses
 
         import charlie_work.host as host_pkg
@@ -162,19 +132,6 @@ class _Bed:
         worker_outcome: dict[str, Any] | None = None,
         role_stamp: dict[str, Any] | None = None,
     ) -> None:
-        """End the dispatched session and run the real orphan sweep over it.
-
-        ``stamped_kind`` is the classification an earlier lane (the stalled or
-        dead-session classifier) already stamped. ``log_text`` is the captured
-        worker log, left unclassified so the sweep has to classify it.
-        ``role_stamp`` writes the session's ``role_entry`` (#2279) into the
-        sidecar, as a launch-time stamp would. ``exit_code`` writes the
-        worker's terminal record. ``worker_outcome``
-        embeds an outcome in that record, making
-        ``terminal_record_proves_completion`` hold for this pid -- the record's
-        filename then carries the devin suffix, matching the sidecar's adapter,
-        as the real watcher writes it.
-        """
         for stale in self.sessions_dir.glob(f"issue-{ISSUE}*"):
             stale.unlink()
         if stamped_kind is not None:
@@ -216,7 +173,6 @@ class _Bed:
                 encoding="utf-8",
             )
         _run_orphan_sweep(self.tmp_path, self.paths, self.config, self.gh, monkeypatch=monkeypatch)
-        # The provider window expires before the next wave.
         with state_lock(self.paths.state_file):
             state = load_state(self.paths.state_file)
             state.pop("throttled_until", None)
@@ -230,22 +186,14 @@ class _Bed:
 
 
 def test_exempt_kinds_derive_from_the_restricting_ledger_kinds() -> None:
-    """The exemption covers every kind the ledger restricts on and every kind the
-    ``worker_death_at`` credit gate already skips. If either set grows, the
-    refund grows with it."""
     assert RESTRICTING_FAILURE_KINDS <= PROVIDER_THROTTLE_EXEMPT_KINDS
     assert PROVIDER_THROTTLE_FAILURE_KINDS <= PROVIDER_THROTTLE_EXEMPT_KINDS
 
 
-# Issue #2810: ``harness_auth_failed`` is exempt from every cap in this lane too (restore,
-# no-op rework cap, ``worker_death_loop``) -- it rides ``PROVIDER_THROTTLE_FAILURE_KINDS``.
 @pytest.mark.parametrize("kind", sorted(RESTRICTING_FAILURE_KINDS | {HARNESS_AUTH_FAILED_KIND}))
 def test_three_consecutive_throttle_rework_deaths_do_not_escalate(
     tmp_path: Path, kind: str, monkeypatch
 ) -> None:
-    """(a) Three provider-throttle rework deaths in a row, with a cap of 2, never
-    escalate. Each death refunds its own dispatch stamp, so the redispatch
-    history never grows past the one live dispatch."""
     bed = _Bed(tmp_path)
     for wave in range(1, 4):
         bed.assert_dispatched_not_escalated(bed.dispatch(), wave)
@@ -263,8 +211,6 @@ def test_three_consecutive_throttle_rework_deaths_do_not_escalate(
     assert all(e["payload"]["pr_number"] == PR for e in exempted)
     assert all(e["payload"]["refunded_redispatch_at"] for e in exempted)
     pr_state = load_state(bed.paths.state_file)["prs"][str(PR)]
-    # The next dispatch cleared the PR flag; that dispatch is the one the janitor
-    # gate will judge.
     assert pr_state.get("last_rework_was_startup_death") is False
 
 
@@ -272,9 +218,6 @@ def test_unclassified_death_with_free_model_rate_limit_log_is_exempted(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """(b) No lane stamped a kind. The captured log ends in the verbatim Devin
-    free-model notice. The sweep classifies the log before the cap decision, and
-    three such waves never escalate."""
     bed = _Bed(tmp_path)
     for wave in range(1, 4):
         bed.assert_dispatched_not_escalated(bed.dispatch(), wave)
@@ -299,9 +242,6 @@ def test_unclassified_death_with_free_model_rate_limit_log_is_exempted(
 
 
 def test_genuine_no_op_rework_still_escalates(tmp_path: Path, monkeypatch) -> None:
-    """(c) Positive control: the session ran, exited 0, and pushed nothing. That
-    is a real no-op. It is not exempted, its dispatch stamp stays counted, and
-    the issue escalates."""
     bed = _Bed(tmp_path)
     bed.assert_dispatched_not_escalated(bed.dispatch(), 1)
     bed.die(monkeypatch, log_text="worked on it, nothing to change", exit_code=0)
@@ -314,11 +254,6 @@ def test_genuine_no_op_rework_still_escalates(tmp_path: Path, monkeypatch) -> No
 
 
 def test_clean_exit_rate_limit_death_is_exempted_not_a_no_op(tmp_path: Path, monkeypatch) -> None:
-    """(d) Issue #2286: an exit-0 rework session whose captured log ENDS in the
-    verbatim provider free-model rate-limit error is a throttle death, not a
-    no-op attempt. Three such waves restore ``rework_requested`` every time,
-    refund each dispatch stamp, stamp the failure kind, and emit the exemption
-    from the clean-exit lane -- ``no_op_rework_attempts`` never advances."""
     bed = _Bed(tmp_path)
     for wave in range(1, 4):
         bed.assert_dispatched_not_escalated(bed.dispatch(), wave)
@@ -348,10 +283,6 @@ def test_clean_exit_throttle_arm_stamps_the_window_with_the_dead_role(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """Issue #2279: the #2286 clean-exit exemption lane arms the per-repo
-    throttle window through ``persist_failure`` like every other lane, so the
-    evidence must carry the dead session's ``role_entry`` -- otherwise a
-    fallback's window would block the recovered primary entry."""
     bed = _Bed(tmp_path)
     bed.assert_dispatched_not_escalated(bed.dispatch(), 1)
     bed.die(
@@ -369,10 +300,6 @@ def test_clean_exit_proven_complete_with_rate_limit_log_is_not_exempted(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """(e) Issue #656 control: this pid's terminal record proves completion
-    (exit 0 WITH a worker outcome), so a transcript ending in the rate-limit
-    error is completion-era quoting -- the exemption never fires and the
-    attempt is still counted as a no-op."""
     bed = _Bed(tmp_path)
     bed.assert_dispatched_not_escalated(bed.dispatch(), 1)
     bed.die(
@@ -393,10 +320,6 @@ def test_clean_exit_with_earlier_rate_limit_mention_is_not_exempted(
     tmp_path: Path,
     monkeypatch,
 ) -> None:
-    """(f) Only the TERMINAL lines may carry the signature. A transcript that
-    mentions the rate limit earlier but ends in ordinary output is a genuine
-    no-op -- the whole-tail classifier would fire on it, the anchored check
-    does not -- so the attempt counts and the issue escalates."""
     bed = _Bed(tmp_path)
     bed.assert_dispatched_not_escalated(bed.dispatch(), 1)
     mid_log = (
@@ -414,9 +337,6 @@ def test_clean_exit_with_earlier_rate_limit_mention_is_not_exempted(
 
 
 def test_non_throttle_rework_deaths_still_escalate_at_the_cap(tmp_path: Path, monkeypatch) -> None:
-    """(c) Positive control at the cap: the same three waves with an ordinary
-    crash are counted and escalate. This proves the harness can escalate, and
-    that only throttle kinds are exempted."""
     bed = _Bed(tmp_path)
     escalated_at: int | None = None
     for wave in range(1, 5):
@@ -435,11 +355,6 @@ def test_non_throttle_rework_deaths_still_escalate_at_the_cap(tmp_path: Path, mo
 
 
 def test_dead_session_restore_lane_refunds_and_flags_the_pr(tmp_path: Path) -> None:
-    """The dead-session lane's restore (``_reap_restore_rework_requested``) uses
-    the same enforcement point. It refunds the stamp the real dispatch wrote and
-    sets the #1106 PR flag, which ``_route_janitor_gate_failure_to_rework``
-    honors, so ``no_op_rework_attempts`` / ``conflict_rework_attempts`` are not
-    advanced either."""
     from _rework_dispatch_fixtures import _wg
 
     from charlie_work.dead_worker_sweep.effects_rework import _reap_restore_rework_requested
@@ -498,14 +413,6 @@ def test_dead_session_restore_lane_refunds_and_flags_the_pr(tmp_path: Path) -> N
 def test_clean_exit_stamped_throttle_is_exempted_without_terminal_signature(
     tmp_path: Path, log_text: str | None, monkeypatch
 ) -> None:
-    """(g) Issue #2286, stamp-first resolution: the dead-session lane often
-    classifies and stamps ``dead_worker_failure_kind`` before the orphan sweep
-    reaches the issue. A clean exit already stamped ``rate_limited`` exempts on
-    the stamp alone -- the terminal-line check exists for UNCLASSIFIED deaths,
-    so an absent log or a non-throttle one cannot veto the stamp. The dead
-    session's dispatch stamp is refunded, the PR is flagged (so
-    ``no_op_rework_attempts`` never advances), and the exemption emits from the
-    clean-exit lane."""
     bed = _Bed(tmp_path)
     bed.assert_dispatched_not_escalated(bed.dispatch(), 1)
     assert len(bed.entry()["redispatch_at"]) == 1
@@ -536,13 +443,6 @@ def test_clean_exit_stamped_throttle_is_exempted_without_terminal_signature(
 def test_clean_exit_stamped_non_throttle_still_counts_as_no_op(
     tmp_path: Path, kind: str, monkeypatch
 ) -> None:
-    """(h) Negative companion to (g): the stamp-first branch resolves the kind,
-    but the exemption itself still gates on ``PROVIDER_THROTTLE_EXEMPT_KINDS``.
-    A clean exit stamped with a non-throttle kind -- ``provider_suspended``
-    sits just outside the exempt set by design (terminal, no cooldown) and
-    ``permission_denied`` is a config defect, not a provider death -- is NOT
-    exempted: the dispatch stamp stays counted and the attempt routes to a
-    real no-op."""
     bed = _Bed(tmp_path)
     bed.assert_dispatched_not_escalated(bed.dispatch(), 1)
     bed.die(monkeypatch, stamped_kind=kind, exit_code=0)
@@ -560,23 +460,15 @@ def test_clean_exit_stamped_non_throttle_still_counts_as_no_op(
 @pytest.mark.parametrize(
     ("adapter_kind", "terminal", "expected"),
     [
-        # The quota signature fires for every adapter -- the structured
-        # resource_exhausted trailer and the config prose fallback alike.
         ("devin", '{"cognition.ai/errorKind": "resource_exhausted"}', True),
         ("claude-code", "Error: weekly usage quota has been exhausted", True),
         ("api", '{"cognition.ai/errorKind": "resource_exhausted"}', True),
-        # The generic throttle markers fire for every adapter, with or
-        # without a resolved profile.
         ("devin", FREE_MODEL_RATE_LIMIT_LINE, True),
         (None, FREE_MODEL_RATE_LIMIT_LINE, True),
-        # Provider-auth detection belongs to the api profile alone (#484):
-        # every other adapter (and an unresolved one) must ignore an auth
-        # failure sitting in the terminal lines.
         ("api", "API Error: 401 Unauthorized - invalid api key", True),
         ("devin", "API Error: 401 Unauthorized - invalid api key", False),
         ("claude-code", "API Error: 401 Unauthorized - invalid api key", False),
         (None, "API Error: 401 Unauthorized - invalid api key", False),
-        # No provider signature at all.
         ("devin", "ran the tests\nall done, nothing left to change", False),
         ("api", "ran the tests\nall done, nothing left to change", False),
     ],
@@ -584,11 +476,6 @@ def test_clean_exit_stamped_non_throttle_still_counts_as_no_op(
 def test_terminal_is_throttle_error_signature_gating(
     adapter_kind: str | None, terminal: str, expected: bool
 ) -> None:
-    """(i) Table-driven pin of ``_terminal_is_throttle_error``: the quota
-    signature and generic throttle markers admit every adapter, while
-    provider-auth detection is gated on ``profile.account_error_detection``
-    (api only) -- a devin or claude-code worker quoting a 401 never
-    classifies as a provider death."""
     from charlie_work.dead_worker_classification import _terminal_is_throttle_error
 
     profile = profile_for(adapter_kind) if adapter_kind is not None else None

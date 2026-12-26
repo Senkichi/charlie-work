@@ -1,10 +1,3 @@
-"""Regressions for the wf-r2 review-2 nits: N1 (live handoff never finalizes a
-blocked declaration), N3 (stranded-salvage failure events are deduplicated),
-N4 (the with-PR blocked check reads the terminal record's embedded outcome once
-the worktree is reaped) and N5 (the writer-marker liveness check goes through the
-single ``worker_fate.is_alive`` seam).
-"""
-
 from __future__ import annotations
 
 import json
@@ -70,7 +63,6 @@ def test_n4_with_pr_blocked_declaration_survives_a_reaped_worktree(
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     now = datetime.now(UTC)
-    # No worktree outcome file on disk: only the watcher's embedded copy.
     write_worker_terminal_status(
         sessions_dir / "issue-207.claude.terminal.json",
         pid=99999,
@@ -113,7 +105,6 @@ def test_n5_writer_marker_liveness_goes_through_worker_fate_is_alive(tmp_path: P
     branch = "agent/issue-123-marker-seam"
     app, _repo, wt_path, _remote = _stranded_worktree_bed(tmp_path, branch, origin=False)
     _seed_stranded_issue(app, branch)
-    # A pid that is not alive for real; only the patched seam says it is.
     write_worktree_marker(wt_path, 2_999_999, "worker-session-1", kind="worker")
 
     with patch("charlie_work.worker_fate.is_alive", return_value=True):

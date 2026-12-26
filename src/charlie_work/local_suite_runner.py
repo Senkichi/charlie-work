@@ -1,30 +1,3 @@
-"""Detached full-suite runner for the local merge gate (issue #1974).
-
-The merge gate launches this module as a long-lived child --
-
-    python -m charlie_work.local_suite_runner \
-        --cwd <branch worktree> --log <suite.log> --result <suite-result.json> \
-        --pid-file <suite-runner.json> --head-sha <sha> --base-sha <sha> \
-        -- <suite argv...>
-
--- so the suite's outcome survives a supervisor crash or kill. The wrapper:
-
-1. writes ``suite-runner.json`` (pid, process start-time fingerprint, claim
-   fields) atomically *before* spawning the suite -- the crash-safety anchor a
-   restarted supervisor uses to re-attach a gate whose state write never
-   landed;
-2. runs the suite argv with stdout+stderr streamed to ``suite.log``;
-3. writes ``suite-result.json`` atomically on exit (returncode + ok + the same
-   claim fields), because a bare pid can never yield the exit code once the
-   launcher is gone.
-
-The supervisor side reads the two files through :func:`suite_gate_paths`,
-:func:`read_gate_result`, and :func:`read_gate_pid`, and spawns the wrapper
-through :func:`launch_suite_gate`. Only the pid file is a liveness claim; a
-result file is accepted only when its ``head_sha`` matches the head under
-test, so a stale artifact can never be mistaken for the current gate.
-"""
-
 from __future__ import annotations
 
 import argparse
@@ -52,8 +25,6 @@ _GATE_DIR_NAME = "local-merge-gate"
 
 @dataclass(frozen=True)
 class SuiteGatePaths:
-    """The four on-disk artifacts one gate owns inside its dispatch dir."""
-
     gate_dir: Path
     log: Path
     result: Path
@@ -62,7 +33,6 @@ class SuiteGatePaths:
 
 
 def suite_gate_paths(dispatches_dir: Path, pr_number: int) -> SuiteGatePaths:
-    """The gate's artifact dir for one local record: ``<dispatches>/local-merge-gate/pr-<n>``."""
     gate_dir = dispatches_dir / _GATE_DIR_NAME / f"pr-{pr_number}"
     return SuiteGatePaths(
         gate_dir=gate_dir,
@@ -74,17 +44,10 @@ def suite_gate_paths(dispatches_dir: Path, pr_number: int) -> SuiteGatePaths:
 
 
 def _write_json_atomic(path: Path, payload: dict[str, Any]) -> None:
-    """Unique temp file + ``replace()`` -- the repo's mandatory JSON write shape."""
     write_json_atomic(path, payload)
 
 
 def _read_json(path: Path) -> dict[str, Any] | None:
-    """Parse a gate artifact; missing/unreadable/malformed all return None.
-
-    A malformed artifact is deliberately indistinguishable from an absent one:
-    the gate-side caller treats "no usable result" as not-green, never as a
-    passed suite.
-    """
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
@@ -93,7 +56,6 @@ def _read_json(path: Path) -> dict[str, Any] | None:
 
 
 def read_gate_result(paths: SuiteGatePaths) -> dict[str, Any] | None:
-    """The wrapper's terminal report, or None while absent/unparseable."""
     return _read_json(paths.result)
 
 
@@ -104,16 +66,6 @@ def reusable_gate_result(
     base_sha: str | None,
     suite_argv: Sequence[str],
 ) -> dict[str, Any] | None:
-    """A prior passing result for exactly this ``(head_sha, base_sha)`` pair and argv, else None.
-
-    Reuse is keyed on the full pair: a moved base means the merged tree differs,
-    so it must rerun. It is also keyed on the argv: a suite that ran a different
-    command -- unwrapped, or in the other selection mode -- did not test what this
-    launch would. Fails closed -- a missing, truncated or malformed file
-    (``read_gate_result`` returns None), ``ok`` not literally ``True``, a missing
-    ``ended_at`` (an incomplete run), an empty head/base on either side, or a
-    missing or different ``suite_argv`` is a miss, never a pass.
-    """
     if not head_sha or not base_sha:
         return None
     result = read_gate_result(paths)
@@ -127,12 +79,10 @@ def reusable_gate_result(
 
 
 def read_gate_pid(paths: SuiteGatePaths) -> dict[str, Any] | None:
-    """The wrapper's liveness claim, or None while absent/unparseable."""
     return _read_json(paths.pid_file)
 
 
 def read_log_tail(log_path: Path, limit: int = 4000) -> str:
-    """Bounded tail of the suite log for rework notes and event payloads."""
     try:
         data = log_path.read_bytes()
     except OSError:
@@ -144,11 +94,6 @@ def _utc_now_iso() -> str:
     return datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-# ---------------------------------------------------------------------------
-# Supervisor side: spawn + argv shape
-# ---------------------------------------------------------------------------
-
-
 def gate_runner_argv(
     worktree_path: Path,
     suite_argv: Sequence[str],
@@ -157,16 +102,6 @@ def gate_runner_argv(
     head_sha: str,
     base_sha: str | None,
 ) -> list[str]:
-    """The ``python -m`` invocation that runs one gate.
-
-    ``--cwd`` pins the suite's working tree; the artifact paths stay under the
-    lane's dispatch dir. ``--head-sha``/``--base-sha`` are echoed verbatim into
-    both artifacts so the supervisor can reject stale files and re-check that
-    the base did not move under the suite.
-    """
-    # ``__package__`` is "charlie_work" whether this module is imported or run
-    # via ``-m``; building the dotted name from it keeps the spelling derived
-    # from the module's own location instead of a literal.
     module_name = f"{__package__}.{Path(__file__).stem}"
     return [
         sys.executable,
@@ -191,8 +126,6 @@ def gate_runner_argv(
 
 @dataclass(frozen=True)
 class SuiteGateLaunch:
-    """Outcome of the non-blocking gate spawn -- errors as values, never raised."""
-
     pid: int | None
     process_start_time: float | None
     paths: SuiteGatePaths
@@ -212,13 +145,6 @@ def launch_suite_gate(
     base_sha: str | None,
     env: Mapping[str, str] | None = None,
 ) -> SuiteGateLaunch:
-    """Spawn the detached suite runner; return immediately with its pid.
-
-    Stale artifacts from any earlier attempt are removed first so a fresh
-    claim can never read another epoch's result. The wrapper's own stderr
-    goes to ``suite-runner-stderr.log`` -- its stdout is discarded, but a
-    crash before the result write should still leave a traceback somewhere.
-    """
     try:
         paths.gate_dir.mkdir(parents=True, exist_ok=True)
         for stale in (paths.result, paths.pid_file, paths.runner_stderr):
@@ -251,13 +177,7 @@ def launch_suite_gate(
     )
 
 
-# ---------------------------------------------------------------------------
-# Child side: ``python -m charlie_work.local_suite_runner``
-# ---------------------------------------------------------------------------
-
-
 def _parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
-    """Split ``--`` off the tail: everything after it is the suite argv."""
     argv = list(argv)
     try:
         sep = argv.index("--")
@@ -276,13 +196,6 @@ def _parse_args(argv: Sequence[str]) -> tuple[argparse.Namespace, list[str]]:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    """Write the liveness claim, run the suite, write the result atomically.
-
-    Exit code convention: the process result lives in ``suite-result.json``,
-    not the exit status -- the supervisor never waits on this process. The
-    wrapper returns 0 whenever it reached the point of writing a result;
-    anything else means the claim write or the result write itself failed.
-    """
     args, suite_argv = _parse_args(sys.argv[1:] if argv is None else argv)
     if not suite_argv:
         print("local_suite_runner: empty suite argv after '--'", file=sys.stderr)

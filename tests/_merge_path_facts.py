@@ -1,11 +1,3 @@
-"""Fact/plan builders for the merge-path decision-table tests.
-
-Every builder starts from a fully pinned "happy path" (approved, head unchanged,
-checks green, no holds, issue bound) and applies keyword overrides with
-``dataclasses.replace`` semantics, so a table row names only what it varies.
-No builder reads a clock, the environment, or GitHub.
-"""
-
 from __future__ import annotations
 
 from dataclasses import replace
@@ -101,7 +93,6 @@ def admission_facts(**over: Any) -> AdmissionFacts:
 
 
 def admission(**over: Any) -> Admission:
-    """A PROCEED admission for an approved PR."""
     return with_(Admission(kind=StageKind.PROCEED, approved=True), **over)
 
 
@@ -154,7 +145,6 @@ def readiness_facts(**over: Any) -> ReadinessFacts:
 
 
 def readiness(**over: Any) -> Readiness:
-    """A PROCEED readiness with a green gate; override ``gate=`` for other gates."""
     return with_(
         Readiness(
             kind=StageKind.PROCEED,

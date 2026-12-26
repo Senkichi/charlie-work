@@ -1,5 +1,3 @@
-"""Crash-window and Event-payload pins for the local merge gate's result arms."""
-
 from __future__ import annotations
 
 import tempfile

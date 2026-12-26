@@ -1,10 +1,3 @@
-"""Issue #2094: a no-remote rework worker that dies without committing must re-arm.
-
-Drives ``park_unpublishable_work`` (the single park edge) against a real git
-repo and a real ``LocalFileGitHub``: the parked head is compared with the local
-PR record's ``reviewed_head_sha``.
-"""
-
 from __future__ import annotations
 
 import subprocess
@@ -122,7 +115,6 @@ def test_committed_worker_still_parks_review_ready(repo: Path) -> None:
 
 
 def test_repeat_is_bounded_then_escalates(repo: Path) -> None:
-    """A classified non-throttle death still counts and escalates at the cap."""
     failure_kind = "stalled"
     head = _git(repo, "rev-parse", BRANCH)
     config = OrchestratorConfig()
@@ -158,17 +150,12 @@ def _rearm_events(state: dict[str, Any]) -> list[dict[str, Any]]:
     [
         ("rate_limited", None),
         ("quota_exhausted", None),
-        # The park edge got no kind, but the classifier stamped this epoch's
-        # entry: the locked stamp is the classification.
         (None, "rate_limited"),
     ],
 )
 def test_provider_throttle_death_rearms_without_counting(
     repo: Path, passed_kind: str | None, stamped_kind: str | None
 ) -> None:
-    """mdls #109 (2026-10-06): three throttled deaths escalated an issue no
-    worker ever attempted. A throttle death re-arms, never counts, never
-    escalates -- even with the counter already at the cap."""
     head = _git(repo, "rev-parse", BRANCH)
     config = OrchestratorConfig()
     cap = config.review.max_no_op_rework_attempts

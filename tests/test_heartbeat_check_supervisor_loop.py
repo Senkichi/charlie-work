@@ -1,10 +1,3 @@
-"""Supervisor and loop-pass freshness tests for ``scripts/heartbeat_check.py``.
-
-Split out of ``tests/test_heartbeat_check.py`` (issue #1556, Track-1):
-``check_log_freshness``, ``check_supervisor_heartbeat`` (issue #627),
-and ``check_loop_pass_freshness`` events.db recency checks.
-"""
-
 from __future__ import annotations
 
 import json
@@ -42,7 +35,6 @@ def test_check_log_freshness_ok_when_fresh(hb: ModuleType, tmp_path: Path) -> No
 
 def test_check_log_freshness_anomaly_when_no_files(hb: ModuleType, tmp_path: Path) -> None:
     repo = _make_repo(hb, tmp_path)
-    # state_dir exists but contains no log/state/checkpoint files
     repo.state_dir.mkdir(parents=True, exist_ok=True)
     report = hb.Report()
     hb.check_log_freshness(report, repo)
@@ -63,11 +55,6 @@ def test_check_log_freshness_anomaly_when_stale(hb: ModuleType, tmp_path: Path) 
     assert "older than threshold" in report.lines[0]
 
 
-# ---------------------------------------------------------------------------
-# Supervisor heartbeat freshness (issue #627)
-# ---------------------------------------------------------------------------
-
-
 def _set_fleet_dir(hb: ModuleType, monkeypatch: Any, tmp_path: Path) -> Path:
     monkeypatch.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp_path))
     return tmp_path
@@ -85,8 +72,6 @@ def _write_heartbeat(
 ) -> None:
     payload = {
         "pid": pid,
-        # Use the beat time as the start time; check_supervisor_heartbeat only
-        # reads last_beat_at/exited_at, so this keeps the fixture date-free.
         "started_at": last_beat_at,
         "last_beat_at": last_beat_at,
         "pass_number": 5,
@@ -126,9 +111,7 @@ def test_check_supervisor_heartbeat_ok_when_fresh(
 def test_check_supervisor_heartbeat_anomaly_when_stale_no_exit(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A stale heartbeat with no exited_at means the supervisor was likely killed."""
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
-    # 30 minutes old, threshold is 2*300s = 10 minutes.
     now = datetime.now(timezone.utc)
     last_beat = (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
     _write_heartbeat(
@@ -143,7 +126,6 @@ def test_check_supervisor_heartbeat_anomaly_when_stale_no_exit(
 def test_check_supervisor_heartbeat_anomaly_when_stale_with_clean_exit(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A stale heartbeat with exited_at set means the watchdog did not restart it."""
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
     now = datetime.now(timezone.utc)
     last_beat = (now - timedelta(minutes=30)).isoformat().replace("+00:00", "Z")
@@ -174,10 +156,8 @@ def test_check_supervisor_heartbeat_anomaly_on_corrupt_file(
 def test_check_supervisor_heartbeat_threshold_derives_from_max_pass_runtime(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A longer max_pass_runtime_seconds raises the stale threshold."""
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
     now = datetime.now(timezone.utc)
-    # 20 minutes old. With max_pass_runtime=600s, threshold = 2*600/60 = 20 min, so OK.
     last_beat = (now - timedelta(minutes=19)).isoformat().replace("+00:00", "Z")
     _write_heartbeat(
         hb,
@@ -194,16 +174,8 @@ def test_check_supervisor_heartbeat_threshold_derives_from_max_pass_runtime(
 def test_check_supervisor_heartbeat_uses_max_pass_runtime_not_full_pass_interval(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """The stale threshold is keyed on max_pass_runtime_seconds, not full_pass_interval_seconds.
-
-    This is the M1 fix: a short full_pass_interval_seconds (the fallback pass
-    cadence) does not bound a pass's wall-clock runtime, so a long-running but
-    live supervisor must not be flagged as killed.
-    """
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
     now = datetime.now(timezone.utc)
-    # 15 minutes old. full_pass=300s would give a 10-minute threshold and flag
-    # this as stale, but max_pass_runtime=1800s gives a 60-minute threshold.
     last_beat = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
     _write_heartbeat(
         hb,
@@ -220,22 +192,6 @@ def test_check_supervisor_heartbeat_uses_max_pass_runtime_not_full_pass_interval
 def test_check_loop_pass_freshness_anomaly_when_stale_but_log_fresh(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """Regression for the log-fresh-but-loop-stale failure shape (#851/#854).
-
-    The #851/#854 outage made the supervisor exit immediately every ~5min
-    for a "watchdog restart" while doing ZERO repo passes; state.json kept
-    getting touched every beat even though no real loop pass ran, so
-    `check_log_freshness` read healthy the entire time. That outage was
-    only ~45 minutes -- shorter than charlie-work's own measured healthy
-    worst-case gap between loop passes (53.9m), so `LOOP_PASS_STALE_MINUTES`
-    is deliberately set to 90 and this check no longer catches that specific
-    45-minute magnitude (PR #865 / issue #855 does, via consecutive
-    zero-repo-pass cycles instead of elapsed time). What this test still
-    pins down is the mechanism: a gap comfortably past the 90m threshold,
-    with a fresh log, must still trip this check -- proving
-    `check_loop_pass_freshness` is not itself fooled by the fresh-log
-    artifact that fooled `check_log_freshness` during the real incident.
-    """
     repo = _make_repo(hb, tmp_path)
     repo.state_dir.mkdir(parents=True, exist_ok=True)
     (repo.state_dir / "state.json").write_text("{}", encoding="utf-8")
@@ -263,15 +219,6 @@ def test_check_loop_pass_freshness_ok_when_recent(hb: ModuleType, tmp_path: Path
 def test_check_loop_pass_freshness_ok_at_measured_healthy_worst_case(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """Pins the false-alarm fix: 54m must NOT trip the 90m threshold.
-
-    Measured production `loop_started` gaps (charlie-work, 39 intervals):
-    max=53.9m. At the original LOOP_PASS_STALE_MINUTES=30 this magnitude of
-    gap fired on a healthy fleet (~3-4 false alarms/day); at 90 it must not.
-    If this threshold is ever lowered back toward 30-45 without addressing
-    the repo-ordering cause described on LOOP_PASS_STALE_MINUTES, this test
-    goes red before the false alarms return to production.
-    """
     repo = _make_repo(hb, tmp_path)
     _write_events_db(repo.state_dir, [(_iso(54), "loop_started")])
     report = hb.Report()
@@ -309,8 +256,6 @@ def test_check_loop_pass_freshness_ok_when_zero_loop_started_rows(
     hb: ModuleType, tmp_path: Path
 ) -> None:
     repo = _make_repo(hb, tmp_path)
-    # events table exists and has rows, but none of kind loop_started --
-    # must be distinguishable from both "no table" and "stale".
     _write_events_db(repo.state_dir, [(_iso(1), "dispatch")])
     report = hb.Report()
     hb.check_loop_pass_freshness(report, repo)
@@ -321,33 +266,15 @@ def test_check_loop_pass_freshness_ok_when_zero_loop_started_rows(
 def test_check_loop_pass_freshness_recent_iso_row_not_misjudged_stale(
     hb: ModuleType, tmp_path: Path
 ) -> None:
-    """Positive control for the ISO-vs-SQLite string-comparison trap.
-
-    `ts` values are `...THH:MM:SSZ`. SQLite's `datetime('now','-90
-    minutes')` returns a space-separated, non-`Z` string like
-    `2026-07-31 22:25:04`. A predicate such as
-    `WHERE ts < datetime('now','-90 minutes')` string-compares these, and
-    `'T'` (0x54) sorting after `' '` (0x20) makes the comparison
-    unreliable in either direction. This row is genuinely 2 minutes old and
-    must read as fresh; if the SQL-based comparison is ever reintroduced in
-    place of the Python-side `parse_iso` + timedelta comparison, this test
-    must go red.
-    """
     repo = _make_repo(hb, tmp_path)
     _write_events_db(repo.state_dir, [(_iso(2), "loop_started")])
     report = hb.Report()
     hb.check_loop_pass_freshness(report, repo)
 
 
-# ---------------------------------------------------------------------------
-# Wedge-kill loop detection (issue #1832)
-# ---------------------------------------------------------------------------
-
-
 def test_check_wedge_kill_loop_ok_when_no_fleet_events_db(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """No fleet events.db yet (fresh install) is OK, not an anomaly."""
     _set_fleet_dir(hb, monkeypatch, tmp_path)
     report = hb.Report()
     hb.check_wedge_kill_loop(report)
@@ -357,7 +284,6 @@ def test_check_wedge_kill_loop_ok_when_no_fleet_events_db(
 def test_check_wedge_kill_loop_ok_when_no_wedge_loop_event(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A fleet events.db with unrelated events (no supervisor_wedge_loop) is OK."""
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
     _write_events_db(
         fleet_dir,
@@ -375,7 +301,6 @@ def test_check_wedge_kill_loop_ok_when_no_wedge_loop_event(
 def test_check_wedge_kill_loop_anomaly_when_recent_event(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A recent supervisor_wedge_loop event is its own distinct ANOMALY."""
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
     _write_events_db(
         fleet_dir,
@@ -396,7 +321,6 @@ def test_check_wedge_kill_loop_anomaly_when_recent_event(
 def test_check_wedge_kill_loop_ignores_event_outside_lookback_window(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    """A supervisor_wedge_loop event older than the lookback window does not alarm forever."""
     fleet_dir = _set_fleet_dir(hb, monkeypatch, tmp_path)
     old_ts = _iso(60 * (hb.SUPERVISOR_WEDGE_LOOP_LOOKBACK_HOURS + 1))
     _write_events_db(fleet_dir, [(old_ts, "supervisor_wedge_loop", "error")])
@@ -418,7 +342,6 @@ def test_check_wedge_kill_loop_anomaly_on_unreadable_db(
 
 
 def test_check_loop_pass_freshness_ok_for_retired_repo(hb: ModuleType, tmp_path: Path) -> None:
-    """Issue #2754: retirement intentionally stops passes, so no anomaly."""
     from dataclasses import replace
 
     repo = replace(_make_repo(hb, tmp_path), retired=True)
@@ -434,11 +357,9 @@ def test_check_loop_pass_freshness_ok_for_retired_repo(hb: ModuleType, tmp_path:
 
 
 def test_check_log_freshness_ok_for_retired_repo(hb: ModuleType, tmp_path: Path) -> None:
-    """A retired repo's stale/absent logs are the desired state (issue #2754)."""
     from dataclasses import replace
 
     repo = replace(_make_repo(hb, tmp_path), retired=True)
-    # No log/state/checkpoint files at all -- an active repo would ANOMALY.
     repo.state_dir.mkdir(parents=True, exist_ok=True)
 
     report = hb.Report()

@@ -1,13 +1,3 @@
-"""Characterize today's local merge-gate behaviour through ``_local_merge_approved``.
-
-The rows are the behavioural oracle for the gate restructuring series: each
-arrangement drives exactly one pass through the public delegate and pins the
-ordered save/kill/launch/log-tail operations, the gate keys each save changes,
-the events on those saves, and the returned entry. No production behaviour is
-exercised through private reimplementation; the only direct state writes are
-the row arrangements themselves.
-"""
-
 from __future__ import annotations
 
 import tempfile
@@ -71,7 +61,6 @@ BRANCH_HEAD = object()
 
 @pytest.fixture
 def lane_repo() -> Path:
-    """Real git repo under the system temp dir, as in the attach-failure lane."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-characterization-"))
 
 
@@ -80,7 +69,6 @@ def _record(app: OrchestratorApp) -> dict[str, Any]:
 
 
 def _update_record(app: OrchestratorApp, **updates: Any) -> None:
-    """Seed one row arrangement outside the journaled WriteGate surface."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"]["7"].update(updates)

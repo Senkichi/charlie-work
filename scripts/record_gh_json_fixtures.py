@@ -1,19 +1,3 @@
-"""Record ``gh --json`` vs GraphQL fixtures for the G4 contract tests.
-
-Reads only. For each case below this runs the real ``gh <resource> view|checks
---json FIELDS`` and the GraphQL document ``gh_json_fields`` builds for the same
-object, and writes both to ``tests/fixtures/gh_json/<case>.json``. The contract
-test (``tests/test_github_transport_gh_json_fields.py``) then asserts the
-normalizer turns the GraphQL data into exactly what gh printed.
-
-Run it from the repo root, authenticated, against this repository::
-
-    uv run --no-sync python scripts/record_gh_json_fixtures.py
-
-Tokens never reach the output (only response bodies are stored); a
-``ghp_``/``gho_``/``github_pat_`` substring aborts the write.
-"""
-
 from __future__ import annotations
 
 import json
@@ -39,7 +23,6 @@ OUT = REPO_ROOT / "tests" / "fixtures" / "gh_json"
 CLOSING = "closingIssuesReferences,statusCheckRollup,labels,author,state,mergedAt,closedAt"
 CHECKS = "name,state,bucket,link,workflow,event,startedAt,completedAt,description"
 
-# (case name, resource, number, fields)
 CASES = [
     ("issue_view_closed", "issue", 2090, ISSUE_VIEW_FIELDS),
     ("issue_list_row_closed", "issue", 2090, ISSUE_LIST_FIELDS),

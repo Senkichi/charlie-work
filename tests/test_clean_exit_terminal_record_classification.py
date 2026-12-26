@@ -1,14 +1,3 @@
-"""A terminal record proving a clean, completed exit suppresses log-tail throttle
-classification (the #656 class, recurred 2026-09-29 on issue #2002).
-
-The stall-reap lane reaches ``sidecar_failure.record_sidecar_failure``
-through ``AdapterFateProfile.record_failure`` without ``session_completed``; a worker whose issue is *about* rate limits ends
-its log with completion prose quoting "rate limit", which armed a 76-minute
-repo throttle. The helper now derives completion from the worker's own
-terminal record -- but only when that record is for the same pid, exited 0,
-and carries a worker outcome.
-"""
-
 from __future__ import annotations
 
 import json
@@ -24,7 +13,6 @@ from charlie_work.process_utils import (
 )
 
 PID = 1234
-# A tail the classifier genuinely matches as rate_limited.
 RATE_LIMIT_TAIL = (
     "Summary: fixed the orphan sweep.\n"
     "Error: Reached overall message rate limit. Please try again later. "
@@ -88,11 +76,11 @@ def test_clean_completed_exit_is_not_rate_limited(tmp_path: Path) -> None:
 @pytest.mark.parametrize(
     "terminal",
     [
-        None,  # no terminal record: legacy behavior
-        _terminal(worker_outcome=None),  # exit 0 without a handoff is not proof
-        _terminal(exit_code=1),  # non-zero exit
-        _terminal(exit_code=None),  # exit status unknown
-        _terminal(pid=PID + 1),  # stale record from an earlier attempt
+        None,
+        _terminal(worker_outcome=None),
+        _terminal(exit_code=1),
+        _terminal(exit_code=None),
+        _terminal(pid=PID + 1),
     ],
     ids=["no-record", "no-outcome", "exit-1", "exit-unknown", "other-pid"],
 )

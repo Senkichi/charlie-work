@@ -1,13 +1,3 @@
-"""Renderers of the **Merge path**: plan values in, ``CommandResult`` out.
-
-Pure apart from building the result through ``MergePathPorts.command_result``
-(``charlie_work.command_result.CommandResult``). Message rules are tables here, not
-decisions: the order of the suffix rules is rendering, never a verdict. Two
-modes keep the payload shapes the legacy bodies produced -- live results carry
-the effect outcomes, the preview's carry ``"dry_run": True`` and report effects
-it never ran as ``None`` / ``False``.
-"""
-
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
@@ -30,11 +20,6 @@ def _empty_checks(cfg: MergePathConfig) -> dict[str, Any]:
     return asdict(summarize_checks([], list(cfg.required_checks)))
 
 
-# --------------------------------------------------------------------------- #
-# Shared by live and preview
-# --------------------------------------------------------------------------- #
-
-
 def render_not_found(ports: MergePathPorts, pr_number: int) -> Any:
     return ports.command_result(False, f"PR #{pr_number} was not found", {})
 
@@ -47,7 +32,6 @@ def render_train_not_head(
     decision: Mapping[str, Any],
     failed_attempts: int,
 ) -> Any:
-    """Approved PR that is not the head of the merge-train queue (no ``dry_run`` key)."""
     return ports.command_result(
         True,
         f"PR #{pr_number} is not the head of the merge-train queue",
@@ -72,11 +56,6 @@ def render_train_not_head(
             "merge_conflict": False,
         },
     )
-
-
-# --------------------------------------------------------------------------- #
-# Preview (dry-run)
-# --------------------------------------------------------------------------- #
 
 
 def render_preview_skip(ports: MergePathPorts, pr_number: int, issue_number: int | None) -> Any:
@@ -165,13 +144,6 @@ def render_preview_stale_base(
 def human_block_data(
     blocked: bool, unavailable: bool, source: str | None = None
 ) -> dict[str, Any]:
-    """Result-data keys for the human block (issue #2763) -- present only when it fired.
-
-    The result's key set is pinned by the merge-path characterization harness,
-    so the keys ride along only on the new hold itself: every result that
-    existed before keeps its exact shape, and ``_record_merge_or_error`` still
-    sees ``human_block_check_unavailable`` on the one result that needs it.
-    """
     if not (blocked or unavailable):
         return {}
     return {
@@ -183,8 +155,6 @@ def human_block_data(
 
 @dataclass(frozen=True)
 class PreviewFinal:
-    """What the preview observed after the stage-3 reads (nothing was applied)."""
-
     pr_number: int
     issue_number: int | None
     decision: Mapping[str, Any]
@@ -199,13 +169,11 @@ class PreviewFinal:
     stale_base_deferrals: int
     mergequeue_requeues: int = 0
     mergequeue_requeue_capped: bool = False
-    # Issue #2763: a human's outstanding request-changes (see ``human_block``).
     human_block: bool = False
     human_block_unavailable: bool = False
 
 
 def preview_message(p: PreviewFinal) -> str:
-    """Suffix rules, first match wins; (9) checks-unavailable replaces the whole message."""
     r = p.readiness
     can_merge = r.gate.can_merge
     base = "dry-run: merge readiness evaluated"
@@ -309,11 +277,6 @@ def render_preview_final(ports: MergePathPorts, p: PreviewFinal) -> Any:
     )
 
 
-# --------------------------------------------------------------------------- #
-# Live
-# --------------------------------------------------------------------------- #
-
-
 def render_live_skip(ports: MergePathPorts, pr_number: int, issue_number: int | None) -> Any:
     return ports.command_result(
         True,
@@ -402,12 +365,6 @@ def render_live_conflict_cap_stop(
     decision: Mapping[str, Any],
     failed_attempts: int,
 ) -> Any:
-    """Issue #2900: past the conflict lane's rework cap on an unchanged head.
-
-    Mirrors the conflict-in-flight/blocked stop shapes (no ``merge_ready``
-    accounting, no further reads); the ``conflict_cap_stop`` key is the one
-    shape-test handle.
-    """
     return ports.command_result(
         True,
         f"PR #{pr_number} conflict-rework cap exceeded; escalated — "
@@ -470,8 +427,6 @@ def render_live_stall(
 
 @dataclass(frozen=True)
 class LiveFinal:
-    """Everything the live final result reports, collected by the shell."""
-
     pr_number: int
     issue_number: int | None
     decision: Mapping[str, Any]
@@ -484,7 +439,6 @@ class LiveFinal:
 
 
 def live_message(f: LiveFinal) -> str:
-    """Suffix rules, first match wins; the first three replace the base message."""
     r = f.plan.readiness
     res = f.results
     label = f.cfg.mergequeue_label

@@ -1,5 +1,3 @@
-"""The timed dead-dispatched backstop (#654/#1917/#1971/#1993) as a decision flow."""
-
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -18,18 +16,6 @@ def reap_flow(
     pr_data: Mapping[str, Any] | None,
     acc: LockAcc,
 ) -> Flow:
-    """Returns True when the entry was escalated (the caller records it and moves on).
-
-    Issue #2748: an entry the no-PR reclaim lane has already successfully
-    returned to ``ready`` (labels: ``ready``, no active label) is not a
-    dispatched worker nobody reclaimed, so the backstop never escalates it --
-    not even once ``orphan_drift_at`` (armed by an earlier failed relabel
-    pass) has expired. Otherwise a saturated fleet turns ordinary dispatch
-    queue wait into a ``mechanical`` operator-queue escalation. The labels
-    are this pass's pre-lock issue fetch -- the ground truth the reclaim's
-    label write landed against; entries whose labels are unavailable (the
-    PR-linked arm) keep the existing timer semantics.
-    """
     number = draft.issue
     entry = draft.work
     config = facts.config
