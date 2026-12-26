@@ -474,3 +474,17 @@ def test_runtime_none_github_instance_uses_gh_subprocess_for_api_calls(tmp_path:
     result = send_via_guard(github, RestRequest.of("GET", "rate_limit"))
     assert result == "{}"
     assert http.calls == []
+
+
+@pytest.mark.parametrize("kill_switch", [False, True])
+def test_issue_list_capability_refuses_multiple_labels_on_both_transports(
+    tmp_path: Path, kill_switch: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("CHARLIE_WORK_ISSUE_LIST_REST", "off")
+    gh_adapter = FakeAdapter("gh", [ok([])], token="tok-1")
+    runtime = gh_kill_switch_runtime() if kill_switch else None
+    gh, http, gh_adapter = make_github(tmp_path, gh=gh_adapter, runtime=runtime)
+    with pytest.raises(github_module.GitHubError, match="unsupported"):
+        gh.issue_list(labels=["a", "b"])
+    assert http.calls == []
+    assert gh_adapter.calls == []

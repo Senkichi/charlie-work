@@ -45,6 +45,8 @@ _ALLOWED_BASENAMES = frozenset({"state.py"})
 # as skipped leaves so the collect-only gate sees no removed leaf.
 _RETIRED_MODULES: tuple[str, ...] = (
     "devin_terminal_record.py",
+    "github_capabilities/legacy_run.py",
+    "github_transport/legacy_argv.py",
     "orchestration/local_gate_infra_relaunch.py",
     "reconcile_salvage.py",
     "reconcile_worker_sweep.py",
