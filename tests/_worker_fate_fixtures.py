@@ -1,3 +1,5 @@
+"""Shared evidence builders for the ``worker_fate`` decision-table tests."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

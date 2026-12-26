@@ -1,3 +1,13 @@
+"""Host port: live worker / reviewer session counts.
+
+Leaf module (stdlib only at top). Each Real method resolves the underlying
+primitive's module attribute at call time (``live_session_count`` /
+``fleet_registry`` / ``worker`` / ``worktree``), so a patch on the primitive's
+own module still reaches every consumer -- the ``workflow.*`` /
+``dispatch_selection.*`` delegate layer the Real used to route through was
+deleted in issue #2235.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path

@@ -1,3 +1,9 @@
+"""Structure of the sharded ``Tests`` check in ci.yml (DD-4).
+
+Required check names are read from ``.aviator/config.yml``, never copied, so
+a rename on either side fails here first.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,6 +18,7 @@ JOBS = WF["jobs"]
 
 
 def _triggers() -> dict:
+    # PyYAML parses the bare key `on` as boolean True.
     return WF.get("on", WF.get(True))
 
 
@@ -59,6 +66,7 @@ def test_no_shard_runs_its_own_collection() -> None:
 
 
 def test_every_shard_uploads_the_ledger_spool() -> None:
+    # LG-C1a's step, moved from the old Tests job; ledger S1 artifact name.
     names = [s.get("name") for s in JOBS["Tests"].get("steps", [])]
     assert "Upload test-ledger spool" not in names
     step = find_step(WF, "tests-shard", "Upload test-ledger spool")
@@ -104,12 +112,32 @@ def test_durations_cache_is_cross_os() -> None:
 @pytest.mark.parametrize(
     ("var", "splits", "timeout"),
     [
-        ("", "6", "15"),
+        # Issue #3262 ci-fleet dedupe: the report scored the six other rows
+        # "equal" to [-6-15] because every row runs the same four asserts and
+        # pytest coverage cannot see which branch of the step's bash produced
+        # the outputs. Each row is kept with a comment naming the input ->
+        # output mapping it asserts that the empty-SHARDS_VAR leaf -- which
+        # can only exercise the '' default arm -- does not. Removing a leaf
+        # id would fail the collect-only gate (#1538), whose only waiver is
+        # the operator-applied collect-gate-exempt label.
+        ("", "6", "15"),  # kept leaf: '' -> SHARDS_DEFAULT 6 -> the >2 15-min arm
+        # n=1 on the <=2 arm with no clamp: asserts the 30-min bound the
+        # 1-shard kill-switch needs to run the whole ~21-min suite.
         ("1", "1", "30"),
+        # n=2, the upper edge of the <=2 -> 30-min arm.
         ("2", "2", "30"),
+        # n=3, the lower edge of the >2 -> 15-min arm -- the boundary pair
+        # with n=2 pins where the timeout halves.
         ("3", "3", "15"),
+        # The *[!0-9]* alternative of the default case: asserts a non-numeric
+        # SHARDS_VAR also maps to SHARDS_DEFAULT -- the '' leaf only asserts
+        # the unset alternative.
         ("abc", "6", "15"),
+        # The -ge 1 clamp: asserts numeric 0 clamps up to 1 (the <=2 arm),
+        # not a zero-shard plan.
         ("0", "1", "30"),
+        # The -le 20 clamp: asserts 50 clamps down to 20 -- splits=20 and
+        # shards=[1..20] both follow the clamped value on the >2 arm.
         ("50", "20", "15"),
     ],
 )

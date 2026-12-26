@@ -1,3 +1,5 @@
+"""Regression tests for issue #3838's parked dependency-root operator alert."""
+
 from __future__ import annotations
 
 import json

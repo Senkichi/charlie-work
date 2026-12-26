@@ -1,3 +1,5 @@
+"""Decision table for ``decide_accounting`` (merge-path stage 5), via its public interface."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -34,6 +36,11 @@ def _facts(prior: int = 0, **over: Any) -> Any:
 
 def _kinds(acc: Any) -> list[str]:
     return [e.kind for e in acc.events]
+
+
+# --------------------------------------------------------------------------- #
+# Failed-attempt counter and alarm
+# --------------------------------------------------------------------------- #
 
 
 @pytest.mark.parametrize(
@@ -90,6 +97,10 @@ def test_stale_base_deferrals_always_reset() -> None:
     assert decide_accounting(_plan(), EffectResults(), facts).stale_base_deferrals == 0
 
 
+# --------------------------------------------------------------------------- #
+# Hand-off failure
+# --------------------------------------------------------------------------- #
+
 HANDOFF_CFG = mf.cfg(mergequeue_label=mf.LABEL)
 
 
@@ -136,6 +147,11 @@ def test_reverted_label_keeps_the_counter_climbing_across_passes() -> None:
         ).failed_attempts
         == 2
     )
+
+
+# --------------------------------------------------------------------------- #
+# Alarm warning text priority
+# --------------------------------------------------------------------------- #
 
 
 def _alarm_warning(plan: MergePlan, results: EffectResults | None = None, **over: Any) -> str:
@@ -222,6 +238,11 @@ def test_alarm_event_payload() -> None:
     assert ev.payload["message"] == acc.warning
 
 
+# --------------------------------------------------------------------------- #
+# Merge outcome, status and events
+# --------------------------------------------------------------------------- #
+
+
 def test_self_merge_marks_merged_and_emits_merge_succeeded() -> None:
     acc = decide_accounting(
         _plan(PlanKind.MERGE),
@@ -238,6 +259,7 @@ def test_self_merge_marks_merged_and_emits_merge_succeeded() -> None:
 
 
 def test_hand_off_never_writes_merged_or_emits_merge_succeeded() -> None:
+    # ADR-0003: the merge queue, not us, merges.
     acc = decide_accounting(
         _plan(PlanKind.HAND_OFF),
         EffectResults(mergequeue_label_applied=True),
@@ -301,6 +323,10 @@ def test_merge_alert_is_not_ok_when_the_merge_hold_read_failed() -> None:
     plan = MergePlan(kind=PlanKind.HOLD, readiness=mf.readiness(), merge_hold_unavailable=True)
     assert decide_accounting(plan, EffectResults(), _facts()).merge_alert_ok is False
 
+
+# --------------------------------------------------------------------------- #
+# mergequeue_since / mergequeue_head_sha stamps
+# --------------------------------------------------------------------------- #
 
 SINCE = "2026-01-01T10:00:00+00:00"
 
@@ -369,6 +395,11 @@ def test_a_merged_pr_drops_the_mergequeue_stamps() -> None:
     assert (acc.mergequeue_since, acc.mergequeue_head_sha) == (None, None)
 
 
+# --------------------------------------------------------------------------- #
+# mergequeue requeue counter and cap event (issue #2743)
+# --------------------------------------------------------------------------- #
+
+
 def _reverted_plan(**readiness_over: Any) -> MergePlan:
     admission = mf.admission(mergequeue_label_reverted=True)
     base: dict[str, Any] = {"branch": mf.branch_gate(admission=admission)}
@@ -376,6 +407,8 @@ def _reverted_plan(**readiness_over: Any) -> MergePlan:
 
 
 def _capped_reverted_plan() -> MergePlan:
+    """The plan decide_merge returns at the crossing pass: the cap gate fired
+    (no re-add was attempted), which is itself the accounting advance."""
     admission = mf.admission(mergequeue_label_reverted=True)
     return MergePlan(
         kind=PlanKind.REQUEST_REWORK,
@@ -444,6 +477,9 @@ def test_uncounted_reverts_leave_the_requeue_fields_alone(
 
 
 def test_reaching_the_cap_emits_mergequeue_requeue_capped_once() -> None:
+    """The crossing pass: no re-add was attempted (the cap refused it) but the
+    plan carries the cap verdict, so the count still reaches the cap and the
+    event fires exactly once."""
     acc = decide_accounting(
         _capped_reverted_plan(),
         EffectResults(mergequeue_label_applied=None),
@@ -462,6 +498,8 @@ def test_reaching_the_cap_emits_mergequeue_requeue_capped_once() -> None:
 
 def test_past_the_cap_does_not_reemit_the_event() -> None:
     acc = decide_accounting(
+        # Still carrying the cap verdict: a post-cap pass with no re-add keeps
+        # climbing the ledger without re-emitting (same as before round 1).
         _capped_reverted_plan(),
         EffectResults(mergequeue_label_applied=None),
         _facts(config=HANDOFF_CFG, locked=_requeue_locked(3), live_head_sha=mf.HEAD),
@@ -493,7 +531,13 @@ def test_a_self_revoked_revert_neither_counts_nor_emits() -> None:
     assert "mergequeue_requeue_capped" not in _kinds(acc)
 
 
+# --------------------------------------------------------------------------- #
+# The re-add gate on the requeue ledger (review round 1, issue #2743)
+# --------------------------------------------------------------------------- #
+
+
 def _requeue_pass(locked: Any, hold_over: dict[str, Any]) -> tuple[MergePlan, Any]:
+    """One decide_merge + decide_accounting round against the given lock."""
     config = mf.cfg(mergequeue_label=mf.LABEL)
     admission = mf.admission(mergequeue_label_reverted=True)
     readiness = mf.readiness(branch=mf.branch_gate(admission=admission))
@@ -524,9 +568,13 @@ def _requeue_pass(locked: Any, hold_over: dict[str, Any]) -> tuple[MergePlan, An
 def test_a_held_pass_never_climbs_toward_the_requeue_cap(
     hold_over: dict[str, Any], hold: Hold | None
 ) -> None:
+    """Review round 1 (issue #2743): a pass that observes the reverted label
+    but attempts no re-add (merge-hold, escalated hold, should_merge=False)
+    keeps ``consecutive_mergequeue_requeues`` flat and never engages the cap,
+    no matter how many such passes repeat."""
     locked = mf.persisted(
         status="mergequeue",
-        mergequeue_requeues=2,
+        mergequeue_requeues=2,  # one counted revert short of the cap of 3
         mergequeue_requeues_head_sha=mf.HEAD,
     )
     for _ in range(3):

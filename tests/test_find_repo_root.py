@@ -1,3 +1,5 @@
+"""Tests for find_repo_root, carved out of test_charlie_work.py (#1284)."""
+
 from __future__ import annotations
 
 import subprocess
@@ -34,14 +36,29 @@ def test_find_repo_root_explicit_raises_when_not_git_repo(tmp_path: Path) -> Non
 
 
 def test_find_repo_root_resolves_shared_root_from_linked_worktree(tmp_path: Path) -> None:
+    """Issue #648: with no --repo, find_repo_root() invoked from inside a
+    linked git worktree must resolve the *shared* (main) worktree root, not
+    the worktree's own toplevel — otherwise runtime state silently targets a
+    phantom, never-populated ``.var/charlie-work/`` directory.
+
+    The linked worktree is the minimal on-disk structure
+    (``_init_minimal_linked_worktree``) instead of a real ``git worktree
+    add``/--remove pair: spawning those two git processes dominated the
+    call phase on Windows CI (~1.0 s median vs 0.48 s baseline, issue
+    #2895). The resolution under test still goes through real ``git
+    rev-parse`` (``--git-dir`` / ``--git-common-dir``) in the worktree,
+    exactly as it does in production.
+    """
     from charlie_work.paths import find_repo_root, runtime_paths
 
     repo_root, wt = _init_minimal_linked_worktree(tmp_path, "wt-shared")
+    # Seed a real state dir under the main root so we can distinguish it.
     main_state_dir = repo_root / ".var" / "charlie-work"
     main_state_dir.mkdir(parents=True)
     (main_state_dir / "state.json").write_text("{}", encoding="utf-8")
 
     resolved = find_repo_root(wt)
+    # Must resolve to the main worktree root, not the linked worktree.
     assert resolved == repo_root.resolve()
     paths = runtime_paths(resolved, ".var/charlie-work")
     assert paths.state_file.exists()
@@ -49,6 +66,9 @@ def test_find_repo_root_resolves_shared_root_from_linked_worktree(tmp_path: Path
 
 
 def test_find_repo_root_explicit_main_worktree_returns_main_root(tmp_path: Path) -> None:
+    """An explicit --repo pointing at the main checkout returns the main root.
+    The shared-root resolution returns None in the main worktree (where
+    --git-dir == --git-common-dir), so --show-toplevel is used and is correct."""
     from charlie_work.paths import find_repo_root
 
     repo_root = tmp_path / "repo"
@@ -58,6 +78,12 @@ def test_find_repo_root_explicit_main_worktree_returns_main_root(tmp_path: Path)
 
 
 def _init_minimal_linked_worktree(tmp_path: Path, name: str = "wt-explicit") -> tuple[Path, Path]:
+    """Create a minimal valid git repo and linked worktree directly on disk.
+
+    Avoids the subprocess spawn storm (cold template init, git worktree add,
+    and git worktree remove in finally) that the test ledger flagged at
+    ~2.8x baseline on Windows CI (issue #2537).
+    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     git_dir = repo_root / ".git"
@@ -76,12 +102,18 @@ def _init_minimal_linked_worktree(tmp_path: Path, name: str = "wt-explicit") -> 
     admin.mkdir(parents=True)
     (admin / "commondir").write_text("../..\n", encoding="utf-8")
     (admin / "gitdir").write_text(f"{linked_wt / '.git'}\n", encoding="utf-8")
+    # A real linked worktree never shares the main worktree's branch.
     (admin / "HEAD").write_text("ref: refs/heads/agent-issue-648-explicit\n", encoding="utf-8")
     (linked_wt / ".git").write_text(f"gitdir: {admin}\n", encoding="utf-8")
     return repo_root, linked_wt
 
 
 def test_find_repo_root_explicit_linked_worktree_resolves_main_root(tmp_path: Path) -> None:
+    """Issue #648 review: an explicit --repo pointing at a linked worktree must
+    also resolve to the shared main root, not the linked worktree's own
+    toplevel.  The orchestrator's state is shared — there is no per-worktree
+    state directory — so --repo <linked-worktree> would silently target a
+    phantom state dir without this."""
     from charlie_work.paths import find_repo_root
 
     repo_root, linked_wt = _init_minimal_linked_worktree(tmp_path)
@@ -90,6 +122,8 @@ def test_find_repo_root_explicit_linked_worktree_resolves_main_root(tmp_path: Pa
 
 
 def test_find_repo_root_from_subdirectory_of_linked_worktree(tmp_path: Path) -> None:
+    """Issue #648 review: find_repo_root from a *subdirectory* of a linked
+    worktree must still resolve to the shared main root."""
     from charlie_work.paths import find_repo_root
 
     repo_root = tmp_path / "repo"
@@ -118,6 +152,13 @@ def test_find_repo_root_from_subdirectory_of_linked_worktree(tmp_path: Path) -> 
 
 
 def test_find_repo_root_no_redirect_honors_linked_worktree(tmp_path: Path) -> None:
+    """Issue #1600: ``find_repo_root(..., redirect_to_main_worktree=False)`` from
+    inside a linked git worktree must return the linked worktree's own root, not
+    the shared main root.  Read-only diagnostics (e.g. ``ast-equivalence-check``)
+    need to inspect the worktree they were invoked from, not the main checkout.
+    The default (``redirect_to_main_worktree=True``) still redirects for
+    state-mutating commands — that behaviour is covered by
+    ``test_find_repo_root_resolves_shared_root_from_linked_worktree`` above."""
     from charlie_work.paths import find_repo_root
 
     repo_root = tmp_path / "repo"
@@ -132,6 +173,7 @@ def test_find_repo_root_no_redirect_honors_linked_worktree(tmp_path: Path) -> No
     )
     try:
         resolved = find_repo_root(linked_wt, redirect_to_main_worktree=False)
+        # Must resolve to the linked worktree's own root, NOT the main root.
         assert resolved == linked_wt.resolve()
         assert resolved != repo_root.resolve()
     finally:
@@ -145,6 +187,9 @@ def test_find_repo_root_no_redirect_honors_linked_worktree(tmp_path: Path) -> No
 
 
 def test_find_repo_root_no_redirect_in_main_worktree_unchanged(tmp_path: Path) -> None:
+    """Issue #1600: ``redirect_to_main_worktree=False`` in the *main* worktree
+    must still return the main root — the opt-out only matters for linked
+    worktrees, and must not perturb the main-worktree path."""
     from charlie_work.paths import find_repo_root
 
     repo_root = tmp_path / "repo"
@@ -154,6 +199,11 @@ def test_find_repo_root_no_redirect_in_main_worktree_unchanged(tmp_path: Path) -
 
 
 def test_find_repo_root_separate_git_dir_main_worktree(tmp_path: Path) -> None:
+    """Issue #648 review MAJOR 1: a --separate-git-dir repo's main worktree
+    must resolve to the *working tree* root (where the code lives), not the
+    external git dir's container.  The shared-root resolution detects the main
+    worktree (--git-dir == --git-common-dir) and returns None, so
+    --show-toplevel is used and returns the working tree root."""
     from charlie_work.paths import find_repo_root
 
     repo_root = tmp_path / "repo"
@@ -169,6 +219,7 @@ def test_find_repo_root_separate_git_dir_main_worktree(tmp_path: Path) -> None:
     (repo_root / "README.md").write_text("hello\n", encoding="utf-8")
     run(["git", "add", "README.md"])
     run(["git", "commit", "-m", "initial commit"])
+    # The external dir's parent must NOT be returned as the repo root.
     resolved = find_repo_root(repo_root)
     assert resolved == repo_root.resolve()
     assert resolved != external_git.parent.resolve()

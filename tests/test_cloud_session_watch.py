@@ -1,3 +1,5 @@
+"""The watcher against a real local origin, with the cloud session played by a second clone."""
+
 from __future__ import annotations
 
 import json
@@ -211,6 +213,8 @@ def test_unusable_outcome_is_rejected(rig: Rig) -> None:
 
 
 def _rework_session(rig: Rig, seen: dict[str, str]) -> Callable[[], None]:
+    """A session that pushes a commit and reports it the way the rework brief asks."""
+
     def session() -> None:
         if seen:
             return
@@ -409,6 +413,7 @@ def test_start_that_raises_is_a_failed_start(rig: Rig) -> None:
 
 
 def _diverge_origin_branch(rig: Rig) -> None:
+    """Another clone pushes work to the dispatched branch, so the worktree's push is not a fast-forward."""
     root = rig.worktree.parent
     other = root / "other"
     _git(root, "clone", "--quiet", str(root / "origin.git"), "other")

@@ -1,3 +1,14 @@
+"""Tests for the #1717 post-merge outcome attribution scans and their
+delegate lane. The scans (``post_merge_attribution_scan``) are plain
+functions driven by a minimal app double that carries only the attributes
+they reach (gh probes, config's required checks, state paths, the host
+clock seam, a real WriteGate and the real ``_record_event`` forwarding
+shape) -- the same surface the other per-pass lanes touch. The delegate
+(``orchestration.post_merge_attribution._maybe_post_merge_attribution``)
+is exercised for its gates (dry-run, no-PR backend) and its per-scan
+exception containment.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -20,6 +31,8 @@ RUN_PENDING = {"name": "ci-build", "status": "in_progress", "conclusion": None}
 
 
 class FakeProbeGitHub:
+    """gh double: canned probe payloads and PR lists, with a call log."""
+
     def __init__(
         self,
         *,
@@ -74,6 +87,7 @@ def make_app(
     dry_run: bool = False,
     merged: dict[str, Any] | None = None,
 ) -> SimpleNamespace:
+    """A minimal app double carrying exactly what the scans reach."""
     state_file = tmp_path / "state.json"
     state = load_state(state_file)
     if merged is not None:
@@ -112,7 +126,15 @@ def events_of(app: SimpleNamespace) -> list[dict[str, Any]]:
     return load_state(app.paths.state_file).get("events", [])
 
 
+# ---------------------------------------------------------------------------
+# Part 1: post-merge main-CI probe
+# ---------------------------------------------------------------------------
+
+
 def test_required_check_failure_is_recorded_against_the_merged_pr(tmp_path: Path) -> None:
+    """A required check failing on the merged PR's merge-commit SHA records
+    ``post_merge_main_ci_failure`` against the PR and its issue, and stamps
+    the entry's terminal probe outcome so it is never probed again."""
     gh = FakeProbeGitHub(checks=[CHECK_FAILED], runs=[CHECK_OK])
     app = make_app(
         tmp_path,
@@ -137,6 +159,8 @@ def test_required_check_failure_is_recorded_against_the_merged_pr(tmp_path: Path
 
 
 def test_clean_merge_records_no_event_and_stamps_clean(tmp_path: Path) -> None:
+    """Every run past pending with zero failures stamps ``clean`` and emits
+    nothing -- silence stays the no-op contract."""
     gh = FakeProbeGitHub(checks=[CHECK_OK, CHECK_OK_LINT], runs=[CHECK_OK])
     app = make_app(
         tmp_path,
@@ -153,6 +177,9 @@ def test_clean_merge_records_no_event_and_stamps_clean(tmp_path: Path) -> None:
 
 
 def test_pending_runs_record_nothing_and_burn_no_attempt(tmp_path: Path) -> None:
+    """A SHA whose runs are still running carries no outcome yet: nothing is
+    recorded, the attempt counter does not advance, and the entry is simply
+    re-probed on the next pass."""
     gh = FakeProbeGitHub(checks=[CHECK_OK], runs=[RUN_PENDING])
     app = make_app(
         tmp_path,
@@ -169,6 +196,9 @@ def test_pending_runs_record_nothing_and_burn_no_attempt(tmp_path: Path) -> None
 
 
 def test_non_required_failure_is_clean_but_any_failure_falls_back(tmp_path: Path) -> None:
+    """With a required list configured, only a failure in it is a defect; with
+    an empty list any failure counts (the merge gate cannot have been gating
+    on checks at all, so the report takes the whole failure)."""
     gh = FakeProbeGitHub(checks=[dict(CHECK_FAILED, name="flaky")], runs=[CHECK_OK])
     app = make_app(tmp_path, gh, required=("ci-build",), merged={"41": merged_entry(41, sha="s")})
     run_probe(app)
@@ -186,6 +216,8 @@ def test_non_required_failure_is_clean_but_any_failure_falls_back(tmp_path: Path
 
 
 def test_merge_commit_sha_falls_back_to_the_merged_rest_list(tmp_path: Path) -> None:
+    """A remote-lane merge records no ``merged_sha`` on the entry; the probe
+    resolves the SHA from ``merged_pr_list``'s REST ``mergeCommitOid``."""
     gh = FakeProbeGitHub(
         checks=[CHECK_FAILED],
         runs=[CHECK_OK],
@@ -206,6 +238,8 @@ def test_merge_commit_sha_falls_back_to_the_merged_rest_list(tmp_path: Path) -> 
 
 
 def test_unreadable_probes_spend_an_attempt_until_the_cap(tmp_path: Path) -> None:
+    """Both probe payloads unreadable (None) is inconclusive: the attempt
+    counter advances, and after the cap the entry stops being probed."""
     gh = FakeProbeGitHub(fail_check_runs=True, runs=[])
     app = make_app(
         tmp_path,
@@ -224,6 +258,8 @@ def test_unreadable_probes_spend_an_attempt_until_the_cap(tmp_path: Path) -> Non
 
 
 def test_per_pass_probe_cap_bounds_the_remote_calls(tmp_path: Path) -> None:
+    """Only PER_PASS_PROBE_CAP merged entries are probed per pass; the rest
+    queue up for the next pass rather than turning one pass into a storm."""
     gh = FakeProbeGitHub(checks=[CHECK_OK], runs=[CHECK_OK])
     merged = {str(number): merged_entry(number, sha=f"sha-{number}") for number in range(41, 48)}
     app = make_app(tmp_path, gh, required=("ci-build",), merged=merged)
@@ -237,6 +273,8 @@ def test_per_pass_probe_cap_bounds_the_remote_calls(tmp_path: Path) -> None:
 
 
 def test_terminal_entries_are_never_probed_again(tmp_path: Path) -> None:
+    """A stamped terminal outcome (failure) takes the entry out of the
+    rotation: a later pass makes no remote calls and emits nothing."""
     gh = FakeProbeGitHub(checks=[CHECK_FAILED], runs=[CHECK_OK])
     app = make_app(
         tmp_path,
@@ -261,7 +299,15 @@ def test_terminal_entries_are_never_probed_again(tmp_path: Path) -> None:
     assert events == []
 
 
+# ---------------------------------------------------------------------------
+# Part 2: follow-up attribution
+# ---------------------------------------------------------------------------
+
+
 def test_followup_revert_mention_is_attributed_once(tmp_path: Path) -> None:
+    """An open PR whose title names a merged PR ('Reverts #41') records
+    ``post_merge_followup_attribution`` with the matched text, stamps the
+    merged entry's ledger, and never repeats the pair on later passes."""
     gh = FakeProbeGitHub(
         open_prs=[
             {"number": 90, "title": "Reverts #41", "body": "undoes the merge from earlier"},
@@ -286,6 +332,8 @@ def test_followup_revert_mention_is_attributed_once(tmp_path: Path) -> None:
 
 
 def test_fix_and_followup_references_in_the_body_are_attributed(tmp_path: Path) -> None:
+    """The trigger class covers fix/follow-up mentions in the body, and a
+    reference to a number with no merged entry is ignored."""
     gh = FakeProbeGitHub(
         open_prs=[
             {
@@ -307,6 +355,8 @@ def test_fix_and_followup_references_in_the_body_are_attributed(tmp_path: Path) 
 
 
 def test_reference_to_an_unmerged_live_issue_is_not_attributed(tmp_path: Path) -> None:
+    """'fixes #42' pointing at a PR still in flight (or any number without a
+    merged tracked entry) carries no attribution."""
     gh = FakeProbeGitHub(
         open_prs=[{"number": 92, "title": "fixes #42", "body": None}],
     )
@@ -326,7 +376,14 @@ def test_reference_to_an_unmerged_live_issue_is_not_attributed(tmp_path: Path) -
     assert "post_merge_followups" not in load_state(app.paths.state_file)["prs"]["41"]
 
 
+# ---------------------------------------------------------------------------
+# The delegate lane's gates and containment
+# ---------------------------------------------------------------------------
+
+
 def test_lane_skips_dry_run_and_non_pr_backends(tmp_path: Path) -> None:
+    """dry-run (the reports the writes feed are not consumed there) and a
+    no-PR backend must leave the gh surface untouched."""
     gh = FakeProbeGitHub(
         checks=[CHECK_FAILED],
         runs=[CHECK_OK],
@@ -355,6 +412,8 @@ def test_lane_skips_dry_run_and_non_pr_backends(tmp_path: Path) -> None:
 
 
 def test_lane_contains_one_scan_and_still_runs_the_other(tmp_path: Path) -> None:
+    """Each scan is independently contained: a raising CI probe must neither
+    kill the call nor block the follow-up scan's own event."""
     gh = FakeProbeGitHub(
         checks=[CHECK_FAILED],
         runs=[CHECK_OK],

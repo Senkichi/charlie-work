@@ -1,3 +1,10 @@
+"""``loop_pass_outcome``: the headline ok/message of a loop pass (extracted for #2763).
+
+The block was moved byte-for-byte out of ``orchestration.reap_loop._loop_body``
+to keep that module under the file-size cap; these pin every branch so the move
+cannot drift. The all-ok case is the control for each failure case.
+"""
+
 from __future__ import annotations
 
 import pytest

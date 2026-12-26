@@ -1,3 +1,14 @@
+"""Characterization of the dead-worker sweep's OPEN-PR routing (wave B, dws-1).
+
+Companion of ``test_dead_worker_sweep_characterization.py`` (the no-open-PR
+family). Pins CURRENT end-to-end routing of a dead ``dispatched`` Worker whose
+issue has an open PR: request_changes (reset, clean-exit no-op, completed
+outcome + review, blocked outcome), head advanced (review, refused review, no
+review callback), approved (+rework), unreviewed PR (advance, label-failure
+drift, pre-review merge-conflict rework), the dead-dispatched backstop, and the
+spine (nothing dispatched, live PID, dry-run).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -17,6 +28,10 @@ from _orphan_sweep_fixtures import _dead_worker_rework_bed, _write_outcome
 from charlie_work import rework_outcome
 from charlie_work.state import PASSIVE_OPEN_STATUS, load_state, save_state
 from charlie_work.command_result import CommandResult
+
+# ---------------------------------------------------------------------------
+# Open PR: request_changes verdict family
+# ---------------------------------------------------------------------------
 
 
 def _review_ok(pr_number: int) -> CommandResult:
@@ -148,6 +163,11 @@ def test_pr_request_changes_blocked_outcome_escalates(tmp_path: Path, monkeypatc
     assert events_of(paths, "orphaned_worker_recovered") == []
 
 
+# ---------------------------------------------------------------------------
+# Open PR: head advanced since the verdict
+# ---------------------------------------------------------------------------
+
+
 def _advance_head(gh: Any, sha: str = "def456") -> None:
     gh.prs[0]["headRefOid"] = sha
 
@@ -207,6 +227,11 @@ def test_pr_head_advanced_without_review_callback_drifts_then_no_op_escalates(
     assert events_of(paths, "orphaned_worker_routed_to_review") == []
 
 
+# ---------------------------------------------------------------------------
+# Open PR: approved verdict
+# ---------------------------------------------------------------------------
+
+
 def test_pr_approved_rework_status_auto_resets_to_rework(tmp_path: Path, monkeypatch) -> None:
     config, paths, gh, _ = _dead_worker_rework_bed(
         tmp_path, decision="approved", pr_state_status="rework_requested"
@@ -226,6 +251,11 @@ def test_pr_approved_rework_status_auto_resets_to_rework(tmp_path: Path, monkeyp
 def test_pr_approved_carried_forward_status_recovers_to_rework(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """#2135: carry-forward resets the PR status to ``approved`` mid-rework.
+
+    ``dispatched`` + ``approved`` can only be a post-approval rework, so a
+    dead worker must recover whatever the PR ``status`` says.
+    """
     config, paths, gh, _ = _dead_worker_rework_bed(
         tmp_path, decision="approved", pr_state_status="approved"
     )
@@ -248,6 +278,13 @@ def test_pr_approved_carried_forward_status_recovers_to_rework(
 def test_pr_approved_without_rework_status_drifts_unsafe_to_auto_reset(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """#2135 (supersedes #1109): no PR ``status`` at all no longer wedges.
+
+    ``dispatched`` + ``approved`` on the same head is a post-approval rework
+    whatever the PR ``status`` says, so the dead worker recovers instead of
+    drifting. The leaf name predates #2135 and is kept so the collect-only gate
+    sees the test as modified rather than removed.
+    """
     config, paths, gh, _ = _dead_worker_rework_bed(tmp_path, decision="approved")
     write_terminal_exit(
         tmp_path,
@@ -268,6 +305,7 @@ def test_pr_approved_without_rework_status_drifts_unsafe_to_auto_reset(
 def test_pr_approved_carried_forward_status_clean_exit_is_no_op(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """#2135: exit 0 on a carried-forward approved PR counts against the no-op cap."""
     config, paths, gh, _ = _dead_worker_rework_bed(
         tmp_path, decision="approved", pr_state_status="approved"
     )
@@ -288,6 +326,11 @@ def test_pr_approved_carried_forward_status_clean_exit_is_no_op(
 
 
 def test_pr_approved_head_advanced_routes_to_review(tmp_path: Path, monkeypatch) -> None:
+    """#2135: approved + live head != reviewed head takes the head-change route.
+
+    Before #2135 this arm fell into ``dead_worker_unsafe_to_auto_reset`` drift;
+    with status no longer consulted it must route through ``_head_changed``.
+    """
     config, paths, gh, _ = _dead_worker_rework_bed(tmp_path, decision="approved")
     _advance_head(gh)
 
@@ -336,6 +379,11 @@ def test_pr_approved_rework_clean_exit_is_no_op_escalation(tmp_path: Path, monke
     assert events_of(paths, "orphaned_worker_recovered") == []
     (drift,) = events_of(paths, "orphaned_worker_drift")
     assert drift["payload"]["reason"] == "dead_worker_clean_exit_no_op"
+
+
+# ---------------------------------------------------------------------------
+# Open PR: unreviewed (no verdict) and pre-review rework
+# ---------------------------------------------------------------------------
 
 
 def _unreviewed_pr_bed(tmp_path: Path, **pr_fields: Any):
@@ -402,6 +450,11 @@ def test_pr_unreviewed_merge_conflict_routes_to_pre_review_rework(
     assert events_of(paths, "orphaned_worker_advanced_to_pr_open") == []
 
 
+# ---------------------------------------------------------------------------
+# Open PR: dead-dispatched backstop
+# ---------------------------------------------------------------------------
+
+
 def test_pr_armed_drift_past_backstop_window_is_reaped_to_escalated(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -419,6 +472,11 @@ def test_pr_armed_drift_past_backstop_window_is_reaped_to_escalated(
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "dead_dispatched_worker_reap"
     assert len(events_of(paths, "dead_dispatched_worker_reaped")) == 1
+
+
+# ---------------------------------------------------------------------------
+# Spine
+# ---------------------------------------------------------------------------
 
 
 def test_sweep_with_nothing_dispatched_writes_no_events(tmp_path: Path, monkeypatch) -> None:
@@ -452,5 +510,14 @@ def test_sweep_dry_run_gates_state_and_events_not_the_injected_github_client(
 
     assert issue_entry(paths, 1176) == before
     assert load_state(paths.state_file).get("events", []) == []
+    # Issue #2226: sweep label writes now route through the WriteGate, which
+    # owns dry-run suppression uniformly — a dry-run sweep writes no labels
+    # to the injected client ("not the injected github client": the gate,
+    # not ``gh.dry_run``, is what suppresses them). In production
+    # ``gh.dry_run`` suppressed the same writes at the transport layer, so
+    # this is an earlier no-op of the same effective behavior.
+    # The leaf name is load-bearing: the collect-only gate (issue #1538)
+    # fails a rename outright — a removed leaf must reappear verbatim in a
+    # sibling module, and only an operator exemption waives it.
     assert gh.labels_added == []
     assert gh.labels_removed == []

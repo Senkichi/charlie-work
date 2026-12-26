@@ -1,3 +1,14 @@
+"""Test impact selection in charlie-work's CI (TIS-CW-1).
+
+The nightly shards build coverage maps, the ``map`` job merges them into the
+one ``ci-fleet-map`` artifact, shard 1 of every pull request (and merge-queue
+draft) records a shadow selection, and ``ci-fleet-bisect.yml`` answers the
+nightly triage's dispatches. The workflow files must agree with the ci-fleet
+code that dispatches, polls and downloads them, so these tests import it.
+Step bodies run under bash with fake ``gh``, ``uv`` and ``uvx``
+(``_ci_step_runner``).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -21,6 +32,8 @@ PYTEST = (
     "--splitting-algorithm duration_based_chunks --durations-path .test_durations "
     "--junit-xml=pytest-junit-{g}.xml"
 )
+# Logs one line per call: the argv, then the recorder context it ran under.
+# `map prepare` answers with CRLF line ends, as it does under Git Bash.
 SHIM = r"""#!/usr/bin/env bash
 { printf '%s' NAME; printf ' %s' "$@"; printf ' ctx=%s\n' "${CI_FLEET_LEDGER_CONTEXT:-}"; } >> "$FAKE_CMD_LOG"
 case "$*" in
@@ -67,6 +80,9 @@ def _shard(tmp_path: Path, **env: str) -> tuple:
     return result, log.read_text(encoding="utf-8").splitlines()
 
 
+# --- the shard step ------------------------------------------------------------------------
+
+
 def test_a_pull_request_s_first_shard_records_a_shadow_selection(tmp_path: Path) -> None:
     result, cmds = _shard(tmp_path, EVENT_NAME="pull_request")
     assert result.returncode == 0, result.stderr
@@ -95,6 +111,8 @@ def test_other_shards_and_events_run_the_shard_unwrapped(
 def test_the_nightly_shard_runs_in_map_mode(tmp_path: Path) -> None:
     result, cmds = _shard(tmp_path, EVENT_NAME="schedule", GROUP="2")
     assert result.returncode == 0, result.stderr
+    # No --store-durations: map-mode timings must not balance the shards (#2924);
+    # the plain "Refresh test durations" step is the one writer.
     assert cmds == [
         "uv run --no-sync ci-fleet map prepare ctx=nightly",
         f"{PYTEST.format(g=2)} -p ci_fleet.selection.map_mode ctx=nightly",
@@ -147,6 +165,8 @@ def test_the_shard_step_wiring() -> None:
     assert shard["permissions"] == {"contents": "read", "actions": "read"}
     [checkout] = _uses(shard, "actions/checkout@")
     depth = checkout["with"]["fetch-depth"]
+    # Full history for the selector's diff on shard 1 of a PR. The string '0'
+    # is truthy in an expression, so `&& '0' ||` yields it; a number 0 would not.
     assert "'0'" in depth and "matrix.group == 1" in depth and "pull_request" in depth
 
 
@@ -154,6 +174,9 @@ def test_every_uv_run_after_the_map_install_keeps_it() -> None:
     for step in JOBS["tests-shard"]["steps"]:
         run = str(step.get("run", ""))
         assert "uv run " not in run.replace("uv run --no-sync ", ""), step.get("name")
+
+
+# --- locating the map ----------------------------------------------------------------------
 
 
 def _locate(tmp_path: Path, **env: str):
@@ -213,14 +236,26 @@ def test_the_nightly_shard_timeout_allows_map_mode(
     assert result.outputs["shard_timeout"] == timeout
 
 
+# --- building and merging the map ----------------------------------------------------------
+
+
 def test_the_nightly_shards_build_their_maps() -> None:
     assert "schedule" in _triggers(WF)
     shard = JOBS["tests-shard"]
     for name in ("Map mode", "Build the shard map"):
         assert "github.event_name == 'schedule'" in _step(shard, name)["if"]
     install = _step(shard, "Map mode")["run"]
+    # No version constraint (ci-fleet break 10): `uv sync --frozen` above
+    # installed the locked ci-fleet, and the two installed-ci-fleet guards in
+    # tests/test_ci_fleet_floor_guard.py and
+    # tests/test_runner_allocation_deferred_demand.py pin the suite to it. A
+    # pin like `~=0.7.0` downgrades that venv below the lock only in the
+    # nightly (0.8.0 -> 0.7.8: `version("ci-fleet") != _locked()`, and 0.7.x
+    # ships no `ci_fleet.spill`); the constraint-free install adds just the
+    # map extra and keeps the locked wheel.
     assert 'uv pip install "ci-fleet[map]"' in install
     assert "~=" not in install and "==" not in install
+    # Map mode never leaves the shard step (gap 47): no `--github-env` anywhere.
     assert "map prepare" not in install
     run = _step(shard, "Run test shard")["run"]
     assert "export CI_FLEET_MAP=1 COVERAGE_CORE=ctrace" in run
@@ -231,7 +266,7 @@ def test_the_nightly_shards_build_their_maps() -> None:
         if "--github-env" in str(st.get("run", ""))
     ]
     build = _step(shard, "Build the shard map")
-    assert "!cancelled()" in build["if"]
+    assert "!cancelled()" in build["if"]  # a failing nightly still maps what ran
     assert (
         '--map-sha "$SHA"' in build["run"] and '--out "map-shard-$GROUP.json.gz"' in build["run"]
     )
@@ -245,6 +280,7 @@ def test_the_nightly_shards_build_their_maps() -> None:
 
 
 def test_every_shard_uploads_the_ledger_spool() -> None:
+    # Ledger S1's CI artifact: shard 1's shadow selection record travels in it.
     shard = JOBS["tests-shard"]
     [spool] = [
         s
@@ -261,6 +297,7 @@ def test_every_shard_uploads_the_ledger_spool() -> None:
 
 
 def test_only_the_merged_map_carries_the_map_artifact_name() -> None:
+    # The ledger routes artifacts by name prefix.
     names = [
         s["with"]["name"] for job in JOBS.values() for s in _uses(job, "actions/upload-artifact@")
     ]
@@ -300,7 +337,7 @@ def test_the_map_job_merges_and_uploads_the_map() -> None:
     assert set(job["needs"]) == {"coverage", "tests-shard"}
     assert "always()" in job["if"] and "github.event_name == 'schedule'" in job["if"]
     assert "inputs.map" in job["if"]
-    assert "map" not in JOBS["Tests"]["needs"]
+    assert "map" not in JOBS["Tests"]["needs"]  # never part of the required check
     [download] = _uses(job, "actions/download-artifact@")
     assert download["with"]["pattern"] == "map-shard-*"
     assert download["with"]["path"] == COMPLETE["env"]["MAPS_DIR"]
@@ -314,6 +351,9 @@ def test_the_map_job_merges_and_uploads_the_map() -> None:
     assert upload["with"]["name"] == map_import.ARTIFACT_NAME
     assert upload["with"]["path"] == map_import.MAP_FILE_NAME
     assert upload["with"]["retention-days"] == 30
+
+
+# --- the bisect workflow -------------------------------------------------------------------
 
 
 class _Gh:
@@ -349,7 +389,7 @@ def test_bisect_inputs_are_exactly_what_triage_dispatches() -> None:
     inputs = _triggers(BISECT)["workflow_dispatch"]["inputs"]
     assert set(inputs) == sent
     assert {k for k, v in inputs.items() if v.get("required")} == sent - {"seed"}
-    assert set(_triggers(BISECT)) == {"workflow_dispatch"}
+    assert set(_triggers(BISECT)) == {"workflow_dispatch"}  # never a second nightly
 
 
 def test_bisect_run_name_and_artifact_match_the_poller() -> None:
@@ -382,6 +422,7 @@ def test_bisect_runs_and_installs_where_the_suite_does() -> None:
     assert [s["uses"] for s in _uses(job, "astral-sh/setup-uv@")] == [
         s["uses"] for s in _uses(shard, "astral-sh/setup-uv@")
     ]
+    # Each bisect step syncs exactly as the shards do: pytest is in an extra.
     install = _step(shard, "Install dependencies")["run"]
     assert f'--sync "{install}"' in _step(job, "Bisect")["run"]
 

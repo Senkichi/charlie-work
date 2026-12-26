@@ -1,3 +1,5 @@
+"""The last small fleet.json readers go through the typed registry (issue #3480)."""
+
 from __future__ import annotations
 
 import json

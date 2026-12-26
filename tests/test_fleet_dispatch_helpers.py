@@ -1,3 +1,10 @@
+"""Leaf-helper tests: repo selection, snapshots, pass-activity, watchdog probe, ci_fleet guard.
+
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1) --
+bodies are verbatim relocations; shared helpers and the autouse hermeticity
+fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -34,6 +41,7 @@ from charlie_work.github import GitHubError
 
 
 def test_ci_fleet_guard_clean_src_tree_is_inert(tmp_path: Path) -> None:
+    """A clean src/ tree must let allocation proceed normally."""
     repo = _make_ci_fleet_git_repo(tmp_path)
     module_file = repo / "src" / "ci_fleet" / "__init__.py"
 
@@ -45,8 +53,15 @@ def test_ci_fleet_guard_clean_src_tree_is_inert(tmp_path: Path) -> None:
 
 
 def test_ci_fleet_guard_detects_dirty_src_tree(tmp_path: Path) -> None:
+    """Issue #927: the guard must fire when src/ has uncommitted changes.
+
+    This is the positive-control test: a guard whose tests only exercise the
+    clean path can pass forever while the dirty path is broken.
+    """
     repo = _make_ci_fleet_git_repo(tmp_path)
     module_file = repo / "src" / "ci_fleet" / "__init__.py"
+    # Uncommitted addition under src/ -- the same shape as an agent editing
+    # planner.py in the live ci_fleet tree.
     (repo / "src" / "ci_fleet" / "planner.py").write_text("x = 1", encoding="utf-8")
 
     check = _real_ci_fleet_worktree_dirty(module_file)
@@ -60,8 +75,18 @@ def test_ci_fleet_guard_detects_dirty_src_tree(tmp_path: Path) -> None:
 def test_ci_fleet_guard_editable_install_outside_site_packages_still_checked(
     tmp_path: Path,
 ) -> None:
+    """Issue #1511 regression guard: the site-packages short-circuit must not
+    suppress the dirty check for a real editable install whose ``__file__``
+    is NOT under site-packages.
+
+    An editable install's resolved origin points at the source tree (e.g.
+    ``<checkout>/src/ci_fleet/__init__.py``), never inside site-packages.
+    The guard must still walk up to ``.git`` and detect uncommitted ``src/``
+    changes in that tree -- the original #927 behavior.
+    """
     repo = _make_ci_fleet_git_repo(tmp_path)
     module_file = repo / "src" / "ci_fleet" / "__init__.py"
+    # Dirty an uncommitted file under src/ -- the #927 positive-control shape.
     (repo / "src" / "ci_fleet" / "planner.py").write_text("x = 1", encoding="utf-8")
 
     check = _real_ci_fleet_worktree_dirty(module_file)
@@ -72,6 +97,7 @@ def test_ci_fleet_guard_editable_install_outside_site_packages_still_checked(
 
 
 def test_ci_fleet_guard_git_failure_is_inert(tmp_path: Path, monkeypatch: Any) -> None:
+    """A git error must make the guard a no-op, not a hard stop."""
     repo = _make_ci_fleet_git_repo(tmp_path)
     module_file = repo / "src" / "ci_fleet" / "__init__.py"
 
@@ -83,6 +109,7 @@ def test_ci_fleet_guard_git_failure_is_inert(tmp_path: Path, monkeypatch: Any) -
             error="git exploded",
         )
 
+    # Accept the positional `command` argument and ignore it.
     def _failing_run_captured(
         command: list[str], *, cwd: Path | str, timeout_seconds: int
     ) -> RunResult:
@@ -98,6 +125,7 @@ def test_ci_fleet_guard_git_failure_is_inert(tmp_path: Path, monkeypatch: Any) -
 
 
 def test_ci_fleet_guard_no_git_is_inert(tmp_path: Path) -> None:
+    """A wheel install or missing .git must not block allocation."""
     pkg = tmp_path / "pkg" / "ci_fleet"
     pkg.mkdir(parents=True)
     module_file = pkg / "__init__.py"
@@ -113,11 +141,26 @@ def test_ci_fleet_guard_no_git_is_inert(tmp_path: Path) -> None:
 def test_ci_fleet_guard_wheel_in_venv_nested_in_worktree_is_inert(
     tmp_path: Path,
 ) -> None:
+    """Issue #1511: a wheel install under ``.venv/site-packages`` nested inside
+    a git worktree must not flag the worktree's own uncommitted ``src/`` as
+    ci_fleet dirty.
+
+    Reproduces the false positive: ``ci_fleet`` resolves to a wheel inside the
+    worktree's ``.venv/Lib/site-packages``, the walk-up from there finds the
+    worktree's own ``.git``, and the guard treats the entire active checkout
+    as "the ci_fleet dependency tree" -- flagging it dirty for any uncommitted
+    ``src/`` file, regardless of whether it touches ci_fleet at all. The fix
+    short-circuits to inert before the walk-up when the resolved module path
+    is under a ``site-packages``/``dist-packages`` directory.
+    """
+    # A git worktree (the standard ``git worktree add`` + ``uv venv`` layout)
+    # with a clean committed tree, then a dirty unrelated ``src/`` file added.
     worktree = _make_ci_fleet_git_repo(tmp_path)
     unrelated_src = worktree / "src" / "charlie_work" / "config.py"
     unrelated_src.parent.mkdir(parents=True, exist_ok=True)
     unrelated_src.write_text("x = 1", encoding="utf-8")
 
+    # ci_fleet is a wheel install inside the worktree's own .venv/site-packages.
     wheel_pkg = worktree / ".venv" / "Lib" / "site-packages" / "ci_fleet"
     wheel_pkg.mkdir(parents=True)
     module_file = wheel_pkg / "__init__.py"
@@ -176,7 +219,16 @@ def test_count_fleet_runners_skips_repo_on_unreadable_response(
     """Issue #756: a repo whose runner query is unreadable (the
     self-hosted-runners read raises GitHubError, e.g. because the boundary
     raises on empty-stdout-success) must land in skipped_repos, not silently contribute
-    0 to total_runners/total_busy_runners."""
+    0 to total_runners/total_busy_runners.
+
+    Before the #756 fix, ``GitHub.run()`` could return a bare ``None`` for
+    this case, which ``runners_data.get(...) if runners_data else []``
+    coerced to "this repo has zero runners" -- feeding decide_autoscale() a
+    false reading that looks identical to a genuinely idle repo. The
+    surrounding ``except (GitHubError, Exception)`` here already routes any
+    raised exception to skipped_repos; this test proves that contract holds
+    end to end.
+    """
     repo_root = tmp_path / "repo1"
     repo_root.mkdir()
     (repo_root / ".git").mkdir()
@@ -212,6 +264,8 @@ def test_fleet_has_configured_repos_false_with_empty_registry(tmp_path: Path) ->
 
 
 def test_fleet_has_configured_repos_false_with_no_registry_file(tmp_path: Path) -> None:
+    """A fleet.json that was never written (fresh host, nothing registered
+    yet) must read the same as an explicitly empty registry."""
     assert _fleet_has_configured_repos(str(tmp_path / "never-written"), None) is False
 
 
@@ -232,6 +286,9 @@ def test_is_fleet_pass_active_true_on_dispatch() -> None:
 def test_lane_failure_state_path_falls_back_to_default_without_registry_entry(
     tmp_path: Path,
 ) -> None:
+    """Without a recorded state_dir (a repo that has never registered
+    successfully), _lane_failure_state_path falls back to the conventional
+    default location so the failure is still recorded somewhere findable."""
     repo_root = tmp_path / "repo"
     entry: dict[str, Any] = {"repo_root": str(repo_root)}
 
@@ -241,6 +298,10 @@ def test_lane_failure_state_path_falls_back_to_default_without_registry_entry(
 
 
 def test_lane_failure_state_path_prefers_registry_state_dir(tmp_path: Path) -> None:
+    """_lane_failure_state_path uses the registry's recorded state_dir when
+    present — the common case for a repo that previously registered
+    successfully and only later started failing (e.g. self-deploy version
+    skew, the actual 2026-07-29 shape)."""
     repo_root = tmp_path / "repo"
     recorded_state_dir = tmp_path / "custom-state"
     entry = {"repo_root": str(repo_root), "state_dir": str(recorded_state_dir)}
@@ -251,6 +312,7 @@ def test_lane_failure_state_path_prefers_registry_state_dir(tmp_path: Path) -> N
 
 
 def test_probe_fleet_watchdog_parses_enabled_state() -> None:
+    """probe_fleet_watchdog maps the 'Scheduled Task State' field to armed."""
     from charlie_work.fleet_dispatch import probe_fleet_watchdog
 
     enabled_output = (
@@ -284,8 +346,10 @@ def test_probe_fleet_watchdog_parses_enabled_state() -> None:
 
 
 def test_probe_fleet_watchdog_unknown_on_missing_field_and_non_windows() -> None:
+    """An unparseable or non-Windows probe degrades to armed=None, never False."""
     from charlie_work.fleet_dispatch import probe_fleet_watchdog
 
+    # No 'Scheduled Task State' line -> cannot determine.
     with patch("charlie_work.fleet_dispatch.sys") as mock_sys:
         mock_sys.platform = "win32"
         probe = probe_fleet_watchdog(
@@ -295,6 +359,7 @@ def test_probe_fleet_watchdog_unknown_on_missing_field_and_non_windows() -> None
         )
     assert probe.armed is None
 
+    # schtasks query failure (task missing) -> unknown, not False.
     with patch("charlie_work.fleet_dispatch.sys") as mock_sys:
         mock_sys.platform = "win32"
         probe = probe_fleet_watchdog(
@@ -304,6 +369,7 @@ def test_probe_fleet_watchdog_unknown_on_missing_field_and_non_windows() -> None
         )
     assert probe.armed is None
 
+    # Non-Windows -> not probed, unknown.
     with patch("charlie_work.fleet_dispatch.sys") as mock_sys:
         mock_sys.platform = "linux"
         probe = probe_fleet_watchdog()
@@ -311,6 +377,7 @@ def test_probe_fleet_watchdog_unknown_on_missing_field_and_non_windows() -> None
 
 
 def test_select_repos_all_sorted_by_last_seen() -> None:
+    """All repos sort by oldest last_seen first."""
     registry = {
         "repos": {
             "owner/repo1": {
@@ -319,7 +386,7 @@ def test_select_repos_all_sorted_by_last_seen() -> None:
             },
             "owner/repo2": {
                 "repo_root": "/path/to/repo2",
-                "last_seen": "2026-07-07T09:00:00Z",
+                "last_seen": "2026-07-07T09:00:00Z",  # Oldest
             },
             "owner/repo3": {
                 "repo_root": "/path/to/repo3",
@@ -336,6 +403,7 @@ def test_select_repos_all_sorted_by_last_seen() -> None:
 
 
 def test_select_repos_empty_registry() -> None:
+    """An empty registry selects no repos."""
     registry = {"repos": {}}
 
     selected = parse_registry(
@@ -346,6 +414,7 @@ def test_select_repos_empty_registry() -> None:
 
 
 def test_select_repos_explicit_subset() -> None:
+    """Explicit repos return exactly that subset in given order."""
     registry = {
         "repos": {
             "owner/repo1": {"repo_root": "/path/to/repo1", "last_seen": "2026-07-07T10:00:00Z"},
@@ -362,6 +431,7 @@ def test_select_repos_explicit_subset() -> None:
 
 
 def test_select_repos_explicit_subset_skips_missing() -> None:
+    """Selection skips keys that don't exist in the registry."""
     registry = {
         "repos": {
             "owner/repo1": {"repo_root": "/path/to/repo1", "last_seen": "2026-07-07T10:00:00Z"},
@@ -377,6 +447,7 @@ def test_select_repos_explicit_subset_skips_missing() -> None:
 
 
 def test_select_repos_without_last_seen_goes_last() -> None:
+    """Repos without last_seen are sorted last (treated as newest)."""
     registry = {
         "repos": {
             "owner/repo1": {
@@ -385,6 +456,7 @@ def test_select_repos_without_last_seen_goes_last() -> None:
             },
             "owner/repo2": {
                 "repo_root": "/path/to/repo2",
+                # No last_seen
             },
             "owner/repo3": {
                 "repo_root": "/path/to/repo3",
@@ -403,10 +475,17 @@ def test_select_repos_without_last_seen_goes_last() -> None:
 def test_take_fleet_snapshot_detects_delta_with_devin_sessions_dir_override(
     tmp_path: Path,
 ) -> None:
+    """_take_fleet_snapshot uses the resolved sessions_dir, not the default.
+
+    Regression for the review of issue #707: _repo_state_dirs built the
+    sessions dir from layout.sessions_dir_default, so a devin.sessions_dir
+    override produced no snapshot signal and no fleet delta.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=None)
 
+    # Global fleet layer overrides the sessions dir.
     (fleet_dir / "config.yaml").write_text(
         "devin:\n  sessions_dir: custom-sessions\n",
         encoding="utf-8",
@@ -441,6 +520,12 @@ def test_take_fleet_snapshot_detects_delta_with_devin_sessions_dir_override(
 def test_take_fleet_snapshot_detects_delta_on_worker_outcome_file(
     tmp_path: Path,
 ) -> None:
+    """cw#1771 steps 4-6: a fresh ``.worker-outcome.json`` under a repo's
+    worktrees dir must register as a fleet-wide delta on its own, mirroring
+    the sessions-dir-override regression test above for the same reason --
+    without this, a clean handoff is invisible to the fleet supervisor until
+    live_count also drops, forcing a wait on the full_pass_interval fallback.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=None)
@@ -472,10 +557,18 @@ def test_take_fleet_snapshot_detects_delta_on_worker_outcome_file(
 def test_take_fleet_snapshot_skips_repo_with_malformed_config(
     tmp_path: Path,
 ) -> None:
+    """A repo with an unparseable per-repo config does not crash _take_fleet_snapshot.
+
+    Regression for the review of issue #707: _take_fleet_snapshot's new
+    load_layered_config call caught only ConfigError and OSError, so a
+    malformed orchestrator.config.yaml (which raises yaml.YAMLError) crashed
+    the fleet supervisor at startup.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=None)
 
+    # Plant a malformed YAML file that yaml.safe_load cannot parse.
     (repo / "orchestrator.config.yaml").write_text(
         "devin:\n  sessions_dir: [unclosed\n",
         encoding="utf-8",
@@ -498,6 +591,12 @@ def test_take_fleet_snapshot_skips_repo_with_malformed_config(
 def test_take_fleet_snapshot_skips_repo_with_null_repo_root(
     tmp_path: Path,
 ) -> None:
+    """A registry entry with repo_root: null is a stale entry and is skipped.
+
+    Issue #3348: a null root must never be loaded against the process cwd —
+    the entry stays in the snapshot keyed by its state_dir with config=None,
+    exactly like a root that is not a directory.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=None)
@@ -521,6 +620,11 @@ def test_take_fleet_snapshot_skips_repo_with_null_repo_root(
 def test_idle_fleet_snapshot_parses_config_once_until_a_layer_file_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Idle ticks must not re-parse the layered YAML for every repo (#3063).
+
+    Structural pin: N unchanged snapshots cost one config load per repo, and
+    editing a layer file (new mtime/size) invalidates exactly that cache entry.
+    """
     from charlie_work import fleet_dispatch
 
     fleet_dir = tmp_path / "fleet"
@@ -563,6 +667,7 @@ def test_idle_fleet_snapshot_parses_config_once_until_a_layer_file_changes(
 def test_snapshot_config_cache_sees_a_same_size_same_mtime_replacement(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A layer file swapped by rename that keeps mtime and size must re-parse (#3063)."""
     import os
 
     from charlie_work import fleet_dispatch

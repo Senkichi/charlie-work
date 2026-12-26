@@ -1,3 +1,5 @@
+"""Direct tests for the Reviewer dispatch apply shell."""
+
 from __future__ import annotations
 
 import json

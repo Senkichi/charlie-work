@@ -1,3 +1,9 @@
+"""HttpAdapter against a scripted connection: no network (ADR-0006).
+
+The connection is injected via ``connection_factory``; the autouse conftest
+guard makes a forgotten injection fail instead of dialling api.github.com.
+"""
+
 from __future__ import annotations
 
 import http.client
@@ -40,7 +46,7 @@ def test_rest_get_builds_an_authenticated_request_and_returns_a_response() -> No
     out = _send(_adapter(conn), GET)
     assert isinstance(out, Response) and out.ok and out.adapter == "http"
     assert out.json() == {"n": 1}
-    assert out.header("x-ratelimit-remaining") == "9"
+    assert out.header("x-ratelimit-remaining") == "9"  # names are lower-cased
     method, path, body, headers = conn.requests[0]
     assert (method, path, body) == ("GET", "/repos/o/r/pulls/1?state=all", None)
     assert headers["Authorization"] == "Bearer tok"
@@ -193,7 +199,7 @@ def test_etag_conditional_get_serves_a_304_from_the_cache_as_a_200() -> None:
     conn = FakeConn(
         [
             FakeRaw(200, {"ETag": '"abc"', "Link": link}, b'{"n": 1}'),
-            FakeRaw(304, {"ETag": '"abc"'}, b""),
+            FakeRaw(304, {"ETag": '"abc"'}, b""),  # a 304 may omit Link
             FakeRaw(304, {"ETag": '"abc"', "Link": '<fresh>; rel="next"'}, b""),
         ]
     )
@@ -204,7 +210,10 @@ def test_etag_conditional_get_serves_a_304_from_the_cache_as_a_200() -> None:
     assert second.status == 200 and second.json() == {"n": 1}
     assert conn.requests[0][3].get("If-None-Match") is None
     assert conn.requests[1][3]["If-None-Match"] == '"abc"'
+    # The 304 omitted Link, so the cached one is served with the cached body:
+    # paginate_rest reads the served headers to keep following pages.
     assert second.header("link") == link
+    # A 304 that does carry Link wins over the cached one.
     third = _send(adapter, GET)
     assert isinstance(third, Response) and third.header("link") == '<fresh>; rel="next"'
 
@@ -248,6 +257,8 @@ MUTATION = GraphQLRequest.of(
 
 @pytest.mark.parametrize("body", [b"<html>ok</html>", b"", b"[1, 2]"])
 def test_a_2xx_graphql_mutation_with_a_malformed_body_is_never_fallback_eligible(body) -> None:
+    # The server answered 2xx, so the mutation may have been applied. An
+    # ADAPTER_DEFECT would fall back to gh and replay it ([gt-fix-r1] F3/B1).
     out = _send(_adapter(FakeConn([FakeRaw(200, body=body)])), MUTATION)
     assert isinstance(out, TransportFailure)
     assert out.kind is FailureKind.SENT_NO_RESPONSE
@@ -260,6 +271,7 @@ def test_a_2xx_graphql_query_with_a_malformed_body_stays_an_adapter_defect() -> 
 
 
 def _socketpair_conn(script: list) -> tuple[FakeConn, socket.socket]:
+    """A FakeConn whose ``sock`` is a real socket; returns the peer end too."""
     ours, peer = socket.socketpair()
     conn = FakeConn(script)
     conn.sock = ours  # type: ignore[assignment]
@@ -269,9 +281,9 @@ def _socketpair_conn(script: list) -> tuple[FakeConn, socket.socket]:
 def test_socket_dropped_detects_a_peer_closed_idle_socket() -> None:
     ours, peer = socket.socketpair()
     try:
-        assert http_adapter_module._socket_dropped(ours) is False
+        assert http_adapter_module._socket_dropped(ours) is False  # idle and live
         peer.close()
-        assert http_adapter_module._socket_dropped(ours) is True
+        assert http_adapter_module._socket_dropped(ours) is True  # EOF is readable
     finally:
         ours.close()
         peer.close()
@@ -282,7 +294,7 @@ def test_socket_dropped_treats_a_closed_or_fd_less_socket_correctly() -> None:
     peer.close()
     ours.close()
     assert http_adapter_module._socket_dropped(ours) is True
-    assert http_adapter_module._socket_dropped(object()) is False
+    assert http_adapter_module._socket_dropped(object()) is False  # test double
 
 
 def test_a_pooled_socket_the_server_closed_is_discarded_and_a_fresh_one_is_used() -> None:
@@ -290,11 +302,11 @@ def test_a_pooled_socket_the_server_closed_is_discarded_and_a_fresh_one_is_used(
     fresh = FakeConn([FakeRaw(201, body=b"{}")])
     adapter = HttpAdapter(connection_factory=lambda host, timeout: fresh)
     adapter._checkin(stale)
-    peer.close()
+    peer.close()  # the server idle-closed the keep-alive connection
     out = _send(adapter, POST)
     assert isinstance(out, Response) and out.status == 201
-    assert stale.requests == [] and stale.closed
-    assert len(fresh.requests) == 1
+    assert stale.requests == [] and stale.closed  # the dead socket never carried it
+    assert len(fresh.requests) == 1  # the mutation was sent exactly once
     stale.sock = None
 
 

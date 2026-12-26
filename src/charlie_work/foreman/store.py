@@ -1,3 +1,18 @@
+"""Foreman discovery and scaffolding.
+
+``list_foremen`` is the read every other subsystem starts from: it returns
+the directories under ``foremen/`` that pass the name check and the
+containment check, sorted. ``scaffold_foreman`` is what ``charlie gang new``
+calls — it creates the one directory a foreman needs to exist
+(``charter.yaml``, ``instructions.md``, ``memory/``, ``turns/``, a paused
+``state.json``), either from built-in minimal documents or copied from a
+``--from`` directory.
+
+The fleet registry is read through the typed registry reader — a foreman's
+``repos`` entry must name a registered key, so the keys are all this layer
+needs.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -47,15 +62,22 @@ Standing instructions for this foreman's model call. Shared partials under
 
 
 def registered_repo_keys(fleet_dir: Path) -> tuple[str, ...]:
+    """The repo keys of the fleet registry (``fleet.json``), sorted.
+
+    A missing or corrupt registry yields no keys — charter validation then
+    reports the charter's repo as unregistered rather than crashing.
+    """
     registry = read_fleet_registry(str(fleet_dir))
     return tuple(sorted({repo.key for repo in registry.repos} | set(registry.malformed_keys)))
 
 
 def list_foremen(fleet_dir: Path) -> tuple[tuple[str, Path], ...]:
+    """Every foreman as ``(name, resolved_dir)``, sorted by name."""
     return tuple((path.name, path) for path in list_foreman_dirs(fleet_dir))
 
 
 def resolve_foreman(fleet_dir: Path, name: str) -> Result[Path]:
+    """Resolve ``foremen/<name>``, requiring it to exist as a directory."""
     try:
         path = foreman_dir(fleet_dir, name)
     except ValueError as exc:
@@ -71,12 +93,22 @@ def scaffold_foreman(
     *,
     from_dir: Path | None = None,
 ) -> Result[Path]:
+    """Create ``foremen/<name>/`` with a charter, instructions, and paused state.
+
+    ``from_dir``, when given, supplies ``charter.yaml`` and
+    ``instructions.md`` to copy verbatim; otherwise built-in minimal
+    documents are written. Refuses an existing foreman or an invalid name.
+    """
     try:
         root = foreman_dir(fleet_dir, name)
     except ValueError as exc:
         return Result(error=str(exc))
     if root.exists():
         return Result(error=f"foreman {name!r}: already exists at {root}")
+    # Read and decode --from sources BEFORE any mkdir: a seed that cannot be
+    # read or decoded is an error value, never a half-scaffolded charterless
+    # foreman that blocks retry (a UnicodeDecodeError out of read_text is not
+    # an OSError — it must be named here).
     copied: dict[str, str] | None = None
     if from_dir is not None:
         copied = {}
@@ -104,6 +136,7 @@ def scaffold_foreman(
             write_text_atomic(
                 root / INSTRUCTIONS_FILENAME, _INSTRUCTIONS_TEMPLATE.format(name=name)
             )
+        # The foreman-state store is not the orchestrator's gated mutator layer —
         # write-gate-exempt(issue=3117): name-matched only, no write_gate receiver here.
         saved = save_state(root, ForemanState())
         if not saved.ok:

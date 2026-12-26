@@ -1,3 +1,11 @@
+"""Shared helpers for the ``test_janitor_*`` sibling modules.
+
+Split out of ``tests/test_janitor.py`` (issue #1558, Track 1): the config /
+PR-dict / check-summary builders and the temp-git-repo initializer shared by
+the janitor test siblings. A dedicated fixture module, not ``conftest.py``
+(graft H).
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -19,6 +27,7 @@ _STALE_REQUIRED = ("Tests passed", "Pre-commit")
 
 
 def _init_repo(repo_root: Path) -> None:
+    """Initialize a git repo with a single commit."""
     repo_root.mkdir(parents=True, exist_ok=True)
     subprocess.run(
         ["git", "init", "--initial-branch=main"], cwd=repo_root, check=True, capture_output=True
@@ -74,10 +83,12 @@ def _green_checks() -> list[dict]:
 
 
 def _test_adequacy_config(**overrides) -> TestAdequacyConfig:
+    """Build a TestAdequacyConfig with overrides for testing."""
     return TestAdequacyConfig(**overrides)
 
 
 def _test_pr(**overrides) -> dict:
+    """Build a minimal PR dict for test-adequacy testing."""
     base = {
         "number": 123,
         "body": "Closes #123.",

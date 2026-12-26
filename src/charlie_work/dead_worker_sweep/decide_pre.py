@@ -1,3 +1,11 @@
+"""The pre-lock phase: everything the sweep decides while it may still touch the network.
+
+``pre_flow`` mirrors the first half of ``_detect_and_handle_orphaned_workers``:
+stale live-PID handoffs, the open-PR map, the no-open-PR triage, salvage pushes,
+branch-head probes, pre-review rework routing (#439), the unverdicted-PR label
+read (#1128) and live-handoff candidate resolution (#1867).
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -23,6 +31,7 @@ _EMPTY_TRIAGE = NoPrTriage(issues={}, fates={}, escalations={}, deferred={}, rec
 
 
 def dead_orphans(facts: SweepFacts) -> tuple[int, ...]:
+    """Dispatched issues whose worker PID is gone, in state order."""
     found: list[int] = []
     for key, entry in (facts.snapshot.get("issues") or {}).items():
         if not isinstance(entry, dict) or entry.get("status") != "dispatched":
@@ -58,6 +67,7 @@ def _salvage_flow(
     orphans: tuple[int, ...],
     pr_by_issue: Mapping[int, Mapping[str, Any]],
 ) -> Flow:
+    """#1248: publish stranded commits. Returns ``(events, heads)``."""
     events: list[tuple[str, dict[str, Any]]] = []
     heads: dict[int, str | None] = {
         n: (pr_by_issue[n].get("headRefOid") if n in pr_by_issue else None) for n in orphans
@@ -91,6 +101,8 @@ def _salvage_flow(
                 heads[number] = result.new_remote_sha
         elif result.error:
             payload["error"] = result.error
+            if result.push_transient is not None:
+                payload["push_transient"] = result.push_transient
             events.append(("salvage_push_failed", payload))
     return tuple(events), heads
 
@@ -101,6 +113,7 @@ def _pre_review_flow(
     pr_by_issue: Mapping[int, Mapping[str, Any]],
     heads: Mapping[int, str | None],
 ) -> Flow:
+    """#439: route dead workers with stuck pre-review PRs to rework. Returns the refreshed clock."""
     now = yield ReadClock()
     stale_minutes = facts.config.watchdog.pre_review_rework_stale_minutes
     for number in orphans:
@@ -124,6 +137,7 @@ def _unreviewed_flow(
     pr_by_issue: Mapping[int, Mapping[str, Any]],
     heads: Mapping[int, str | None],
 ) -> Flow:
+    """#1128: active labels of dead-worker PRs that carry no verdict yet."""
     waiting: list[int] = []
     for number in orphans:
         if number not in pr_by_issue:

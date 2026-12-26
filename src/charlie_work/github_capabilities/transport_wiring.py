@@ -1,3 +1,13 @@
+"""Build the per-``GitHub`` ``GuardedTransport`` (ADR-0006).
+
+One place assembles the guard from the ``GitHub`` instance's breaker state,
+runtime knobs, pass-deadline hook and owner/repo resolver. Everything that can
+change after construction (the pass-deadline predicate, ``time.sleep``,
+``random.uniform``, the runtime's retry knobs) is read live through a lambda,
+so arming a deadline or patching a clock after ``GitHub(...)`` still takes
+effect, exactly as it did when ``run`` read them per call.
+"""
+
 from __future__ import annotations
 
 import random
@@ -25,6 +35,8 @@ _DEFAULT_LONG_CALL_TIMEOUT_SECONDS = 120.0
 
 @dataclass(frozen=True)
 class _DefaultRuntime:
+    """Stand-in for ``runtime=None``: HTTP with the default retry knobs."""
+
     gh_transport: str = "http"
     gh_max_retries: int = _DEFAULT_MAX_RETRIES
     gh_retry_base_seconds: float = _DEFAULT_RETRY_BASE_SECONDS
@@ -33,6 +45,13 @@ class _DefaultRuntime:
 
 
 class _LiveBreaker:
+    """``BreakerPort`` that resolves ``gh._circuit_breaker_state`` on every call.
+
+    The state object is replaced wholesale by ``reset``-style code and by
+    tests (``object.__setattr__(gh, "_circuit_breaker_state", ...)``), so the
+    guard must not hold a stale reference.
+    """
+
     def __init__(self, gh: "GitHub") -> None:
         self._gh = gh
 
@@ -70,6 +89,7 @@ def etag_cache_path(runtime: object | None, repo_root: Path) -> Path:
 
 
 def build_guarded_transport(gh: "GitHub") -> GuardedTransport:
+    """The guard for *gh*; ``gh.adapters`` overrides the real adapters (tests)."""
     runtime = gh.runtime if gh.runtime is not None else _DefaultRuntime()
     adapters = gh.adapters
     if adapters is None:
@@ -84,6 +104,8 @@ def build_guarded_transport(gh: "GitHub") -> GuardedTransport:
         check = gh._pass_deadline_exceeded
         return bool(check is not None and check())
 
+    # Issue #2442: one observed budget per token across every client and
+    # process on this host, unless the governor's kill switch is off.
     shared = (
         SharedBudgetFile(layout.github_budget_path())
         if getattr(runtime, "github_budget_governor", True)

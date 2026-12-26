@@ -1,3 +1,11 @@
+"""Tests for issue #1460: review_delta.py (reconstruct, new_bumps, suppression).
+
+No AST, no scan_tree, no line-count arithmetic is exercised or asserted here
+by design -- this module's whole point is proving the review section reasons
+about *member-bearing* bumps/entries, never raw diff line volume (the
+behavioral no-LOC corollary test at the bottom).
+"""
+
 from __future__ import annotations
 
 from charlie_work.attachment_contracts.baseline import BASELINE_FILENAME
@@ -8,6 +16,10 @@ from charlie_work.attachment_contracts.review_delta import (
     reconstruct_baseline_head_text,
 )
 from charlie_work.janitor import iter_diff_files
+
+# ---------------------------------------------------------------------------
+# reconstruct_baseline_head_text
+# ---------------------------------------------------------------------------
 
 _BASE_TEXT = "line1\nline2\nline3\nline4\nline5\n"
 
@@ -59,6 +71,8 @@ def test_reconstruct_newly_added_file_returns_added_content() -> None:
 
 
 def test_reconstruct_context_mismatch_returns_none() -> None:
+    """A hunk claiming context that doesn't match base_text -> None, never a
+    silently-wrong reconstruction."""
     bogus_file_diff = "@@ -2,3 +2,4 @@\n THIS-IS-NOT-LINE2\n-line3\n+line3-changed\n line4\n"
 
     result = reconstruct_baseline_head_text(_BASE_TEXT, bogus_file_diff)
@@ -84,6 +98,11 @@ def test_reconstruct_deletion_only_hunk() -> None:
     result = reconstruct_baseline_head_text(_BASE_TEXT, file_diff)
 
     assert result == "line1\nline2\nline4\nline5\n"
+
+
+# ---------------------------------------------------------------------------
+# build_budget_findings: new_bumps + suppression logic
+# ---------------------------------------------------------------------------
 
 
 def _entry_dict(
@@ -145,6 +164,9 @@ def test_worker_bump_with_source_id_ack_is_blocking() -> None:
     blocking_entry, blocking_bump = section.blocking_bumps[0]
     assert blocking_entry.identity == "Foo"
     assert blocking_bump.ack == "dispatch:abc123"
+    # A worker-authored, non-external-ack bump does NOT suppress the
+    # saturated-touched row -- it's still frozen at its old ceiling as far as
+    # G4 is concerned.
     assert any(e.identity == "Foo" for e in section.saturated_touched)
 
 
@@ -168,7 +190,7 @@ def test_worker_bump_with_issue_ack_suppresses_saturated_row_and_no_blocking() -
 
 def test_saturated_touched_without_any_bump() -> None:
     base = _doc([_entry_dict("Foo", "src/foo.py", 10)])
-    head = _doc([_entry_dict("Foo", "src/foo.py", 10)])
+    head = _doc([_entry_dict("Foo", "src/foo.py", 10)])  # unchanged
 
     section = build_budget_findings(
         base_document=base,
@@ -215,7 +237,7 @@ def test_redirects_not_taken_filters_to_untaken_redirects() -> None:
     section = build_budget_findings(
         base_document=None,
         head_document=None,
-        changed_files=frozenset({"src/bar_extra.py"}),
+        changed_files=frozenset({"src/bar_extra.py"}),  # only Bar's redirect taken
         baseline_touched=False,
         advisories=advisories,
     )
@@ -223,10 +245,22 @@ def test_redirects_not_taken_filters_to_untaken_redirects() -> None:
     assert section.redirects_not_taken[0].identity == "Foo"
 
 
+# ---------------------------------------------------------------------------
+# Behavioral no-LOC corollary: a diff adding many non-member lines (comments/
+# docstrings) to a saturated host file with no bump -> no BLOCKING row. This
+# is what "no line-count logic anywhere in this codepath" reduces to
+# behaviorally: whether the diff added 2 lines or 2000 lines of comments is
+# irrelevant to blocking_bumps, which only ever reasons about bumps.
+# ---------------------------------------------------------------------------
+
+
 def test_large_comment_only_addition_to_saturated_file_yields_no_blocking() -> None:
     base = _doc([_entry_dict("Foo", "src/foo.py", 10)])
-    head = _doc([_entry_dict("Foo", "src/foo.py", 10)])
+    head = _doc([_entry_dict("Foo", "src/foo.py", 10)])  # no bump added
 
+    # changed_files simulates a diff that added hundreds of comment lines to
+    # src/foo.py -- irrelevant to this function, since it never reads line
+    # counts, only the changed_files set and baseline documents.
     changed_files = frozenset({"src/foo.py"})
 
     section = build_budget_findings(
@@ -238,6 +272,12 @@ def test_large_comment_only_addition_to_saturated_file_yields_no_blocking() -> N
     )
     assert section.blocking_bumps == ()
 
+
+# ---------------------------------------------------------------------------
+# reconstruct_baseline_dir_head (issue #1839): per-file map for the
+# .attachment-budgets/ directory layout -- models entry adds, deletes, and
+# renames, which the single-file reconstructor never had to.
+# ---------------------------------------------------------------------------
 
 _DIR = ".attachment-budgets"
 _META = '{\n "floor": 4\n}\n'
@@ -335,6 +375,8 @@ def test_dir_head_models_deleted_entry_file() -> None:
 
 
 def test_dir_head_models_entry_rename() -> None:
+    """A host-file rename re-keys the entry (the filename derives from its
+    content key) -- a pure rename section with no hunks moves the file."""
     diff = (
         "diff --git a/.attachment-budgets/entries/src/a.py/class--A.json "
         "b/.attachment-budgets/entries/src/b.py/class--B.json\n"
@@ -352,6 +394,8 @@ def test_dir_head_models_entry_rename() -> None:
 
 
 def test_dir_head_mismatched_hunk_returns_none() -> None:
+    """Context that doesn't match the base file -> None, never a silently
+    wrong reconstruction (same contract as the single-file variant)."""
     diff = (
         "diff --git a/.attachment-budgets/entries/src/a.py/class--A.json "
         "b/.attachment-budgets/entries/src/a.py/class--A.json\n"
@@ -370,6 +414,8 @@ def test_dir_head_mismatched_hunk_returns_none() -> None:
 
 
 def test_dir_head_modified_member_absent_from_base_returns_none() -> None:
+    """A diff section modifying a baseline member the base snapshot doesn't
+    contain is a stale/mismatched snapshot -- fail closed."""
     diff = (
         "diff --git a/.attachment-budgets/entries/src/ghost.py/class--G.json "
         "b/.attachment-budgets/entries/src/ghost.py/class--G.json\n"

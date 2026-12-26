@@ -32,7 +32,7 @@ def _serve_graphql(gh: GitHub, outcome) -> FakeTransport:
 
 def _route_issue_view_through(monkeypatch: pytest.MonkeyPatch, fake_run) -> None:
     def issue_view(self, number: int) -> dict:
-        return fake_run(self, ["issue", "view", str(number)])
+        return fake_run(self, number)
 
     monkeypatch.setattr(Issues, "issue_view", issue_view)
 
@@ -108,9 +108,7 @@ def test_are_issues_open_per_issue_fallback_covers_only_unresolved(
 
     _serve_graphql(gh, _graphql_response(body))
 
-    def fake_run(self, args, *, json_output=False, allow_failure=False, long_call=False):
-        assert args[:2] == ["issue", "view"]
-        number = int(args[2])
+    def fake_run(self, number: int):
         issue_view_calls.append(number)
         return {"number": number, "state": "OPEN"}
 
@@ -131,9 +129,7 @@ def test_are_issues_open_full_fallback_when_batch_yields_no_data(
 
     _serve_graphql(gh, Response(502, (), "HTTP 502", "http"))
 
-    def fake_run(self, args, *, json_output=False, allow_failure=False, long_call=False):
-        assert args[:2] == ["issue", "view"]
-        number = int(args[2])
+    def fake_run(self, number: int):
         issue_view_calls.append(number)
         return {"number": number, "state": "OPEN" if number != 2 else "CLOSED"}
 
@@ -155,8 +151,8 @@ def test_are_issues_open_emits_telemetry_for_partial_batch_fallback(
     def fake_log_event(state_path, kind, payload, **kwargs):
         events.append((kind, payload))
 
-    def fake_run(self, args, *, json_output=False, allow_failure=False, long_call=False):
-        return {"number": int(args[2]), "state": "CLOSED"}
+    def fake_run(self, number: int):
+        return {"number": number, "state": "CLOSED"}
 
     def answer(request):
         return _graphql_response(
@@ -216,9 +212,7 @@ def _telemetry_harness(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
         resolvable: dict[int, bool] = knobs["resolvable"]
         return {n: resolvable[n] for n in issue_numbers if n in resolvable}
 
-    def fake_run(self, args, *, json_output=False, allow_failure=False, long_call=False):
-        assert args[:2] == ["issue", "view"]
-        number = int(args[2])
+    def fake_run(self, number: int):
         issue_view_calls.append(number)
         return {"number": number, "state": knobs["view_states"].get(number, "CLOSED")}
 
@@ -332,9 +326,8 @@ def test_fleet_lifecycle_persistent_blocker_never_emits_warning(
     def fake_states(self, issue_numbers):
         return {n: True for n in issue_numbers if n != 361}
 
-    def fake_run(self, args, *, json_output=False, allow_failure=False, long_call=False):
-        assert args[:2] == ["issue", "view"]
-        return {"number": int(args[2]), "state": "CLOSED"}
+    def fake_run(self, number: int):
+        return {"number": number, "state": "CLOSED"}
 
     monkeypatch.setattr(GitHub, "_graphql_issue_states", fake_states)
     _route_issue_view_through(monkeypatch, fake_run)

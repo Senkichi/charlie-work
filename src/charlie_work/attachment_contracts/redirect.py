@@ -1,3 +1,18 @@
+"""G2: sibling-destination naming + pre-wired scaffold.
+
+`suggest` finds the nearest non-saturated same-kind sibling attachment point
+(fewest members, same package directory preferred) as the destination for new
+growth; when no such sibling exists it proposes a new module name derived
+structurally from the attachment point's own shape (its most recently defined
+member, its kind, its file's directory) — never a hand-maintained list of
+destination names.
+
+`scaffold` renders the sibling file's content (relevant imports + the
+registration wiring for the point's kind) so the caller only has to write the
+member body. It returns a `ScaffoldPlan` and writes nothing itself; callers
+(the hook, the CLI) decide whether and how to present or persist it.
+"""
+
 from __future__ import annotations
 
 from pathlib import PurePosixPath
@@ -18,6 +33,7 @@ def _package_dir(file: str) -> str:
 
 
 def _derive_verb(member_name: str) -> str:
+    """First underscore-separated token of a member name, or a safe fallback."""
     stripped = member_name.lstrip("_")
     token = stripped.split("_")[0] if stripped else ""
     return token or "extracted"
@@ -32,6 +48,14 @@ def _join(directory: str, filename: str) -> str:
 
 
 def _propose_new_module(point: AttachmentPoint) -> str:
+    """Derive a new sibling module path from the point's own shape.
+
+    class -> `<verb>_ops.py` beside the source file.
+    test_module -> `tests/<topic>/test_<topic>.py`.
+    typer_app / click_group / blueprint / migration_runner -> `<verb>_commands.py`
+    beside the source file (same shape as the class case: a verb pulled from
+    the point's most recently defined member).
+    """
     verb = _derive_verb(_last_member(point))
     directory = _package_dir(point.file)
     if point.kind == "test_module":
@@ -45,6 +69,7 @@ def _propose_new_module(point: AttachmentPoint) -> str:
 
 
 def suggest(point: AttachmentPoint, scan: ScanResult) -> Redirect:
+    """Nearest non-saturated same-kind sibling, else a proposed new module."""
     verdicts = saturate(scan.points, point.kind)
     saturated_keys = {(v.point.file, v.point.identity) for v in verdicts if v.saturated}
     point_dir = _package_dir(point.file)
@@ -91,6 +116,7 @@ def _class_name_for(verb: str) -> str:
 
 
 def scaffold(point: AttachmentPoint, redirect: Redirect, member_name: str) -> ScaffoldPlan:
+    """Render the redirect destination's content + registration wiring note."""
     kind: Kind = point.kind
     if kind in ("typer_app", "click_group"):
         content = (
@@ -128,7 +154,7 @@ def scaffold(point: AttachmentPoint, redirect: Redirect, member_name: str) -> Sc
             f"Import shared fixtures from the original test module ({point.file}) or its "
             "conftest as needed."
         )
-    else:
+    else:  # class, migration_runner fallback
         verb = _derive_verb(member_name)
         class_name = _class_name_for(verb)
         content = (

@@ -1,3 +1,11 @@
+"""Decision tables for the dead-session lane's per-session plans (issue #2111).
+
+Each test calls a pure plan function with plain facts: no ``gh``, filesystem, clock or
+state fixture. One block per arm of ``_reap_launch_failed`` / ``_reap_dead`` /
+reclaim. (Named ``test_dws_*`` so the dormant-module guard does not mistake this for
+a one-module-one-test file.)
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -36,9 +44,13 @@ NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
 STAMP = "2026-09-30T12:00:00Z"
 
 
+# -- _reap_launch_failed ----------------------------------------------------------
+
+
 @pytest.mark.parametrize(
     ("kind", "has_open_pr", "expected"),
     [
+        # classified, deterministic, no PR: persist, escalate, reap, restore (in order)
         (
             "worker_blocked",
             False,
@@ -49,16 +61,19 @@ STAMP = "2026-09-30T12:00:00Z"
                 RestoreRework(),
             ),
         ),
+        # deterministic but a PR is open: never escalates
         (
             "worker_blocked",
             True,
             (PersistFailure(LAUNCH_FAILURE_PERSIST_SOURCE), ReapSidecar(), RestoreRework()),
         ),
+        # ordinary kind: persisted, not escalated
         (
             "launch_failed",
             False,
             (PersistFailure(LAUNCH_FAILURE_PERSIST_SOURCE), ReapSidecar(), RestoreRework()),
         ),
+        # unclassified: nothing to persist, nothing to escalate
         (None, False, (ReapSidecar(), RestoreRework())),
         (None, True, (ReapSidecar(), RestoreRework())),
     ],
@@ -89,11 +104,16 @@ def test_unsafe_launch_failure_salvages_only_with_commits_ahead(ahead, expected)
     assert wants_salvage_from_unsafe(ahead_count=ahead) is expected
 
 
+# -- _reap_dead: classification --------------------------------------------------
+
+
 @pytest.mark.parametrize(
     ("is_completed", "unknown", "expected"),
     [
+        # completed: classify first (post-mortem after), log-tail matching skipped
         (True, False, DeadClassification(False, True, "unpublished_work")),
         (True, True, DeadClassification(False, True, "unpublished_work")),
+        # otherwise post-mortem first so worker_blocked can still escalate
         (False, False, DeadClassification(True, False, "stalled")),
         (False, True, DeadClassification(True, False, None)),
     ],
@@ -121,6 +141,9 @@ def test_dead_classification_background_exit_overrides_stalled_not_completed_or_
         ).fallback_kind
         == "unpublished_work"
     )
+
+
+# -- _reap_dead: reap steps -------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -167,6 +190,9 @@ def test_dead_reap_always_reaps_before_it_signals_or_reclaims():
         steps = plan_dead_reap(kind)
         assert steps.index(ReapSidecar()) < steps.index(WarnLiteralTmp())
         assert steps[-1] == ReclaimOrRoute()
+
+
+# -- reclaim ---------------------------------------------------------------------
 
 
 def test_reclaim_route_follows_open_pr_presence():
@@ -264,5 +290,7 @@ def test_open_pr_candidate_route_arms():
 
 
 def test_persist_source_constants_match_the_shell_audit_literals():
+    # dead_sessions.py passes these as string literals (the throttle-source audit
+    # guard rejects a variable); this keeps the plan's constants honest.
     assert LAUNCH_FAILURE_PERSIST_SOURCE == "dead_sessions_launch_failure"
     assert DEAD_REAP_PERSIST_SOURCE == "dead_sessions_reap"

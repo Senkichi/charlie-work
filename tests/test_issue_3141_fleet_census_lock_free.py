@@ -1,3 +1,31 @@
+"""Issue #3141: one repo's long state-lock hold must not freeze the other repos' launch gates.
+
+Two defects shared a root cause, fixed together:
+
+1. The fleet-wide live census (``fleet_live_counts.
+   count_fleet_live_sessions_with_adapter_kinds`` and
+   ``fleet_registry.count_fleet_live_reviews``) read every registered repo's
+   ``state.json`` through ``load_state_locked`` while holding the fleet
+   launch lock -- so a lane whose OWN reconcile held its state lock for a
+   long time froze every other lane's census (and therefore its launch
+   gate) for the whole hold. The census now reads through
+   ``state.read_state_snapshot`` (via ``live_session_count.
+   read_fleet_census_state``): a lock-free, non-mutating reader -- state
+   writes are atomic replaces, so it sees the last committed snapshot,
+   which is all a census needs. Unlike ``load_state`` it never quarantines
+   the file it reads and reports an unreadable file as ``None`` instead of
+   an empty state, so the census marks the repo skipped (with a warning +
+   ``fleet_census_state_unreadable`` event) and counts only its live
+   sidecars rather than silently counting 0 ghosts.
+2. ``advisory_file_lock``'s intra-process thread-lock stage was a bare
+   ``acquire()`` -- no timeout, no log line -- so the same-process wait
+   above waited forever and said nothing. It now shares the single
+   ``_LOCK_TIMEOUT_SECONDS`` budget with the cross-process file-lock stage
+   and raises ``StateLockBusy`` with the same warning on timeout; the
+   file-lock stage also always runs at least one acquisition attempt even
+   when the thread stage consumed the whole budget.
+"""
+
 from __future__ import annotations
 
 import json
@@ -27,6 +55,8 @@ from charlie_work.state import append_event, load_state, save_state, state_lock
 
 
 class _SidecarStub:
+    """Minimal ``iter_workers`` record: an issue number plus a liveness flag."""
+
     def __init__(
         self, issue_number: int, alive: bool = True, adapter_kind: str = "claude-code"
     ) -> None:
@@ -42,6 +72,14 @@ _OWN_PID = os.getpid()
 
 
 def _register_repo(fleet_dir: Path, tmp_path: Path, name: str) -> Path:
+    """Register ``owner/<name>`` in the fleet registry with one ghost worker
+    and one ghost reviewer in its ``state.json``; return the state file path.
+
+    A ghost is a dispatched state record whose recorded pid is alive (this
+    test process -- a ``None`` start time fails open on the identity check)
+    with no sidecar -- the corroboration path that used to read through the
+    repo's held state lock.
+    """
     repo_root = tmp_path / name
     (repo_root / ".git").mkdir(parents=True)
     state_dir = repo_root / ".var" / "charlie-work"
@@ -91,6 +129,12 @@ def _register_repo(fleet_dir: Path, tmp_path: Path, name: str) -> Path:
 
 
 def _hold_thread_lock_briefly(state_file: Path, seconds: float) -> threading.Timer:
+    """Hold ``state_file``'s intra-process lock, auto-releasing after ``seconds``.
+
+    The bounded hold doubles as the mutation gate: code that still waits on
+    the lock acquires it when the timer fires instead of deadlocking the
+    suite, and the elapsed-time assertion below then fails the test.
+    """
     held = state_module._thread_lock_for(state_file)
     held.acquire()
     release = threading.Timer(seconds, held.release)
@@ -106,6 +150,14 @@ def _release_held_thread_lock(state_file: Path, release: threading.Timer) -> Non
 
 
 class _ScriptedTime:
+    """``time``-module stand-in patched over ``state_module.time``.
+
+    ``monotonic()`` returns the scripted values in order, then keeps
+    returning the last one; ``sleep()`` advances the clock instantly. Any
+    other attribute delegates to the real ``time`` module so unrelated
+    uses inside the patched function keep working.
+    """
+
     def __init__(self, script: list[float]) -> None:
         self._script = iter(script)
         self.now = script[-1]
@@ -123,6 +175,10 @@ class _ScriptedTime:
 def test_fleet_live_review_census_does_not_wait_on_a_held_state_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """``count_fleet_live_reviews`` counts a repo's live sidecars and ghosts
+    from its last committed state WITHOUT waiting on that repo's held state
+    lock. The lock is released by timer so unfixed code (which blocks until
+    the release) is caught by the elapsed assertion, not by a deadlock."""
     fleet_dir = tmp_path / "fleet"
     state_file = _register_repo(fleet_dir, tmp_path, "a")
     monkeypatch.setattr(
@@ -143,12 +199,14 @@ def test_fleet_live_review_census_does_not_wait_on_a_held_state_lock(
         f"({elapsed:.2f}s) -- the ghost-corroboration read must be lock-free"
     )
     assert skipped == []
-    assert count == 2
+    assert count == 2  # one live review sidecar + one ghost reviewer
 
 
 def test_fleet_live_session_census_does_not_wait_on_a_held_state_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """``count_fleet_live_sessions_with_adapter_kinds`` is the worker-lane
+    twin: same held lock, same lock-free census read."""
     fleet_dir = tmp_path / "fleet"
     state_file = _register_repo(fleet_dir, tmp_path, "a")
     monkeypatch.setattr(
@@ -169,13 +227,16 @@ def test_fleet_live_session_census_does_not_wait_on_a_held_state_lock(
         f"({elapsed:.2f}s) -- the ghost-corroboration read must be lock-free"
     )
     assert skipped == []
-    assert total == 2
-    assert kinds == {"claude-code": 1}
+    assert total == 2  # one live session sidecar + one ghost worker
+    assert kinds == {"claude-code": 1}  # a ghost has no adapter kind
 
 
 def test_count_live_sessions_default_read_is_still_locked(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Callers that pass no ``state_snapshot`` keep the locked read: the
+    snapshot is opt-in for the fleet census, not a behavior change for the
+    per-repo cap paths."""
     monkeypatch.setattr("charlie_work.worker.iter_workers", lambda _dir, **_kw: [])
     state_file = tmp_path / "state.json"
     state_file.write_text(
@@ -203,6 +264,8 @@ def test_count_live_sessions_default_read_is_still_locked(
 def test_count_live_sessions_state_snapshot_read_is_lock_free(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A provided ``state_snapshot`` is used verbatim: no locked read and no
+    state read of any kind happens inside the counter."""
     monkeypatch.setattr("charlie_work.worker.iter_workers", lambda _dir, **_kw: [])
     state_file = tmp_path / "state.json"
     state_file.write_text(
@@ -232,12 +295,16 @@ def test_count_live_sessions_state_snapshot_read_is_lock_free(
             tmp_path / "sessions", state_file, WORKER_LANE, state_snapshot=snapshot
         )
         == 1
-    )
+    )  # the ghost worker from the provided snapshot
 
 
 def test_thread_lock_wait_is_bounded_and_reports(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """The intra-process thread-lock stage honours the SAME
+    ``_LOCK_TIMEOUT_SECONDS`` budget as the file-lock stage: on timeout it
+    logs the identical "Failed to acquire lock" warning and raises
+    ``StateLockBusy`` instead of waiting forever and saying nothing."""
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", 0.3)
     state_path = tmp_path / "state.json"
 
@@ -264,6 +331,18 @@ def test_thread_lock_wait_is_bounded_and_reports(
 def test_thread_and_file_lock_stages_share_one_timeout_budget(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Total wait across BOTH stages never exceeds ``_LOCK_TIMEOUT_SECONDS``:
+    a thread-lock wait that consumes most of the budget leaves the file-lock
+    retry loop only the remainder -- not a fresh full budget.
+
+    Pinned through a scripted clock instead of wall time: a bound on real
+    elapsed time has only the gap between the shared- and fresh-budget
+    totals as headroom, which a loaded CI runner can overshoot with a
+    single slow ``sleep(0.1)`` or ``lock_path.open()``. ``start`` reads
+    0.0 and the next read is 0.7, which is exactly what a held thread
+    lock releasing 70% into the budget looks like to the file stage;
+    every ``sleep`` advances the clock instantly.
+    """
     timeout = 1.0
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", timeout)
     state_path = tmp_path / "state.json"
@@ -289,6 +368,11 @@ def test_thread_and_file_lock_stages_share_one_timeout_budget(
         with state_module.advisory_file_lock(state_path):
             pass
 
+    # The file stage enters at fake-time 0.7 of a 1.0s budget, so its
+    # attempt-then-check loop runs at 0.7, 0.8, 0.9 and 1.0 -- four
+    # attempts (three for a check-first variant). A stage given its own
+    # fresh timeout instead of the shared ``start`` fits ~timeout / 0.1
+    # attempts (~10-11), so the bound sits well between the two.
     assert 3 <= len(attempts) <= 6, (
         f"file-lock stage made {len(attempts)} attempts on the 0.3s left "
         f"of the shared {timeout}s budget -- the shared-start "
@@ -301,6 +385,8 @@ def test_thread_and_file_lock_stages_share_one_timeout_budget(
 def test_thread_lock_acquired_within_timeout_behaves_normally(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A waiter whose thread-lock wait fits the budget proceeds exactly as
+    today: the context manager yields with the file lock held."""
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", 1.0)
     state_path = tmp_path / "state.json"
 
@@ -318,6 +404,16 @@ def test_thread_lock_acquired_within_timeout_behaves_normally(
 def test_exhausted_budget_still_gets_one_file_lock_attempt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The file-lock stage runs at least ONE acquisition attempt even when
+    the shared budget is already gone at stage entry.
+
+    A successful ``thread_lock.acquire(timeout=...)`` always returns before
+    the deadline, so the only entry shape with zero budget left is a zero
+    ``_LOCK_TIMEOUT_SECONDS`` (non-blocking probe): the thread stage passes
+    instantly and the file stage used to run its ``while elapsed <
+    timeout`` loop ZERO times before raising. The attempt-first loop
+    guarantees one real attempt instead.
+    """
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", 0.0)
     state_path = tmp_path / "state.json"
 
@@ -347,6 +443,9 @@ def test_exhausted_budget_still_gets_one_file_lock_attempt(
 
 
 def test_read_state_snapshot_returns_none_on_unreadable_state(tmp_path: Path) -> None:
+    """``read_state_snapshot`` reports failure instead of returning empty
+    state or quarantining: corrupt JSON and non-dict JSON both yield None,
+    and the file itself is left exactly as found (issue #3141)."""
     corrupt = tmp_path / "corrupt.json"
     corrupt.write_text("{ not json", encoding="utf-8")
     assert state_module.read_state_snapshot(corrupt) is None
@@ -362,6 +461,8 @@ def test_read_state_snapshot_returns_none_on_unreadable_state(tmp_path: Path) ->
 
 
 def test_read_state_snapshot_missing_and_healthy_files(tmp_path: Path) -> None:
+    """Missing file -> ``empty_state()`` (a repo that has not run); healthy
+    file -> the parsed, normalized state."""
     missing = tmp_path / "missing" / "state.json"
     assert state_module.read_state_snapshot(missing) == state_module.empty_state()
 
@@ -376,10 +477,38 @@ def test_read_state_snapshot_missing_and_healthy_files(tmp_path: Path) -> None:
 def test_fleet_census_reader_never_quarantines_a_concurrent_writer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A writer looping state_lock+save_state against the lock-free census
+    reader (``read_fleet_census_state``) must never produce a ``*.corrupt-*``
+    quarantine file and the state must stay intact.
+
+    Regression for the review's issue #310 finding: ``load_state`` under
+    this exact contention can hit a transient read failure after its short
+    retries and RENAME the healthy state file; ``read_state_snapshot``
+    only ever reads (a ``None`` result is a skip signal, not an error here).
+    Mirrors ``test_status_concurrent_writer_no_quarantine``.
+
+    Real contention is not a reliable failure trigger, so the reader thread
+    also gets an injected burst of exactly ``_LOAD_RETRY_ATTEMPTS``
+    consecutive ``PermissionError``s on its ``state.json`` opens -- the same
+    Windows sharing-violation shape a racing tmp+replace produces. That
+    exhausts the retry budget deterministically: the fix returns one
+    ``None`` (a skip signal), while the quarantining ``load_state`` it
+    replaced renames the file -- which the ``*.corrupt-*`` assertion below
+    then catches.
+    """
     state_file = tmp_path / "state.json"
     save_state(state_file, {"issues": {}, "prs": {}})
 
     iterations = 60
+    # Wall time here is stall-dominated, not work-dominated: each transient
+    # sharing violation parks its side for one retry-delay period on the read
+    # path and one replace-delay period on the write path, which is what made
+    # this test's duration a multiple of its useful work on loaded runners
+    # (ledger #3280). Shrink the backoffs -- the contract under test is
+    # "never quarantine, state stays intact", not the production delay
+    # timing. The injected burst below still injects exactly
+    # ``_LOAD_RETRY_ATTEMPTS`` failures, so the retry-exhaustion path is
+    # exercised identically.
     monkeypatch.setattr(state_module, "_LOAD_RETRY_DELAY_SECONDS", 0.01)
     monkeypatch.setattr(atomic_write, "REPLACE_DELAY_SECONDS", 0.01)
 
@@ -417,6 +546,10 @@ def test_fleet_census_reader_never_quarantines_a_concurrent_writer(
     def reader() -> None:
         for _ in range(iterations):
             try:
+                # The exact reader the fleet census uses; a transient None
+                # under contention (including the injected burst) is a
+                # legitimate "skip" signal, not an error -- only an exception
+                # or a quarantined file is a bug.
                 snapshot = read_fleet_census_state(state_file, "owner/test")
                 if snapshot is None:
                     none_reads.append(True)
@@ -450,6 +583,10 @@ def test_fleet_census_reader_never_quarantines_a_concurrent_writer(
 def test_fleet_census_unreadable_state_skips_corroboration_not_destructively(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A repo whose state.json is corrupt is marked skipped, contributes
+    only its live sidecars (ghost corroboration cannot run), leaves a
+    ``fleet_census_state_unreadable`` warning event, and -- crucially --
+    the corrupt file is NOT renamed or quarantined away."""
     fleet_dir = tmp_path / "fleet"
     state_file = _register_repo(fleet_dir, tmp_path, "a")
     state_file.write_text("{ not json", encoding="utf-8")
@@ -461,7 +598,7 @@ def test_fleet_census_unreadable_state_skips_corroboration_not_destructively(
     total, kinds, skipped = count_fleet_live_sessions_with_adapter_kinds(str(fleet_dir))
 
     assert skipped == ["owner/a"]
-    assert total == 1
+    assert total == 1  # the live sidecar; the ghost cannot be corroborated
     assert kinds == {"claude-code": 1}
     assert state_file.exists() and state_file.read_text(encoding="utf-8") == "{ not json", (
         "the census must never mutate the state file it samples"
@@ -476,6 +613,8 @@ def test_fleet_census_unreadable_state_skips_corroboration_not_destructively(
 def test_fleet_review_census_unreadable_state_skips_corroboration(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The review-lane twin of the worker-lane corrupt-state test: same
+    skip + sidecars-only + non-destructive contract."""
     fleet_dir = tmp_path / "fleet"
     state_file = _register_repo(fleet_dir, tmp_path, "a")
     state_file.write_text("{ not json", encoding="utf-8")
@@ -487,7 +626,7 @@ def test_fleet_review_census_unreadable_state_skips_corroboration(
     count, skipped = count_fleet_live_reviews(str(fleet_dir))
 
     assert skipped == ["owner/a"]
-    assert count == 1
+    assert count == 1  # the live sidecar; the ghost reviewer is not corroborated
     assert state_file.exists() and state_file.read_text(encoding="utf-8") == "{ not json"
     assert not list(state_file.parent.glob(f"{state_file.name}.corrupt-*"))
     assert query_events(state_file, kind="fleet_census_state_unreadable")

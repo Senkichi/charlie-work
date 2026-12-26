@@ -1,3 +1,18 @@
+"""Issue #2086: reviewer role chain in the no-remote local review lane.
+
+Two layers:
+
+* ``record_error_quota_hit`` -- the local lane has no ``reviewer_quota`` gate,
+  so a launch error matching the quota markers teaches the fleet ledger
+  directly. Covered directly: provider-stated reset clock (+ resume margin),
+  the ``quota_reset_hours`` fallback, and the no-selected-entry no-op.
+* ``_local_dispatch_reviewers`` -- chain-exhausted deferral (and its payload
+  key hygiene), launching the fallback entry with its own pins, and the
+  launch-time quota-hit ledger write.
+
+Fixture helpers are reinlined per file (the zero cross-test-import guard).
+"""
+
 from __future__ import annotations
 
 import json
@@ -37,6 +52,9 @@ def _restrict(entry: RoleEntry, until: datetime) -> None:
     role_quota_ledger.record_restriction(
         entry.harness, entry.model, until, reason="quota_exhausted", source="test"
     )
+
+
+# --- record_error_quota_hit (direct) -------------------------------------------
 
 
 def _chain_config() -> Any:
@@ -89,6 +107,7 @@ def test_error_quota_hit_falls_back_to_quota_reset_hours(error_text: str | None)
     after = datetime.now(UTC)
     until = role_quota_ledger.load_restrictions()[PRIMARY.key]
     window = timedelta(hours=RESET_HOURS)
+    # The ledger stores whole seconds (truncated), hence the 1s slack below.
     assert before + window - timedelta(seconds=1) <= until <= after + window
 
 
@@ -99,6 +118,8 @@ def test_error_quota_hit_restricts_the_entry_it_launched_on_not_the_primary() ->
 
     assert role_selection.record_error_quota_hit(selection, QUOTA_ERROR, config, source="t")
 
+    # Only the fallback it launched on; the primary's restriction was pre-existing
+    # in the selection's view and is not re-written by this call.
     assert set(role_quota_ledger.load_restrictions()) == {FALLBACK.key}
 
 
@@ -114,6 +135,9 @@ def test_error_quota_hit_is_a_noop_when_no_entry_was_selected() -> None:
     )
 
     assert role_quota_ledger.load_restrictions() == before
+
+
+# --- _local_dispatch_reviewers (app level) --------------------------------------
 
 
 def _local_app(tmp_path: Path) -> OrchestratorApp:
@@ -144,6 +168,7 @@ def _local_app(tmp_path: Path) -> OrchestratorApp:
 
 
 def _recorder(monkeypatch: pytest.MonkeyPatch, *, error: str | None = None) -> list[dict]:
+    """Replace every review launcher; successful launches write the sidecar a real one would."""
     calls: list[dict] = []
 
     def _launch(harness: str, kwargs: dict[str, Any]):
@@ -187,8 +212,10 @@ def test_chain_exhausted_defers_without_clobbering_skipped_pr_numbers(
     assert calls == []
     assert result["deferred_reason"] == "reviewer_chain_exhausted"
     assert result["launched"] == []
+    # ``skipped`` keeps its meaning (PR numbers left undispatched this pass) ...
     assert len(result["skipped"]) == 2
     assert all(isinstance(number, int) for number in result["skipped"])
+    # ... and the chain's per-entry payloads travel under their own key.
     assert [item["index"] for item in result["chain_skipped"]] == [0, 1]
     assert result["chain_retry_at"] == _z(soon)
     assert result["chain_length"] == 2
@@ -242,6 +269,7 @@ def test_launch_quota_hit_writes_the_launched_entry_to_the_ledger(
 
 
 def _arm_harness_auth_block(harness: str) -> None:
+    """Issue #2810: a dead harness credential, as the classifier records it."""
     outcome = role_quota_ledger.arm_harness_block(
         harness,
         base_window=role_quota_ledger.HARNESS_AUTH_BASE_WINDOW,
@@ -286,6 +314,7 @@ def test_exhausted_local_reviewer_chain_names_the_dead_credential_not_a_quota_wa
 def test_a_quota_only_exhausted_local_reviewer_chain_keeps_its_reason(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Control for the test above: the same chain exhausted by quota walls alone."""
     calls = _recorder(monkeypatch)
     later = datetime.now(UTC) + timedelta(hours=1)
     _restrict(PRIMARY, later)

@@ -1,3 +1,18 @@
+"""A boot-time dependency repair that synced must restart the supervisor (issue #2919).
+
+``heal_pending_sync_at_boot`` runs after the supervisor has imported everything,
+so a sync that replaces installed packages leaves this process on the old
+modules. These tests drive the *real* repair (only the ``git``/``uv`` subprocess
+seam is faked) through the real ``run_fleet_supervise`` and pin the acceptance
+cases: a repair that synced *and converged* requests a restart; a repair with
+nothing to do, a repair that failed, and a sync that exited 0 but left the drift
+probe at exit 1 do not (so neither a persistent sync failure nor a persistent
+non-convergence can become a restart loop).
+
+Kept apart from ``test_fleet_dispatch_boot_sync_repair.py``, which pins the
+ordering of the repair against the lock and the config load (issue #2312).
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -34,10 +49,12 @@ _WATCHDOG_KIND = "supervisor_restart_watchdog_disabled"
 _WATCHDOG_UNKNOWN = WatchdogProbe(armed=None, detail="not probed (mocked)")
 _WATCHDOG_DISARMED = WatchdogProbe(armed=False, detail="task 'charlie-fleet-pass' is Disabled")
 
-_PROBE_DRIFT = RunResult(1, "", "")
+_PROBE_DRIFT = RunResult(1, "", "")  # ``uv sync --locked --check --inexact``: "would change"
 _PROBE_CLEAN = RunResult(0, "", "")
 _PROBE_UV_ERROR = RunResult(2, "", "error: Failed to parse `uv.lock`", error="command exited 2")
-_PROBE_TIMED_OUT = RunResult(None, "", "", timed_out=True, error="command timed out after 30s")
+_PROBE_TIMED_OUT = RunResult(
+    None, "", "", timed_out=True, error="command timed out after 30s"
+)  # no exit code: neither clean nor drift
 _SYNC_OK = RunResult(0, "", "")
 _SYNC_FAILED = RunResult(1, "", "error: failed to build a wheel")
 
@@ -46,6 +63,8 @@ _SYNC_ARGV = ["uv", "sync", "--locked", "--inexact"]
 
 
 class _Run:
+    """The seams ``_supervise`` replaced, so a test can assert on what did NOT run."""
+
     def __init__(self, fleet_dir: Path, watchdog: WatchdogProbe) -> None:
         self.fleet_dir = fleet_dir
         self.lock = MagicMock(name="supervisor_lock")
@@ -75,6 +94,10 @@ def _supervise(
     watchdog: WatchdogProbe = _WATCHDOG_UNKNOWN,
     run: _Run | None = None,
 ) -> tuple[CommandResult, _Run]:
+    """Run ``run_fleet_supervise`` for one pass with ``heal`` as the boot repair.
+
+    Pass ``run`` to keep a handle on the seams when the call is expected to raise.
+    """
     run = run or _Run(tmp_path / "fleet", watchdog)
     for name, replacement in (
         ("try_acquire_supervisor_lock", lambda *_a, **_k: run.lock),
@@ -99,6 +122,14 @@ def _stub_repair(outcome: BootSyncRepair) -> Callable[..., BootSyncRepair]:
 def _real_repair(
     tmp_path: Path, responses: list[RunResult]
 ) -> tuple[Callable[..., BootSyncRepair], list[tuple[list[str], Path, int]]]:
+    """The real ``heal_pending_sync_at_boot`` over a fake ``git``/``uv`` runner.
+
+    Pointed at ``tmp_path`` (a checkout with a ``uv.lock`` and no marker, so the
+    ``uv sync --check`` probe decides) with its state root under ``tmp_path``
+    too, so the repair's events.db writes never reach the host's real state.
+    Returns the repair and the runner's *live* call log (``(argv, cwd, timeout)``
+    tuples): read it after the run, not at construction.
+    """
     (tmp_path / "uv.lock").write_text("", encoding="utf-8")
     runner, calls = _make_fake_runner(list(responses))
 
@@ -116,27 +147,38 @@ def _real_repair(
 
 
 def _boot_sync_events(tmp_path: Path) -> list[dict]:
+    """The ``self_deploy_boot_sync`` events the real repair wrote under ``tmp_path``."""
     state_path = layout.state_file_path(layout.default_state_root(tmp_path))
     return query_events(state_path, kind="self_deploy_boot_sync")
 
 
 def _exit_code(result: CommandResult, monkeypatch: pytest.MonkeyPatch) -> int:
+    """The process exit code ``cli.main`` derives from a ``fleet supervise`` result."""
     monkeypatch.setattr(cli, "run_fleet_supervise", lambda **_kwargs: result)
     monkeypatch.setattr(cli, "raise_supervisor_to_normal", lambda *_a, **_k: None, raising=False)
     return cli.main(["fleet", "supervise"])
 
 
 def test_boot_sync_is_a_member_of_the_restart_vocabulary() -> None:
+    """``restart_requested`` is derived from this set, so the reason must be in it."""
     assert BOOT_SYNC_EXIT_REASON in RESTART_EXIT_REASONS
 
 
 def test_synced_repair_requests_restart_before_config_load(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A repair that really synced exits for a restart, ahead of everything stale.
+
+    The process holds the pre-sync modules, so it must not go on to load config or
+    run a pass on them, and it must give back the supervisor lock it took so the
+    relaunched process can acquire it. The exit code is the one the
+    ``supervise-loop`` wrapper relaunches on.
+    """
     heal, calls = _real_repair(tmp_path, [_PROBE_DRIFT, _SYNC_OK, _PROBE_CLEAN])
 
     result, run = _supervise(tmp_path, monkeypatch, heal)
 
+    # detect drift -> sync -> confirm the sync converged (the restart's precondition)
     assert [c[0] for c in calls] == [_CHECK_ARGV, _SYNC_ARGV, _CHECK_ARGV]
     assert result.ok is True
     assert result.data["exit_reason"] == BOOT_SYNC_EXIT_REASON
@@ -150,10 +192,19 @@ def test_synced_repair_requests_restart_before_config_load(
 def test_sync_that_leaves_drift_does_not_request_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A sync that exits 0 but leaves the drift probe at exit 1 must not restart.
+
+    Restarting on ``uv sync`` exiting 0 alone would relaunch into the identical
+    sync on every boot when the probe keeps reporting drift (the wrapper's
+    relaunch cap retires one wrapper; the scheduled tick starts another), and the
+    fleet would never reach a pass. The supervisor must carry on into its pass
+    instead, and the non-convergence must be on the ``self_deploy_boot_sync`` event.
+    """
     heal, calls = _real_repair(tmp_path, [_PROBE_DRIFT, _SYNC_OK, _PROBE_DRIFT])
 
     result, run = _supervise(tmp_path, monkeypatch, heal)
 
+    # The behaviour first: it is what must hold, whatever commands got us here.
     assert result.data["restart_requested"] is False
     assert result.data["exit_reason"] == "max_passes"
     run.load_config.assert_called_once()
@@ -177,6 +228,12 @@ def test_sync_that_leaves_drift_does_not_request_restart(
 def test_inconclusive_post_sync_probe_still_requests_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, post_probe: RunResult
 ) -> None:
+    """Only exit 1 is drift: a post-sync probe that proves nothing keeps the restart.
+
+    The sync did succeed and replaced packages this process already imported, so
+    suppressing the restart on a probe timeout or a uv error would leave stale
+    modules in place for no reason.
+    """
     heal, calls = _real_repair(tmp_path, [_PROBE_DRIFT, _SYNC_OK, post_probe])
 
     result, run = _supervise(tmp_path, monkeypatch, heal)
@@ -201,6 +258,11 @@ def test_inconclusive_post_sync_probe_still_requests_restart(
 def test_unsynced_real_repair_does_not_request_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, responses: list[RunResult]
 ) -> None:
+    """Nothing to do and a failed sync both leave the install as it was.
+
+    A failed sync is the loop hazard: restarting on it would relaunch into the same
+    failing repair indefinitely. The supervisor must carry on into its pass instead.
+    """
     heal, _argv = _real_repair(tmp_path, responses)
 
     result, run = _supervise(tmp_path, monkeypatch, heal)
@@ -215,6 +277,7 @@ def test_unsynced_real_repair_does_not_request_restart(
 def test_deferred_repair_does_not_request_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Live workers defer the sync: nothing was installed, so nothing to reload."""
     deferred = BootSyncRepair(
         detected_via="marker", deferred=True, detail="2 live fleet runner(s) still active"
     )
@@ -229,6 +292,11 @@ def test_deferred_repair_does_not_request_restart(
 def test_restart_follows_synced_even_when_detail_is_also_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The restart is keyed on ``synced`` alone, not on ``detail is None``.
+
+    The previous ``if detail / elif synced`` shape would have let any future
+    ``detail`` on a synced outcome silently suppress the restart.
+    """
     outcome = BootSyncRepair(detected_via="probe", synced=True, detail="advisory note")
 
     result, run = _supervise(tmp_path, monkeypatch, _stub_repair(outcome))
@@ -240,6 +308,11 @@ def test_restart_follows_synced_even_when_detail_is_also_set(
 def test_disarmed_watchdog_is_alerted_on_a_boot_sync_restart(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The #604 watchdog-armed check covers this restart site like the other two.
+
+    Config is not loaded yet here, so there is no notify sink: the alert goes to
+    the console and the fleet ``events.db`` and never to ``_emit_fleet_transition``.
+    """
     outcome = BootSyncRepair(detected_via="probe", synced=True)
 
     result, run = _supervise(
@@ -257,6 +330,13 @@ def test_disarmed_watchdog_is_alerted_on_a_boot_sync_restart(
 def test_watchdog_probe_failure_still_releases_the_supervisor_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A raise between the repair and the restart exit must not strand the lock.
+
+    The probe runs inside ``boot_sync_restart_result`` *before* it releases the lock,
+    so on a raise the release comes from ``run_fleet_supervise``'s startup handler.
+    Without it a duplicate launch would see "already running" for the life of this
+    process. The error still propagates: the supervisor does not swallow it.
+    """
     run = _Run(tmp_path / "fleet", _WATCHDOG_UNKNOWN)
     run.probe.side_effect = RuntimeError("schtasks exploded")
     outcome = BootSyncRepair(detected_via="probe", synced=True)
@@ -269,6 +349,7 @@ def test_watchdog_probe_failure_still_releases_the_supervisor_lock(
 
 
 def test_unknown_watchdog_raises_no_alert(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Control for the test above: only a confirmed-disarmed watchdog alerts."""
     outcome = BootSyncRepair(detected_via="probe", synced=True)
 
     result, run = _supervise(tmp_path, monkeypatch, _stub_repair(outcome))

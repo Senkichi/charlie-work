@@ -1,3 +1,5 @@
+"""Read-only fleet commands load the registry-recorded config path (issue #3477)."""
+
 from __future__ import annotations
 
 import json

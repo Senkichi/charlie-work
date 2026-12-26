@@ -1,3 +1,12 @@
+"""Stage 5 of the live **Merge path**: the locked accounting write.
+
+Everything here happens inside one ``state_lock`` taken after the merge effects:
+``deadline_spent`` must be read after the irreversible merge (the pass budget may
+have run out during cleanup), and the counters it settles are read from the
+state the hand-off or merge just wrote. ``decide_accounting`` decides; this
+module only gathers its facts and writes the result.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -31,6 +40,7 @@ def settle_accounting(
     results: EffectResults,
     pr: dict[str, Any],
 ) -> Accounting:
+    """Decide and persist the failed-attempt counters, mergequeue stamps and events."""
     write_gate = require_write_gate(write_gate)
     state_file = app.paths.state_file
     live_head = pr.get("headRefOid")
@@ -72,13 +82,17 @@ def settle_accounting(
         if accounting.pr_status is not None:
             prs_entry["status"] = accounting.pr_status
             prs_entry["merged"] = True
+        # Issue #1401: both stamps live only while the PR stays in the mergequeue.
         if accounting.mergequeue_since is not None and accounting.mergequeue_head_sha is not None:
             prs_entry["mergequeue_since"] = accounting.mergequeue_since
             prs_entry["mergequeue_head_sha"] = accounting.mergequeue_head_sha
+            # #2440: every full pass re-proves the queued PR; the skip trusts it for 30 min.
             prs_entry["mergequeue_checked_at"] = ports.utc_now()
         else:
             for field_name in MERGEQUEUE_DWELL_FIELDS:
                 prs_entry.pop(field_name, None)
+        # Issue #2743: a counted queue revert rewrites the counter at the live
+        # head; any other pass leaves both fields untouched.
         if accounting.mergequeue_requeues is not None:
             prs_entry["consecutive_mergequeue_requeues"] = accounting.mergequeue_requeues
             prs_entry["mergequeue_requeues_head_sha"] = accounting.mergequeue_requeues_head_sha
@@ -90,6 +104,15 @@ def settle_accounting(
 
 
 def _record(write_gate: WriteGate, state: dict[str, Any], spec: EventSpec) -> dict[str, Any]:
+    """Emit one ``decide_accounting`` event through the gate, one literal call per kind.
+
+    The kind is deliberately *not* forwarded as a variable: the event-kind
+    guards (``test_event_kind_consumers``, ``test_instrumentation_event_kind_registry``)
+    resolve literal kinds, and a forwarded ``spec.kind`` would hide these three
+    kinds from them. A kind ``decide_accounting`` emits without a branch here
+    raises instead of being dropped; ``tests/test_merge_path_apply.py`` pins the
+    two sets equal.
+    """
     payload = dict(spec.payload)
     if spec.kind == "merge_ready":
         return write_gate.record_event(state, "merge_ready", payload)

@@ -1,3 +1,9 @@
+"""Regression tests for issue #1808: a dead reviewer whose terminal result
+event is a provider-side ``api_error`` (429/500/502/503/529) must not consume
+the per-PR dispatch attempt budget -- a provider outage otherwise walks every
+in-flight PR to ``max_review_dispatch_attempts_exceeded`` in parallel.
+"""
+
 from __future__ import annotations
 
 import json
@@ -61,6 +67,7 @@ class _Env:
         self.started = (datetime.now(UTC) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
 
     def plant_dead_reviewer(self, log_text: str, pr: int = PR) -> None:
+        """Simulate one claim (attempt +1) and a dead reviewer with ``log_text``."""
         with state_lock(self.state_file):
             st = load_state(self.state_file)
             prior = st["prs"].get(str(pr), {})
@@ -104,6 +111,7 @@ class _Env:
         return load_state(self.state_file)
 
     def dispatch_and_die(self, log_text: str) -> dict:
+        """One claim, one dead reviewer, one sweep; return the state."""
         self.plant_dead_reviewer(log_text)
         return self.sweep()
 
@@ -116,9 +124,9 @@ def test_three_consecutive_500s_leave_attempt_count_zero_and_arm_backoff(
         state = env.dispatch_and_die(_result_event(500))
         pr = state["prs"][str(PR)]
         assert pr["review_dispatch_attempt_count"] == 0
-        assert pr["review_dispatch_status"] is None
+        assert pr["review_dispatch_status"] is None  # rolled back, redispatchable
         assert pr["review_api_error_streak"] == n
-    assert state["reviewer_quota"]["probe_after"]
+    assert state["reviewer_quota"]["probe_after"]  # fleet-wide backoff armed
     outage = [e for e in state["events"] if e["kind"] == "review_provider_outage"]
     assert outage and outage[0]["payload"]["api_error_status"] == 500
 
@@ -127,7 +135,7 @@ def test_api_error_beyond_bound_starts_counting(tmp_path: Path) -> None:
     env = _Env(tmp_path)
     for _ in range(3):
         env.dispatch_and_die(_result_event(529))
-    state = env.dispatch_and_die(_result_event(529))
+    state = env.dispatch_and_die(_result_event(529))  # the (N+1)th
     pr = state["prs"][str(PR)]
     assert pr["review_dispatch_attempt_count"] == 1
     assert pr["review_dispatch_status"] == "review_dispatch_failed"
@@ -178,6 +186,7 @@ def _seed_streak(state_file: Path, pr_number: int, streak: int) -> None:
 
 
 def test_record_review_clears_api_error_streak(tmp_path: Path) -> None:
+    """A recorded remote-lane verdict proves the provider is healthy."""
     app, paths = _round_archive_app(tmp_path)
     _seed_streak(paths.state_file, _PR_NUMBER, 2)
     assert load_state(paths.state_file)["prs"][str(_PR_NUMBER)]["review_api_error_streak"] == 2
@@ -189,6 +198,7 @@ def test_record_review_clears_api_error_streak(tmp_path: Path) -> None:
 
 
 def test_record_local_review_clears_api_error_streak() -> None:
+    """Same invariant for the local lane (``record_local_review``)."""
     repo = new_repo_root()
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
@@ -222,7 +232,7 @@ def test_throttle_death_between_api_errors_restarts_the_streak(tmp_path: Path) -
     env.dispatch_and_die(_result_event(500))
     state = env.dispatch_and_die(_result_event(500))
     assert state["prs"][str(PR)]["review_api_error_streak"] == 2
-    state = env.dispatch_and_die(_THROTTLE_LOG)
+    state = env.dispatch_and_die(_THROTTLE_LOG)  # definitive throttled death
     assert state["prs"][str(PR)]["review_api_error_streak"] == 0
     state = env.dispatch_and_die(_result_event(500))
     assert state["prs"][str(PR)]["review_api_error_streak"] == 1
@@ -253,7 +263,7 @@ def test_probe_cleared_after_death_suppresses_backoff_but_still_rolls_back(
         save_state(env.state_file, st)
     state = env.dispatch_and_die(_result_event(503))
     pr = state["prs"][str(PR)]
-    assert pr["review_dispatch_status"] is None
+    assert pr["review_dispatch_status"] is None  # claim still rolled back
     assert pr["review_dispatch_attempt_count"] == 0
     assert not [e for e in state["events"] if e["kind"] == "review_provider_outage"]
     assert not state["reviewer_quota"].get("consecutive_probe_failures")
@@ -275,6 +285,10 @@ def test_two_dead_reviewers_in_one_sweep_arm_backoff_once(tmp_path: Path) -> Non
 def test_provider_api_error_arm_stamps_quota_record_with_the_dead_role(
     tmp_path: Path,
 ) -> None:
+    """Issue #2279: the PROVIDER_API_ERROR arm of the stalled-review sweep
+    stamps ``reviewer_quota`` with the dead session's ``role_entry`` --
+    the same attribution the THROTTLED path gets, via the shared backoff
+    latch's ``arm_backoff`` callback."""
     from charlie_work import role_quota_ledger
 
     env = _Env(tmp_path)
@@ -295,6 +309,8 @@ def test_provider_api_error_arm_stamps_quota_record_with_the_dead_role(
 def test_provider_api_error_arm_without_a_stamp_leaves_quota_untagged(
     tmp_path: Path,
 ) -> None:
+    """A pre-#2086 sidecar (no ``role_entry``) writes the untagged record
+    shape -- it must keep blocking."""
     env = _Env(tmp_path)
     state = env.dispatch_and_die(_result_event(500))
 

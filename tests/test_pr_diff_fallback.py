@@ -1,3 +1,27 @@
+"""PR-diff fallback and unavailable-gate tests (issue #1807).
+
+``PullRequests.pr_diff`` used to collapse every diff-fetch failure (GitHub's
+300-file ``too_large`` cap, network blips, ...) to ``""``, indistinguishable
+from a genuinely-empty diff, so ``review()`` wrote an empty ``diff.patch``
+and the #1251 empty-diff gate skipped review dispatch forever. PR #2160 (a
+461-file mechanical ledger split) hit exactly this, with >100
+``review_dispatch_skipped_empty_diff`` warnings and no review ever run.
+
+These tests cover the behavior seams:
+
+- the ``PullRequests.pr_diff`` fallback (via ``make_github`` over a real
+  local git checkout whose ``origin`` is a local bare repo serving
+  ``refs/pull/N/head``, the same recipe ``git fetch origin pull/N/head``
+  follows against GitHub.com);
+- ``review()``'s refusal to build a packet when no diff could be fetched
+  (FakeGitHub configured with ``diffs[N] = None``);
+- the rework lane's routing of that refusal:
+  ``_route_rework_candidate_to_review`` must not flip a
+  ``rework_requested`` issue to ``reviewing`` over a packet that was never
+  built (the refusal is ``ok=False``, matching the other no-packet retry
+  exits).
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -50,6 +74,9 @@ def _commit(repo: Path, message: str) -> None:
 
 
 def _repo_with_pr_head(tmp_path: Path) -> Path:
+    """A bare local ``origin`` (stand-in for GitHub.com) + a checkout that has
+    pushed one base commit to ``main`` and one PR commit to
+    ``refs/pull/7/head`` -- the ref ``git fetch origin pull/7/head`` reads."""
     origin = tmp_path / "origin.git"
     subprocess.run(
         ["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True
@@ -68,6 +95,7 @@ def _repo_with_pr_head(tmp_path: Path) -> Path:
 
 
 def _unavailable_event(state_file: Path) -> list[dict]:
+    """Events of the #1807 kind from the state file's event log."""
     return [
         e for e in read_event_log(state_file) if e.get("kind") == "review_packet_diff_unavailable"
     ]
@@ -79,11 +107,18 @@ def test_base_ref_from_rest_pr_tolerates_non_pr_payloads() -> None:
     assert base_ref_from_rest_pr({"base": {"ref": "  "}}) is None
     assert base_ref_from_rest_pr(None) is None
     assert base_ref_from_rest_pr([1, 2]) is None
+    # Issue #1807 rework: the extracted ref is interpolated into
+    # ``git diff --merge-base origin/<ref>`` argv, so a malformed or hostile
+    # name must fail ``safe_ref.require_valid_ref_name`` and read as "cannot
+    # determine the base branch" -- never as a rev-range or a parsed flag.
     assert base_ref_from_rest_pr({"base": {"ref": "main..HEAD"}}) is None
     assert base_ref_from_rest_pr({"base": {"ref": "--flag"}}) is None
 
 
 def test_pr_diff_too_large_served_from_local_git_fallback(tmp_path: Path) -> None:
+    """GitHub's 300-file ``too_large`` diff cap (PR #2160: 461 files) must not
+    produce an empty diff: the local-git fallback fetches ``pull/7/head`` and
+    renders the same merge-base diff, and the success is NOT an event."""
     repo = _repo_with_pr_head(tmp_path)
     http = FakeAdapter(
         "http",
@@ -99,14 +134,23 @@ def test_pr_diff_too_large_served_from_local_git_fallback(tmp_path: Path) -> Non
     assert result is not None
     assert "diff --git" in result
     assert "new line" in result
+    # One GET with the diff media type, then the baseRefName read.
     assert len(http_adapter.api_requests) == 2
+    # A served diff is not an unavailable event.
     rt = RuntimeConfig()
     state_file = runtime_paths(repo, rt.state_dir).state_file
     assert _unavailable_event(state_file) == []
 
 
 def test_pr_diff_unavailable_returns_none_and_emits_warning(tmp_path: Path) -> None:
+    """A diff GitHub refuses to serve AND whose local fallback fails returns
+    ``None`` -- never ``""`` -- and emits the ``review_packet_diff_unavailable``
+    warning naming the transport error (the text the #1807 report showed)."""
     repo = _repo_with_pr_head(tmp_path)
+    # The baseRefName read fails too (adapter defect: not a retryable
+    # outcome, so the guarded transport does not loop on it, but it DOES fall
+    # back to the gh adapter -- script that one the same way so the call
+    # concludes as a single transport failure).
     http = FakeAdapter(
         "http",
         [
@@ -135,6 +179,9 @@ def test_pr_diff_unavailable_returns_none_and_emits_warning(tmp_path: Path) -> N
 
 
 def test_pr_diff_empty_success_keeps_empty_string(tmp_path: Path) -> None:
+    """A *successfully fetched* empty diff stays ``""``: the #1251 gate's
+    skip-forever behavior for a zero-delta PR is preserved, and no
+    unavailable event fires."""
     github, _, _ = make_github(tmp_path, http=FakeAdapter("http", [ok("")]))
     result = github.pr_diff(9)
     assert result == ""
@@ -143,6 +190,12 @@ def test_pr_diff_empty_success_keeps_empty_string(tmp_path: Path) -> None:
 
 
 def test_review_refuses_to_build_packet_when_diff_unavailable(tmp_path: Path) -> None:
+    """A PR whose diff fetch failed everywhere must not produce a packet with
+    an empty diff.patch (which the #1251 gate reads as a zero-delta PR and
+    never dispatches): no packet files, no review-started transition, and a
+    result the next pass retries. The refusal is ``ok=False`` -- matching
+    ``head_moved_during_build`` and the other no-packet retry exits in
+    ``review()`` -- so no rework routing can read it as a fresh packet."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
@@ -160,12 +213,20 @@ def test_review_refuses_to_build_packet_when_diff_unavailable(tmp_path: Path) ->
     pr_dir = paths.prs / "pr-456"
     assert pr_dir.exists() is False
     assert fake_gh.labels_added == []
+    # The refusal carries the discriminator the reworks/escalation paths read.
     assert result.data.get("reason") == "diff_unavailable"
 
 
 def test_route_rework_candidate_does_not_flip_when_diff_unavailable(
     tmp_path: Path,
 ) -> None:
+    """Issue #1807 rework: a ``rework_requested`` issue whose PR diff is
+    unavailable must NOT be flipped to ``reviewing`` when
+    ``_route_rework_candidate_to_review`` routes it to review() (issue
+    #339 finding 1's desync, one exit over): the flip condition requires a
+    fresh packet, and ``review()`` built none -- its diff_unavailable exit
+    is a no-packet retry (``ok=False``), so the issue stays
+    ``rework_requested`` and the next dispatch_rework pass retries."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.root.mkdir(parents=True, exist_ok=True)
@@ -190,6 +251,7 @@ def test_route_rework_candidate_does_not_flip_when_diff_unavailable(
 
     routed, review_result = app._route_rework_candidate_to_review(123, 456, "sha-abc123")
 
+    # review() refused at the #1807 gate: not a fresh packet, not a routing.
     assert review_result.ok is False
     assert review_result.data.get("reason") == "diff_unavailable"
     assert routed is False
@@ -198,5 +260,6 @@ def test_route_rework_candidate_does_not_flip_when_diff_unavailable(
     pushed = [e for e in state.get("events", []) if e.get("kind") == "rework_already_pushed"]
     assert len(pushed) == 1
     assert pushed[0]["payload"]["routed"] is False
+    # No packet was built behind the routing's back either.
     assert (paths.prs / "pr-456").exists() is False
     assert fake_gh.labels_added == []

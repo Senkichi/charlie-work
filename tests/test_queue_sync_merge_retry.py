@@ -1,3 +1,42 @@
+"""Tests for the retry-on-fetch-failure fix to ``_queue_sync_merge_covered``.
+
+Issue: the #1194 queue-sync-merge coverage check (``OrchestratorApp.
+_queue_sync_merge_covered``) makes three ``gh`` API calls (two ``commit()``
+lookups, one ``compare()``) and fails the whole four-condition check closed
+on ANY failure of any one of them -- including a purely transient failure
+(rate limit, TLS blip, timeout) that says nothing about whether the shape is
+actually covered. The caller (``_detect_unauthorized_merges``) cannot tell a
+transient fetch failure apart from a genuinely uncovered shape, so a single
+flaky API call on one leg misreports as a real ``unauthorized_merge_detected``
+finding. Evidence: job-cannon PRs #1888, #1916, #1904, #1895 each logged
+326-376 ``unauthorized_merge_queue_sync_covered`` events against exactly one
+``unauthorized_merge_detected`` -- overwhelmingly a covered shape, with one
+pass where some leg's ``gh api`` call failed transiently. Which leg failed on
+those specific PRs is not recoverable from that evidence and is not claimed
+here.
+
+The fix retries only FETCH failures (``commit()`` not ok, or ``compare()``
+returning ``None``) up to ``_QUEUE_SYNC_RETRY_ATTEMPTS`` times with short
+backoff, and never retries a DETERMINED non-covered shape (wrong parent
+count, identity mismatch, comparison status "ahead"/"diverged", ...) since
+retrying a query that already answered would not change the answer. If
+retries exhaust, the result still fails closed -- the caller still emits
+``unauthorized_merge_detected`` -- but the event payload is marked
+``coverage_check: "indeterminate"`` (with ``coverage_check_error`` naming the
+leg and error) instead of ``coverage_check: "not_covered"`` (with
+``coverage_reason``), so an operator triaging the finding can tell "the API
+never answered" apart from "the shape was checked and rejected".
+
+New file rather than additions to ``test_charlie_work.py``: a sibling PR
+touches that file's queue-sync tests directly, and this file's fixtures are
+self-contained (not imported from it) because
+``tests/test_zero_cross_test_import_guard.py`` forbids one ``test_*.py``
+module importing from another -- shared fixtures must live in a
+``tests/_*.py`` module, and this file's fixture-builder is specific enough
+(injectable per-key fetch-failure counts) that it does not belong in the
+general-purpose ``_merge_tripwire_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +56,19 @@ from charlie_work.workflow import OrchestratorApp, OrchestratorConfig
 
 
 class FlakyFakeGitHub(FakeGitHub):
+    """``FakeGitHub`` subclass that can fail a configured number of times
+    per lookup key before answering for real.
+
+    ``commit_fail_counts`` / ``compare_fail_counts`` map a lookup key (a
+    commit SHA, or a ``(base, head)`` tuple) to how many leading calls for
+    that key should report a transient failure; the call after the budget is
+    exhausted falls through to the real ``FakeGitHub`` behavior.
+    ``commit_calls`` / ``compare_calls`` count every invocation per key
+    (including failed ones), so tests can assert retry counts precisely --
+    in particular that a determined non-covered shape is called exactly
+    once, never retried.
+    """
+
     def __init__(self) -> None:
         super().__init__()
         self.commit_fail_counts: dict[str, int] = {}
@@ -66,6 +118,15 @@ def _arm_queue_sync_fixture(
     committer_name: str = "GitHub",
     compare_status: str = "behind",
 ) -> None:
+    """Wire up a merged worker PR shaped like a covered Aviator queue
+    sync-merge (#1194) -- the happy-path shape every test here starts from,
+    flipping only the one signal it is pinning (an injected fetch-failure
+    count, or a mangled shape for the no-retry case).
+
+    Deliberately parallel to ``test_charlie_work.py``'s
+    ``_arm_queue_sync_fixture`` (same default SHAs and PR shape) but not
+    imported from it -- see the module docstring for why.
+    """
     fake_gh.prs = [
         {
             "number": pr_number,
@@ -115,9 +176,14 @@ def _queue_sync_app(tmp_path: Path) -> tuple[OrchestratorApp, Any, FlakyFakeGitH
 def test_queue_sync_merge_covered_retries_transient_live_head_fetch_failure(
     tmp_path: Path,
 ) -> None:
+    """Regression test for the misreport this PR fixes: a single transient
+    ``gh.commit()`` failure on the live-head leg must not sink an otherwise
+    covered queue sync-merge. Retrying just that leg recovers ``covered``
+    instead of the caller emitting a false ``unauthorized_merge_detected``.
+    """
     app, paths, fake_gh = _queue_sync_app(tmp_path)
     _arm_queue_sync_fixture(fake_gh, paths)
-    fake_gh.commit_fail_counts["sha-syncmerge"] = 1
+    fake_gh.commit_fail_counts["sha-syncmerge"] = 1  # fails once, succeeds on retry
 
     detected = app._detect_unauthorized_merges()
 
@@ -132,6 +198,32 @@ def test_queue_sync_merge_covered_retries_transient_live_head_fetch_failure(
 def test_queue_sync_merge_covered_exhausted_retries_indeterminate(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """All ``_QUEUE_SYNC_RETRY_ATTEMPTS`` attempts on the live-head fetch leg
+    fail: the shape could never be evaluated, so the check still fails closed
+    (a finding still fires -- ambiguity cannot suppress a security control),
+    but the ``unauthorized_merge_detected`` payload is marked
+    ``coverage_check: "indeterminate"`` (with a non-empty
+    ``coverage_check_error``) rather than ``"not_covered"``, so triage can
+    tell "the API never answered" apart from "the shape was rejected".
+
+    Also proves the retry backoff is fully injectable: with
+    ``_QUEUE_SYNC_RETRY_SLEEP`` patched, this test -- which exhausts a full
+    retry budget -- completes in seconds instead of the ~3s (1s + 2s) of real
+    backoff it would otherwise cost, and the recorded sleep args (``[1, 2]``)
+    double as a check on the backoff schedule itself. The ``sleeps == [1, 2]``
+    check is the definitive proof that ``time.sleep`` was not called: if the
+    injection had failed, ``sleeps`` would be empty. The ``elapsed`` bound
+    below is a generous defense-in-depth sanity check (5s, well above the
+    ~3s real-backoff cost and any CI runner's non-sleep overhead) rather than
+    a tight performance assertion -- the wall time of
+    ``_detect_unauthorized_merges`` includes fixture/API-mock work unrelated
+    to the retry logic (issue #1510).
+    """
+    # _QUEUE_SYNC_RETRY_SLEEP lives in queue_sync_coverage.py (issue #1442
+    # extraction) -- workflow.py only re-exports the name via its facade
+    # import block, and the retry loop that reads it resolves the bare name
+    # against its OWN defining module's globals, not the re-exporting
+    # facade. Patching charlie_work.workflow here would silently no-op.
     from charlie_work import queue_sync_coverage as queue_sync_coverage_module
 
     sleeps: list[float] = []
@@ -141,7 +233,7 @@ def test_queue_sync_merge_covered_exhausted_retries_indeterminate(
 
     app, paths, fake_gh = _queue_sync_app(tmp_path)
     _arm_queue_sync_fixture(fake_gh, paths)
-    fake_gh.commit_fail_counts["sha-syncmerge"] = 3
+    fake_gh.commit_fail_counts["sha-syncmerge"] = 3  # exhausts the retry budget
 
     started = time.perf_counter()
     detected = app._detect_unauthorized_merges()
@@ -163,6 +255,15 @@ def test_queue_sync_merge_covered_exhausted_retries_indeterminate(
 
 
 def test_queue_sync_merge_covered_determined_shape_no_retry(tmp_path: Path) -> None:
+    """A structurally-determined non-covered shape (3 parents on the live
+    head, instead of the required 2) must not retry -- retrying a query that
+    already answered would not change the answer, and would waste seconds of
+    backoff on every merged PR with a genuine unauthorized head. Exactly one
+    ``gh.commit()`` call for the live-head leg, and the landing-commit /
+    compare() legs are never reached at all. The
+    ``unauthorized_merge_detected`` payload is marked
+    ``coverage_check: "not_covered"`` with a non-empty ``coverage_reason``.
+    """
     app, paths, fake_gh = _queue_sync_app(tmp_path)
     _arm_queue_sync_fixture(
         fake_gh,
@@ -186,6 +287,12 @@ def test_queue_sync_merge_covered_determined_shape_no_retry(tmp_path: Path) -> N
 
 
 def test_queue_sync_merge_covered_retries_transient_compare_failure(tmp_path: Path) -> None:
+    """The ``compare()`` leg returning ``None`` (a transient ``gh api``
+    failure, distinct from a real "diverged"/"ahead" status) twice before
+    succeeding is the same fetch-failure class as the ``commit()`` legs:
+    retried, and ``covered`` once ``compare()`` finally returns the real
+    comparison.
+    """
     app, paths, fake_gh = _queue_sync_app(tmp_path)
     _arm_queue_sync_fixture(fake_gh, paths)
     fake_gh.compare_fail_counts[("sha-premerge-base", "sha-main-tip")] = 2

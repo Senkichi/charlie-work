@@ -1,3 +1,11 @@
+"""``check_stub_tests`` tests for the janitor.
+
+Split out of ``tests/test_janitor.py`` (issue #1558, Track 1): stub-test
+detection (pass/ellipsis bodies, constant assertions, seam-name mismatch,
+gutted existing bodies, deletion-only gutting) and the ``run_janitor``
+wiring that appends stub warnings from the PR diff.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -16,6 +24,7 @@ from charlie_work.janitor import (
 
 
 def test_check_stub_tests_pass_body_marker() -> None:
+    """Only-pass/.../docstring bodies are flagged as stub tests."""
     diff = '''diff --git a/tests/test_feature.py b/tests/test_feature.py
 new file mode 100644
 index 0000000..1234567
@@ -38,6 +47,7 @@ index 0000000..1234567
 
 
 def test_check_stub_tests_assert_constant_ignores_product_references() -> None:
+    """Assertions referencing product modules are fine; unrelated module constants are flagged."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -70,6 +80,7 @@ index 0000000..1234567
 
 
 def test_check_stub_tests_seam_name_mismatch() -> None:
+    """Test names containing a seam keyword require the body to call/mention that seam."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 new file mode 100644
 index 0000000..1234567
@@ -91,6 +102,7 @@ index 0000000..1234567
 
 
 def test_check_stub_tests_async_body_is_flagged() -> None:
+    """async def test_... functions are inspected the same as sync functions."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 new file mode 100644
 index 0000000..1234567
@@ -106,6 +118,7 @@ index 0000000..1234567
 
 
 def test_check_stub_tests_gutted_existing_body_is_flagged() -> None:
+    """A pre-existing test whose body is gutted to pass is flagged even if the def line is context."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -122,6 +135,7 @@ index 123..456 100644
 
 
 def test_check_stub_tests_unmodified_test_not_flagged_by_added_blank_line() -> None:
+    """An unmodified test is not flagged when only a blank line elsewhere is added."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -139,6 +153,7 @@ index 123..456 100644
 
 
 def test_check_stub_tests_added_decorator_does_not_flag_unrelated_test() -> None:
+    """A decorator added to another function must not flag an unmodified test."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -156,6 +171,12 @@ index 123..456 100644
 
 
 def test_check_stub_tests_async_helper_reference_not_assert_constant() -> None:
+    """A test asserting on a top-level async helper's name is not assert-constant.
+
+    _collect_test_defined_names must record AsyncFunctionDef names; otherwise
+    the helper name reads as an unknown external and the assertion is
+    misclassified as constant.
+    """
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 new file mode 100644
 index 0000000..1234567
@@ -176,6 +197,7 @@ index 0000000..1234567
 
 
 def test_check_stub_tests_gutted_existing_async_body_is_flagged() -> None:
+    """An existing async test gutted to pass is flagged even if the def line is context."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -192,6 +214,7 @@ index 123..456 100644
 
 
 def test_check_stub_tests_deletion_only_gutted_body_is_flagged() -> None:
+    """Gutting by pure deletion (no added lines in the function) is still caught."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -208,6 +231,7 @@ index 123..456 100644
 
 
 def test_check_stub_tests_deletion_near_healthy_test_not_flagged() -> None:
+    """A deletion adjacent to a substantive test does not flag that test."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -224,6 +248,7 @@ index 123..456 100644
 
 
 def test_run_janitor_appends_stub_warnings_from_pr_diff() -> None:
+    """run_janitor calls check_stub_tests and adds its warnings to the verdict."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 new file mode 100644
 index 0000000..1234567

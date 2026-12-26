@@ -1,3 +1,12 @@
+"""Shared merge-ready / merge-queue test fixtures.
+
+Helpers hoisted out of ``tests/test_charlie_work.py`` (issue #1550,
+Track-1 wave 4/8) because they are imported by the merge-ready
+sibling test modules: the queue-sync armer, the cross-PR-revert repo
+builder, the racing-update app builder, the mergequeue automerge
+helper, and the stale-base PR fixture.
+"""
+
 from __future__ import annotations
 
 import json
@@ -31,6 +40,12 @@ def _arm_queue_sync_fixture(
     compare_status: str | None = "behind",
     compare_missing: bool = False,
 ) -> None:
+    """Wire up a merged worker PR shaped like an Aviator queue sync-merge (#1194).
+
+    Every knob defaults to the happy-path shape (two-parent bot merge, first
+    landing parent reachable from the approved head via ``compare_status``);
+    tests flip exactly the one signal they are pinning by passing an override.
+    """
     fake_gh.prs = [
         {
             "number": pr_number,
@@ -84,12 +99,18 @@ def _arm_queue_sync_fixture(
 def _mergequeue_automerge(label: str = "mergequeue"):
     from charlie_work.config import AutoMergeConfig
 
+    # No required checks -> the check gate is vacuously satisfied, isolating the
+    # approved-decision path for Aviator MergeQueue handoff tests (task #10).
     return AutoMergeConfig(
         required_checks=(), require_approved_review=True, mergequeue_label=label
     )
 
 
 def _stale_base_prs() -> list[dict[str, Any]]:
+    """Two-PR fixture used by the issue #812 protection-derivation tests: PR
+    456 merges first (advancing the fake base tip), then PR 789's merge-base
+    is still the old tip, making it organically stale for the second call.
+    """
     return [
         {
             "number": 456,
@@ -117,6 +138,11 @@ def _stale_base_prs() -> list[dict[str, Any]]:
 
 
 def _init_cross_pr_revert_repo(repo_root: Path) -> tuple[str, str, str]:
+    """Set up a git repo where main has C and an agent branch merges C then reverts C.
+
+    Returns ``(base_sha, feature_sha, agent_sha)`` where ``feature_sha`` is the
+    commit on main that the agent branch silently reverts.
+    """
     remote = repo_root / "remote"
     remote.mkdir()
     subprocess.run(
@@ -151,6 +177,7 @@ def _init_cross_pr_revert_repo(repo_root: Path) -> tuple[str, str, str]:
         capture_output=True,
     )
 
+    # Base commit (before the feature that will be reverted)
     (repo_root / "base.txt").write_text("base", encoding="utf-8")
     subprocess.run(["git", "add", "base.txt"], cwd=repo_root, check=True, capture_output=True)
     subprocess.run(
@@ -167,6 +194,7 @@ def _init_cross_pr_revert_repo(repo_root: Path) -> tuple[str, str, str]:
         check=True,
     ).stdout.strip()
 
+    # Feature commit C on main
     (repo_root / "feature.txt").write_text("feature", encoding="utf-8")
     subprocess.run(["git", "add", "feature.txt"], cwd=repo_root, check=True, capture_output=True)
     subprocess.run(
@@ -189,6 +217,7 @@ def _init_cross_pr_revert_repo(repo_root: Path) -> tuple[str, str, str]:
         capture_output=True,
     )
 
+    # Agent branch merges the feature commit and then reverts it
     subprocess.run(
         ["git", "checkout", "-b", "agent/issue-123-revert", base_sha],
         cwd=repo_root,
@@ -221,6 +250,7 @@ def _init_cross_pr_revert_repo(repo_root: Path) -> tuple[str, str, str]:
         capture_output=True,
     )
 
+    # Leave main checked out in the orchestrator repo
     subprocess.run(
         ["git", "checkout", "main"],
         cwd=repo_root,
@@ -234,6 +264,12 @@ def _init_cross_pr_revert_repo(repo_root: Path) -> tuple[str, str, str]:
 def _make_racing_merge_ready_app(
     tmp_path: Path, racing_commit: dict[str, Any]
 ) -> tuple[Any, Any, Any]:
+    """Build an app whose update-branch races in a crafted merge commit.
+
+    The racing commit's parents deliberately satisfy the structural checks
+    (two parents, old head included) so only the committer-identity predicate
+    is under test.
+    """
     from charlie_work.config import AutoMergeConfig
 
     class FakeGitHubRacingUpdate(FakeGitHub):

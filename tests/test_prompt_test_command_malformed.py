@@ -1,3 +1,12 @@
+"""``derive_pytest_runner`` on unreadable and structurally malformed ``pyproject.toml``.
+
+The runner is derived at the dispatch boundary (both prompt writers call it), where an
+exception would fail the dispatch, not just the test-command hint. So an absent,
+undecodable, syntactically broken, or wrongly-*shaped* file (a scalar where a table
+belongs) must read as "nothing derivable" -- ``None`` -- and never raise. The
+well-formed controls prove the harness still finds pytest beside a broken sibling key.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,6 +21,11 @@ _HEADER = '[project]\nname = "x"\nversion = "0"\n'
 def _write_pyproject(root: Path, body: str, *, header: str = _HEADER) -> Path:
     (root / "pyproject.toml").write_text(header + body, encoding="utf-8")
     return root
+
+
+# ---------------------------------------------------------------------------
+# Unreadable input: never raises, never invents
+# ---------------------------------------------------------------------------
 
 
 def test_missing_pyproject_yields_none(tmp_path: Path) -> None:
@@ -50,6 +64,8 @@ def test_empty_pyproject_yields_none(tmp_path: Path) -> None:
     assert derive_pytest_runner(tmp_path) is None
 
 
+# Valid TOML whose *shape* is wrong: a scalar or array where a table belongs. This runs
+# at the dispatch boundary, so it must read as "absent" rather than raise.
 _MALFORMED_SHAPE_BODIES: list[tuple[str, str]] = [
     ("dependency-groups-int", "dependency-groups = 3\n"),
     ("dependency-groups-str", 'dependency-groups = "x"\n'),
@@ -75,6 +91,9 @@ def test_malformed_table_shape_reads_as_absent_and_never_raises(tmp_path: Path, 
     assert derive_pytest_runner(tmp_path) is None
 
 
+# Controls for the cases above: the same harness, with well-formed input, must resolve
+# -- including when a *sibling* key is broken -- so the ``None`` results above are the
+# malformed key being ignored, not the harness failing to find anything at all.
 _WELL_FORMED_CONTROLS: list[tuple[str, str, str]] = [
     (
         "dev-group",

@@ -1,3 +1,11 @@
+"""The internal Adapter seam (design doc section 7): one place that knows how
+each harness reports liveness and failure, and ``classify_for`` -- the single
+classifier entry point that reads the harness's detection flags off its profile.
+
+Split out of ``worker_fate.py`` (file-size ratchet); ``worker_fate``
+re-exports ``AdapterFateProfile``, ``profile_for`` and ``classify_for``.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
@@ -14,26 +22,71 @@ from .worker import WorkerView
 
 @dataclass(frozen=True)
 class SidecarAccess:
+    """Where one harness keeps its Sidecar and how it is rewritten (issue #3092).
+
+    A caller that holds a ``WorkerView`` (or a harness name) asks the profile
+    for this instead of branching on the harness name to pick
+    ``devin_shell``'s or ``claude_code``'s helper.
+    """
+
+    # (sessions_dir, issue-or-PR number) -> that launch's Sidecar path.
     path: Callable[[Path, int], Path]
+    # (Sidecar path, payload) -> None: the harness's own atomic JSON write.
     write: Callable[[Path, dict[str, Any]], None]
+    # The Terminal-record suffix: issue-<n>.<suffix>.terminal.json.
     terminal_suffix: str
+    # The Quota ledger ``source`` this harness's classified deaths are noted under.
     failure_source: str
 
 
 @dataclass(frozen=True)
 class AdapterFateProfile:
-    harness: str
-    view_kinds: frozenset[str]
-    account_error_detection: bool
-    headless_permission_detection: bool
+    """The internal Adapter seam (design doc §7): one place that knows how
+    each harness reports liveness and failure, replacing the 14
+    ``w.adapter_kind ==`` branches in ``dead_worker_reap.py``.
+    """
+
+    harness: str  # key in harnesses.HARNESS_REGISTRY / WORKER_HARNESSES
+    view_kinds: frozenset[str]  # WorkerView.adapter_kind spellings ("devin" for devin-shell)
+    account_error_detection: bool  # api only: provider_suspended / provider_auth
+    headless_permission_detection: bool  # issue #2010: permission_denied (claude-code, api)
     record_failure: Callable[..., tuple[str | None, str | None]] | None
-    over_budget: Callable[[WorkerView, OrchestratorConfig], bool] | None
+    # (sessions_dir, issue_number, *, fallback_kind, config, now) ->
+    # sidecar_failure.record_sidecar_failure, reached through one late-bound
+    # factory per view kind.
+    over_budget: Callable[[WorkerView, OrchestratorConfig], bool] | None  # api only
+    # Issue #2052: whether this harness's launcher runs the terminal-status
+    # watcher (process_utils.start_terminal_status_watcher) that leaves a
+    # durable ``issue-<n>.<suffix>.terminal.json`` when the spawned process
+    # exits. True for every Popen-backed harness (claude-code, api, opencode
+    # and devin-shell); command and manual never spawn a worker process, so
+    # there is nothing to watch.
     writes_terminal_record: bool
+    # Narrows a log to the harness's own provider-error records before any
+    # tail classifier reads it -- for a harness whose log also carries tool
+    # output (opencode: opencode_log.provider_error_digest). None = raw log.
     log_digest: Callable[[str], str] | None = None
+    # (provider-error tail) -> how long until the tripped quota resets, or None
+    # for the classifier's fixed 24h -- for a provider whose quota windows are
+    # not 24h (opencode Go: opencode_limits.go_quota_reset). None = 24h.
     quota_reset: Callable[[str], timedelta | None] | None = None
+    # Issue #2810: (log tail) -> the evidence line when the harness CLI itself
+    # could not authenticate (``harness_auth_failed``), else None. A fleet-wide
+    # harness fault, distinct from the api harness's ``provider_auth``. None =
+    # no detection: a harness declares one only once a real log line has been
+    # captured (devin-shell and claude-code today), never a guessed string.
     harness_auth_evidence: Callable[[str], str | None] | None = None
+    # Issue #2794: whether a STALLED worker on this harness may have a tool call
+    # blocked on an orphaned process holding the call's output pipe, which the
+    # stalled lane can release (``pipe_holder_release``) instead of killing the
+    # whole session. True only where that mechanism was reproduced (opencode).
     releases_blocked_tool: bool = False
+    # Issue #3092: the harness's Sidecar location and write. None for a harness
+    # that writes no Sidecar (command, manual) -- the caller has nothing to
+    # read, rewrite or reap.
     sidecar: SidecarAccess | None = None
+    # The watcher's CLOUD_UNAVAILABLE marker, or a log with no watcher banner (the
+    # watcher never ran), means "use another harness for a while".
     cloud_marker_detection: bool = False
 
 
@@ -41,12 +94,17 @@ _PROFILES: dict[str, AdapterFateProfile] | None = None
 
 
 def _opencode_quota_reset(tail: str) -> timedelta | None:
+    """Late-bound ``opencode_limits.go_quota_reset`` (it imports the worker module)."""
     from . import opencode_limits
 
     return opencode_limits.go_quota_reset(tail)
 
 
 def _bound_record_failure(view_kind: str) -> Callable[..., tuple[str | None, str | None]]:
+    """record_failure for one view kind, resolving sidecar_failure.record_sidecar_failure at
+    call time: the registry is cached per process, so a writer bound at build time would
+    freeze whichever implementation (or test patch) was live at the first profile_for call."""
+
     def record_failure(*args: Any, **kwargs: Any) -> tuple[str | None, str | None]:
         from . import sidecar_failure
 
@@ -56,18 +114,27 @@ def _bound_record_failure(view_kind: str) -> Callable[..., tuple[str | None, str
 
 
 def _devin_sidecar_path(sessions_dir: Path, number: int) -> Path:
+    """Late-bound ``devin_shell._sidecar_path``."""
     from . import devin_shell
 
     return devin_shell._sidecar_path(sessions_dir, number)
 
 
 def _devin_write_sidecar(path: Path, payload: dict[str, Any]) -> None:
+    """Late-bound ``devin_shell._write_json``."""
     from . import devin_shell
 
     devin_shell._write_json(path, payload)
 
 
 def _claude_record_sidecar_path(view_kind: str) -> Callable[[Path, int], Path]:
+    """Late-bound ``claude_code._sidecar_path`` for one ``ClaudeWorkerRecord`` kind.
+
+    claude-code, api, opencode and claude-cloud share the path derivation;
+    ``view_kind`` selects the ``.claude.json`` / ``.api.json`` /
+    ``.opencode.json`` / ``.cloud.json`` suffix.
+    """
+
     def sidecar_path(sessions_dir: Path, number: int) -> Path:
         from . import claude_code
 
@@ -77,6 +144,7 @@ def _claude_record_sidecar_path(view_kind: str) -> Callable[[Path, int], Path]:
 
 
 def _claude_record_write_sidecar(path: Path, payload: dict[str, Any]) -> None:
+    """Late-bound ``claude_code._write_json_atomic`` (every ``ClaudeWorkerRecord`` kind)."""
     from . import claude_code
 
     claude_code._write_json_atomic(path, payload)
@@ -94,6 +162,25 @@ def _claude_record_sidecar(view_kind: str) -> SidecarAccess:
 
 
 def _build_profiles() -> dict[str, AdapterFateProfile]:
+    """Build the by-harness profile table, then index it by ``view_kinds``.
+
+    Imports the adapter modules lazily (function body, not module top
+    level): ``claude_code``/``devin_shell`` reach back into this module's
+    ``classify_failure`` from inside their own functions, so a top-level
+    import here would cycle. This function only ever runs at call time
+    (from ``profile_for``), by which point every module involved has
+    already finished loading, so the cycle risk does not apply to a lazy
+    import -- only to a module-level one.
+
+    ``record_failure`` is one ``_bound_record_failure`` closure per view kind:
+    the closure supplies the view kind to ``sidecar_failure.record_sidecar_failure``
+    so every call site can use the exact same positional/keyword shape regardless
+    of which adapter it resolved to. The writer is resolved at CALL time (see
+    :func:`_api_over_budget`): the registry is cached for the process, so binding
+    the function object here would freeze whichever implementation -- including a
+    test's ``patch`` mock -- was live at the first ``profile_for`` call. The
+    ``sidecar`` shims are late-bound for the same reason.
+    """
     from .harnesses import WORKER_HARNESSES
     from .opencode_log import provider_error_digest
 
@@ -135,6 +222,10 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             writes_terminal_record=True,
             sidecar=_claude_record_sidecar("api"),
         ),
+        # opencode sessions are ClaudeWorkerRecord sidecars written by
+        # launch_claude_worker, so they share its classifier/terminal watcher.
+        # The api-only provider-account and Claude-CLI permission-denial
+        # detectors match claude-specific text and stay off.
         "opencode": AdapterFateProfile(
             harness="opencode",
             view_kinds=frozenset({"opencode"}),
@@ -148,6 +239,10 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             releases_blocked_tool=True,
             sidecar=_claude_record_sidecar("opencode"),
         ),
+        # A claude-cloud session's local process is the watcher; its record is
+        # a ClaudeWorkerRecord sidecar like opencode's, and its log is the
+        # watcher's own output plus the fire endpoint's response body it echoes on
+        # a failed start.
         "claude-cloud": AdapterFateProfile(
             harness="claude-cloud",
             view_kinds=frozenset({"claude-cloud"}),
@@ -162,6 +257,16 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             sidecar=_claude_record_sidecar("claude-cloud"),
             cloud_marker_detection=True,
         ),
+        # "command" and "manual" have no failure-classification or budget
+        # consumer today: dead_worker_reap.py's 14 sites never branch on
+        # either adapter_kind, and neither harness has an issue driving
+        # account-error detection or an over-budget check. Declared here
+        # (all capabilities off) purely so the WORKER_HARNESSES completeness
+        # assert below covers all 5 harnesses, matching the adapters.py
+        # #1513 pattern this seam follows -- not because either capability
+        # is known to be correct for them. A future consumer that needs
+        # real values for these two should fill them in then, not infer
+        # them from this placeholder.
         "command": AdapterFateProfile(
             harness="command",
             view_kinds=frozenset({"command"}),
@@ -181,6 +286,11 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
             writes_terminal_record=False,
         ),
     }
+    # N6 (wf-review-opus.md): an explicit raise, not a bare `assert` --
+    # this runs lazily on first `profile_for` call (mid-reap-pass, not at
+    # import), and a bare `assert` here is silently stripped under
+    # `python -O`, disabling the completeness guard exactly when a
+    # harness/profile drift would otherwise be caught.
     if {p.harness for p in by_harness.values()} != WORKER_HARNESSES:
         raise AssertionError(
             "adapter_fate_profile._build_profiles must declare exactly the harnesses "
@@ -191,12 +301,31 @@ def _build_profiles() -> dict[str, AdapterFateProfile]:
 
 
 def _api_over_budget(view: WorkerView, config: OrchestratorConfig) -> bool:
+    """Resolve ``worker._api_session_over_budget`` at call time.
+
+    The profile registry is built once per process, so binding the function
+    object at build time would freeze whichever implementation happened to be
+    live at the first ``profile_for`` call -- making a later patch of
+    ``charlie_work.worker._api_session_over_budget`` depend on test order.
+    """
     from . import worker
 
     return worker._api_session_over_budget(view, config)
 
 
 def profile_for(adapter_kind: str) -> AdapterFateProfile | None:
+    """Look up the seam profile by ``WorkerView.adapter_kind`` spelling
+    (e.g. ``"devin"``, not the harness name ``"devin-shell"``).
+
+    Returns ``None`` for an unrecognized value rather than raising. The
+    design doc's §7 says an unknown value "raises KeyError at the seam" --
+    deviated from deliberately here: the 4 triplet call sites in
+    ``dead_worker_reap.py`` disagree today on what an unrecognized
+    ``adapter_kind`` should do (one keeps a pre-set ``fallback_kind``,
+    three default to ``(None, None)``), so a raising ``profile_for`` would
+    turn each site's existing graceful degradation into a crash. Returning
+    ``None`` lets every call site keep its own pre-existing fallback.
+    """
     global _PROFILES
     if _PROFILES is None:
         by_harness = _build_profiles()
@@ -218,6 +347,21 @@ def classify_for(
     now: datetime | None = None,
     harness_auth: bool = True,
 ) -> tuple[str | None, str | None]:
+    """Classify a session failure for ``adapter_kind`` (a ``WorkerView``
+    spelling: ``"devin"``, ``"claude-code"``, ``"api"``, ...).
+
+    The single classifier entry point: the profile supplies the per-harness
+    flags (``account_error_detection``, ``headless_permission_detection``,
+    ``cloud_marker_detection``) so the adapters no
+    longer carry their own ``_classify_session_failure`` wrappers that
+    hard-code them. An unknown ``adapter_kind`` returns ``(None, None)`` --
+    the same graceful "nothing classified" ``profile_for`` gives its callers.
+
+    ``harness_auth`` is the issue #2810 kill switch
+    (``fleet.harness_auth_block_enabled``): False withholds the profile's
+    ``harness_auth_evidence`` matcher so a disabled feature classifies exactly
+    as before it existed.
+    """
     profile = profile_for(adapter_kind)
     if profile is None:
         return None, None

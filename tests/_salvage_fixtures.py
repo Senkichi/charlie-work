@@ -1,3 +1,10 @@
+"""Shared fixtures for the salvage-PR-path tests.
+
+Hoisted out of ``test_issue_956.py`` (issue #1284): a minimal fake for the
+``GitHubLike`` surface the salvage helpers use, and a label-set builder,
+both imported by other test modules exercising the same salvage paths.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,6 +15,8 @@ from charlie_work.github import MergedPRSearchResult
 
 
 class _SalvageTestGitHub:
+    """Minimal fake for the ``GitHubLike`` surface used by the salvage helpers."""
+
     def __init__(
         self,
         *,
@@ -25,6 +34,10 @@ class _SalvageTestGitHub:
         self._remove_ok = remove_ok
         self._add_ok = add_ok
         self._repo_slug = repo_slug
+        # None means "same as the created PR's own issue number" -- set by
+        # each test via `closing_issue_numbers_override` when it needs to
+        # simulate a mismatch; the default keeps existing tests (which never
+        # exercise the post-create probe) unaffected.
         self._closing_issue_numbers = closing_issue_numbers
         self._pr_view_raises = pr_view_raises
         self.prs_created: list[dict[str, Any]] = []
@@ -37,6 +50,12 @@ class _SalvageTestGitHub:
         return self.pr_create_return
 
     def merged_prs_for_issue(self, issue_number: int, branch_prefix: str) -> MergedPRSearchResult:
+        # Issue #1221: ``_attempt_salvage`` now re-checks live terminal state
+        # before opening a PR, calling ``merged_prs_for_issue`` on every path.
+        # Match the production shape (``MergedPRSearchResult`` carrying ``.ok``)
+        # so the fake and the real GitHubCLI agree. These tests exercise the
+        # salvage-proceeds path, so return an empty (ok) result -- no merged PR
+        # binds to the issue, and salvage falls through to opening the PR.
         return MergedPRSearchResult([], ok=True)
 
     def remove_issue_label(self, number: int, label: str) -> bool:

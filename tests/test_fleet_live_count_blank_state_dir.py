@@ -1,3 +1,9 @@
+"""A blank recorded state_dir is derived from repo_root and config, never the cwd.
+
+Covers ``fleet_registry._iter_registered_repo_contexts`` and its two consumers
+that care: the fleet-wide Worker cap census and the main-sync pass.
+"""
+
 from __future__ import annotations
 
 import json
@@ -44,6 +50,8 @@ def _write_fleet(tmp_path: Path, repo: Path, state_value: object) -> Path:
 
 
 def _chdir_elsewhere(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    # The cwd holds a dispatches/sessions dir and a state.json, so a cwd
+    # fallback would look like a healthy state dir.
     elsewhere = tmp_path / "elsewhere"
     layout.sessions_dir_default(elsewhere).mkdir(parents=True)
     layout.state_file_path(elsewhere).write_text("{}", encoding="utf-8")
@@ -91,7 +99,7 @@ def test_walker_derives_state_dir_from_configured_runtime_state_dir(
 def test_walker_skips_and_reports_when_derived_state_dir_is_missing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, state_value: object
 ) -> None:
-    repo = _make_repo(tmp_path)
+    repo = _make_repo(tmp_path)  # no .var/charlie-work under the repo
     fleet_dir = _write_fleet(tmp_path, repo, state_value)
     _chdir_elsewhere(tmp_path, monkeypatch)
 
@@ -105,6 +113,9 @@ def test_walker_skips_and_reports_when_derived_state_dir_is_missing(
 def test_worker_cap_census_reads_derived_state_file_not_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # An explicit devin.sessions_dir resolves against repo_root, so the census
+    # reaches its lock-free state.json read for this repo either way; the
+    # question is which state.json it corroborates against.
     repo = _make_repo(tmp_path, "devin:\n  sessions_dir: sessions-here\n")
     (repo / "sessions-here").mkdir()
     derived = repo / layout.DEFAULT_STATE_DIR

@@ -1,3 +1,27 @@
+"""Gate tests for A2 (centralize-charlie-work-config-templates.md): every
+sentinel-style state-child config field (``devin.sessions_dir``,
+``devin.session_manifest``, ``devin.session_results``,
+``review_dispatch.reviews_dir``, ``notify.file_path``,
+``claude_code.worktrees_dir``) must resolve through
+:func:`charlie_work.paths.resolved_layout`, the single unification point that
+replaced eight independent, error-prone re-implementations of the "empty
+means derive from runtime.state_dir" check.
+
+Covers the plan's three required gates:
+  (i)   default config derives the same paths as the pre-A2 hardcoded literals
+  (ii)  overriding runtime.state_dir moves every child together
+  (ii-b) an explicit child override still wins over the state_dir-derived
+        default -- the other half of (ii)'s assertion, per the plan's
+        13a-6 gap: (ii) only proved "no override -> children follow
+        state_dir"; it never proved an explicit override survives a
+        simultaneous state_dir override instead of being silently
+        re-derived under it.
+  (iii) dispatch and worktree-clean resolve to the identical worktrees root,
+        exercised against the two real production call sites (not two calls
+        to resolved_layout(), which would only prove the function is
+        deterministic, not that both call sites stay wired to it)
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -21,7 +45,12 @@ from charlie_work.worktree import WorktreeCleanResult
 from charlie_work.workflow import OrchestratorApp
 
 
-class _NullGitHub: ...
+class _NullGitHub:
+    """Placeholder ``gh`` for OrchestratorApp construction.
+
+    ``OrchestratorApp.__init__`` only stores ``gh`` on ``self``, and
+    ``_adapter_settings()`` never touches it -- no methods needed here.
+    """
 
 
 def _make_repo(tmp_path: Path) -> Path:
@@ -30,6 +59,11 @@ def _make_repo(tmp_path: Path) -> Path:
 
 
 def test_resolved_layout_default_config_matches_historical_literals(tmp_path: Path) -> None:
+    """(i) With no overrides, every resolved path must equal the exact
+    literal strings config.py hardcoded before A2 (pulled from the pre-A2
+    source, not re-derived via layout.*_default() -- asserting derived values
+    against themselves would prove nothing about the derivation being right).
+    """
     config = OrchestratorConfig()
 
     layout_view = resolved_layout(config, tmp_path)
@@ -49,6 +83,11 @@ def test_resolved_layout_default_config_matches_historical_literals(tmp_path: Pa
 
 
 def test_resolved_layout_overridden_state_dir_moves_every_child(tmp_path: Path) -> None:
+    """(ii) Overriding runtime.state_dir alone (no per-field overrides) must
+    move every child path under the new root together -- the exact property
+    whose absence produced #712 (each call site independently deriving its
+    own root, some honouring the override and some not).
+    """
     config = OrchestratorConfig(runtime=RuntimeConfig(state_dir="custom-state"))
     new_root = tmp_path / "custom-state"
 
@@ -63,6 +102,19 @@ def test_resolved_layout_overridden_state_dir_moves_every_child(tmp_path: Path) 
 
 
 def test_resolved_layout_explicit_child_override_wins_over_state_dir(tmp_path: Path) -> None:
+    """(ii-b) An explicit per-field override must still win when runtime.state_dir
+    is *also* overridden -- the other half of (ii)'s claim. (ii) only proves
+    "no override -> children follow state_dir"; it never proves an explicit
+    override survives rather than being silently re-derived under the new
+    state_dir root. Per the plan's 13a-6 gap, this half had no named test.
+
+    Every sentinel-style state-child field is set explicitly here, alongside
+    an overridden state_dir, and each must resolve to its own explicit value
+    -- NOT nested under the overridden state_dir. That the state_dir override
+    itself is live (not a no-op) is proven separately by
+    test_resolved_layout_overridden_state_dir_moves_every_child, which sets
+    no per-field overrides at all.
+    """
     config = OrchestratorConfig(
         runtime=RuntimeConfig(state_dir="custom-state"),
         devin=DevinConfig(
@@ -86,18 +138,27 @@ def test_resolved_layout_explicit_child_override_wins_over_state_dir(tmp_path: P
 
 
 def test_resolve_state_child_absolute_path_does_not_join_repo_root(tmp_path: Path) -> None:
+    """An absolute override must be returned as-is, not re-anchored under
+    ``repo_root`` -- the branch of :func:`charlie_work.layout.resolve_state_child`
+    that no existing ``resolved_layout`` test exercises (all current cases use
+    relative overrides).
+    """
     default = tmp_path / ".var" / "charlie-work" / "default-sessions"
     absolute = tmp_path.parent / "elsewhere" / "sessions"
 
     assert resolve_state_child(str(absolute), repo_root=tmp_path, default=default) == absolute
+    # Contrast: relative values are still resolved under repo_root.
     assert (
         resolve_state_child("relative/sessions", repo_root=tmp_path, default=default)
         == tmp_path / "relative" / "sessions"
     )
+    # Empty values fall through to the pre-computed default.
     assert resolve_state_child("", repo_root=tmp_path, default=default) == default
 
 
 def _dispatch_worktrees_root(repo: Path, config: OrchestratorConfig) -> Path:
+    """Resolve the worktrees root exactly as dispatch does in production:
+    ``OrchestratorApp._adapter_settings().worktrees_dir`` (workflow.py)."""
     paths = runtime_paths(repo, config.runtime.state_dir)
     app = OrchestratorApp(repo, paths, config, _NullGitHub())
     return app._adapter_settings().worktrees_dir
@@ -106,6 +167,9 @@ def _dispatch_worktrees_root(repo: Path, config: OrchestratorConfig) -> Path:
 def _clean_worktrees_root(
     repo: Path, config: OrchestratorConfig, monkeypatch: pytest.MonkeyPatch
 ) -> Path:
+    """Resolve the worktrees root exactly as ``charlie worktree-clean`` does
+    in production: capture the second positional argument
+    ``run_worktree_clean_command`` (cli.py) passes into ``clean_worktrees``."""
     captured: dict[str, Path] = {}
 
     def _fake_clean_worktrees(
@@ -133,6 +197,10 @@ def _clean_worktrees_root(
 def test_dispatch_and_clean_worktrees_root_agree_state_dir_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """(iii) axis 1 -- ``runtime.state_dir`` overridden, no explicit
+    ``claude_code.worktrees_dir``. This is the exact #712 shape: pre-A2,
+    dispatch fell back to the unconditional default tree while
+    ``worktree-clean`` swept the configured tree."""
     repo = _make_repo(tmp_path)
     config = OrchestratorConfig(runtime=RuntimeConfig(state_dir="custom-state"))
 
@@ -146,6 +214,13 @@ def test_dispatch_and_clean_worktrees_root_agree_state_dir_override(
 def test_dispatch_and_clean_worktrees_root_agree_explicit_worktrees_dir(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """(iii) axis 2 -- ``claude_code.worktrees_dir`` set, default state_dir.
+    This is the reversed-trigger sibling of #712: dispatch honoured this
+    override before A2, but ``worktree-clean`` (cli.py) passed
+    ``layout.worktrees_dir(paths.root)`` unconditionally and never read it.
+    Latent on this host (no live config sets the field), but the same root
+    cause as axis 1 -- two call sites independently deciding where worktrees
+    live -- so it gets the same regression gate."""
     repo = _make_repo(tmp_path)
     config = OrchestratorConfig(claude_code=ClaudeCodeConfig(worktrees_dir="alt-worktrees-root"))
 
@@ -157,6 +232,11 @@ def test_dispatch_and_clean_worktrees_root_agree_explicit_worktrees_dir(
 
 
 def test_prompt_override_dirs_repo_root_none(tmp_path: Path) -> None:
+    """Pin the ``repo_root=None`` arm of the single prompts_dir resolution
+    rule (issue #2054): the rework-brief render path can run without a repo
+    root, so a relative ``runtime.prompts_dir`` must come back unresolved
+    rather than raising on ``None / path``. Absolute values and the unset
+    knob behave the same as with a real root."""
     relative = OrchestratorConfig(runtime=RuntimeConfig(prompts_dir="override-prompts"))
     assert prompt_override_dirs(relative, None) == (Path("override-prompts"),)
     assert prompt_override_dirs(relative, tmp_path) == (tmp_path / "override-prompts",)

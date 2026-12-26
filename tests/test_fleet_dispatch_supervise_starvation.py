@@ -1,3 +1,10 @@
+"""Starvation-drain wiring tests for ``run_fleet_supervise`` (issue #1855).
+
+Sibling of ``tests/test_fleet_dispatch_supervise_self_deploy.py`` -- split to
+keep that file under the file-size ratchet cap; shared helpers and the
+autouse hermeticity fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -31,7 +38,14 @@ def test_run_fleet_supervise_drains_new_dispatch_while_sync_starved(
 ) -> None:
     """A ``starved`` self_deploy result puts fleet_loop in drain posture --
     ``drain=True`` launches nothing new while reap/review/merge lanes keep
-    running -- for exactly the passes starvation holds."""
+    running -- for exactly the passes starvation holds.
+
+    ``head_changed=False`` on the starved result is load-bearing: the pull
+    that carried the dependency change already landed (and already triggered
+    its own restart on the pass it arrived), so the supervisor must keep
+    running drain passes -- not exit-restart -- until live workers finish
+    and the deferred ``uv sync`` can land.
+    """
     cfg = OrchestratorConfig(
         supervisor=SupervisorConfig(
             poll_interval_seconds=5,
@@ -65,9 +79,12 @@ def test_run_fleet_supervise_drains_new_dispatch_while_sync_starved(
     result = run_fleet_supervise(max_passes=3, clock=fc.monotonic, sleep=fc.sleep)
 
     assert result.ok is True
+    # The loop keeps running -- a starved deferral is not a restart reason.
     assert result.data["passes"] == 3
     assert mock_fleet_loop.call_count == 3
+    # The configured bound is plumbed into self_deploy.
     assert deploy_mock.call_args.kwargs["starvation_seconds"] == 7200
+    # Every pass ran drained: no new dispatches while the sync starves.
     assert all(call.kwargs["drain"] is True for call in mock_fleet_loop.call_args_list)
 
 
@@ -96,6 +113,8 @@ def test_run_fleet_supervise_drain_lifts_once_starved_sync_lands(
     )
     mock_load_config.return_value = cfg
     mock_fleet_loop.return_value = _drained_fleet_result()
+    # The sync-landed pass exits for a restart, which probes the watchdog
+    # task; keep it hermetic (armed=None skips the alert path).
     from charlie_work.fleet_dispatch import WatchdogProbe
 
     mock_probe.return_value = WatchdogProbe(armed=None, detail="not probed (mocked)")
@@ -114,6 +133,10 @@ def test_run_fleet_supervise_drain_lifts_once_starved_sync_lands(
                 deferred=True,
                 starved=True,
             ),
+            # The fleet drained to zero this pass; the marker replayed and
+            # uv sync landed. head_changed stays False (HEAD was already at
+            # the new commit), but the sync replaced imported packages, so
+            # this pass exits for a restart before dispatching.
             SelfDeployResult(
                 ok=True,
                 pulled=True,
@@ -137,6 +160,8 @@ def test_run_fleet_supervise_drain_lifts_once_starved_sync_lands(
     assert result.data["restart_requested"] is True
     assert [c.kwargs["drain"] for c in mock_fleet_loop.call_args_list] == [True]
 
+    # The relaunched process: episode fully resolved, an ordinary
+    # up-to-date pass. The drain must not survive the restart.
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.self_deploy",
         MagicMock(

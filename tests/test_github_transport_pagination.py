@@ -1,3 +1,5 @@
+"""Pagination above the transport (ADR-0006), over a recording FakeTransport."""
+
 from __future__ import annotations
 
 import json
@@ -102,6 +104,8 @@ def test_a_non_list_body_is_a_defect() -> None:
     assert isinstance(out, TransportFailure) and out.kind is FailureKind.ADAPTER_DEFECT
 
 
+# -- GraphQL ------------------------------------------------------------------
+
 DOC = "query Q($after: String) { repository { pullRequests(first: 2, after: $after) { nodes { n } pageInfo { hasNextPage endCursor } } } }"
 GQL = GraphQLRequest.of(DOC, {"owner": "o"})
 PATH = ("repository", "pullRequests")
@@ -175,12 +179,16 @@ def test_a_missing_connection_is_a_defect() -> None:
 
 
 def test_a_next_page_without_an_end_cursor_is_a_defect() -> None:
+    """``hasNextPage`` with no usable ``endCursor`` is a GitHub contract
+    violation -- an ADAPTER_DEFECT (gh fallback), not a silently short list."""
     page = _gpage([{"n": 1}], has_next=True, cursor=None)
     out = paginate_graphql(FakeTransport(lambda r: page), GQL, connection_path=PATH, limit=5)
     assert isinstance(out, TransportFailure) and out.kind is FailureKind.ADAPTER_DEFECT
 
 
 def test_a_limit_hit_with_no_end_cursor_is_still_a_success() -> None:
+    """The limit is checked before the cursor: a page that already fills the
+    request is a valid answer even with a missing endCursor."""
     page = _gpage([{"n": 1}, {"n": 2}], has_next=True, cursor=None)
     out = paginate_graphql(FakeTransport(lambda r: page), GQL, connection_path=PATH, limit=2)
     assert isinstance(out, Response)

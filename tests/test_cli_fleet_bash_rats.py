@@ -1,3 +1,9 @@
+"""``charlie fleet bash-rats`` self-deploy, digest, and loud-on-absent-config paths.
+
+Split out of ``tests/test_cli.py`` (issue #1561, Track 1) -- bodies are
+verbatim relocations; shared fakes live in ``tests/_cli_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +23,7 @@ def test_run_fleet_bash_rats_self_deploys_before_pass(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """`charlie fleet bash-rats` calls self_deploy on the orchestrator root first."""
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
             ok=True,
@@ -56,6 +63,7 @@ def test_run_fleet_bash_rats_self_deploy_failure_is_non_fatal(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A failed self_deploy does not abort a `charlie fleet bash-rats` pass."""
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
             ok=False,
@@ -84,6 +92,10 @@ def test_run_fleet_bash_rats_drains_pass_when_sync_starved(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """Issue #1855: a starved deferred sync runs the bash-rats pass in drain
+    mode -- ``drain=True`` suppresses new dispatch for this pass, matching
+    the supervisor's posture -- and the configured bound is plumbed through.
+    """
     from charlie_work.config import FleetSupervisorConfig, OrchestratorConfig
 
     deploy_mock = MagicMock(
@@ -125,6 +137,10 @@ def test_run_fleet_bash_rats_drains_pass_when_sync_starved(
 def test_run_fleet_bash_rats_passes_pull_ci_fleet_to_self_deploy(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Issue #1978: ``fleet_supervisor.self_deploy_pull_ci_fleet`` must reach
+    ``self_deploy``'s ``pull_ci_fleet`` kwarg -- a revert to reading the knob
+    off ``config.supervisor`` (now only dataclass defaults) would silently
+    pass False and this test must fail on it."""
     from charlie_work.config import FleetSupervisorConfig, OrchestratorConfig
 
     deploy_mock = MagicMock(
@@ -159,6 +175,7 @@ def test_run_fleet_bash_rats_emits_attention_digest_on_repair_failure(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """A self_deploy repair failure emits an attention digest when notify is enabled."""
     digest_path = tmp_path / "digest.jsonl"
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
@@ -174,6 +191,7 @@ def test_run_fleet_bash_rats_emits_attention_digest_on_repair_failure(
     fleet_loop_mock = MagicMock(return_value=CommandResult(True, "pass ok", {"repos": {}}))
     monkeypatch.setattr(cli, "fleet_loop", fleet_loop_mock)
 
+    # Provide a config whose notify sink writes to a temp file.
     from charlie_work.config import OrchestratorConfig
 
     notify_config = NotifyConfig(enabled=True, sink="file", file_path=str(digest_path))
@@ -202,6 +220,7 @@ def test_run_fleet_bash_rats_emits_attention_digest_on_venv_repaired(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """A successful self_deploy venv repair emits an attention digest when notify is enabled."""
     digest_path = tmp_path / "digest.jsonl"
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
@@ -218,6 +237,7 @@ def test_run_fleet_bash_rats_emits_attention_digest_on_venv_repaired(
     fleet_loop_mock = MagicMock(return_value=CommandResult(True, "pass ok", {"repos": {}}))
     monkeypatch.setattr(cli, "fleet_loop", fleet_loop_mock)
 
+    # Provide a config whose notify sink writes to a temp file.
     from charlie_work.config import OrchestratorConfig
 
     notify_config = NotifyConfig(enabled=True, sink="file", file_path=str(digest_path))
@@ -245,6 +265,9 @@ def test_run_fleet_bash_rats_resolves_notify_sentinel_for_emit(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
+    """Issue #1899: the self-deploy emit gets the sentinel-resolved notify
+    config -- the raw ``file_path=""`` default would fail every emit with
+    'file_path is empty'."""
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
             ok=False,
@@ -289,6 +312,20 @@ def test_run_fleet_bash_rats_loud_on_absent_global_layer(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """An absent global layer must be loud in `charlie fleet bash-rats`, not silent.
+
+    Mirrors test_run_fleet_supervise_loud_on_absent_global_layer: drives the
+    REAL ``load_layered_config`` (not a mock) against an empty fleet dir so the
+    ``require_global=True`` wiring in ``run_fleet_bash_rats`` is exercised
+    end-to-end. Every other ``run_fleet_bash_rats`` test mocks
+    ``load_layered_config`` away (``lambda *a, **k: None``), so without this
+    test a future silent drop of ``require_global=True`` would pass CI
+    undetected -- fleet-wide knobs (notify, runner prologues) would revert to
+    dataclass defaults with no error raised, the #623 failure shape.
+
+    ``self_deploy`` and ``fleet_loop`` are mocked so the pass does not touch the
+    network or the real fleet; only the config-load path is left real.
+    """
     deploy_mock = MagicMock(
         return_value=SelfDeployResult(
             ok=True,
@@ -301,12 +338,17 @@ def test_run_fleet_bash_rats_loud_on_absent_global_layer(
     monkeypatch.setattr(cli, "self_deploy", deploy_mock)
     fleet_loop_mock = MagicMock(return_value=CommandResult(True, "pass ok", {"repos": {}}))
     monkeypatch.setattr(cli, "fleet_loop", fleet_loop_mock)
+    # Deliberately NOT mocking cli.load_layered_config.
 
     args = cli.build_parser().parse_args(
         ["--fleet-dir", str(tmp_path), "fleet", "bash-rats", "--limit", "1"]
     )
     result = cli.run_fleet_bash_rats(args)
 
+    # The require_global=True ConfigError is caught and printed loudly. If
+    # require_global=True were silently dropped, load_layered_config would
+    # return an OrchestratorConfig (not raise), "config load failed" would
+    # never be printed.
     out = capsys.readouterr().out
     assert "config load failed" in out, (
         "an absent global layer must be printed, not silently defaulted"
@@ -316,6 +358,13 @@ def test_run_fleet_bash_rats_loud_on_absent_global_layer(
     )
     assert "absent" in out, "an absent layer must read as absent in the message"
 
+    # The pass continued (the command must not crash). The fallback reloads
+    # with require_global=False so the per-repo config is NOT discarded with
+    # the global layer -- regressing to global_config=None would reproduce the
+    # #623 silent-disable failure (every per-repo knob reverting to defaults).
+    # Here cwd has no per-repo config, so the reload yields pristine defaults,
+    # but the point is it is a real OrchestratorConfig, not the None sentinel
+    # that would skip the runner prologues and silence notify unconditionally.
     assert result.ok is True
     assert fleet_loop_mock.call_count == 1
     assert fleet_loop_mock.call_args.kwargs.get("global_config") is not None, (

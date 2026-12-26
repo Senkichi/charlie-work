@@ -1,3 +1,10 @@
+"""Pin the gh argv shapes ci_fleet sends through the client charlie-work hands it.
+
+The reads ci_fleet sends are REST GETs, including its placeholder-spelling
+routes. The plain client refuses both runner-token mint POSTs before anything
+reaches a transport.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,6 +30,8 @@ _READ_ARGV = [
 
 
 def _handed_client(gh: Any) -> Any:
+    # A later unit of this series adds ci_fleet_client() as the only object handed
+    # to ci_fleet, so these pins then hold for it unedited.
     return gh.ci_fleet_client() if hasattr(gh, "ci_fleet_client") else gh
 
 
@@ -76,6 +85,13 @@ def test_ci_fleet_read_failure_raises_githuberror(
 def test_plain_client_refuses_both_token_mints(
     tmp_path: Path, mint: Callable[[Any], Any], dry_run: bool
 ) -> None:
+    """Pin today's plain client: minting at provisioning goes through
+    ``ProvisioningGitHubClient`` (issue 3352), whose own pins live in
+    ``tests/test_ci_fleet_provisioning_client.py``.
+
+    The two mints report the refusal differently: ``mint_remove_token``
+    returns it as a ``(False, message)`` result, the registration mint raises.
+    """
     gh, http, gh_adapter = make_github(tmp_path, dry_run=dry_run)
     client = _handed_client(gh)
 

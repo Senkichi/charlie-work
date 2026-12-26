@@ -1,3 +1,5 @@
+"""Table-driven ``classify`` -- one case per row of the spec's classification table."""
+
 from __future__ import annotations
 
 from dataclasses import replace

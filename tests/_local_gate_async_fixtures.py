@@ -1,3 +1,9 @@
+"""Shared fixtures/helpers for the local merge gate's async-suite tests.
+
+Extracted from ``test_local_merge_gate_async.py`` (#2127) so the infra-outcome
+tests can reuse them -- test modules must never import each other.
+"""
+
 from __future__ import annotations
 
 import os
@@ -25,6 +31,8 @@ from charlie_work.workflow import OrchestratorApp
 
 
 def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    # The scrub stops ambient GIT_DIR/GIT_CONFIG_* redirecting commands at the
+    # outer repo; the session's isolation vars (#2060) must survive it.
     env = scrubbed_git_env()
     result = subprocess.run(["git", *args], cwd=repo_root, capture_output=True, text=True, env=env)
     assert result.returncode == 0, (args, result.stderr)
@@ -32,6 +40,21 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _init_repo(repo_root: Path) -> None:
+    """Fresh repo with one commit on ``main`` (same as the sibling fixtures).
+
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (``shutil.copytree``, no
+    subprocesses -- HS-CW-4, ``tests/_git_templates.py``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per test:
+    the spawn cost, amplified on the Windows CI host, is what the ledger
+    flagged (issue #3436, same fix class as #2425/#2387).
+
+    The produced repo carries a README commit rather than the old body's
+    ``--allow-empty`` one and bakes the ``Test User`` committer identity
+    into its config. ``core.longpaths`` is still written in-repo: this
+    module's ``_git`` scrubs ``GIT_CONFIG_*``, so conftest's env injection
+    cannot reach the children it spawns.
+    """
     _init_repo_templated(repo_root)
     _git(repo_root, "config", "core.longpaths", "true")
 
@@ -61,6 +84,13 @@ def _commit_file(repo_root: Path, relpath: str, content: str, message: str) -> s
 
 
 def _make_branch(repo_root: Path, branch: str, relpath: str, content: str) -> str:
+    """Make ``branch`` one commit ahead of ``main`` without touching the checkout.
+
+    One fast-import spawn plus the rev-parse read replaces the checkout / add /
+    commit / rev-parse / checkout sequence (five spawns on the Windows CI host).
+    The working tree and index stay on ``main``, exactly where the porcelain
+    sequence left them.
+    """
     message = f"feat: {relpath}\n".encode()
     content_bytes = content.encode()
     quoted_path = '"' + relpath.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -89,11 +119,21 @@ def _make_branch(repo_root: Path, branch: str, relpath: str, content: str) -> st
 
 PASS_SUITE = 'python -c "pass"'
 
+# Prints a pytest-style terminal summary: a real red suite always does, and the
+# gate (#2127) treats a summary-less non-zero exit as an infra death instead.
 FAIL_SUITE = "python -c \"import sys; print('=== 1 failed, 2 passed in 0.1s ==='); sys.exit(3)\""
+# Exits non-zero with no pytest summary at all -- an externally killed run.
 KILLED_SUITE = "python -c \"import sys; sys.stdout.write('....... [ 12%]'); sys.exit(1)\""
 
 SLEEP_SUITE = 'python -c "import time; time.sleep(600)"'
 
+# A pid no supported OS can allocate (Linux ``pid_max`` caps at 2**22; the
+# Windows cid table cannot reach 2**30): deterministically dead on every pass
+# and, unlike a just-exited pid, unrecyclable -- a real dead pid can be
+# reissued to an unrelated process inside the assertion window, and a claim
+# carrying ``local_suite_process_start_time=None`` gives the gate's liveness
+# check no fingerprint to disambiguate it with (#2207: bare pids are not
+# unique across dead processes).
 UNALLOCATABLE_PID = 1 << 30
 
 
@@ -125,6 +165,19 @@ def _seed_approved(
     branch: str,
     head: str,
 ) -> None:
+    """Seed the gate-consumed subset of the post-review approved arrangement.
+
+    Merge-gate tests exercise the gate, not packet construction or verdict
+    recording. Driving those two lanes for every row costs several git
+    subprocesses on the Windows CI host. This writes the parts the gate
+    consumes: the issue labels, the ``prs``/``issues`` record fields below,
+    ``pr.json``, ``review-decision.json``, ``diff.patch`` and
+    ``review-prompt.md``. Fields the real lanes also write -- ``janitor_ok``,
+    ``consecutive_failed_merge_attempts``, the issue's ``merge_alert``, the
+    ``rounds/`` archive and ``verdict-comment.md`` -- are intentionally absent:
+    where the gate reads those state fields at all it uses defaulting accessors,
+    and it never reads the omitted files.
+    """
     labels = app.config.labels
     _write_issue(issues_dir, issue_number, labels=(labels.ready, labels.pr_open))
     base_ref = "main"
@@ -241,6 +294,7 @@ def _gate_paths(app: OrchestratorApp, pr_number: int) -> local_suite_runner.Suit
 
 
 def _wait_for_result(app: OrchestratorApp, pr_number: int, timeout_seconds: float = 90) -> dict:
+    """Poll the gate's result file -- the wrapper is a real child process."""
     paths = _gate_paths(app, pr_number)
     deadline = time.monotonic() + timeout_seconds
     while time.monotonic() < deadline:
@@ -266,8 +320,13 @@ def _wait_pid_dead(pid: int, timeout_seconds: float = 15) -> None:
 
 
 def _drop_claim(app: OrchestratorApp, pr_number: int) -> None:
+    """Lose the claim (supervisor restart / re-arm) while the result file stays."""
+    # Local import: ``local_merge_gate`` does ``import charlie_work.workflow``
+    # at module level, so it may only load after workflow is fully built.
     from charlie_work.orchestration import local_merge_gate
 
+    # The result lands just before the runner exits; a still-live pid file would
+    # make the gate defer instead of launching.
     _wait_pid_dead(
         int(load_state_locked(app.paths.state_file)["prs"][str(pr_number)]["local_suite_pid"])
     )
@@ -280,6 +339,11 @@ def _drop_claim(app: OrchestratorApp, pr_number: int) -> None:
 
 
 def _kill_claimed_gate(app: OrchestratorApp, pr_number: int) -> int:
+    """Kill the in-flight suite tree named by the record's claim; returns pid.
+
+    Returns 0 when the claim is already cleared (e.g. the gate escalated), so it
+    is safe in a ``finally`` teardown.
+    """
     state = load_state_locked(app.paths.state_file)
     record = state["prs"][str(pr_number)]
     if not record.get("local_suite_pid"):
@@ -291,6 +355,12 @@ def _kill_claimed_gate(app: OrchestratorApp, pr_number: int) -> int:
 
 
 def _gate_identity(app: OrchestratorApp, number: int) -> tuple[int, Any]:
+    """Launch identity of the claimed gate: (pid, process start-time fingerprint).
+
+    A bare pid is not unique across dead processes -- the OS may hand a dead
+    wrapper's pid to the next launch -- so "a new gate was launched" is asserted
+    on the pair, never on the pid alone (#2207).
+    """
     record = load_state_locked(app.paths.state_file)["prs"][str(number)]
     return int(record["local_suite_pid"]), record["local_suite_process_start_time"]
 
@@ -305,6 +375,8 @@ def _seed_dead_claim(
     orphan_count: int | None = None,
     infra_relaunch_count: int | None = None,
 ) -> None:
+    """Persist a claim whose runner is deterministically dead (``UNALLOCATABLE_PID``,
+    no fingerprint), as left behind by a wrapper that exited without reporting."""
     paths = _gate_paths(app, number)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -339,6 +411,18 @@ def _events_of_kind(app: OrchestratorApp, kind: str) -> list[dict]:
 
 @pytest.fixture(autouse=True)
 def _no_windows_child_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``kill_process_tree``'s child enumeration off the PowerShell path.
+
+    Every gate kill in the importing module -- the in-flight timeout, plus
+    each ``_kill_claimed_gate`` teardown -- enumerates the suite's children
+    for the ``killed_pids`` report, and on Windows that enumeration is one
+    ``Get-CimInstance Win32_Process`` spawn whose latency swings from ~0.3 s
+    to its 5 s timeout under host load. That bimodal ~4.5 s per kill is the
+    ledger-flagged regression (#2597; #2642 flagged the same cost inside the
+    async module's measured call phases). ``taskkill /T`` still fells the
+    real tree; the enumeration only feeds a report these tests never assert
+    on. Autouse, so importing the name arms it for the importing module.
+    """
     import charlie_work.process_utils as process_utils
 
     monkeypatch.setattr(process_utils, "_enumerate_child_pids", lambda _pid: [])
@@ -346,6 +430,18 @@ def _no_windows_child_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(name="moved_base_gate")
 def _moved_base_gate(lane_repo: Path) -> Iterator[OrchestratorApp]:
+    """Completed-gate scaffold charged to setup: green suite, dropped claim, moved base.
+
+    The reuse keying under test (#2125) needs a *finished* green gate whose
+    base then moved; the real suite run (``_wait_for_result`` polls a detached
+    interpreter plus its suite child) and the ~11 git/process spawns of lane
+    acquisition drift with shared-runner load, none of it the property under
+    test -- the property is the *second* pass relaunching instead of reusing.
+    Paying it inside ``call`` is what the ledger flagged as a 2.1x regression
+    (#2662; same fix shape as #2642/#2624/#2634). The kill of the second,
+    in-flight suite lands in teardown -- a ``finally`` in the body would
+    count as ``call``. Requests the importing module's ``lane_repo`` fixture.
+    """
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -356,11 +452,27 @@ def _moved_base_gate(lane_repo: Path) -> Iterator[OrchestratorApp]:
     _drop_claim(app, 7)
     _commit_file(lane_repo, "other.py", "x = 1\n", "another PR merged first")
     yield app
+    # Tolerant of a cleared claim -- the kill is a no-op when the test
+    # escalated or the suite resolved on its own.
     _kill_claimed_gate(app, 7)
 
 
+# Explicit fixture name (the ``_wt_scratch`` pattern): importing modules bring
+# the private symbol into their namespace so pytest registers the fixture; a
+# matching function name would collide with the fixture parameter in test
+# signatures (ruff F811).
 @pytest.fixture(name="approved_sleep_gate")
 def _approved_sleep_gate(lane_repo: Path) -> Iterator[OrchestratorApp]:
+    """Lane scaffold charged to setup: repo, branch, app, approved record.
+
+    None of the acquisition is the property under test, and its per-spawn
+    git/process cost drifts with shared-runner load -- paying it inside the
+    measured ``call`` phase is what the ledger flagged as a 2.4x regression
+    (#2642; same fix shape as #2624/#2634). The call phase keeps only the
+    launch pass plus its assertions, and the in-flight suite's kill lands in
+    teardown instead of the test's ``finally`` (which still counts as
+    ``call``). Requests the importing module's ``lane_repo`` fixture.
+    """
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -368,4 +480,6 @@ def _approved_sleep_gate(lane_repo: Path) -> Iterator[OrchestratorApp]:
     app = _lane_app(lane_repo, issues_dir, config=config)
     _adopt_and_approve(app, issues_dir, 7, "agent/issue-7-x", head)
     yield app
+    # Tolerant of a cleared claim -- the kill is a no-op when the test
+    # escalated or the suite resolved on its own.
     _kill_claimed_gate(app, 7)

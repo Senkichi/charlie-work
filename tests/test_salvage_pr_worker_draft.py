@@ -1,3 +1,16 @@
+"""``_open_salvage_pr`` preferring a worker's own drafted PR title/body (cw#1771).
+
+Workers no longer attempt ``gh pr create`` themselves (see
+``prompts/worker_sections/push_pr_outcome.md``): they draft the PR title and
+body into ``.worker-outcome.json`` and stop, and the orchestrator opens the
+PR from that draft. These tests pin the preference logic in
+``_open_salvage_pr`` -- drafted content wins verbatim when present and
+non-empty, the existing "Salvaged work for #N" synthesis is the fallback for
+a worker that never wrote one (the genuine crash case), and the drafted body
+still goes through the same closing-reference validation as a synthesized
+one.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -65,7 +78,10 @@ def test_drafted_title_and_body_are_used_verbatim(tmp_path: Path) -> None:
     assert error is None
     created = gh.prs_created[0]
     assert created["title"] == "fix(thing): correct the off-by-one"
+    # The closing reference is already correct, so validation must not alter it.
     assert created["body"] == drafted_body
+    # And the fallback synthesis text must be absent -- proof the draft won, not
+    # a coincidence of both paths producing similar text.
     assert "Salvaged by the orchestrator" not in created["body"]
     assert "Salvaged work for" not in created["title"]
 
@@ -83,6 +99,8 @@ def test_absent_worker_outcome_falls_back_to_synthesis(tmp_path: Path) -> None:
 
 
 def test_worker_outcome_without_drafted_fields_falls_back_to_synthesis(tmp_path: Path) -> None:
+    """The pre-#1771 outcome shape (push/PR bookkeeping only) must not crash the
+    preference lookup and must still fall back cleanly."""
     repo_root = _make_branch(tmp_path)
     outcome = {"push_succeeded": True, "pr_created": False}
 
@@ -96,6 +114,8 @@ def test_worker_outcome_without_drafted_fields_falls_back_to_synthesis(tmp_path:
 
 
 def test_blank_drafted_fields_fall_back_to_synthesis(tmp_path: Path) -> None:
+    """A worker that writes empty-string placeholders (rather than omitting the
+    keys) must not win -- an empty PR body is worse than the boilerplate."""
     repo_root = _make_branch(tmp_path)
     outcome = {
         "push_succeeded": True,
@@ -114,6 +134,8 @@ def test_blank_drafted_fields_fall_back_to_synthesis(tmp_path: Path) -> None:
 
 
 def test_non_string_drafted_fields_fall_back_to_synthesis(tmp_path: Path) -> None:
+    """A malformed outcome file (wrong JSON types) must degrade to the fallback,
+    never raise and never be coerced into the created PR."""
     repo_root = _make_branch(tmp_path)
     outcome = {
         "push_succeeded": True,
@@ -131,6 +153,9 @@ def test_non_string_drafted_fields_fall_back_to_synthesis(tmp_path: Path) -> Non
 
 
 def test_drafted_body_missing_closing_reference_still_gets_one(tmp_path: Path) -> None:
+    """The drafted body goes through the same closing-reference validation as a
+    synthesized one -- a worker that forgot ``Closes #N`` must not ship a PR
+    the janitor's auto-close linking silently misses."""
     repo_root = _make_branch(tmp_path)
     outcome = {
         "push_succeeded": True,

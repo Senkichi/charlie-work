@@ -1,3 +1,10 @@
+"""Fixtures for the dashboard rollup tests (real writers; see test_dashboard_rollup).
+
+Fixtures are built through ``touch_repo`` (registry) and ``instrumentation.log_event`` /
+``record_loop_pass`` (events DBs). Payloads are copied from the events recon examples;
+the event clock is pinned per call.
+"""
+
 from __future__ import annotations
 
 import sqlite3
@@ -95,7 +102,11 @@ class Fleet:
         self.fleet_state = self.dir / sources.HEARTBEAT_FILENAME
 
     def emit(self, state: Path, ts: str, kind: str, payload: dict) -> None:
+        # state dirs hold state.json; the fleet dir is addressed via the heartbeat file
         path = state if state == self.fleet_state else state / "state.json"
+        # The ts pin is scoped to this call: a persistent patch would leak the
+        # last seeded ts into every later ``log_event`` in the same scope, which
+        # is what makes a module-scoped Fleet safe to share.
         with pytest.MonkeyPatch.context() as m:
             m.setattr(instrumentation, "_now_iso", lambda: ts)
             instrumentation.log_event(path, kind, payload, repo="WRONG/column")
@@ -114,12 +125,14 @@ class Fleet:
         return conn
 
     def release(self) -> None:
+        """Close every dashboard.db connection (Windows cannot unlink an open file)."""
         for conn in self.conns:
             conn.close()
         self.conns.clear()
 
 
 def _seed_base(f: Fleet) -> None:
+    """The standard event seed: two repos plus the global DB, all real writers."""
     a, b, g = f.alpha, f.beta, f.fleet_state
     e = f.emit
     e(
@@ -183,6 +196,7 @@ def _seed_base(f: Fleet) -> None:
         "reconcile",
         {"kind": "merged_outside_orchestrator", "issue_number": 2199, "pr_number": 2208},
     )
+    # noise: terminal_state_stale repeats, unauthorized sync is excluded outright
     e(a, "2026-10-01T08:09:00Z", "reconcile", {"kind": "terminal_state_stale", "issue_number": 5})
     e(a, "2026-10-01T08:09:01Z", "unauthorized_merge_queue_sync_covered", {"pr_number": 7})
     e(a, "2026-10-01T08:09:02Z", "unauthorized_merge_queue_sync_covered", {"pr_number": 8})
@@ -229,6 +243,8 @@ def _seed_base(f: Fleet) -> None:
         "review_verdict_missed",
         {"issue_number": 2083, "pr_number": 2089, "reason": "PR #2089 is MERGED on GitHub"},
     )
+    # Issue #2476 shape: a stable token reason, the free-text message in
+    # detail, and a cause object whose api_error_status wins the cause label.
     e(
         a,
         "2026-10-01T08:15:30Z",
@@ -259,6 +275,7 @@ def _seed_base(f: Fleet) -> None:
         "dispatch_backpressure",
         {"clamped_by": "host_load", "clamped_limit": 0, "requested_limit": 3},
     )
+    # per-repo copies of global-authoritative kinds, AFTER the global DB first wrote them: skipped
     e(a, "2026-10-01T10:05:00Z", "runner_allocation", RUNNER_ALLOC)
     e(
         a,
@@ -297,7 +314,7 @@ def _seed_base(f: Fleet) -> None:
         "runner_capacity_starved",
         {"capacity": 5, "demand": 7, "running": 5},
     )
-    e(g, "2026-10-01T10:04:00Z", "supervisor_started", {})
+    e(g, "2026-10-01T10:04:00Z", "supervisor_started", {})  # unhandled kind: coverage only
     instrumentation.record_loop_pass(a / "state.json", "ed62ee91e2e5", "2026-10-01T08:00:00Z")
     instrumentation.record_loop_pass(
         a / "state.json",
@@ -323,6 +340,16 @@ def fleet(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 @pytest.fixture(scope="module")
 def fleet_module(tmp_path_factory: pytest.TempPathFactory):
+    """Module-scoped twin of ``fleet`` for read-only consumers.
+
+    Building the two-repo seed (~40 real ``log_event`` / ``record_loop_pass``
+    writes plus a repo registration) costs ~1s on a quiet box and inflates
+    under CI load (ledger #3381 flagged the shard carrying the per-test
+    rebuilders). A module-scoped Fleet is safe to share only for tests that
+    never ``emit`` / ``run_rollup`` / ``db()``-write against it — per-test
+    writers still need ``fleet``. ``emit``'s ts pin is per-call (see
+    ``Fleet.emit``), so nothing it seeds leaks into the sharing tests.
+    """
     tmp = tmp_path_factory.mktemp("fleet-module")
     mp = pytest.MonkeyPatch()
     mp.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp / "fleet"))

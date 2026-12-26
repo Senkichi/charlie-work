@@ -1,3 +1,5 @@
+"""Post-checkout failure teardown matrix for both adapter launch functions."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -134,6 +136,7 @@ def _add_stage_notice(info: WorktreeInfo, stage: str) -> WorktreeInfo:
 
 
 def _locked_success_sidecar(path: Path, value: dict[str, Any]) -> None:
+    """Fail success-record writes while letting other JSON writes through."""
     if "error" in value and value["error"] is None:
         raise PermissionError(5, "denied", str(path))
     atomic_write.write_json_atomic(path, value)

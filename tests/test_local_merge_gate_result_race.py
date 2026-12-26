@@ -1,3 +1,10 @@
+"""A result that lands between the gate's result read and its liveness
+probe must be resolved, not treated as an orphan.
+
+The runner writes ``suite-result.json`` and then exits
+(``local_suite_runner`` module docstring, step 3).
+"""
+
 from __future__ import annotations
 
 import json
@@ -33,6 +40,8 @@ def lane_repo() -> Path:
 
 
 class _RunnerExitsDuringProbe(FakeProcessProbe):
+    """The runner writes its red result, then exits, just as the gate probes it."""
+
     def __init__(self, paths: Any, head: str) -> None:
         super().__init__({})
         self._paths = paths
@@ -80,6 +89,8 @@ def test_result_written_as_runner_exits_is_not_orphaned(
 
 
 class _GreenRunnerExitsDuringProbe(FakeProcessProbe):
+    """The runner writes its green result, then exits, just as the gate probes it."""
+
     def __init__(self, paths: Any, head: str) -> None:
         super().__init__({})
         self._paths = paths

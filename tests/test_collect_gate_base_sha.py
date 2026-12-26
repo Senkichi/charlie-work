@@ -1,3 +1,5 @@
+"""Base selection for the collect-only gate (issue #2123)."""
+
 from __future__ import annotations
 
 import subprocess
@@ -39,8 +41,10 @@ def test_base_is_merge_ref_first_parent_not_stale_pr_base(repo: Path) -> None:
     _git(repo, "switch", "-c", "pr")
     _commit(repo, "pr.py", "def test_pr(): pass\n")
     _git(repo, "switch", "main")
+    # Another PR lands on main after "pr" branched and removes a leaf.
     _commit(repo, "t.py", "def test_a(): pass\n")
     base_tip = _git(repo, "rev-parse", "HEAD")
+    # Simulate actions/checkout of refs/pull/N/merge.
     _git(repo, "switch", "--detach", "main")
     _git(repo, "merge", "--no-ff", "-m", "merge", "pr")
 

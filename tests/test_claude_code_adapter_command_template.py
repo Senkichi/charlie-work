@@ -1,3 +1,11 @@
+"""Review command-template helpers: ``_sanitize_review_command_template``
+and the ``_apply_model_pin`` / ``_apply_effort_pin`` flag rewriters.
+
+Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
+Track 1) -- bodies are verbatim relocations; shared helpers live in
+``tests/_claude_adapter_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from charlie_work.claude_code import (
@@ -9,6 +17,10 @@ from charlie_work.claude_code import (
 
 
 def test_sanitize_review_command_template_strips_duplicate_space_form_flags() -> None:
+    """Round-3 review (PR #397): a template with duplicate space-form
+    `--permission-mode` flags must not let the trailing occurrence survive —
+    CLI parsers apply last-flag-wins semantics, so a naive first-match fix
+    would still launch in acceptEdits mode."""
     template = (
         "claude",
         "-p",
@@ -23,10 +35,13 @@ def test_sanitize_review_command_template_strips_duplicate_space_form_flags() ->
     assert result.count("--permission-mode") == 1
     idx = result.index("--permission-mode")
     assert result[idx + 1] == "plan"
-    assert idx == len(result) - 2
+    assert idx == len(result) - 2  # positioned last
 
 
 def test_sanitize_review_command_template_strips_equals_joined_flag() -> None:
+    """An equals-joined `--permission-mode=acceptEdits` token must be removed
+    entirely, not merely left in place because the append-based happy path
+    currently makes it look safe by accident."""
     template = ("claude", "-p", "--permission-mode=acceptEdits")
 
     result = _sanitize_review_command_template(template)
@@ -36,6 +51,8 @@ def test_sanitize_review_command_template_strips_equals_joined_flag() -> None:
 
 
 def test_sanitize_review_command_template_strips_mixed_forms() -> None:
+    """Mixed equals-joined and space-form occurrences are all stripped,
+    leaving a single trailing `--permission-mode plan`."""
     template = (
         "claude",
         "-p",
@@ -52,6 +69,9 @@ def test_sanitize_review_command_template_strips_mixed_forms() -> None:
 
 
 def test_sanitize_review_command_template_handles_bare_trailing_flag() -> None:
+    """A malformed trailing `--permission-mode` with no value token must not
+    raise (e.g. IndexError) — it is stripped like any other occurrence and
+    the authoritative flag is appended."""
     template = ("claude", "-p", "--permission-mode")
 
     result = _sanitize_review_command_template(template)
@@ -60,6 +80,9 @@ def test_sanitize_review_command_template_handles_bare_trailing_flag() -> None:
 
 
 def test_sanitize_review_command_template_preserves_lookalike_token() -> None:
+    """A token like `--permission-modex` must not be matched as the flag —
+    only an exact `--permission-mode` token or exact `--permission-mode=`
+    prefix count."""
     template = ("claude", "-p", "--permission-modex", "plan")
 
     result = _sanitize_review_command_template(template)
@@ -69,6 +92,9 @@ def test_sanitize_review_command_template_preserves_lookalike_token() -> None:
 
 
 def test_apply_model_pin_appends_to_template_without_model() -> None:
+    """Issue #530: a bare template (no --model) must get the configured
+    model pinned so the subprocess never falls back to ambient global CLI
+    state (e.g. an interactive session's last `/model` choice)."""
     template = ("claude", "-p", "--permission-mode", "plan")
 
     result = _apply_model_pin(template, "claude-sonnet-5")
@@ -84,7 +110,7 @@ def test_apply_model_pin_strips_existing_space_form_flag() -> None:
     assert result.count("--model") == 1
     idx = result.index("--model")
     assert result[idx + 1] == "claude-sonnet-5"
-    assert idx == len(result) - 2
+    assert idx == len(result) - 2  # positioned last, last-flag-wins
 
 
 def test_apply_model_pin_strips_equals_joined_flag() -> None:
@@ -174,6 +200,8 @@ def test_apply_effort_pin_handles_empty_template() -> None:
     assert _apply_effort_pin((), "medium") == ("--effort", "medium")
 
 
+# Issue #2836: _apply_tool_scope -- the tool-allowlist + MCP-isolation pin.
+
 _WORKER_TOOLS = "Bash,Read,Edit,Write,Grep,Glob,Monitor,TaskStop"
 _REVIEWER_TOOLS = "Bash,Read,Grep,Glob,Write"
 _ISOLATED_MCP_FLAGS = ("--strict-mcp-config", "--mcp-config", '{"mcpServers":{}}')
@@ -196,6 +224,7 @@ def test_apply_tool_scope_reviewer_tools() -> None:
 
 
 def test_apply_tool_scope_empty_tools_is_kill_switch() -> None:
+    """An empty *_tools string adds no --tools flag: CLI default applies."""
     template = ("claude", "-p")
 
     result = _apply_tool_scope(template, "", True)
@@ -249,6 +278,8 @@ def test_apply_tool_scope_strips_caller_mcp_config() -> None:
 
 
 def test_apply_tool_scope_strips_mcp_flag_from_isolate_off_template() -> None:
+    """A caller-supplied --mcp-config is stripped even with isolation off —
+    the config decision is authoritative, not a smuggled old value."""
     template = ("claude", "-p", "--mcp-config=other.json")
 
     result = _apply_tool_scope(template, _REVIEWER_TOOLS, False)

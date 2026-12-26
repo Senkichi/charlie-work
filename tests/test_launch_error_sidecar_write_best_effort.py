@@ -1,3 +1,5 @@
+"""A Sidecar write failure on a launch error path must not emit a second launch_failed."""
+
 from __future__ import annotations
 
 from pathlib import Path

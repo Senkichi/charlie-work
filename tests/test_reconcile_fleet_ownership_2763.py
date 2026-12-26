@@ -1,3 +1,12 @@
+"""Issue #2763: ``detect_drift`` only treats a PR the fleet OWNS as an issue's open PR.
+
+Sibling of the ``issue_active_label_with_open_pr`` tests in ``test_reconcile.py``
+(split out to keep that module under its file-size ratchet mark). The ownership
+predicate itself is covered in ``test_issue_2763_fleet_ownership.py``; these
+tests pin its two reconcile call sites, with a positive control for each
+negative so an empty result cannot be a fixture that never armed the rule.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -34,6 +43,9 @@ def _ownership_drift(
 
 
 def test_unowned_keyword_pr_yields_no_open_pr_drift_item() -> None:
+    """The headline: a same-repo, off-prefix PR naming an undispatched,
+    non-ready issue produces NO drift item -- and the byte-identical fixture
+    made owned (the parametrized control below) produces one."""
     config = OrchestratorConfig()
 
     items = _ownership_drift(
@@ -44,6 +56,9 @@ def test_unowned_keyword_pr_yields_no_open_pr_drift_item() -> None:
 
 
 def test_bare_open_passive_entry_and_pr_open_label_do_not_make_a_pr_owned() -> None:
+    """The self-legitimising trap: reconcile itself writes ``agent:pr-open`` and
+    an ``open_passive`` state entry for whatever PR it adopted, so neither may
+    count as ownership -- or adopting a PR once would keep it adopted forever."""
     config = OrchestratorConfig()
 
     items = _ownership_drift(
@@ -78,6 +93,9 @@ def test_bare_open_passive_entry_and_pr_open_label_do_not_make_a_pr_owned() -> N
 def test_owned_pr_still_yields_the_open_pr_drift_item(
     labels: list[str], head_ref: str, issue_entry: dict[str, Any] | None
 ) -> None:
+    """Positive control for the test above: each ownership signal alone
+    restores the pre-#2763 behaviour, so the empty result above is the gate's
+    doing and not a fixture that never armed the rule."""
     config = OrchestratorConfig()
     labels = [config.labels.ready if label == "READY" else label for label in labels]
 
@@ -90,6 +108,8 @@ def test_owned_pr_still_yields_the_open_pr_drift_item(
 
 
 def test_unowned_pr_does_not_repoint_the_cached_pr_number() -> None:
+    """``stale_issue_pr_number`` must not repoint a tracked issue's cache at a
+    human's PR either; the same fixture owned (ready label) does repoint."""
     config = OrchestratorConfig()
     entry = {"number": 40, "status": "open_passive", "pr_number": 3}
 
@@ -111,6 +131,8 @@ def test_unowned_pr_does_not_repoint_the_cached_pr_number() -> None:
 
 
 def test_require_fleet_ownership_kill_switch_restores_adoption() -> None:
+    """``review.require_fleet_ownership: false`` is the documented kill switch:
+    the un-owned fixture is adopted exactly as before the gate existed."""
     config = OrchestratorConfig()
     off = dataclasses.replace(
         config, review=dataclasses.replace(config.review, require_fleet_ownership=False)

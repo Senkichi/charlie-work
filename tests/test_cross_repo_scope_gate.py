@@ -1,3 +1,19 @@
+"""Tests for the cross-repo scope gate and fleet-registry helper (issue #1244).
+
+The scope gate checks an issue's *title* for a ``<repo-name>:`` prefix that
+names a managed repo other than the dispatching one — the clearest signal
+that the issue's deliverables live in that repo, not this one.  The
+managed-repo set is derived from the fleet registry, never a hardcoded list.
+
+The first section tests the isolated helper functions.  The second section
+tests the *wiring* — that the four ``workflow.py`` call sites (orphan-sweep
+no-PR path, dead-session classification, and the live + dry-run dispatch
+paths) actually invoke the scope gate and act on its verdict.  A regression
+in the wiring that drops the call would silently reintroduce the #709
+infinite-loop bug with every unit test green, so these tests drive the real
+workflow functions, not ``cross_repo_scope_gate`` in isolation.
+"""
+
 from __future__ import annotations
 
 import json
@@ -34,13 +50,20 @@ from _worktree_fixtures import (
 )
 
 
+# ---------------------------------------------------------------------------
+# cross_repo_scope_gate
+# ---------------------------------------------------------------------------
+
+
 def test_empty_managed_repos_passes() -> None:
+    """No fleet registry / single-repo deployment → nothing to check, passes."""
     result = cross_repo_scope_gate("job-cannon: fix the docs", "", "charlie-work", frozenset())
     assert result.passed
     assert "no other managed repos" in result.reason
 
 
 def test_title_names_other_managed_repo_blocks() -> None:
+    """The #709 pattern: title starts with another managed repo's name."""
     result = cross_repo_scope_gate(
         "job-cannon: docs/devin-orchestration/ ... stale",
         "Body text about job-cannon files.",
@@ -54,6 +77,7 @@ def test_title_names_other_managed_repo_blocks() -> None:
 
 
 def test_title_names_dispatching_repo_passes() -> None:
+    """An issue whose title starts with the dispatching repo's own name passes."""
     result = cross_repo_scope_gate(
         "charlie-work: fix the dispatch logic",
         "",
@@ -64,6 +88,7 @@ def test_title_names_dispatching_repo_passes() -> None:
 
 
 def test_title_does_not_name_any_repo_passes() -> None:
+    """An issue with a generic title passes even when other repos exist."""
     result = cross_repo_scope_gate(
         "Fix the search function in the worker",
         "",
@@ -74,6 +99,12 @@ def test_title_does_not_name_any_repo_passes() -> None:
 
 
 def test_title_mentions_repo_not_as_prefix_passes() -> None:
+    """A repo name appearing in the title but not as a prefix passes.
+
+    ``coordinate with job-cannon on this`` mentions the repo but is not
+    evidence of a cross-repo scope — the issue's deliverables may still
+    live in the dispatching repo.
+    """
     result = cross_repo_scope_gate(
         "Coordinate with job-cannon on the shared API",
         "",
@@ -84,6 +115,7 @@ def test_title_mentions_repo_not_as_prefix_passes() -> None:
 
 
 def test_case_insensitive_title_match() -> None:
+    """Title-prefix matching is case-insensitive."""
     result = cross_repo_scope_gate(
         "Job-Cannon: fix the docs",
         "",
@@ -94,6 +126,7 @@ def test_case_insensitive_title_match() -> None:
 
 
 def test_leading_whitespace_in_title_handled() -> None:
+    """Leading whitespace before the repo-name prefix does not defeat the check."""
     result = cross_repo_scope_gate(
         "  job-cannon: fix the docs",
         "",
@@ -104,6 +137,7 @@ def test_leading_whitespace_in_title_handled() -> None:
 
 
 def test_dispatching_repo_not_in_managed_set_blocks() -> None:
+    """When the dispatching repo is not in the managed set, other repos still block."""
     result = cross_repo_scope_gate(
         "job-cannon: fix the docs",
         "",
@@ -114,6 +148,7 @@ def test_dispatching_repo_not_in_managed_set_blocks() -> None:
 
 
 def test_multiple_other_repos_one_matches_blocks() -> None:
+    """When multiple other repos exist, matching any one blocks."""
     result = cross_repo_scope_gate(
         "ci-fleet: fix the runner allocation",
         "",
@@ -125,13 +160,20 @@ def test_multiple_other_repos_one_matches_blocks() -> None:
 
 
 def test_result_type_is_cross_repo_gate_result() -> None:
+    """The scope gate returns the same result type as the file-path gate."""
     result = cross_repo_scope_gate(
         "job-cannon: fix", "", "charlie-work", frozenset({"charlie-work", "job-cannon"})
     )
     assert isinstance(result, CrossRepoGateResult)
 
 
+# ---------------------------------------------------------------------------
+# managed_repo_names
+# ---------------------------------------------------------------------------
+
+
 def _write_fleet_registry(fleet_dir: Path, repos: dict[str, dict[str, str]]) -> None:
+    """Write a fleet.json with the given repo entries."""
     fleet_dir.mkdir(parents=True, exist_ok=True)
     fleet_json = fleet_dir / "fleet.json"
     data = {"version": 1, "repos": repos}
@@ -139,6 +181,7 @@ def _write_fleet_registry(fleet_dir: Path, repos: dict[str, dict[str, str]]) -> 
 
 
 def test_managed_repo_names_extracts_repo_segments(tmp_path: Path) -> None:
+    """Repo names are the last segment of owner/repo keys."""
     _write_fleet_registry(
         tmp_path,
         {
@@ -151,11 +194,13 @@ def test_managed_repo_names_extracts_repo_segments(tmp_path: Path) -> None:
 
 
 def test_managed_repo_names_empty_registry(tmp_path: Path) -> None:
+    """A missing fleet registry returns an empty set."""
     names = managed_repo_names(str(tmp_path))
     assert names == frozenset()
 
 
 def test_managed_repo_names_single_repo(tmp_path: Path) -> None:
+    """A single-repo fleet returns just that repo's name."""
     _write_fleet_registry(
         tmp_path,
         {"Senkichi/charlie-work": {"repo_root": "/tmp/cw"}},
@@ -165,10 +210,21 @@ def test_managed_repo_names_single_repo(tmp_path: Path) -> None:
 
 
 def test_managed_repo_names_corrupt_registry_returns_empty(tmp_path: Path) -> None:
+    """A corrupt fleet.json returns an empty set, not an exception."""
     tmp_path.mkdir(parents=True, exist_ok=True)
     (tmp_path / "fleet.json").write_text("not valid json", encoding="utf-8")
     names = managed_repo_names(str(tmp_path))
     assert names == frozenset()
+
+
+# ---------------------------------------------------------------------------
+# Wiring tests: the four workflow.py call sites (issue #1244)
+#
+# The isolated helper tests above prove the scope gate's logic.  These tests
+# prove the *wiring* — that the real workflow functions actually call the
+# scope gate and act on its verdict.  A regression that drops the call would
+# silently reintroduce the #709 infinite-loop bug with every unit test green.
+# ---------------------------------------------------------------------------
 
 
 def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
@@ -176,6 +232,7 @@ def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
 
 
 def _make_fleet_dir(tmp_path: Path) -> Path:
+    """Write a fleet.json with charlie-work + job-cannon, return the fleet dir path."""
     fleet_dir = tmp_path / "fleet"
     _write_fleet_registry(
         fleet_dir,
@@ -188,12 +245,28 @@ def _make_fleet_dir(tmp_path: Path) -> Path:
 
 
 def _charlie_work_gh(repo_root: Path) -> FakeGitHub:
+    """A FakeGitHub whose name_with_owner returns Senkichi/charlie-work."""
     gh = FakeGitHub(repo_root=repo_root)
     gh.name_with_owner = lambda: "Senkichi/charlie-work"  # type: ignore[method-assign]
     return gh
 
 
+# ---------------------------------------------------------------------------
+# Wiring test 1: orphan-sweep no-PR path
+# ---------------------------------------------------------------------------
+
+
 def test_orphan_sweep_escalates_cross_repo_scoped_issue(tmp_path: Path, monkeypatch) -> None:
+    """The orphan-sweep no-PR path escalates a cross-repo-scoped issue to
+    ``agent:human-needed`` (removing active labels, NOT adding
+    ``automated-ready``) instead of redispatching.
+
+    Drives ``_detect_and_handle_orphaned_workers`` — the real sweep function —
+    not ``cross_repo_scope_gate`` in isolation.  A dead worker whose issue
+    title names another managed repo (``job-cannon:``) hopped to that repo's
+    worktree; redispatching repeats the hop forever.  The scope gate must
+    catch it before the relabel-to-ready path and escalate instead.
+    """
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
     config = OrchestratorConfig(
@@ -204,6 +277,7 @@ def test_orphan_sweep_escalates_cross_repo_scoped_issue(tmp_path: Path, monkeypa
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fleet_dir = _make_fleet_dir(tmp_path)
 
+    # Seed a dispatched issue with a dead worker and no open PR.
     issue_number = 709
     state = load_state(paths.state_file)
     state["issues"][str(issue_number)] = {
@@ -243,19 +317,29 @@ def test_orphan_sweep_escalates_cross_repo_scoped_issue(tmp_path: Path, monkeypa
     state = load_state(paths.state_file)
     entry = state["issues"][str(issue_number)]
 
+    # Escalated with cross_repo_hop, not relabeled to ready.
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "cross_repo_hop"
 
+    # Active labels removed, human-needed added, ready NOT added.
     assert (issue_number, config.labels.in_progress) in fake_gh.labels_removed
     assert (issue_number, config.labels.human_needed) in fake_gh.labels_added
     assert (issue_number, config.labels.ready) not in fake_gh.labels_added
 
+    # A session_failed_escalated event was emitted with cross_repo_hop.
     events = [e for e in state["events"] if e["kind"] == "session_failed_escalated"]
     assert len(events) == 1
     assert events[0]["payload"]["reason"] == "cross_repo_hop"
 
 
+# ---------------------------------------------------------------------------
+# Wiring test 2: _classify_dead_sessions_and_update_throttle_state
+# ---------------------------------------------------------------------------
+
+
 class _CrossRepoDeadSession(NamedTuple):
+    """Everything the cross-repo-hop classify test needs except the call under test."""
+
     sessions_dir: Path
     state_file: Path
     fleet_dir: Path
@@ -265,6 +349,33 @@ class _CrossRepoDeadSession(NamedTuple):
 
 @pytest.fixture
 def _cross_repo_dead_session(tmp_path: Path, wt_scratch: Path) -> _CrossRepoDeadSession:
+    """Resource acquisition for the cross-repo-hop classify test.
+
+    Issue #2608 (ledger-regress: the test slowed 2.0x on the shared CI host):
+    the bare-remote/clone pair, the worktree, the dead-session sidecar, the
+    state.json seed and the fake GitHub world are *acquisition*, not the
+    property under test — the measured ``call`` phase was paying for ~15 git
+    subprocess spawns whose per-spawn cost is set by the runner, not by this
+    repo's code (the attributed SHA touched only tests/test_quiesce.py).
+    Charging the scaffold to setup follows the #2515/#2587/#2624 precedent;
+    the test body keeps the real
+    ``_classify_dead_sessions_and_update_throttle_state`` call and every
+    assertion verbatim.
+
+    The repo pair is built under ``wt_scratch`` (the shallow per-test root
+    for real ``git worktree add`` ops, issue #1944) instead of probing
+    ``tmp_path`` depth and skipping on "fatal: '$GIT_DIR' too big" — the
+    path-length bound the probe skipped on cannot be reached from a shallow
+    root, so the test now exercises the real worktree on every host rather
+    than skipping on deep checkouts.
+
+    The fixture also stamps ``refs/remotes/origin/HEAD`` on the clone (one
+    ``symbolic-ref`` write): an init+remote-add+push clone never gets the ref
+    a real ``git clone`` writes, so the call-phase ``inspect_worktree_state``
+    would pay the ``remote set-head --auto`` heal (two extra spawns) to
+    resolve the ``""`` base_ref. The heal path itself stays covered by
+    tests/test_base_branch.py and tests/test_worktree_base_ref.py.
+    """
     remote, repo_root = _init_bare_remote_and_clone(wt_scratch / "repo")
     _git(
         repo_root,
@@ -304,6 +415,22 @@ def _cross_repo_dead_session(tmp_path: Path, wt_scratch: Path) -> _CrossRepoDead
 def test_classify_dead_sessions_cross_repo_hop_escalates_on_first_occurrence(
     _cross_repo_dead_session: _CrossRepoDeadSession,
 ) -> None:
+    """``_classify_dead_sessions_and_update_throttle_state`` overrides
+    ``failure_kind`` to ``cross_repo_hop`` and escalates on the FIRST
+    occurrence for a dead session whose issue title names another managed
+    repo.
+
+    Without the scope gate, a dead session with a non-terminal failure kind
+    (``stalled``) would relabel to ``automated-ready`` for redispatch —
+    repeating the hop forever.  The scope gate override makes
+    ``cross_repo_hop`` a deterministic escalation kind, so the terminal-failure
+    check fires on the first occurrence instead of waiting for the redispatch
+    cap.
+
+    Drives the real classification function with a real git worktree (no
+    commits → no salvage, ``fallback_kind="stalled"``) and a fleet registry
+    on disk, not a monkeypatched helper.
+    """
     from charlie_work.workflow import _classify_dead_sessions_and_update_throttle_state
 
     sessions_dir = _cross_repo_dead_session.sessions_dir
@@ -323,22 +450,43 @@ def test_classify_dead_sessions_cross_repo_hop_escalates_on_first_occurrence(
     state = json.loads(state_file.read_text(encoding="utf-8"))
     entry = state["issues"]["709"]
 
+    # Escalated on the first occurrence — no redispatch cap needed.
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "cross_repo_hop"
 
+    # Active labels removed, ready NOT added (it would be added if relabeled).
     assert (709, config.labels.in_progress) in gh.labels_removed
     assert (709, config.labels.ready) not in gh.labels_added
 
+    # The escalation event records the overridden failure_kind.
     events = [e for e in state["events"] if e["kind"] == "session_failed_escalated"]
     assert len(events) == 1
     assert events[0]["payload"]["failure_kind"] == "cross_repo_hop"
 
+    # Sanity: cross_repo_hop is a deterministic escalation kind, so the
+    # terminal-failure check (not the redispatch cap) is what fired.
     assert "cross_repo_hop" in DETERMINISTIC_ESCALATION_FAILURE_KINDS
+
+
+# ---------------------------------------------------------------------------
+# Wiring test 3: dispatch path (the _finalization_order / dispatch method)
+# ---------------------------------------------------------------------------
 
 
 def test_dispatch_refuses_cross_repo_scoped_issue_via_scope_gate(
     tmp_path: Path,
 ) -> None:
+    """``OrchestratorApp.dispatch`` refuses to dispatch (and records) a
+    cross-repo-scoped issue via the pre-flight scope gate.
+
+    The scope gate runs after the file-path gate (issue #1010) and before
+    adapter routing.  An issue whose title names another managed repo
+    (``job-cannon:``) is added to ``cross_repo_escalated`` and escalated to
+    ``agent:operator-queue`` — no session is requested, no worker is launched.
+
+    Drives the real ``dispatch`` method (the ``_finalization_order`` path),
+    not ``cross_repo_scope_gate`` in isolation.
+    """
     from charlie_work.workflow import OrchestratorApp
 
     config = OrchestratorConfig()
@@ -346,7 +494,10 @@ def test_dispatch_refuses_cross_repo_scoped_issue_via_scope_gate(
     fleet_dir = _make_fleet_dir(tmp_path)
 
     fake_gh = _charlie_work_gh(tmp_path)
+    # Close the default fixture PR so issue #123 is selectable.
     fake_gh.prs[0]["state"] = "CLOSED"
+    # Title names another managed repo; body has no file paths (so the
+    # file-path gate passes and the scope gate is what blocks).
     fake_gh.issues[0]["title"] = "job-cannon: fix the docs"
     fake_gh.issues[0]["body"] = "Docs are stale."
 
@@ -360,17 +511,22 @@ def test_dispatch_refuses_cross_repo_scoped_issue_via_scope_gate(
 
     result = app.dispatch(limit=1)
 
+    # The issue was escalated, not dispatched: no session was requested.
     assert result.ok is True
     assert result.data["selected_count"] == 0
     assert 123 in result.data["cross_repo_escalated_issue_numbers"]
     assert result.data["dispatch_results"] == []
 
+    # Label transition to operator-queue (mechanical reason_class).
     assert (123, config.labels.operator_queue) in fake_gh.labels_added
 
+    # The dispatch_cross_repo_escalated event was recorded with a
+    # cross_repo_scope reason.
     state = load_state(paths.state_file)
     escalated_events = [e for e in state["events"] if e["kind"] == "dispatch_cross_repo_escalated"]
     assert len(escalated_events) == 1
     assert escalated_events[0]["payload"]["issue_number"] == 123
     assert "cross_repo_scope" in escalated_events[0]["payload"]["reason"]
 
+    # The issue is terminal in state, not left dispatch_pending.
     assert state["issues"]["123"]["status"] == "escalated"

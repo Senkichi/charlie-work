@@ -1,3 +1,14 @@
+"""Shared builders for ``tests/test_harness_auth_failure.py`` and
+``tests/test_harness_auth_resume.py`` (issue #2810).
+
+A three-issue fake repo whose worker harness is ``devin-shell`` (so a harness
+block on it is what the launch gate must react to), a registry helper, the
+ledger-side helpers that arm / read a harness block, and a dead devin session
+laid out the way the real launcher leaves it (sidecar + log + optional terminal
+record). Nothing here fakes the code under test: the ledger, the selection, the
+permit and the fleet pass all run for real.
+"""
+
 from __future__ import annotations
 
 import json
@@ -33,6 +44,8 @@ EVIDENCE = NOT_LOGGED_IN
 
 
 class MultiIssueGitHub(FakeGitHub):
+    """Three eligible issues; open PRs (rework) or closed PRs (fresh dispatch)."""
+
     def __init__(self, rework_label: str | None = None) -> None:
         super().__init__()
         label = rework_label or self.issues[0]["labels"][0]["name"]
@@ -58,6 +71,10 @@ def make_config(
     worker: WorkerRoleConfig | None = None, *, enabled: bool = True
 ) -> OrchestratorConfig:
     return OrchestratorConfig(
+        # The host-load terms default to a function of ``os.cpu_count()`` (trees =
+        # cpu // 2): on a 4-vCPU runner that is 2, which clamps a 3-issue wave to 2
+        # launches and fails every "all three launched" assertion. Off, the launch
+        # count is the host-independent one these tests mean to pin.
         dispatch=DispatchConfig(
             default_limit=3, host_load_max_pytest_processes=0, host_load_max_pytest_trees=0
         ),
@@ -76,6 +93,7 @@ def make_app(
     worker: WorkerRoleConfig | None = None,
     enabled: bool = True,
 ):
+    """A repo ``name`` with three launchable issues; returns ``(app, paths)``."""
     root = tmp_path / name
     root.mkdir()
     config = make_config(worker, enabled=enabled)
@@ -122,6 +140,8 @@ LANES = pytest.mark.parametrize("lane", ["dispatch", "rework"])
 
 
 def fake_launch(launched: list[tuple[int, str]]):
+    """A ``dispatch_sessions`` fake recording ``(issue, adapter)``; every launch lives."""
+
     def _dispatch(_root, _manifest, _results, settings, requests):
         launched.extend((r.issue_number, settings.adapter) for r in requests)
         return [
@@ -149,6 +169,7 @@ def arm(
     issue: int | None = 123,
     evidence: str | None = EVIDENCE,
 ) -> role_quota_ledger.HarnessBlock:
+    """Arm a harness block ``age`` ago: ``age`` past the base window means it has lapsed."""
     outcome = role_quota_ledger.arm_harness_block(
         harness,
         base_window=role_quota_ledger.HARNESS_AUTH_BASE_WINDOW,
@@ -181,6 +202,14 @@ def dead_devin_session(
     issue: int = 123,
     worktrees_root: Path | None = None,
 ) -> Path:
+    """Lay out an exited devin session; returns its ``sessions_dir``.
+
+    ``terminal`` is the terminal-status record's body (``exit_code`` /
+    ``worker_outcome``); it is written for ``terminal_pid`` (default: ``pid``).
+    ``worktrees_root`` is where the session's worktree lives; by default the
+    repo's real default-layout root, ``<repo>/.var/charlie-work/worktrees``
+    (what ``paths.runtime_paths`` hands dispatch), not a shape no launch produces.
+    """
     state_root = layout.default_state_root(tmp_path / "repo")
     worktrees_root = worktrees_root or layout.worktrees_dir(state_root)
     sessions_dir = layout.sessions_dir_default(state_root)

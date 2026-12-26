@@ -1,3 +1,10 @@
+"""A spawned Worker must end up recorded in a Sidecar or stopped, never running unseen.
+
+A Sidecar write that fails after a successful spawn stops the Worker and returns
+an error value with exactly one launch_failed; a Terminal record watcher that
+fails to start is logged and the launch still succeeds.
+"""
+
 from __future__ import annotations
 
 import json
@@ -24,7 +31,7 @@ class _LiveProcess:
     returncode = 0
 
     def poll(self) -> int:
-        return 0
+        return 0  # lets a real terminal-status watcher thread end at once
 
     def wait(self, *a: Any, **k: Any) -> Any:
         raise AssertionError("a launch function must not block on the Worker")
@@ -33,6 +40,7 @@ class _LiveProcess:
 
 
 def _locked_success_sidecar(path: Path, value: dict[str, Any]) -> None:
+    """Fail only the success-record Sidecar write; error records are written for real."""
     if value.get("error") is None:
         raise PermissionError(5, "Access is denied", str(path))
     write_json_atomic(path, value)

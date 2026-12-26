@@ -1,3 +1,5 @@
+"""``GitHub.run(..., allow_failure=True)`` returns a value when the repo slug is unresolvable."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,6 +22,8 @@ def _unlinked_state(issue_number: int) -> dict[str, Any]:
 
 
 def _github_without_origin(repo_root: Path) -> GitHub:
+    # A real GitHub over scripted adapters, deliberately NOT seeding the slug:
+    # the repo has no ``origin`` remote, so owner/repo resolution fails.
     return GitHub(
         repo_root,
         dry_run=False,
@@ -35,11 +39,7 @@ def test_allow_failure_json_read_returns_a_value_when_the_slug_is_unresolvable(
     _init_repo(repo_root)
     gh = _github_without_origin(repo_root)
 
-    result = gh.run(
-        ["pr", "view", "7", "--json", "state,mergedAt,headRefOid"],
-        json_output=True,
-        allow_failure=True,
-    )
+    result = gh.pr_merge_state(7)
 
     assert isinstance(result, GitHubRunResult)
     assert result.ok is False
@@ -52,7 +52,7 @@ def test_json_read_without_allow_failure_still_raises(tmp_path: Path) -> None:
     gh = _github_without_origin(repo_root)
 
     with pytest.raises(GitHubError):
-        gh.run(["pr", "view", "7", "--json", "state"], json_output=True)
+        gh.issue_view(7)
 
 
 def test_clean_worktrees_declines_per_worktree_when_the_slug_is_unresolvable(

@@ -1,3 +1,10 @@
+"""App-level staggered-resume wiring for both worker lanes (issue #1993).
+
+The gate's pure decisions are covered in ``test_fleet_provider_throttle.py``;
+these tests drive the real ``dispatch`` / ``dispatch_rework`` passes so the
+``admit_one`` launch cap and the probe stamp cannot be deleted silently.
+"""
+
 from __future__ import annotations
 
 import json
@@ -35,6 +42,8 @@ def _config(worker: WorkerRoleConfig | None = None) -> OrchestratorConfig:
 
 
 class _MultiIssueGitHub(FakeGitHub):
+    """Three eligible issues; open PRs (rework) or closed PRs (fresh dispatch)."""
+
     def __init__(self, rework_label: str | None = None) -> None:
         super().__init__()
         label = rework_label or self.issues[0]["labels"][0]["name"]
@@ -106,6 +115,7 @@ def _register(fleet: Path, *paths_list) -> None:
 def _expire_window(
     paths, *, minutes_ago: int = 1, adapter_kind: str = ADAPTER, minutes_ahead: int = 0
 ) -> None:
+    """Record a fleet-scoped window; expired by default, active when ``minutes_ahead``."""
     until = _iso(
         datetime.now(UTC) + timedelta(minutes=minutes_ahead - minutes_ago * (not minutes_ahead))
     )
@@ -123,6 +133,7 @@ def _expire_window(
 
 @pytest.fixture
 def launches(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Capture launched issue numbers; every launch succeeds with a live pid."""
     launched: list[int] = []
 
     def fake_dispatch_sessions(_root, _manifest, _results, _settings, requests):
@@ -218,6 +229,7 @@ def test_probe_that_died_without_a_window_does_not_open_the_fleet(tmp_path: Path
 
     decision = fpt.decide_for_app(app)
 
+    # An hour past launch with no newer window: the old logic reopened here.
     assert decision.action == "admit_one"
     assert not decision.probe_survived
 
@@ -238,11 +250,14 @@ def test_live_probe_past_survival_period_opens_and_survival_is_persisted(
 
     assert fpt.decide_for_app(app).action == "open"
     assert "survived_at" in _stamp(fleet)[ADAPTER]
+    # Once survival is persisted, the probe process exiting must not re-arm probe mode.
     stamp = _stamp(fleet)
     stamp[ADAPTER]["probes"] = [{"pid": 0, "process_start_time": None}]
     fpt.resume_probe_path(str(fleet)).write_text(json.dumps(stamp), encoding="utf-8")
     assert fpt.decide_for_app(app).action == "open"
 
+
+# --- worker.fallbacks: the gate follows the SELECTED chain entry (issue #1993 review) ---
 
 DEVIN_PRIMARY = RoleEntry("devin-shell", "swe-2")
 CLAUDE_FALLBACK = RoleEntry("claude-code", "claude-sonnet-5-5")
@@ -253,6 +268,7 @@ CHAINED = WorkerRoleConfig(
 
 @pytest.fixture
 def chained_launches(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Capture the adapter each launch actually ran on; every launch succeeds."""
     adapters: list[str] = []
 
     def fake_dispatch_sessions(_root, _manifest, _results, settings, requests):
@@ -275,6 +291,7 @@ def chained_launches(monkeypatch: pytest.MonkeyPatch) -> list[str]:
 
 
 def _restrict_primary() -> None:
+    """Fleet quota ledger restricts the primary, so selection lands on the fallback."""
     assert role_quota_ledger.record_restriction(
         DEVIN_PRIMARY.harness,
         DEVIN_PRIMARY.model,
@@ -285,6 +302,7 @@ def _restrict_primary() -> None:
 
 
 def _chained_pair(tmp_path: Path, fleet: Path, lane: str):
+    """Launching repo plus a peer repo that carries the fleet window."""
     launching, launching_paths = _app(
         tmp_path, "a", fleet, rework=lane == "rework", worker=CHAINED
     )

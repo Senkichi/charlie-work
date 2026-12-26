@@ -1,4 +1,48 @@
-"""AC-1b findings-actionability measurement harness."""
+"""AC-1b findings-actionability measurement harness.
+
+Background: docs/plans/rework-findings-channel.md (untracked planning doc,
+main checkout only -- read it there, not in this worktree, before touching
+this script).
+
+AC-1 (structural) asks only "is the rendered findings section non-empty?".
+The plan explicitly calls AC-1-alone a FALSE GREEN (section 8): it passes
+mechanically for cross-family verdicts whose entire content is a
+content-free placeholder string. AC-1b (actionability) is the discriminator
+this script measures: does the rendered section name at least one concrete
+referent (file path, code symbol, or line reference) a worker could act on?
+
+This script:
+  1. Discovers the on-disk `request_changes` verdict corpus dynamically (no
+     hardcoded PR list) under ``<repo>/.var/charlie-work/prs/pr-*/``.
+  2. Renders each one through the REAL production renderer
+     (``charlie_work.workflow._render_required_changes_section``) -- it does
+     not reimplement any rendering logic.
+  3. Classifies each verdict into one of three categories (derived from
+     verdict content/provenance, not a hardcoded PR-to-category map): cross-
+     family generic collapse, synthetic CI-failure, real reviewer prose.
+  4. Scores actionability per verdict using an explicit, documented
+     definition of "concrete referent".
+  5. Reports BY CATEGORY, never as a single aggregate (docs/plans/
+     rework-findings-channel.md section 8, AC-1b: "A single aggregate number
+     here is not an acceptable report").
+  6. Is re-runnable with no baked-in baseline numbers, so it can be re-run
+     after the fixes (F1, F5) land to produce "after" numbers against the
+     same corpus.
+
+Mandated invocation (see docs/plans/rework-findings-channel.md and the
+worktree-discipline memory on inherited VIRTUAL_ENV silently testing the
+wrong checkout):
+
+    VIRTUAL_ENV= PYTHONPATH="$PWD/src" uv run --no-sync python \
+        scripts/ac1b_findings_actionability.py --repo /path/to/charlie-work
+
+``--repo`` points at wherever ``.var/charlie-work/prs`` (the runtime corpus)
+lives -- this is normally the long-running main checkout, not whatever
+pinned worktree this script's own code came from. Those two are
+independent: the CODE under test is whatever ``charlie_work`` package
+``PYTHONPATH`` resolves to (its commit SHA is derived and printed
+automatically, not hand-typed), the DATA is wherever ``--repo`` points.
+"""
 
 from __future__ import annotations
 
@@ -14,6 +58,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+# Fallback import path so this also works when invoked without PYTHONPATH
+# pre-set (e.g. `python scripts/ac1b_findings_actionability.py` directly from
+# a checkout). The mandated invocation sets PYTHONPATH explicitly; this is
+# just a convenience net, not the primary mechanism.
 _FALLBACK_SRC = Path(__file__).resolve().parent.parent / "src"
 if str(_FALLBACK_SRC) not in sys.path:
     sys.path.insert(0, str(_FALLBACK_SRC))
@@ -22,6 +70,15 @@ from charlie_work.rescue_review import LEGACY_VACUOUS_SUMMARY  # noqa: E402
 from charlie_work.global_config import load_layered_config  # noqa: E402
 from charlie_work.paths import RepoNotFoundError, find_repo_root, runtime_paths  # noqa: E402
 from charlie_work.workflow import _render_required_changes_section  # noqa: E402
+
+# --------------------------------------------------------------------------
+# Actionability detector -- the single definition of "concrete referent".
+#
+# Per docs/plans/rework-findings-channel.md section 8 (AC-1b): "a file path,
+# a symbol name, or a line reference". Three independent regex classes, each
+# documented so a reader can audit exactly what counts without re-deriving
+# it from behavior.
+# --------------------------------------------------------------------------
 
 _SOURCE_EXTENSIONS = (
     "py",
@@ -45,23 +102,45 @@ _SOURCE_EXTENSIONS = (
 )
 _EXT_ALTERNATION = "|".join(_SOURCE_EXTENSIONS)
 
+#: A file path: either a `dir/dir/file.ext` shape, or a bare `file.ext`
+#: filename carrying one of the known source/config extensions.
 _FILE_PATH_RE = re.compile(
     r"(?:[\w.\-]+/)+[\w.\-]+\.(?:" + _EXT_ALTERNATION + r")\b"
     r"|\b[\w\-]+\.(?:" + _EXT_ALTERNATION + r")\b"
 )
 
+#: A code symbol: a backtick-quoted identifier, or an `identifier(`
+#: call/def-shaped token. The bare-call alternative is filtered post-match
+#: (see ``_is_builtin_call``) to exclude Python builtins -- `print(`, `int(`,
+#: `str(`, etc. constantly appear in ordinary prose and verification-command
+#: snippets (e.g. `python -c "...; print(x)"`) without a reviewer naming any
+#: project symbol a worker could act on. Backtick-quoted names are never
+#: builtin-shaped (the pattern excludes `(`) so they are unaffected either way.
 _CODE_SYMBOL_RE = re.compile(
     r"`[A-Za-z_][A-Za-z0-9_.]*`"
     r"|\b[A-Za-z_][A-Za-z0-9_]*\("
 )
 
+#: Every public Python builtin name (functions, types, exception classes,
+#: constants) -- derived from the ``builtins`` module itself, not hand-typed,
+#: so `open(`, `set(`, `len(`, etc. are excluded on the same footing as
+#: `print(`/`int(`/`str(` without per-name upkeep as builtins are added.
 _BUILTIN_NAMES = frozenset(name for name in dir(builtins) if not name.startswith("_"))
 
 
 def _is_builtin_call(match_text: str) -> bool:
+    """True if *match_text* is a bare call to a Python builtin, e.g. ``"print("``.
+
+    Only applies to the un-quoted ``identifier(`` shape (no surrounding
+    backticks are part of this match to begin with -- see ``_CODE_SYMBOL_RE``)
+    so a genuine backtick-quoted reference is never affected by this check.
+    """
     return match_text.endswith("(") and match_text[:-1] in _BUILTIN_NAMES
 
 
+#: A line-number reference: `:123`, `line 123`, `L123`. Known false-positive
+#: risk (timestamps, ratios) is accepted per the task's explicit definition;
+#: not tightened beyond spec.
 _LINE_NUMBER_RE = re.compile(
     r":\d{1,6}\b"
     r"|\bline\s+\d+\b"
@@ -76,6 +155,13 @@ _REFERENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
 
 
 def find_concrete_referents(text: str) -> list[tuple[str, str]]:
+    """Return every ``(kind, matched substring)`` concrete referent in *text*.
+
+    A ``code_symbol`` match is dropped when it is a bare call to a Python
+    builtin (see ``_is_builtin_call``) -- e.g. the `print(` in a verification
+    snippet's `python -c "import charlie_work; print(charlie_work.__file__)"`
+    is not a reviewer naming a symbol to change, it is the language itself.
+    """
     found: list[tuple[str, str]] = []
     for kind, pattern in _REFERENT_PATTERNS:
         for m in pattern.finditer(text):
@@ -90,11 +176,26 @@ def is_actionable(text: str) -> bool:
     return bool(find_concrete_referents(text))
 
 
+# --------------------------------------------------------------------------
+# Scoring the reviewer's words, not the renderer's own chrome.
+#
+# F1's heading/lead-in wording is explicit implementer discretion (plan
+# section 6/F1: "Exact wording is implementer discretion... Do not treat a
+# differing choice of heading as a review defect"). If that wording happens
+# to contain a backtick or a path, every verdict would score actionable
+# regardless of reviewer content -- the exact false-green failure mode this
+# harness exists to catch, one layer up. Score only the reviewer-authored
+# body: either the fenced ```...``` block (F1's mandated fallback shape) or
+# the bullet list items (the structured-list shape), falling back to
+# non-heading lines only when neither recognized shape is present.
+# --------------------------------------------------------------------------
+
 _FENCED_BLOCK_RE = re.compile(r"```(?:\w+)?\n(.*?)```", re.DOTALL)
 _BULLET_LINE_RE = re.compile(r"^-\s+(.*)$", re.MULTILINE)
 
 
 def extract_scoreable_body(rendered_section: str) -> str:
+    """Return only the reviewer-authored content of a rendered section."""
     fenced = _FENCED_BLOCK_RE.findall(rendered_section)
     if fenced:
         return "\n".join(fenced)
@@ -106,6 +207,11 @@ def extract_scoreable_body(rendered_section: str) -> str:
     )
 
 
+# --------------------------------------------------------------------------
+# Category classification -- derived from verdict content/provenance via the
+# REAL parsers, not a hardcoded PR-to-category map.
+# --------------------------------------------------------------------------
+
 CROSS_FAMILY_COLLAPSE = "cross_family_generic_collapse"
 SYNTHETIC_CI_FAILURE = "synthetic_ci_failure"
 REAL_REVIEWER_PROSE = "real_reviewer_prose"
@@ -113,9 +219,28 @@ CATEGORY_ORDER = (CROSS_FAMILY_COLLAPSE, SYNTHETIC_CI_FAILURE, REAL_REVIEWER_PRO
 
 
 def derive_cross_family_collapse_sentinel() -> str:
+    """Return the legacy generic-collapse fallback string, for classifying
+    PRE-issue-#784 on-disk verdicts.
+
+    This function used to also probe the live ``cross_family.parse_cross_family_verdict``
+    parser with a crafted BLOCKER-only/no-``Verdict:``-marker probe on every run, to prove
+    issue #784's fix (a content-free ``CrossFamilyVerdict`` can no longer be constructed for
+    that shape) was still live in the code under test before trusting the historical literal.
+    The role-config Phase 2 cleanup deleted ``cross_family.parse_cross_family_verdict`` and
+    ``cross_family.MalformedCrossFamilyVerdict`` entirely -- the auto-gate path both belonged
+    to is gone, not merely renamed -- so there is no longer a live parser to probe. The
+    historical literal itself survives as ``rescue_review.LEGACY_VACUOUS_SUMMARY``; this
+    function now returns it directly. The classification it feeds only recognizes the 8
+    pre-#784 records already written to disk, which is unaffected by the parser's removal.
+    """
     return LEGACY_VACUOUS_SUMMARY
 
 
+#: Mirrors the f-string template at src/charlie_work/workflow.py:7231:
+#:     summary = f"CI failed on {', '.join(verdict.failed_required_checks)}; push a fix"
+#: Matched structurally (the failed-check list varies), not as a duplicated
+#: literal -- an exact-literal match would silently miss verdicts naming a
+#: different failed check.
 _SYNTHETIC_CI_FAILURE_RE = re.compile(r"^CI failed on .+; push a fix$")
 
 
@@ -126,6 +251,11 @@ def classify_verdict(summary: str, sentinel: str) -> str:
     if _SYNTHETIC_CI_FAILURE_RE.match(stripped):
         return SYNTHETIC_CI_FAILURE
     return REAL_REVIEWER_PROSE
+
+
+# --------------------------------------------------------------------------
+# Corpus discovery -- dynamic glob, no hardcoded PR list.
+# --------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -149,6 +279,14 @@ def discover_request_changes_verdicts(prs_dir: Path) -> list[Verdict]:
     return verdicts
 
 
+# --------------------------------------------------------------------------
+# Self-test: positive/negative controls on the DETECTOR, independent of the
+# renderer. Required to run and print before the main table -- an empty or
+# uniform result later is not evidence of anything until this shows the
+# detector could have gone the other way.
+# --------------------------------------------------------------------------
+
+
 def run_self_test() -> bool:
     positive = "See src/charlie_work/workflow.py:3678 in `_render_required_changes_section`."
     negative = "Cross-family review found BLOCKER/MAJOR findings"
@@ -166,6 +304,13 @@ def run_self_test() -> bool:
     print(f"  SELF-TEST: {'PASSED' if ok else 'FAILED'}")
     print()
     return ok
+
+
+# --------------------------------------------------------------------------
+# Mutation checks: prove the harness's number would move if the underlying
+# renderer output changed, using the REAL production renderer (never a
+# reimplementation) on a copy of one real verdict.
+# --------------------------------------------------------------------------
 
 
 def run_mutation_checks(sample_decision: dict[str, Any]) -> bool:
@@ -222,7 +367,21 @@ def run_mutation_checks(sample_decision: dict[str, Any]) -> bool:
     return check2_ok
 
 
+# --------------------------------------------------------------------------
+# Post-F1 projection -- diagnostic only, NOT the authoritative AC-1/AC-1b
+# number. When the real renderer already implements F1's summary fallback,
+# the projection is obsolete and is suppressed so the report does not show a
+# "proj. post-F1 AC-1b" column alongside the real post-F1 numbers. On a
+# pre-F1 checkout the local stand-in still runs and makes the "would the
+# count move" evidence concrete.
+# --------------------------------------------------------------------------
+
+
 def project_f1_rendering(decision: dict[str, Any]) -> str:
+    """Local stand-in for F1's contract (plan section 6/F1): fence the
+    verdict `summary` as the fallback body when `required_changes` is empty
+    but `summary` is non-empty. NOT the real renderer -- diagnostic use only.
+    """
     if decision.get("decision") != "request_changes":
         return ""
     required_changes = decision.get("required_changes")
@@ -240,12 +399,25 @@ def project_f1_rendering(decision: dict[str, Any]) -> str:
 
 
 def _renderer_has_f1_summary_fallback() -> bool:
+    """Probe the REAL renderer for F1's summary fallback.
+
+    Returns True when a ``request_changes`` verdict with an empty
+    ``required_changes`` list but a non-empty ``summary`` renders a non-empty
+    section. That is the exact contract ``project_f1_rendering`` simulates;
+    when the real code already implements it, the projection column is
+    obsolete and must not be printed next to the real post-F1 numbers.
+    """
     probe: dict[str, Any] = {
         "decision": "request_changes",
         "required_changes": [],
         "summary": "Probe summary containing `src/charlie_work/workflow.py:1`.",
     }
     return bool(_render_required_changes_section(probe).strip())
+
+
+# --------------------------------------------------------------------------
+# Reporting.
+# --------------------------------------------------------------------------
 
 
 @dataclass
@@ -258,10 +430,14 @@ class CategoryStats:
 
 
 def resolve_code_sha() -> str | None:
+    """`git rev-parse HEAD` for wherever the imported charlie_work package
+    lives -- derived from the actual code executing, not hand-typed, so the
+    printed SHA cannot drift from what actually ran.
+    """
     import charlie_work
 
     pkg_dir = Path(charlie_work.__file__).resolve().parent
-    code_root = pkg_dir.parent.parent
+    code_root = pkg_dir.parent.parent  # charlie_work/ -> src/ -> repo root
     try:
         result = subprocess.run(
             ["git", "rev-parse", "HEAD"],
@@ -276,6 +452,13 @@ def resolve_code_sha() -> str | None:
 
 
 def main() -> int:
+    # `sys.stdout` is statically typed as `TextIO` (no `.reconfigure`); the
+    # concrete runtime class that actually declares it is `io.TextIOWrapper`.
+    # `isinstance` narrows to that concrete class so this is provably safe
+    # under static analysis, not just at runtime -- and it still safely
+    # no-ops when stdout has been replaced by something else (e.g. pytest's
+    # capture writer, which is not a TextIOWrapper), matching the previous
+    # `hasattr` guard's behavior exactly without the type-checker complaint.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
@@ -332,6 +515,15 @@ def main() -> int:
 
     mutation_ok = run_mutation_checks(verdicts[0].decision)
 
+    # `sentinel` (Optional[str]) is the single source of truth for whether
+    # derivation succeeded -- there is deliberately no separate boolean
+    # flag alongside it. Two independently-assigned variables that must
+    # stay in sync (a `str | None` plus a `bool` asserting whether it is
+    # `None`) is exactly the kind of state a type checker cannot verify is
+    # consistent, and a maintenance hazard if a future edit updates one
+    # without the other. Testing `sentinel is not None` directly lets
+    # static analysis (and readers) prove the classification call below is
+    # never reached with `None`, not just trust that it happens to line up.
     try:
         sentinel: str | None = derive_cross_family_collapse_sentinel()
     except RuntimeError as exc:
@@ -376,6 +568,9 @@ def main() -> int:
             if projected_referents:
                 cat_stats.projected_ac1b_actionable += 1
 
+        # Show referents from whichever pass actually found something, so a
+        # reader can see WHERE a match came from (baseline vs. projection)
+        # instead of a confusing "actionable=True, referents=[]" pairing.
         if referents:
             referent_source = "baseline"
             referent_pool = referents

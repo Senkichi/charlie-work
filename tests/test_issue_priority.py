@@ -1,3 +1,5 @@
+"""TIS-CW-7: ``priority:<level>`` orders fresh dispatch and puts critical PRs at the queue front."""
+
 from __future__ import annotations
 
 import copy
@@ -39,6 +41,7 @@ def _issue(number: int, created: str, *labels: str) -> dict[str, Any]:
     }
 
 
+# Oldest-first base order: 100, 300, 200, 400, 500.
 BACKLOG = [
     _issue(100, "2026-07-01T00:00:00Z"),
     _issue(300, "2026-07-02T00:00:00Z", "priority:low"),
@@ -46,6 +49,9 @@ BACKLOG = [
     _issue(400, "2026-07-04T00:00:00Z", "priority:high"),
     _issue(500, "2026-07-05T00:00:00Z", "priority:urgent"),
 ]
+
+
+# --- the label vocabulary -----------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -75,6 +81,9 @@ def test_an_empty_prefix_turns_priority_off() -> None:
     assert [i["number"] for i in order_by_priority(BACKLOG, "")] == [100, 300, 200, 400, 500]
 
 
+# --- fresh dispatch claims in priority order ----------------------------------
+
+
 def _dispatch_app(
     tmp_path: Path, *, dry_run: bool = True, order: str = "oldest", prefix: str = P
 ) -> OrchestratorApp:
@@ -82,6 +91,7 @@ def _dispatch_app(
         dispatch=DispatchConfig(
             default_limit=5,
             order=order,
+            # Host-load brake reads live pytest processes; keep it out of ordering tests.
             host_load_max_pytest_processes=0,
             host_load_max_pytest_trees=0,
         ),
@@ -141,6 +151,9 @@ def test_the_real_pass_launches_in_priority_order(tmp_path: Path, fake_host) -> 
     assert launched == [200, 400], result.message
 
 
+# --- the Aviator hand-off -----------------------------------------------------
+
+
 def _handoff_app(
     tmp_path: Path, *issue_labels: str, auto_merge: AutoMergeConfig | None = None
 ) -> tuple[OrchestratorApp, FakeGitHub]:
@@ -196,7 +209,7 @@ def test_an_unreadable_issue_queues_without_skip_line() -> None:
     app = SimpleNamespace(
         gh=SimpleNamespace(
             issue_view=_unreadable,
-            issue_list=lambda state=None: [],
+            issue_list=lambda state=None: [],  # cache miss -> live read
             add_pr_label=_add,
         )
     )

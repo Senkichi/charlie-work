@@ -1,3 +1,11 @@
+"""Session-record sidecar tests for the devin-shell adapter.
+
+Split out of ``tests/test_devin_shell.py`` (issue #1542, Track-1 pilot):
+``read_session_records`` round-trips and foreign-sidecar skipping,
+``_sidecar_path``/``_write_json`` storage details, and the ``SessionRecord``
+log-stat field round-trip/persist surface (issue #160).
+"""
+
 from __future__ import annotations
 
 import json
@@ -72,6 +80,10 @@ def test_read_session_records_skips_malformed_sidecar(tmp_path: Path) -> None:
 
 
 def test_read_session_records_skips_claude_code_sidecars(tmp_path: Path) -> None:
+    # Both adapters share one sessions_dir. The devin glob `issue-*.json` also
+    # matches the claude-code adapter's `issue-N.claude.json` sidecars, so
+    # read_session_records must skip them (otherwise doctor double-counts every
+    # Claude worker and tries to parse a foreign schema).
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     devin_payload = {
@@ -86,6 +98,8 @@ def test_read_session_records_skips_claude_code_sidecars(tmp_path: Path) -> None
         "error": None,
     }
     (sessions_dir / "issue-5.json").write_text(json.dumps(devin_payload), encoding="utf-8")
+    # A claude-code sidecar with a deliberately foreign schema: if the exclusion
+    # regressed, from_dict would choke on the missing devin-shaped keys.
     (sessions_dir / "issue-6.claude.json").write_text(
         json.dumps({"issue_number": 6, "worktree": "wt", "pid": 5678}), encoding="utf-8"
     )
@@ -96,6 +110,8 @@ def test_read_session_records_skips_claude_code_sidecars(tmp_path: Path) -> None
 
 
 def test_read_session_records_skips_api_sidecars(tmp_path: Path) -> None:
+    """The new ``issue-N.api.json`` sidecar suffix is also ignored by the devin
+    reader by construction of the stem regex, but guard it explicitly."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     devin_payload = {
@@ -110,6 +126,8 @@ def test_read_session_records_skips_api_sidecars(tmp_path: Path) -> None:
         "error": None,
     }
     (sessions_dir / "issue-7.json").write_text(json.dumps(devin_payload), encoding="utf-8")
+    # A deliberately foreign api sidecar: if the exclusion regressed, the stem
+    # (``issue-7.api``) would not match ``^issue-\d+$`` and it would be skipped.
     (sessions_dir / "issue-8.api.json").write_text(
         json.dumps({"issue_number": 8, "worktree": "wt", "pid": 8888}), encoding="utf-8"
     )
@@ -120,6 +138,21 @@ def test_read_session_records_skips_api_sidecars(tmp_path: Path) -> None:
 
 
 def test_read_session_records_skips_post_mortem_sidecars(tmp_path: Path) -> None:
+    """Issue #343 Finding 1: the devin glob `issue-*.json` also matches
+    post_mortem's `issue-N.post-mortem.json` sidecars (both live in the same
+    sessions_dir). SessionRecord.from_dict only strictly requires
+    `issue_number` (present in a PostMortemRecord payload too), so an
+    unfiltered post-mortem file parses into a bogus SessionRecord(pid=None,
+    log_path=""). That phantom bypasses `if w.pid is not None:`
+    corroboration downstream in the dead-session reaper and reaches
+    `reap_sidecar`, which resolves to the SAME path as the real
+    `issue-N.json` sidecar and deletes it -- silently reaping a worker whose
+    liveness was never actually re-verified.
+
+    read_session_records must skip `issue-N.post-mortem.json` (and, for
+    completeness, the pre-existing `issue-N.claude.json` exclusion) and
+    return exactly the one real devin sidecar.
+    """
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     devin_payload = {
@@ -135,6 +168,9 @@ def test_read_session_records_skips_post_mortem_sidecars(tmp_path: Path) -> None
     }
     (sessions_dir / "issue-343.json").write_text(json.dumps(devin_payload), encoding="utf-8")
     (sessions_dir / "issue-343.log").write_text("Working...\n", encoding="utf-8")
+    # A post-mortem sidecar with a foreign schema (issue_number is the only
+    # key it shares with SessionRecord) -- if the exclusion regressed, this
+    # would parse into a bogus pid=None SessionRecord.
     post_mortem_payload = {
         "issue_number": 343,
         "generated_at": "2026-01-01T00:05:00Z",
@@ -145,6 +181,8 @@ def test_read_session_records_skips_post_mortem_sidecars(tmp_path: Path) -> None
     (sessions_dir / "issue-343.post-mortem.json").write_text(
         json.dumps(post_mortem_payload), encoding="utf-8"
     )
+    # The claude-code adapter's sidecar, included for completeness alongside
+    # the pre-existing exclusion this test also guards.
     (sessions_dir / "issue-343.claude.json").write_text(
         json.dumps({"issue_number": 343, "worktree": "wt", "pid": 9999}), encoding="utf-8"
     )
@@ -157,6 +195,7 @@ def test_read_session_records_skips_post_mortem_sidecars(tmp_path: Path) -> None
 
 
 def test_sidecar_path_returns_correct_path(tmp_path: Path) -> None:
+    """_sidecar_path returns the expected path for a given issue number."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
@@ -165,6 +204,7 @@ def test_sidecar_path_returns_correct_path(tmp_path: Path) -> None:
 
 
 def test_session_record_log_stat_fields_roundtrip(tmp_path: Path) -> None:
+    """SessionRecord with last_activity_at and log_bytes fields round-trips through to_dict/from_dict."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
@@ -197,6 +237,7 @@ def test_session_record_log_stat_fields_roundtrip(tmp_path: Path) -> None:
 
 
 def test_session_record_from_dict_missing_log_stat_fields(tmp_path: Path) -> None:
+    """A payload missing last_activity_at and log_bytes still constructs with None defaults."""
     payload = {
         "issue_number": 1,
         "branch": "agent/issue-1",
@@ -206,6 +247,7 @@ def test_session_record_from_dict_missing_log_stat_fields(tmp_path: Path) -> Non
         "pid": 12345,
         "started_at": "2026-07-06T00:00:00Z",
         "log_path": "/tmp/issue-1.log",
+        # error, failure_kind, process_start_time, reclaimed, last_activity_at, log_bytes omitted
     }
 
     record = SessionRecord.from_dict(payload)
@@ -214,6 +256,7 @@ def test_session_record_from_dict_missing_log_stat_fields(tmp_path: Path) -> Non
 
 
 def test_session_record_log_stat_fields_persist_to_sidecar(tmp_path: Path) -> None:
+    """SessionRecord with log stat fields can be written to and read from a sidecar file."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
@@ -237,6 +280,7 @@ def test_session_record_log_stat_fields_persist_to_sidecar(tmp_path: Path) -> No
     sidecar_path = _sidecar_path(sessions_dir, 42)
     _write_json(sidecar_path, record.to_dict())
 
+    # Read back through read_session_records
     records = read_session_records(sessions_dir)
     assert len(records) == 1
     restored = records[0]

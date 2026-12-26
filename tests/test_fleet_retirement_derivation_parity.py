@@ -1,3 +1,14 @@
+"""Parity table for every derivation of a registered repo's retirement.
+
+The derivations are deliberately separate: the raw-YAML readers preserve a
+recorded flag when the repo's own file gives no usable answer, the typed
+config loader either validates the value or raises, the live-count walker
+inherits that loaded answer, and the heartbeat reimplements the raw
+``entry_is_retired`` rule because scripts cannot import ``charlie_work``.
+This module pins the answer each one gives over one fixture table so a later
+edit that makes one drift fails here.
+"""
+
 from __future__ import annotations
 
 import json
@@ -94,6 +105,9 @@ ROWS = (
         heartbeat_recorded_false=False,
         heartbeat_recorded_true=False,
     ),
+    # Kept difference: the raw derivation coerces the scalar with bool(...);
+    # the typed config rejects it, so the load gives no answer and the walker
+    # skips the repo.
     RetirementRow(
         row_id="retired_string",
         config_text="fleet:\n  retired: 'yes'\n",
@@ -104,6 +118,9 @@ ROWS = (
         heartbeat_recorded_false=True,
         heartbeat_recorded_true=True,
     ),
+    # Kept difference: the raw derivation coerces the scalar with bool(...);
+    # the typed config rejects it, so the load gives no answer and the walker
+    # skips the repo.
     RetirementRow(
         row_id="retired_one",
         config_text="fleet:\n  retired: 1\n",
@@ -114,6 +131,9 @@ ROWS = (
         heartbeat_recorded_false=True,
         heartbeat_recorded_true=True,
     ),
+    # Kept difference with the recorded flag on: the raw derivation preserves
+    # that flag when the fleet section is not a mapping; the loaded config
+    # reads defaults instead, so the walker counts the repo.
     RetirementRow(
         row_id="fleet_not_mapping",
         config_text="fleet:\n  - 1\n",
@@ -124,6 +144,9 @@ ROWS = (
         heartbeat_recorded_false=False,
         heartbeat_recorded_true=True,
     ),
+    # Kept difference with the recorded flag on: the raw derivation preserves
+    # that flag when the document is not a mapping; the loaded config reads
+    # defaults instead, so the walker counts the repo.
     RetirementRow(
         row_id="top_level_list",
         config_text="- a\n",
@@ -134,6 +157,9 @@ ROWS = (
         heartbeat_recorded_false=False,
         heartbeat_recorded_true=True,
     ),
+    # Kept difference: the raw derivation preserves the recorded flag when
+    # the YAML cannot parse; the typed load raises, so it gives no answer and
+    # the walker skips the repo.
     RetirementRow(
         row_id="invalid_yaml",
         config_text="fleet: [unclosed\n",
@@ -144,6 +170,9 @@ ROWS = (
         heartbeat_recorded_false=False,
         heartbeat_recorded_true=True,
     ),
+    # Kept difference with the recorded flag on: the raw derivation preserves
+    # that flag when no readable file exists; the loaded config reads defaults
+    # instead, so the walker counts the repo.
     RetirementRow(
         row_id="missing_file",
         config_text=None,
@@ -276,6 +305,8 @@ def test_heartbeat_load_repos_retired_against_entry_is_retired(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Absolute shape only: config_path anchoring has its own shape tests, and
+    # this parity table needs only one shape per row.
     _repo, _fleet_dir, entry = _build_case(
         tmp_path, monkeypatch, row, recorded=recorded, shape="absolute"
     )

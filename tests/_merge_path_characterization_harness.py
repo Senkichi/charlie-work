@@ -1,3 +1,8 @@
+"""Shared harness for the merge_ready characterization suites.
+
+See ``test_merge_path_characterization.py`` for the pinning contract.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -24,6 +29,11 @@ _REQUIRED = ("Tests passed", "Lint & Format", "Pre-commit")
 _PR = 456
 _ISSUE = 123
 
+# ---------------------------------------------------------------------------
+# Return-shape key sets (the exact ``CommandResult.data`` contract)
+# ---------------------------------------------------------------------------
+
+# Keys shared by the full-evaluation result of BOTH paths.
 _COMMON_FINAL_KEYS = frozenset(
     {
         "pr",
@@ -59,6 +69,7 @@ _COMMON_FINAL_KEYS = frozenset(
         "human_merge_hold",
         "human_merge_check_unavailable",
         "escalated_merge_hold",
+        # merge_gate_inputs (#1060)
         "summary_ready",
         "approved",
         "require_approved_review",
@@ -72,13 +83,23 @@ _LIVE_FINAL_KEYS = _COMMON_FINAL_KEYS | {"human_merge_label_error"}
 _DRY_FINAL_KEYS = _COMMON_FINAL_KEYS | {"dry_run"}
 
 
+# ---------------------------------------------------------------------------
+# Harness
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class _Outcome:
+    """One ``merge_ready`` call plus everything observable about it."""
+
     result: CommandResult
     gh: FakeGitHub
     paths: Any
     state_before: dict[str, Any]
     state_after: dict[str, Any]
+    # (mtime_ns, size) of state.json, or None when absent: ``save_state`` always
+    # restamps ``generated_at``, so a stray write of unchanged content is only
+    # visible here, not in the content comparison.
     stat_before: tuple[int, int] | None = None
     stat_after: tuple[int, int] | None = None
 
@@ -117,6 +138,9 @@ def _cfg(
     require_current_base: bool | None = None,
     **extra: Any,
 ) -> OrchestratorConfig:
+    """Config builder.  ``strategy="off"`` keeps the base-freshness lane inert
+    unless a scenario opts in; ``DevinConfig`` + ``harness="command"`` make
+    rework routing land without launching a real worker."""
     am_kwargs: dict[str, Any] = {
         "required_checks": required,
         "require_approved_review": True,
@@ -158,6 +182,7 @@ def _run(
         app.record_review(_PR, "approved", summary="ok", verdict_provenance="fresh_llm_review")
     if pre is not None:
         pre(app, paths, gh)
+    # Setup (record_review) stamps labels; the pins below cover merge_ready only.
     for recorder in (
         gh.labels_added,
         gh.labels_removed,
@@ -200,6 +225,7 @@ def _pair(
     make_gh: Callable[[], FakeGitHub] = FakeGitHub,
     **kwargs: Any,
 ) -> _Pair:
+    """Same facts through the live path and the dry-run path (separate roots)."""
     live = _run(tmp_path / "live", config, make_gh, dry_run=False, **kwargs)
     dry = _run(tmp_path / "dry", config, make_gh, dry_run=True, **kwargs)
     return _Pair(live, dry)
@@ -229,10 +255,17 @@ def _seed_issue_entry(paths: Any, **fields: Any) -> None:
 
 
 def _assert_dry_run_inert(out: _Outcome) -> None:
+    """The dry-run invariant: state.json (counters and events included) is
+    untouched and nothing mutating reached GitHub."""
+
+    # ``generated_at`` is a wall-clock stamp: with no state file on disk
+    # ``load_state`` mints a fresh default each call, so two loads straddling
+    # a second boundary differ without any write having happened.
     def _stable(state: dict[str, Any]) -> dict[str, Any]:
         return {k: v for k, v in state.items() if k != "generated_at"}
 
     assert _stable(out.state_after) == _stable(out.state_before)
+    # A dry-run never writes the file at all (not even an unchanged re-save).
     assert out.stat_after == out.stat_before
     gh = out.gh
     assert gh.merged == []

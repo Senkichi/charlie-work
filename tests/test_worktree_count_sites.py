@@ -1,3 +1,5 @@
+"""Decision-table coverage for the worktree commit-count probe sites."""
+
 from __future__ import annotations
 
 from collections.abc import Callable

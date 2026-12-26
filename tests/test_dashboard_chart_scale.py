@@ -1,3 +1,5 @@
+"""Local-time tick generation for the lane chart: literal assertions on tiny inputs."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta, timezone
@@ -13,6 +15,7 @@ def day(n: int) -> datetime:
 
 def test_time_ticks_label_local_time_and_dates_at_local_midnight() -> None:
     plus2 = timezone(timedelta(hours=2))
+    # 22:00Z..10:00Z next day = 00:00..12:00 at +02:00; 12h / 6 ticks -> 2h steps.
     ticks = time_ticks(
         datetime(2026, 9, 30, 22, tzinfo=UTC), datetime(2026, 10, 1, 10, tzinfo=UTC), plus2
     )

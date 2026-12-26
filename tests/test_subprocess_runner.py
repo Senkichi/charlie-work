@@ -1,3 +1,16 @@
+"""Tests for the shared subprocess spawn helpers in ``subprocess_runner``.
+
+Covers ``no_console_window_kwargs`` — the single point of enforcement for
+suppressing the transient console window Windows allocates for spawned
+children (issue #393) — and ``hidden_console_kwargs`` for long-lived worker
+spawns that need an inherited hidden console (issue #459). Confirms
+``run_captured`` routes through the appropriate helper. Also covers
+``resolve_cli_binary`` — the single point of enforcement for unwrapping
+npm ``.CMD``/``.bat`` shims (e.g. ``claude.CMD``) to their underlying
+``.exe`` so ``Popen(shell=False)`` can find and invoke them without going
+through ``cmd.exe`` (issue #487).
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -14,6 +27,10 @@ from charlie_work.subprocess_runner import (
 
 
 class TestNoConsoleWindowKwargsWindows:
+    """On Windows, CREATE_NO_WINDOW must be OR'd into whatever flags the call
+    site already needs -- except when DETACHED_PROCESS is present, since that
+    combination is invalid/contradictory on Windows."""
+
     def test_default_adds_create_no_window(self):
         with (
             patch("charlie_work.subprocess_runner.sys.platform", "win32"),
@@ -43,10 +60,13 @@ class TestNoConsoleWindowKwargsWindows:
             patch("charlie_work.subprocess_runner._DETACHED_PROCESS", detached_process),
         ):
             result = no_console_window_kwargs(detached_process | create_new_process_group)
+        # Flags come back unchanged -- CREATE_NO_WINDOW must not appear.
         assert result == {"creationflags": detached_process | create_new_process_group}
         assert not result["creationflags"] & 0x08000000
 
     def test_noop_when_create_no_window_unavailable(self):
+        # Defensive: even reporting as win32, if the constant genuinely isn't
+        # exposed by the subprocess module (e.g. a stub), never invent a flag.
         with (
             patch("charlie_work.subprocess_runner.sys.platform", "win32"),
             patch("charlie_work.subprocess_runner._CREATE_NO_WINDOW", 0),
@@ -62,6 +82,9 @@ class TestNoConsoleWindowKwargsPosix:
 
 
 class TestHiddenConsoleKwargsWindows:
+    """On Windows, worker spawns get CREATE_NEW_CONSOLE plus a STARTUPINFO
+    that hides the console so descendants inherit a hidden console."""
+
     def test_default_adds_create_new_console_and_hidden_startupinfo(self):
         with (
             patch("charlie_work.subprocess_runner.sys.platform", "win32"),
@@ -116,6 +139,9 @@ class TestHiddenConsoleKwargsPosix:
 
 class TestRunCapturedUsesHelper:
     def test_run_captured_passes_helper_kwargs_to_subprocess_run(self, tmp_path):
+        # ``run_captured`` spawns via ``Popen`` + bounded ``communicate``
+        # (issue #2139); the test name predates that and is kept so the
+        # collect-only gate does not read a rename as a deletion.
         sentinel = {"creationflags": 0x08000000}
         fake_proc = MagicMock(returncode=0, pid=1234)
         fake_proc.communicate.return_value = ("hi\n", "")
@@ -160,6 +186,10 @@ class TestRunCapturedUsesHelper:
 
 
 class TestResolveCliBinary:
+    """``resolve_cli_binary`` unwraps an npm ``.CMD`` shim to the ``.exe`` it
+    wraps, so a bare ``"claude"`` resolves to something ``CreateProcessW``
+    can execute directly without going through ``cmd.exe`` (issue #487)."""
+
     def test_binary_not_on_path_returns_name_unchanged(self):
         with patch("charlie_work.subprocess_runner.shutil.which", return_value=None):
             assert resolve_cli_binary("this-binary-does-not-exist-xyz") == (
@@ -183,6 +213,9 @@ class TestResolveCliBinary:
             assert resolve_cli_binary("claude") == str(exe_path)
 
     def test_npm_cmd_shim_unwrapped_to_underlying_exe(self, tmp_path):
+        # Mirror the real npm shim layout:
+        #   node_modules/.bin/claude.CMD
+        #   node_modules/@anthropic-ai/claude-code/cli.exe
         bin_dir = tmp_path / "node_modules" / ".bin"
         bin_dir.mkdir(parents=True)
         pkg_dir = tmp_path / "node_modules" / "@anthropic-ai" / "claude-code"
@@ -220,6 +253,8 @@ class TestResolveCliBinary:
         ):
             resolved = resolve_cli_binary("claude")
 
+        # Target .exe referenced by the shim does not exist on disk: fall
+        # back to the shim path itself rather than fabricating a path.
         assert resolved == str(shim_path)
 
     def test_unparseable_shim_falls_back_to_shim_path(self, tmp_path):

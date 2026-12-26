@@ -1,3 +1,5 @@
+"""Shared launch phases for worker and reviewer adapters."""
+
 from .checkout import (
     CheckoutFailed,
     CheckoutOps,

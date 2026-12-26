@@ -1,3 +1,11 @@
+"""Mergequeue-requeue rework routing delegate for ``OrchestratorApp``.
+
+Issue #2743: the per-head requeue cap is the admission gate; this module is
+the lane it hands off to. The ``workflow_delegation`` installer re-attaches
+each ``def`` onto the class; the shared ``_route_to_rework`` wrapper it calls
+lives in ``state_rework_routing``.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -14,6 +22,17 @@ def _request_mergequeue_requeue_rework(
     *,
     extra_state: dict[str, Any] | None = None,
 ) -> dict[str, Any] | None:
+    """Route an approved PR the merge queue kept reverting at one head to rework.
+
+    Issue #2743: the cap is the admission gate; this is the lane it hands off
+    to. The prompt spells out WHY the PR is back -- its own checks stayed
+    green the whole time, so a generic "fix the failing CI" prompt would send
+    the worker hunting in the wrong place. The failure lives on Aviator's
+    queue branch (the ``mq-bot-*`` merge of the PR into base): something about
+    the COMBINED tree fails where the PR's own head did not. As with the
+    other rework routers the approved verdict stays on disk so the rework
+    push is re-confirmed, not re-reviewed from scratch.
+    """
     label = self.config.auto_merge.mergequeue_label or "mergequeue"
     summary = (
         f"The merge queue (label {label!r}) kept reverting this PR at its current "
@@ -27,6 +46,9 @@ def _request_mergequeue_requeue_rework(
         "the review."
     )
     requested_at = _wf.utc_now()
+    # The revert that tripped the cap is persisted by stage-5 accounting AFTER
+    # this route, so the count read here is the pre-pass value; the
+    # ``mergequeue_requeue_capped`` event carries the authoritative total.
     snapshot = _wf.load_state_locked(self.paths.state_file)
     pr_state = snapshot.get("prs", {}).get(str(int(pr["number"])), {})
     merged_extra_state = {"mergequeue_requeue_rework_requested_at": requested_at}

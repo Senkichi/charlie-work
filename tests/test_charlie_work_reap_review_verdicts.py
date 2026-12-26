@@ -1,3 +1,9 @@
+"""Reap of review-verdict sessions: verdict recording, session metrics folding, missing-events-file handling, and invalid-verdict leave-for-stalled-reaper.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
+wave 5/8).
+"""
+
 from __future__ import annotations
 
 import json
@@ -27,6 +33,7 @@ from charlie_work.workflow import _detect_and_handle_stalled_reviews
 
 
 def test_reap_review_verdicts_records_valid_verdict(monkeypatch, tmp_path: Path) -> None:
+    """Issue #507: a dead reviewer with a valid verdict block has its verdict recorded."""
     prs = [
         {
             "number": 100,
@@ -79,6 +86,8 @@ def test_reap_review_verdicts_records_valid_verdict(monkeypatch, tmp_path: Path)
 
 
 def test_reap_review_verdicts_records_session_metrics(monkeypatch, tmp_path: Path) -> None:
+    """A dead reviewer's events.jsonl telemetry (tokens/cost/turns/tool-calls) must
+    flow into the record_review event payload and the PR's state entry."""
     prs = [
         {
             "number": 100,
@@ -149,6 +158,9 @@ def test_reap_review_verdicts_records_session_metrics(monkeypatch, tmp_path: Pat
 def test_reap_review_verdicts_folds_review_effort_arm_into_session_metrics(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """The review_effort experiment's arm/effort (recorded on pr_state at
+    dispatch/claim time) must be folded into session_metrics at reap time, so
+    the record_review event alone is enough to split spend/quality by arm."""
     prs = [
         {
             "number": 100,
@@ -208,6 +220,8 @@ def test_reap_review_verdicts_folds_review_effort_arm_into_session_metrics(
 def test_reap_review_verdicts_missing_events_file_records_verdict_with_no_metrics(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """A missing/unparseable events.jsonl sidecar must never block verdict
+    recording — session_metrics is simply absent."""
     prs = [
         {
             "number": 100,
@@ -236,6 +250,7 @@ def test_reap_review_verdicts_missing_events_file_records_verdict_with_no_metric
     )
     _make_dead_review_sidecar(reviews_dir, 100, verdict_log)
     _set_review_dispatched_state(app, 100, 10, "2026-07-06T12:00:00Z")
+    # Deliberately do not create issue-100-review.events.jsonl.
 
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
 
@@ -255,6 +270,8 @@ def test_reap_review_verdicts_missing_events_file_records_verdict_with_no_metric
 def test_reap_review_verdicts_leaves_invalid_verdict_for_stalled_reaper(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """Issue #507: a dead reviewer whose log has no parseable verdict falls through
+    to the existing stale-claim failed path unchanged."""
     repo_root = tmp_path / "repo"
     _init_git_repo(repo_root)
     prs = [
@@ -278,6 +295,9 @@ def test_reap_review_verdicts_leaves_invalid_verdict_for_stalled_reaper(
 
     old_dispatched = (datetime.now(UTC) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
     _make_dead_review_sidecar(reviews_dir, 100, "Truncated log with no verdict block")
+    # Seed a real turn-limit session: without event telemetry the reviewer has
+    # zero turns, which since issue #588 classifies as a launch failure rather
+    # than a turn-limit death.
     _write_review_events(
         reviews_dir, 100, turns=app.config.review_dispatch.review_max_turns, tool_calls=3
     )
@@ -287,9 +307,13 @@ def test_reap_review_verdicts_leaves_invalid_verdict_for_stalled_reaper(
 
     reap = app._reap_review_verdicts(reviews_dir)
     assert reap["recorded"] == []
+    # The reviewer had prose in its log (no verdict), so a turn-limit summary
+    # comment is posted and the miss is recorded with that reason.
     assert len(reap["missed"]) == 1
     assert reap["missed"][0]["reason"] == "turn_limit_summary_posted"
 
+    # State should still be dispatched (reaper does not mark failed) and
+    # _detect_and_handle_stalled_reviews should then move it to failed.
     state = load_state(app.paths.state_file)
     assert state["prs"]["100"]["review_dispatch_status"] == "review_dispatch_dispatched"
 
@@ -307,6 +331,16 @@ def test_reap_review_verdicts_leaves_invalid_verdict_for_stalled_reaper(
 
 
 def test_reap_sweeps_opencode_quota_death_rolls_back_claim(monkeypatch, tmp_path: Path) -> None:
+    """End-to-end ordering regression for the 0-tool-call opencode quota death.
+
+    _run_review_reap_sweeps runs _reap_review_verdicts BEFORE
+    _detect_and_handle_stalled_reviews. A reviewer that emitted step_start
+    then died on a provider quota error with zero tool calls must classify as
+    launch_failed (not died_mid_session), so the miss pass does NOT set
+    review_turn_limit_summary_posted -- and the stalled sweep that follows in
+    the SAME pass takes the provider_throttled rollback path instead of
+    failing the PR as provider_throttled_turn_limit_counted.
+    """
     prs = [
         {
             "number": 100,
@@ -327,6 +361,9 @@ def test_reap_sweeps_opencode_quota_death_rolls_back_claim(monkeypatch, tmp_path
     reviews_dir = app._layout.reviews_dir
 
     old_dispatched = (datetime.now(UTC) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    # step_start + provider-quota error, zero tool calls: the reviewer died
+    # inside its first provider call (GoUsageLimitError in the response body,
+    # the shape opencode's opencode-go provider emits).
     _make_dead_opencode_review_sidecar(
         reviews_dir,
         100,
@@ -346,19 +383,31 @@ def test_reap_sweeps_opencode_quota_death_rolls_back_claim(monkeypatch, tmp_path
 
     result = app._run_review_reap_sweeps(datetime.now(UTC))
 
+    # The miss pass classified the death environmental (no substantial work),
+    # so no turn-limit summary flag exists to deny the rollback.
     assert [entry["reason"] for entry in result["verdict_result"]["missed"]] == ["launch_failed"]
+    # The stalled sweep in the same pass took the rollback path, not the
+    # counted-failure path.
     assert [entry["reason"] for entry in result["stalled"]] == ["provider_throttled"]
 
     state = load_state(app.paths.state_file)
     pr = state["prs"]["100"]
     assert not pr.get("review_turn_limit_summary_posted")
+    # Claim rolled back (re-dispatchable once quota clears), NOT failed.
     assert pr["review_dispatch_status"] is None
     assert pr["review_dispatch_status"] != "review_dispatch_failed"
+    # The quota death must not burn the per-PR attempt budget.
     assert pr["review_dispatch_attempt_count"] == 0
+    # The throttle signal itself is still armed fleet-wide.
     assert state.get("reviewer_quota", {}).get("throttled_until")
 
 
 def test_reap_sweeps_opencode_v2_retry_death_rolls_back_claim(monkeypatch, tmp_path: Path) -> None:
+    """The 2.x wire shape of the same e2e ordering invariant: opencode 2.3.0
+    emits {"type":"retry"} events (carrying the structured quota error) while
+    it sleeps out retry-after, and a watchdog kill inside that sleep may never
+    produce a terminal error event. The retry records must classify the death
+    provider_throttled exactly like the 1.x error-event fixture above."""
     prs = [
         {
             "number": 100,
@@ -379,6 +428,9 @@ def test_reap_sweeps_opencode_v2_retry_death_rolls_back_claim(monkeypatch, tmp_p
     reviews_dir = app._layout.reviews_dir
 
     old_dispatched = (datetime.now(UTC) - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+    # The captured 2.3.0 shape: structured error is flat, retry-after at the
+    # event top level, no terminal error event -- the retry record is the
+    # only provider-error evidence.
     _make_dead_opencode_review_sidecar(
         reviews_dir,
         100,

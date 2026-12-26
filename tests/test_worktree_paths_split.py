@@ -1,3 +1,10 @@
+"""Seam integrity for the worktree managed-path extraction.
+
+``worktree_paths.py`` owns branch-slug construction and the managed fallback
+path; ``worktree.py`` must re-export the family by identity so existing
+``charlie_work.worktree`` imports and monkeypatch targets keep resolving.
+"""
+
 from __future__ import annotations
 
 import ast

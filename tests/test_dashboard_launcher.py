@@ -1,3 +1,5 @@
+"""Shape guards for the charlie-dashboard scheduled-task assets."""
+
 from __future__ import annotations
 
 import re
@@ -28,6 +30,7 @@ def test_task_has_a_repeating_revival_trigger() -> None:
     assert cal is not None
     assert cal.find("t:Repetition/t:Interval", NS).text == "PT30M"
     assert cal.find("t:Repetition/t:Duration", NS).text == "P1D"
+    # A running dashboard must make the repeat a no-op, never a second server.
     assert _task().find("t:Settings/t:MultipleInstancesPolicy", NS).text == "IgnoreNew"
 
 
@@ -57,8 +60,8 @@ def test_launcher_shape() -> None:
     code = "\n".join(
         line for line in raw.decode("utf-8-sig").splitlines() if not line.lstrip().startswith("#")
     )
-    assert "python -m charlie_work dashboard serve" in code
-    assert "*>>" not in code and "2>&1" in code
+    assert "python -m charlie_work dashboard serve" in code  # not the console script
+    assert "*>>" not in code and "2>&1" in code  # redirect inside cmd
     assert "PYTHONIOENCODING = 'utf-8:surrogateescape'" in code
     assert "exit $exitCode" in code
 
@@ -69,22 +72,25 @@ def _launcher_code() -> str:
 
 
 def test_launcher_syncs_the_venv_to_the_lock_before_every_launch() -> None:
+    # A HEAD drift relaunch loads new code; serve runs --no-sync, so without this a
+    # lock bump (e.g. a newer ci-fleet the new config rules need) leaves the new tree
+    # running over the old venv and failing at config load until a manual sync.
     code = _launcher_code()
     sync = re.search(r"^\$syncLine = \"uv sync (.*)\"\s*$", code, re.MULTILINE)
     assert sync is not None
-    assert "--locked" in sync.group(1)
-    assert "--inexact" in sync.group(1)
-    assert "2>&1" in sync.group(1)
+    assert "--locked" in sync.group(1)  # never rewrites uv.lock
+    assert "--inexact" in sync.group(1)  # never prunes extras/dev tools from the venv
+    assert "2>&1" in sync.group(1)  # stderr redirected inside cmd, not PowerShell
     loop = code[code.index("while ($true) {") :]
     assert loop.index("& cmd /c $syncLine") < loop.index("& cmd /c $cmdLine")
-    assert "sync failed" in loop
+    assert "sync failed" in loop  # a failed sync is logged, and the launch still happens
 
 
 def test_relaunch_budget_is_a_rate_with_a_delay_not_a_lifetime_count() -> None:
     code = _launcher_code()
     assert re.search(r"^\$maxRelaunches = 5\s*$", code, re.MULTILINE)
     assert re.search(r"^\$windowMinutes = 10\s*$", code, re.MULTILINE)
-    assert "$relaunches.RemoveAll" in code
+    assert "$relaunches.RemoveAll" in code  # entries age out of the window
     assert "Start-Sleep -Seconds $relaunchDelaySeconds" in code
-    assert "giving up" in code
-    assert "for ($attempt" not in code
+    assert "giving up" in code  # the stop reason is logged
+    assert "for ($attempt" not in code  # the old lifetime counter

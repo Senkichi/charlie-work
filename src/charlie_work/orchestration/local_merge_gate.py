@@ -1,3 +1,59 @@
+"""Asynchronous local merge-gate delegates for ``OrchestratorApp`` (issue #1974).
+
+Origin: the #1844 gate ran ``run_full_suite`` synchronously inside the
+supervisor pass and looped over *every* approved record -- a 33-47 minute
+suite per record froze the whole fleet for ``N_approved x suite_duration``.
+That violates the CLAUDE.md "adapters must not block on worker completion"
+invariant: anything that can run for minutes launches with ``Popen`` and is
+observed on later passes, exactly like worker sessions.
+
+The gate is now a bounded two-phase state machine per approved record:
+
+* **launch pass** -- the base-sync merge runs inline (fast git plumbing),
+  then :func:`charlie_work.local_suite_runner.launch_suite_gate` spawns
+  ``python -m charlie_work.local_suite_runner`` with ``Popen`` (non-blocking,
+  stdout+stderr streamed to ``suite.log`` under the record's dispatch dir).
+  The claim -- ``local_suite_pid``, ``local_suite_process_start_time``,
+  ``local_suite_started_at``, ``local_suite_log``, ``local_suite_gate_dir``,
+  ``local_suite_head``, ``local_suite_base_sha``, ``local_suite_argv`` --
+  persists on the lane record and the pass returns ``suite_launched``.
+* **later passes** -- ``suite-result.json`` settles the gate: green checks
+  that neither the branch head nor the base moved under the suite (drift ->
+  re-sync + relaunch, never a merge of an untested pairing), then merges;
+  red routes to rework through the existing #1972 capped path. Runtime past
+  the derived suite timeout kills the process tree, and a summary-less death
+  (timeout / killed runner) relaunches bounded (#2127), never rework. A dead runner with no result is *never* green -- the gate
+  relaunches bounded by ``LOCAL_SUITE_GATE_MAX_ORPHANS``, then escalates the
+  infrastructure anomaly.
+
+**Crash safety.** The wrapper writes ``suite-runner.json`` (pid + start-time
+fingerprint + claim fields) before it starts the suite, so a supervisor that
+dies between the ``Popen`` and the claim write re-attaches the live runner
+via the pid file instead of launching a second one, and a supervisor that
+dies mid-suite resumes from the persisted claim + result file. A result file
+is accepted only when its ``head_sha`` matches the head under test -- a
+stale artifact is indistinguishable from a missing one, and a missing one is
+never green. A supervisor that dies after the merge but before the terminal
+save recovers only when the retained green pairing proves that exact tested
+head is already on the base; every other missing branch keeps the ordinary
+resolution error.
+
+**One gate per repo.** Base merges serialize anyway, so at most one suite is
+in flight: other approved records get a ``local_merge_deferred`` event and
+wait for the next pass. The in-flight flag is seeded from the persisted
+claims and live runner pid files before the ordered walk
+(``_local_gate_any_in_flight``), so the bound does not depend on where the
+record holding the gate sorts.
+
+Every top-level ``def`` is installed on ``OrchestratorApp`` by
+``workflow_delegation._install_delegates``; workflow helpers are reached
+through ``_wf.<name>`` (the module-object form the monkeypatch seams need).
+
+Issue #2739's already-landed terminal edge and the packet phase's
+landed/closed pre-build check live in ``orchestration/local_landed_finalize.py``;
+the abort-streak counter lives in ``charlie_work.local_gate.decide``.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -42,6 +98,7 @@ from charlie_work.worktree import (
     _merge_update_rework_branch,
 )
 
+# Compatibility aliases for the cross-version record-key and bound names.
 LOCAL_SUITE_CLAIM_FIELDS = CLAIM_KEYS
 LOCAL_SUITE_GATE_MAX_RESYNCS = MAX_RESYNCS
 LOCAL_SUITE_GATE_MAX_ORPHANS = MAX_ORPHANS
@@ -49,9 +106,36 @@ LOCAL_GATE_ABORT_STREAK_LIMIT = ABORT_STREAK_LIMIT
 
 
 def _local_merge_approved(self) -> list[dict[str, Any]]:
+    """Merge approved local branches: base-sync, async full suite, advance base.
+
+    For every lane record whose recorded verdict is ``approved``, in issue
+    order:
+
+    1. A record with a live gate claim is *resolved*: its result file /
+     liveness / age are evaluated and the suite is never waited on
+     (``_local_gate_poll``).
+    2. An approved record with no claim and a live ``suite-runner.json`` pid
+     file re-attaches the crashed write's runner (``_local_gate_adopt``).
+    3. The first remaining approved record launches: the base-sync merge
+     runs inline, then the suite is spawned detached
+     (``_local_gate_launch``). At most one gate is in flight per repo --
+     later approved records defer to the next pass.
+    4. Green results re-verify base/head stability, then advance the base
+     (``_local_gate_finalize_merge`` -- fast-forward or ``--no-ff``, the
+     same terminal bookkeeping as before).
+    5. A green pairing whose base advance was deferred is kept
+     (``LOCAL_SUITE_PASSED_FIELDS``); while head and base still match it,
+     later passes retry the merge alone and it holds the gate (issue #2189).
+    """
     results: list[dict[str, Any]] = []
     state = _wf.load_state_locked(self.paths.state_file)
     records = sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0]))
+    # The one-gate bound cannot be derived from iteration order: a flag that
+    # fills in only as the walk proceeds never sees a claimed higher-numbered
+    # record before an unclaimed lower-numbered one, and the lower record
+    # would launch a second concurrent suite beside the first. Seed from the
+    # persisted claims and live runner pid files so the in-flight gate holds
+    # for the whole pass, wherever its record sorts.
     gate_in_flight = self._local_gate_any_in_flight(records)
 
     for pr_key, record in records:
@@ -68,6 +152,9 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                     pr_key, {field: None for field in LOCAL_SUITE_PASSED_FIELDS}
                 )
             if claimed:
+                # The record moved on (operator escalation, packet void)
+                # while its suite ran. The tested head is superseded -- the
+                # stray suite must die and its claim must not resolve later.
                 self._local_gate_abort(
                     pr_key,
                     record,
@@ -75,6 +162,11 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                     reason="record left approved with a suite in flight",
                 )
                 entry["outcome"] = "gate_aborted"
+                # Issue #2739: bound the abort -> rebuild -> re-approve
+                # cycle. One abort per review pass against an unchanged
+                # approved patch-id is the livelock's signature; at the
+                # bound the record escalates mechanically instead of
+                # spending another reviewer + suite cycle.
                 step = decide_left_approved(
                     decode_gate(record).abort_streak, record.get("reviewed_patch_id")
                 )
@@ -97,6 +189,10 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
         reviewed_head = decision.get("reviewed_head_sha")
         live_head = branch_head_sha(self.repo_root, branch) if branch else None
 
+        # The merge gate only ever merges the exact head the reviewer
+        # approved -- a verdict pinned to a superseded head is voided by the
+        # packet builder's stale-verdict reset, but double-check here anyway
+        # so a torn state can never authorize the wrong head.
         if live_head is None:
             if claimed:
                 self._local_gate_abort(
@@ -128,6 +224,13 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
             continue
         live_diff = branch_diff(self.repo_root, base_ref, branch)
         if live_diff == "":
+            # Issue #2739: the branch carries no net delta against the base
+            # -- its content already landed (often by another path) and the
+            # gate's own sync merge has advanced the merge base past it.
+            # Neither the suite nor a reviewer can prove anything about an
+            # empty diff, so the record takes the terminal landed edge here
+            # (killing a stray claimed suite, if any) rather than stalling
+            # at ``skipped_head_moved`` until the packet phase gets to it.
             self._local_finalize_landed(
                 pr_key=pr_key,
                 record=record,
@@ -140,8 +243,19 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
             results.append(entry)
             continue
 
+        # A claimed record's expected head is ``local_suite_head`` -- the
+        # post-sync-merge sha the suite is actually testing -- not
+        # ``reviewed_head``: the gate's own base-sync merge at launch
+        # legitimately advances the branch tip past the reviewed sha.
         expected_head = record.get("local_suite_head") if claimed else reviewed_head
         if expected_head and expected_head != live_head:
+            # Head moved after approval. The common cause is this gate's own
+            # base-sync merge at launch -- the reviewed delta is unchanged,
+            # only the head moved. Honour the approval when the live diff
+            # still matches the recorded patch-id; any genuinely new content
+            # (a rogue push, rework landing mid-gate) falls through to the
+            # packet phase's rebuild + re-review -- and kills the suite,
+            # which is testing a superseded head.
             if not approval_survives_live_diff(live_diff, self.repo_root, base_ref, decision):
                 if claimed:
                     self._local_gate_abort(
@@ -166,9 +280,12 @@ def _local_merge_approved(self) -> list[dict[str, Any]]:
                     live_head=live_head,
                     decision=decision,
                 ):
+                    # Deferred again: the pairing still owns the gate, so
+                    # no other record may launch and move the base under it.
                     gate_in_flight = True
                 results.append(entry)
                 continue
+            # Head or base moved since the green run: the pairing is stale.
             nxt = decode_gate(record).counters.bumped(RelaunchReason.RESYNC)
             passed_clear = {field: None for field in LOCAL_SUITE_PASSED_FIELDS}
             if nxt.resync > LOCAL_SUITE_GATE_MAX_RESYNCS:
@@ -243,6 +360,17 @@ def _local_gate_any_in_flight(
     self,
     records: list[tuple[str, dict[str, Any]]],
 ) -> bool:
+    """Whether any lane record already has a merge-gate suite in flight.
+
+    Seeds ``gate_in_flight`` before ``_local_merge_approved``'s ordered walk.
+    A record holds the gate when it carries a persisted claim
+    (``local_suite_pid`` -- a dead claimed pid still holds it, because the
+    orphan path relaunches rather than freeing the gate mid-pass) or when it
+    is still ``approved`` with a live ``suite-runner.json`` the adopt step
+    will re-attach. Claims count regardless of record status: a claimed
+    record leaving ``approved`` is aborted later in the same pass, and
+    deferring a launch one pass beats two suites running side by side.
+    """
     approved_records = sum(1 for _pr_key, record in records if record.get("status") == "approved")
     for pr_key, record in records:
         if record.get("local_suite_pid"):
@@ -264,6 +392,7 @@ def _local_gate_event(
     *,
     level: str | None = None,
 ) -> None:
+    """Emit one gate event through the standard locked state write."""
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
         state = self._record_event(  # event-consumer: audit-only -- forwarding wrapper; the literal kind is chosen at each self._local_gate_event(...) call site, which is itself scanned (same shape as WriteGate.append_event)
@@ -279,6 +408,11 @@ def _local_gate_update(
     *,
     event: tuple[str, dict[str, Any]] | None = None,
 ) -> None:
+    """Merge ``updates`` into the lane record; optionally emit one event.
+
+    Single locked write for both so a claim change and its audit event can
+    never be torn apart by a crash between two saves.
+    """
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
         pr_state = state["prs"].get(pr_key, {})
@@ -292,6 +426,7 @@ def _local_gate_update(
 
 
 def _local_gate_clear_claim(self, pr_key: str) -> None:
+    """Erase the in-flight claim; counters survive for the bound checks."""
     self._local_gate_update(pr_key, dict(CLEARED_CLAIM))
 
 
@@ -303,6 +438,7 @@ def _local_gate_abort(
     branch: str,
     reason: str,
 ) -> None:
+    """Kill a claimed suite whose record can no longer use its result."""
     pid = record.get("local_suite_pid")
     if isinstance(pid, int) and pid > 0:
         self.write_gate.kill_process_tree(pid, record.get("local_suite_process_start_time"))
@@ -321,6 +457,14 @@ def _local_gate_live_runner_meta(
     self,
     paths: local_suite_runner.SuiteGatePaths,
 ) -> dict[str, Any] | None:
+    """The wrapper's pid-file metadata when it names a live runner process.
+
+    One liveness predicate shared by ``_local_gate_adopt`` and
+    ``_local_gate_any_in_flight``: a pid file only holds the gate while the
+    fingerprint-checked process it names is still alive. A dead or malformed
+    file means nothing is in flight -- the launch path scrubs the stale
+    artifacts anyway.
+    """
     meta = local_suite_runner.read_gate_pid(paths)
     if meta is None:
         return None
@@ -339,6 +483,13 @@ def _local_gate_adopt(
     record: dict[str, Any],
     entry: dict[str, Any],
 ) -> bool:
+    """Re-attach a live runner whose claim write never landed (crash window).
+
+    Returns True when a pid file names a live, fingerprint-matched runner --
+    the claim is rebuilt from the file and the record keeps waiting instead
+    of double-launching. A dead or malformed pid file is ignored: the launch
+    path scrubs stale artifacts anyway.
+    """
     pr_number = int(pr_key)
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, pr_number)
     meta = self._local_gate_live_runner_meta(paths)
@@ -346,6 +497,9 @@ def _local_gate_adopt(
         return False
     pid = meta["pid"]
     suite_argv = meta.get("suite_argv")
+    # The claim rebuilds from the record's counters; when a crash falls
+    # between a relaunch's spawn and its claim write those are the pre-bump
+    # values, so one increment is lost in that window.
     self._local_gate_update(
         pr_key,
         claim_updates(
@@ -379,6 +533,12 @@ def _local_gate_poll(
     live_head: str,
     decision: dict[str, Any],
 ) -> bool:
+    """Resolve a claimed gate without ever blocking on the suite.
+
+    Returns True while a suite remains in flight for this record (still
+    running, or just relaunched); False once the gate resolved to a terminal
+    outcome this pass.
+    """
     pr_number = int(pr_key)
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, pr_number)
     gate_state = decode_gate(record)
@@ -436,10 +596,27 @@ def _local_gate_launch(
     reason: str,
     counters: GateCounters,
 ) -> bool:
+    """Sync-merge the base, then spawn the detached suite runner.
+
+    The base-sync merge is fast git plumbing and stays inline; everything
+    after it (attach, spawn, claim write) returns in well under a second.
+    Returns True only when a suite is actually in flight.
+
+    Precondition: the caller verified the branch diff is non-empty this
+    pass. Every launch path -- new launch, orphan relaunch, resync and
+    infrastructure relaunch -- runs inside
+    ``_local_merge_approved`` after its single landed check, which fires
+    the terminal edge and skips every downstream launch path in the same
+    walk. The launch-site re-check reviewed as redundant in issue #2739's
+    round 2 was removed here; the walk's per-pass check is the one seam.
+    """
     pr_number = int(pr_key)
     issue_number = int(record.get("issue_number") or pr_number)
     argv = suite_command_argv(self.config.dispatch.test_command, self.repo_root)
     if argv is None:
+        # No resolvable suite command: fail closed. A lane that cannot
+        # verify must not merge -- escalate mechanically so a human can
+        # either configure a runner or merge by hand.
         entry["outcome"] = "error"
         entry["detail"] = "no test command resolvable for full-suite gate"
         self._local_merge_error_escalate(
@@ -463,7 +640,7 @@ def _local_gate_launch(
             self.config.dispatch.injected_paths,
             self.config.dispatch.materialize_dirs,
         )
-    except Exception as exc:
+    except Exception as exc:  # ReworkBranchConflictError / RuntimeError
         entry["outcome"] = "error"
         entry["detail"] = f"base sync merge failed: {exc}"
         self._local_merge_error_escalate(
@@ -492,6 +669,10 @@ def _local_gate_launch(
     gate_head, gate_base = resolve_ref_sha_pair(self.repo_root, f"refs/heads/{branch}", base_ref)
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, pr_number)
 
+    # Test impact selection: the suite runs inside ``ci-fleet test --context gate``
+    # for exactly this (head, base), in shadow until the repo's shadow window is
+    # met. Wrapped before the reuse check, so a result of another command is a
+    # miss. Fail open: unwrapped, with the reason recorded.
     selection = gate_selection(self.repo_root, argv, head=gate_head, base=gate_base)
     if selection.mode == DISABLED:
         self._local_gate_event(
@@ -510,6 +691,7 @@ def _local_gate_launch(
         )
     argv = list(selection.argv)
 
+    # A reused result settles against this launch's counters.
     record = record | counter_updates(counters)
     reused = self._local_gate_try_reuse(
         pr_key, record, entry, branch, base_ref, decision, argv, reason, gate_head, gate_base
@@ -517,6 +699,8 @@ def _local_gate_launch(
     if reused is not None:
         return reused
 
+    # Issue #2795: the gate suite env is built (ambient copy + slot plugin +
+    # ledger tag) and stripped of configured provider keys in env_sanitize.
     gate_env = build_local_gate_env(self.config.test_slots, issue_number, self.config)
     launch = local_suite_runner.launch_suite_gate(
         worktree_path,
@@ -524,6 +708,7 @@ def _local_gate_launch(
         paths=paths,
         head_sha=gate_head or "",
         base_sha=gate_base,
+        # Issue #2124: the gate draws the reserved slot 0, never an agent slot.
         env=gate_env,
     )
     if not launch.ok:
@@ -582,6 +767,7 @@ def _local_merge_error_escalate(
     *,
     reason: str = "local_merge_error",
 ) -> None:
+    """Escalate a merge-gate infrastructure failure (never a silent merge)."""
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
         state = _wf._escalate_issue(

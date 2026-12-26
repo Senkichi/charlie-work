@@ -1,3 +1,16 @@
+"""``charlie scheme`` (issue #3122, ADR-0010): run one foreman pass.
+
+The operator's way to run the pass on demand — the fleet supervise loop
+spawns the same argv on ``foreman.pass_interval_minutes``. One pass iterates
+every foreman: wake predicate, deferral bounds, and a Turn (Collect → Decide
+→ Apply) where the predicate holds. It exits when the iteration ends.
+
+This module is the second sanctioned seam into ``charlie_work.foreman``
+(the other is ``gang_command``): the package import happens inside
+``run_scheme_command`` so importing the CLI never loads the foreman layer.
+The import-graph guard lives in ``tests/test_foreman_import_direction.py``.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -12,6 +25,12 @@ SCHEME_COMMAND = "scheme"
 
 
 def register_scheme_subparsers(subparsers: Any) -> None:
+    """Add the ``scheme`` parser to the top-level subparsers."""
+    # Deferred (the sibling *_command pattern): ``cli`` owns the global-aware
+    # ``--dry-run`` idiom — a plain store_true subcommand flag overwrites the
+    # top-level one argparse already parsed. A module-level edge would re-enter
+    # ``cli`` while it is still initialising: it imports this module to wire the
+    # subparser.
     from .cli import _add_dry_run
 
     scheme = subparsers.add_parser(
@@ -56,6 +75,7 @@ def _format_outcome(outcome: Any) -> str:
 
 
 def _format_plan(detail: str | None) -> str:
+    """Render the dry-run Apply plan from its JSON detail."""
     try:
         plan = json.loads(detail or "{}")
     except ValueError:
@@ -69,6 +89,8 @@ def _format_plan(detail: str | None) -> str:
     if isinstance(denials, dict):
         count = int(denials.get("count") or 0)
         if count:
+            # Issue #3245: the one place a blinded Decide can still speak —
+            # a probation dry Turn with denied reads is not a valid pass.
             lines.append(
                 f"  decide permission_denials: {count} "
                 f"(first denied tool: {denials.get('first_tool') or 'unknown'})"
@@ -77,6 +99,9 @@ def _format_plan(detail: str | None) -> str:
 
 
 def run_scheme_command(args: argparse.Namespace) -> CommandResult:
+    """Dispatch ``charlie scheme``; all failures come back as values."""
+    # Sanctioned edge into charlie_work.foreman (with gang_command.py):
+    # function-local so `import charlie_work.cli` never loads the package.
     from .foreman import pass_run
 
     fleet = fleet_dir(override=args.fleet_dir)

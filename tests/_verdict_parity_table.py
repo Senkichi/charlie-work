@@ -1,3 +1,8 @@
+"""The scenario table and the declared-differences list for ``test_verdict_parity.py``.
+
+Kept apart from the tests so each file stays under the file-size cap.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -34,6 +39,7 @@ SCENARIOS: tuple[Scenario, ...] = (
         post_verdict_comment=False,
         expect=(("result.ok", True), ("verdict_comment", None)),
     ),
+    # ``max_rework_cycles`` is 2: a count of 1 is under the cap, 2 is at it.
     Scenario(
         "rework_under_cap",
         "request_changes",
@@ -96,12 +102,15 @@ SCENARIOS: tuple[Scenario, ...] = (
             ("issue.status", "rework_requested"),
         ),
     ),
+    # The two paths part ways here by design (declared: no Rescue tier locally).
     Scenario(
         "rework_at_cap_new_head_rescue_enabled",
         "request_changes",
         prior_count=2,
         prior_head="older",
         rescue_enabled=True,
+        # The PR path spends its one rescue attempt; the Local path has no Rescue
+        # tier and escalates directly at the cap.
         expect_remote=(
             ("result.data.escalated", False),
             ("result.data.rescue_dispatched", True),
@@ -123,6 +132,7 @@ SCENARIOS: tuple[Scenario, ...] = (
             ("labels.added", ("agent:operator-queue",)),
         ),
     ),
+    # The one rescue attempt is already spent: both paths escalate at the cap.
     Scenario(
         "rework_at_cap_new_head_rescue_spent",
         "request_changes",
@@ -220,6 +230,8 @@ SCENARIOS: tuple[Scenario, ...] = (
         ),
         expect_local=(("decision_file.external_findings", MISSING),),
     ),
+    # A verdict extracted from a dead reviewer's log: the caveat and the session
+    # metrics must be persisted identically.
     Scenario(
         "rework_log_extracted_verdict",
         "request_changes",
@@ -259,6 +271,8 @@ SCENARIOS: tuple[Scenario, ...] = (
         allow_stale_head=True,
         expect=(("result.ok", True), ("result.data.reviewed_head_source", "packet")),
     ),
+    # The packet is behind the live head and the operator pins the LIVE head: the
+    # patch-id must come from the live head's diff, not from the stale packet's.
     Scenario(
         "stale_head_operator_pins_live",
         "approved",
@@ -313,14 +327,32 @@ SCENARIOS: tuple[Scenario, ...] = (
 )
 
 
+# ---------------------------------------------------------------------------
+# Declared differences
+# ---------------------------------------------------------------------------
+
+
+# ---------------------------------------------------------------------------
+# Declared differences
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class DeclaredDifference:
+    """One known difference, as narrow as the row names it.
+
+    ``paths`` are the outcome paths the row may exempt: an exact path, or a
+    prefix ending in ``.``. ``when`` further limits it by scenario and values.
+    The staleness test requires EVERY named path to be exempted somewhere, so a
+    path that stops differing cannot linger in the list.
+    """
+
     name: str
     reason: str
     paths: tuple[str, ...]
     when: Callable[[Diff], bool] = lambda diff: True
     note: str = ""
-    observable: bool = True
+    observable: bool = True  # False: these two functions cannot show it on their own
 
     def path_hit(self, path: str) -> str | None:
         for named in self.paths:
@@ -342,6 +374,7 @@ def _local_missing(diff: Diff) -> bool:
 
 _RESCUE_SCENARIO = "rework_at_cap_new_head_rescue_enabled"
 _SUMMARY = "Add a regression test for the new branch."
+# path -> (record_review value, record_local_review value), exactly, in the rescue scenario.
 _RESCUE_PINNED: dict[str, tuple[Any, Any]] = {
     "decision_file.escalated": (False, True),
     "events.lifecycle_transition#0.payload.cause": ("rework_requested", "operator_queued"),
@@ -426,6 +459,7 @@ def _rescue_when(diff: Diff) -> bool:
 
 
 DECLARED_DIFFERENCES: tuple[DeclaredDifference, ...] = (
+    # --- the issue's table rows (seven remain): difference and reason as its table gives them, except the two rows whose reason differs by design (issues #3105, #3106) ---
     DeclaredDifference(
         "No Rescue tier on the Local path",
         "stated in a comment in `record_local_review`; at the cap a local record escalates directly",
@@ -496,6 +530,7 @@ DECLARED_DIFFERENCES: tuple[DeclaredDifference, ...] = (
         ("events.lifecycle_transition#0.payload.pr_number",),
         lambda diff: diff.remote == 7 and diff.local in (MISSING, None),
     ),
+    # --- differences the table surfaced that the issue does not name ---
     DeclaredDifference(
         "record_review Event payload carries `local: True` on the Local path",
         "undecided",

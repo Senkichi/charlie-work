@@ -1,3 +1,13 @@
+"""Foreman checks for ``scripts/heartbeat_check.py`` (issue #3123, design §10).
+
+``check_foremen`` decodes the foreman store by file shape — ADR-0010 forbids
+importing ``charlie_work.foreman`` from a script — so these tests seed that
+shape directly (``foremen/<name>/state.json``, ``charter.yaml``, the
+foreman's own ``events.db``, and the fleet-level ``events.db`` holding
+``foreman_pass_completed``) and assert the five shared
+``heartbeat_alarms_foreman`` verdicts land on the report.
+"""
+
 from __future__ import annotations
 
 import json
@@ -28,6 +38,7 @@ def _foreman(
     state: dict | None = None,
     charter: str | None = None,
 ) -> Path:
+    """Create ``foremen/<name>/`` with state.json (and optionally charter.yaml)."""
     fdir = fleet / "foremen" / name
     fdir.mkdir(parents=True, exist_ok=True)
     (fdir / "state.json").write_text(
@@ -40,6 +51,7 @@ def _foreman(
 
 
 def _turn_rows(fdir: Path, tokens: list[int]) -> None:
+    """Seed ``foreman_turn_completed`` rows whose payloads carry token totals."""
     conn = sqlite3.connect(str(fdir / "events.db"))
     try:
         conn.execute(
@@ -118,6 +130,7 @@ def test_check_foremen_breaker_is_anomaly(hb: ModuleType, monkeypatch, tmp_path)
     hb.check_foremen(report)
     assert report.anomaly
     assert any(line.startswith("ANOMALY foreman-breaker alpha") for line in report.lines)
+    # breaker-degraded is the breaker's own alarm — the state check stays OK.
     assert any(line.startswith("OK foreman-state alpha") for line in report.lines)
 
 
@@ -130,6 +143,7 @@ def test_check_foremen_non_breaker_degraded_is_warn(hb: ModuleType, monkeypatch,
     _completed_pass(fleet)
     report = hb.Report()
     hb.check_foremen(report)
+    # A warn never flips the anomaly flag — the limit working is not a fault.
     assert not report.anomaly
     assert any(line.startswith("WARN foreman-state alpha") for line in report.lines)
 
@@ -187,7 +201,7 @@ def test_check_foremen_turns_per_day_not_today(hb: ModuleType, monkeypatch, tmp_
 def test_check_foremen_stale_pass_is_anomaly(hb: ModuleType, monkeypatch, tmp_path) -> None:
     fleet = _fleet(monkeypatch, tmp_path)
     _foreman(fleet)
-    _completed_pass(fleet, minutes_ago=120)
+    _completed_pass(fleet, minutes_ago=120)  # default interval 5m -> threshold 10m
     report = hb.Report()
     hb.check_foremen(report)
     assert report.anomaly

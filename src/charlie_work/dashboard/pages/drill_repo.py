@@ -1,3 +1,11 @@
+"""Repo drill-down page (``/repo/<owner>/<name>``): live state, then recent history.
+
+The live half (stages, Needs-me rows, capacity) is the same Now model tick the header
+reports; the history half (loop passes, merges, escalations) is ``dashboard.db``. Now links
+here with ``?stage=<stage>`` or ``?view=needs|workers|runners``: that section is marked as
+the focus (and the stage row as current), so the number that was clicked is findable.
+"""
+
 from __future__ import annotations
 
 from datetime import tzinfo

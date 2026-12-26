@@ -1,3 +1,9 @@
+"""Orphaned-worker classification routing: merge-conflict and stale-empty-checks rework routes, head-advanced review route, unsafe-to-auto-reset drift, and approved-rework dead-worker reset.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
+wave 5/8).
+"""
+
 from __future__ import annotations
 
 import json
@@ -22,6 +28,7 @@ from charlie_work.command_result import CommandResult
 
 
 def test_orphaned_worker_routes_merge_conflict_to_rework(tmp_path: Path) -> None:
+    """Issue #439: a dead worker with a CONFLICTING open PR is routed to rework."""
     from datetime import UTC, datetime
 
     from charlie_work.config import AutoMergeConfig
@@ -102,6 +109,7 @@ def test_orphaned_worker_routes_merge_conflict_to_rework(tmp_path: Path) -> None
 
 
 def test_orphaned_worker_routes_stale_empty_checks_to_rework(tmp_path: Path) -> None:
+    """Issue #439: a dead worker with an old PR and empty statusCheckRollup is routed to rework."""
     from datetime import UTC, datetime, timedelta
 
     from charlie_work.config import AutoMergeConfig
@@ -183,6 +191,9 @@ def test_orphaned_worker_routes_stale_empty_checks_to_rework(tmp_path: Path) -> 
 
 
 def test_orphaned_worker_head_advanced_routes_to_review(tmp_path: Path, monkeypatch) -> None:
+    """Issue #457: dead worker with request_changes and an advanced head is routed
+    to the review-pending path instead of being re-emitted as drift."""
+
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -209,7 +220,7 @@ def test_orphaned_worker_head_advanced_routes_to_review(tmp_path: Path, monkeypa
             return [
                 {
                     "number": 100,
-                    "headRefOid": "def456",
+                    "headRefOid": "def456",  # Changed since request_changes
                     "isCrossRepository": False,
                     "headRepository": {"owner": {"login": "test"}, "name": "repo"},
                     "headRefName": "agent/issue-457",
@@ -249,6 +260,7 @@ def test_orphaned_worker_head_advanced_routes_to_review(tmp_path: Path, monkeypa
     state = load_state(paths.state_file)
     entry = state["issues"]["457"]
 
+    # Should transition to the review-pending state, not stay dispatched.
     assert entry.get("status") == "reviewing"
 
     events = state.get("events", [])
@@ -266,6 +278,9 @@ def test_orphaned_worker_head_advanced_routes_to_review(tmp_path: Path, monkeypa
 def test_orphaned_worker_head_advanced_review_failure_emits_drift_once(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #457: if routing to review fails, the head-advance finding is emitted
+    as a single drift event and not re-emitted on subsequent passes."""
+
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -332,6 +347,12 @@ def test_orphaned_worker_head_advanced_review_failure_emits_drift_once(
     state = load_state(paths.state_file)
     entry = state["issues"]["457"]
 
+    # Issue #2034: a review() refusal that is NOT the janitor's unchanged-diff
+    # no-op gate (no ``is_no_op_rework`` in the result data -- a transient
+    # refusal such as draft auto-readied, a flake rerun triggered/in flight,
+    # or infra-blocked checks) must NOT escalate: the worker pushed a real
+    # head change, so the finding is tracked as drift and the issue stays
+    # dispatched under the #654 backstop -- it is not a no-op.
     assert entry.get("status") == "dispatched"
     assert entry.get("orphan_drift_fingerprint")
     assert entry.get("orphan_drift_at")
@@ -348,6 +369,7 @@ def test_orphaned_worker_head_advanced_review_failure_emits_drift_once(
     routed_events = [e for e in events if e.get("kind") == "orphaned_worker_routed_to_review"]
     assert len(routed_events) == 0
 
+    # Second pass must not re-emit the drift.
     with host_probe(monkeypatch, alive=False):
         _detect_and_handle_orphaned_workers(
             sessions_dir,
@@ -367,6 +389,11 @@ def test_orphaned_worker_head_advanced_review_failure_emits_drift_once(
 def test_orphaned_worker_head_advanced_no_op_refusal_reaches_drain(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #2034: a head-change review refusal that IS the janitor's
+    unchanged-diff no-op gate -- flagged ``is_no_op_rework`` in the result
+    data -- reaches the no-op drain, which escalates ``rework_no_op`` once
+    required CI is settled green and the worker left no rebuttal."""
+
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -450,6 +477,9 @@ def test_orphaned_worker_head_advanced_no_op_refusal_reaches_drain(
 def test_orphaned_worker_unsafe_to_auto_reset_drift_emits_once(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #457: non-request_changes dead workers emit a drift finding once and
+    are not re-emitted on every subsequent pass."""
+
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -464,12 +494,13 @@ def test_orphaned_worker_unsafe_to_auto_reset_drift_emits_once(
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
+    # Last decision is "approved" instead of "request_changes".
     state["prs"]["100"] = {
         "decision": "approved",
         "reviewed_head_sha": "abc123",
     }
     save_state(paths.state_file, state)
-    _write_flat_review_decision(paths, 100, "approved", None)
+    _write_flat_review_decision(paths, 100, "approved", None)  # no reviewed head: unclassifiable
 
     class FakeGitHubForOrphan(FakeGitHub):
         def pr_list(self):
@@ -516,6 +547,20 @@ def test_orphaned_worker_unsafe_to_auto_reset_drift_emits_once(
 def test_orphaned_worker_approved_rework_dead_worker_auto_resets(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #1109: a dead worker on an approved PR whose PR state carries
+    ``status="rework_requested"`` (evidence the post-approval rework lane
+    dispatched this worker) and whose head is unchanged since review must be
+    auto-reset to ``rework_requested`` -- not wedged in ``dispatched`` via
+    ``dead_worker_unsafe_to_auto_reset``.
+
+    This is the post-approval CI-failure rework lane (#674 -> PR #685): the
+    PR's decision stays ``approved`` while a rework worker is dispatched to
+    fix failing checks. If that worker dies at launch (crash wave, reboot,
+    OOM) without pushing, the sweep must reset so the normal redispatch lane
+    can retry, subject to the same death counter and redispatch caps as the
+    request_changes branch.
+    """
+
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -530,6 +575,8 @@ def test_orphaned_worker_approved_rework_dead_worker_auto_resets(
         "worker_process_start_time": 1234567890.0,
         "dispatched_at": "2024-01-01T00:00:00Z",
     }
+    # Approved PR whose post-approval rework lane set status=rework_requested
+    # (via _route_to_rework) and preserved the approved decision + reviewed head.
     state["prs"]["100"] = {
         "decision": "approved",
         "status": "rework_requested",
@@ -543,7 +590,7 @@ def test_orphaned_worker_approved_rework_dead_worker_auto_resets(
             return [
                 {
                     "number": 100,
-                    "headRefOid": "abc123",
+                    "headRefOid": "abc123",  # Unchanged since approved review
                     "isCrossRepository": False,
                     "headRepository": {"owner": {"login": "test"}, "name": "repo"},
                     "headRefName": "agent/issue-1109",
@@ -575,12 +622,15 @@ def test_orphaned_worker_approved_rework_dead_worker_auto_resets(
     state = load_state(paths.state_file)
     entry = state["issues"]["1109"]
 
+    # Status must be reset to rework_requested so the redispatch lane can retry.
     assert entry.get("status") == "rework_requested"
     assert entry.get("dispatched_at") is None
 
+    # Worker PID preserved for recovery-path verification (issue #282).
     assert entry["worker_pid"] == 99999
     assert entry["worker_process_start_time"] == 1234567890.0
 
+    # Worker death recorded (issue #1134 death counter).
     assert isinstance(entry.get("worker_death_at"), list)
     assert len(entry["worker_death_at"]) == 1
 
@@ -597,6 +647,7 @@ def test_orphaned_worker_approved_rework_dead_worker_auto_resets(
     assert payload["exit_code"] is None
     assert payload["duration_seconds"] is None
 
+    # No drift event -- this is a recovery, not an unclassifiable finding.
     drift_events = [e for e in events if e.get("kind") == "orphaned_worker_drift"]
     assert drift_events == []
 
@@ -604,6 +655,13 @@ def test_orphaned_worker_approved_rework_dead_worker_auto_resets(
 def test_orphaned_worker_approved_rework_clean_exit_no_op_drift(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #1109: a dead worker on an approved+rework_requested PR that
+    exited cleanly (exit code 0) without pushing must surface as
+    ``dead_worker_clean_exit_no_op`` drift, not auto-reset -- mirroring the
+    #773 clean-exit-no-op sub-case of the request_changes branch so a benign
+    no-op worker does not burn redispatch attempts.
+    """
+
     config = OrchestratorConfig(
         devin=DevinConfig(),
         worker=WorkerRoleConfig(harness="devin-shell"),
@@ -676,6 +734,8 @@ def test_orphaned_worker_approved_rework_clean_exit_no_op_drift(
     state = load_state(paths.state_file)
     entry = state["issues"]["1109"]
 
+    # Must NOT be reset -- clean exit with no push is a no-op, not a crash.
+    # Issue #2034: it is escalated (visible), not left stranded in dispatched.
     assert entry.get("status") == "escalated"
     assert entry.get("escalation_reason") == "rework_no_op"
 

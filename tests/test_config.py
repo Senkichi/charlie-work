@@ -1,3 +1,5 @@
+"""Tests for config.py validation, especially new config keys."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,6 +27,7 @@ def _write_config(config_file: Path, content: str) -> None:
 
 
 def test_load_config_worktree_mtime_enabled_rejects_non_bool(tmp_path: Path) -> None:
+    """Issue #353: watchdog.worktree_mtime_enabled must be a bool."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -40,6 +43,7 @@ watchdog:
 
 
 def test_load_config_worktree_mtime_threshold_minutes_rejects_non_int(tmp_path: Path) -> None:
+    """Issue #353: watchdog.worktree_mtime_threshold_minutes must be an int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -56,6 +60,7 @@ watchdog:
 
 
 def test_load_config_worktree_mtime_max_depth_rejects_non_int(tmp_path: Path) -> None:
+    """Issue #353: watchdog.worktree_mtime_max_depth must be an int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -73,6 +78,7 @@ watchdog:
 def test_load_config_worktree_mtime_exclude_dirs_rejects_non_string_element(
     tmp_path: Path,
 ) -> None:
+    """Issue #353: watchdog.worktree_mtime_exclude_dirs must be a list of strings."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -93,6 +99,7 @@ watchdog:
 def test_load_config_worktree_mtime_exclude_dirs_coerces_list_to_tuple(
     tmp_path: Path,
 ) -> None:
+    """Issue #353: watchdog.worktree_mtime_exclude_dirs is a list in YAML and a tuple in config."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -114,6 +121,7 @@ watchdog:
 
 
 def test_dispatch_config_injected_paths_default_excludes_injected_files() -> None:
+    """Issue #381/#400/#989: default injected_paths exclude the in-worktree Claude Code prompt file and both protocol markers."""
     from charlie_work.config import (
         CLAUDE_CODE_PROMPT_FILENAME,
         WORKER_OUTCOME_FILENAME,
@@ -129,6 +137,15 @@ def test_dispatch_config_injected_paths_default_excludes_injected_files() -> Non
 
 
 def test_protocol_markers_survive_an_operator_injected_paths_override() -> None:
+    """Issue #400/#989: an explicit override replaces the prompt-file default but must
+    not drop either protocol marker.
+
+    ``__post_init__`` builds its base list from the override when one is given, so the
+    prompt filename is deliberately dropped -- the operator has taken control of that.
+    The two protocol markers are appended unconditionally instead, because neither can
+    ever be worker-authored work: dropping one silently pins the worktree against
+    reclamation.
+    """
     from charlie_work.config import (
         CLAUDE_CODE_PROMPT_FILENAME,
         WORKER_OUTCOME_FILENAME,
@@ -140,10 +157,14 @@ def test_protocol_markers_survive_an_operator_injected_paths_override() -> None:
     assert ".devin/prompts/worker.md" in config.injected_paths
     assert WRITER_MARKER_FILENAME in config.injected_paths
     assert WORKER_OUTCOME_FILENAME in config.injected_paths
+    # Negative control: the override really did displace the default, so the
+    # assertions above are testing the unconditional append and not merely the
+    # default list surviving.
     assert CLAUDE_CODE_PROMPT_FILENAME not in config.injected_paths
 
 
 def test_claude_code_prompt_filename_in_default_injected_paths() -> None:
+    """Issue #381: the Claude Code prompt file is excluded from dirty checks by default."""
     from charlie_work.claude_code import PROMPT_FILENAME
     from charlie_work.config import CLAUDE_CODE_PROMPT_FILENAME
 
@@ -152,6 +173,7 @@ def test_claude_code_prompt_filename_in_default_injected_paths() -> None:
 
 
 def test_load_config_injected_paths_coerces_list_to_tuple(tmp_path: Path) -> None:
+    """Issue #381/#400/#989: injected_paths list in YAML becomes a tuple and both protocol markers are always appended."""
     from charlie_work.config import WORKER_OUTCOME_FILENAME, WRITER_MARKER_FILENAME
 
     config_file = tmp_path / "orchestrator.config.yaml"
@@ -174,6 +196,7 @@ dispatch:
 
 
 def test_dispatch_config_injected_paths_normalizes_backslashes() -> None:
+    """Issue #381/#400/#989: backslash separators in an override are normalized to '/' and both protocol markers are appended."""
     from charlie_work.config import WORKER_OUTCOME_FILENAME, WRITER_MARKER_FILENAME
 
     config = DispatchConfig(injected_paths=[r".devin\prompts\worker.md"])
@@ -185,6 +208,7 @@ def test_dispatch_config_injected_paths_normalizes_backslashes() -> None:
 
 
 def test_load_config_injected_paths_normalizes_backslashes(tmp_path: Path) -> None:
+    """Issue #381/#400/#989: YAML override with Windows-style separators is normalized and both protocol markers are appended."""
     from charlie_work.config import WORKER_OUTCOME_FILENAME, WRITER_MARKER_FILENAME
 
     config_file = tmp_path / "orchestrator.config.yaml"
@@ -204,6 +228,14 @@ def test_load_config_injected_paths_normalizes_backslashes(tmp_path: Path) -> No
 
 
 def test_load_config_review_dispatch_defaults() -> None:
+    """ReviewDispatchConfig defaults are safe (disabled, sentinel dir, bounded).
+
+    ``reviews_dir`` defaults to ``""`` -- the sentinel meaning "derive from
+    ``runtime.state_dir``" via ``paths.resolved_layout`` -- rather than a
+    hardcoded literal. See
+    test_paths.py::test_resolved_layout_default_config_matches_historical_literals
+    for proof the resolved value still matches the historical path.
+    """
     config_file = Path("nonexistent.yaml")
     config = load_config(config_file)
     assert config.review_dispatch.enabled is False
@@ -212,6 +244,7 @@ def test_load_config_review_dispatch_defaults() -> None:
 
 
 def test_load_config_review_dispatch_override(tmp_path: Path) -> None:
+    """review_dispatch keys are read from YAML."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -228,6 +261,10 @@ def test_load_config_review_dispatch_override(tmp_path: Path) -> None:
 
 
 def test_load_config_review_dispatch_file_size_cap_lines_override(tmp_path: Path) -> None:
+    """Issue #1445: ``review_dispatch.file_size_cap_lines`` is read from YAML
+    via the field metadata on ``ReviewDispatchConfig`` -- the
+    ``review_dispatch:`` section (``ReviewDispatchConfig``), not the unrelated
+    ``review:`` section (``ReviewConfig``)."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -242,6 +279,8 @@ def test_load_config_review_dispatch_file_size_cap_lines_override(tmp_path: Path
 def test_load_config_review_dispatch_file_size_cap_lines_rejects_non_int(
     tmp_path: Path,
 ) -> None:
+    """Issue #1445: ``ReviewDispatchConfig`` field validation rejects a non-int
+    ``file_size_cap_lines`` in the ``review_dispatch:`` section."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -257,6 +296,7 @@ def test_load_config_review_dispatch_file_size_cap_lines_rejects_non_int(
 
 
 def test_load_config_quota_probe_defaults() -> None:
+    """QuotaProbeConfig defaults: enabled, flat 15-minute interval, Haiku."""
     config = load_config(Path("nonexistent.yaml"))
     assert config.quota_probe.enabled is True
     assert config.quota_probe.interval_minutes == 15
@@ -293,6 +333,7 @@ def test_load_config_quota_probe_enabled_rejects_non_bool(tmp_path: Path) -> Non
 
 
 def test_load_config_supervisor_self_deploy_pull_ci_fleet_default() -> None:
+    """FleetSupervisorConfig.self_deploy_pull_ci_fleet defaults to False (issue #552)."""
     config = load_config(Path("nonexistent.yaml"))
     assert config.fleet_supervisor.self_deploy_pull_ci_fleet is False
 
@@ -314,6 +355,10 @@ def test_load_config_supervisor_self_deploy_pull_ci_fleet_accepts_true(
 def test_load_config_supervisor_self_deploy_pull_ci_fleet_rejects_non_bool(
     tmp_path: Path,
 ) -> None:
+    """A value under the legacy ``supervisor:`` location still errors --
+    as an unknown key now (#1979 removed the fallback; this input simply
+    cannot reach a bool check anymore). The leaf name predates the removal
+    and is kept verbatim for the collect-only gate (#1538)."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(config_file, "supervisor:\n  self_deploy_pull_ci_fleet: not-a-bool\n")
     with pytest.raises(
@@ -341,6 +386,8 @@ def test_load_config_quota_probe_interval_minutes_rejects_non_int(tmp_path: Path
 
 
 def test_load_config_reconcile_pass_terminal_state_alert_days_default() -> None:
+    """Issue #947: defaults to 2 days so a stuck human_needed issue is
+    caught quickly without paging on same-day escalate/unescalate cycles."""
     config = load_config(Path("nonexistent.yaml"))
     assert config.reconcile_pass.terminal_state_alert_days == 2
 
@@ -400,10 +447,12 @@ def test_load_config_quota_probe_prompt_rejects_empty(tmp_path: Path) -> None:
 
 
 def test_runtime_config_event_ring_size_default() -> None:
+    """Issue #525: RuntimeConfig.event_ring_size defaults to 2000."""
     assert RuntimeConfig().event_ring_size == 2000
 
 
 def test_load_config_event_ring_size_override(tmp_path: Path) -> None:
+    """Issue #525: runtime.event_ring_size is configurable from YAML."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -416,6 +465,7 @@ def test_load_config_event_ring_size_override(tmp_path: Path) -> None:
 
 
 def test_load_config_event_ring_size_rejects_invalid(tmp_path: Path) -> None:
+    """Issue #525: runtime.event_ring_size must be an int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -428,6 +478,18 @@ def test_load_config_event_ring_size_rejects_invalid(tmp_path: Path) -> None:
 
 
 def test_load_config_event_ring_size_rejects_bool(tmp_path: Path) -> None:
+    """``event_ring_size: true`` must be rejected, not silently used as 1.
+
+    ``bool`` is an ``int`` subclass, so the bare ``isinstance(x, int)`` this
+    validator used accepted YAML's ``true`` and let it through as ``1``. That
+    is worse than a hard failure: ``append_event`` truncates via
+    ``events[-1:]``, giving a one-entry ring that looks configured and drops
+    every event but the last, with nothing reporting it. The zero and negative
+    cases below already fail closed; this one failed *open*.
+
+    Regression-proved: reverting the guard to a bare ``isinstance(x, int)``
+    leaves the rest of this file green, so nothing else covers it.
+    """
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -440,6 +502,13 @@ def test_load_config_event_ring_size_rejects_bool(tmp_path: Path) -> None:
 
 
 def test_load_config_event_ring_size_rejects_zero(tmp_path: Path) -> None:
+    """Issue #525: event_ring_size=0 is rejected — it would disable truncation.
+
+    append_event truncates via events[-max_size:]; because -0 == 0 in Python,
+    max_size=0 yields events[0:] (the FULL list), causing unbounded growth —
+    the exact failure the cap exists to prevent. There is no sensible "disable"
+    semantic for a bounded ring, so 0 is invalid.
+    """
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -452,6 +521,7 @@ def test_load_config_event_ring_size_rejects_zero(tmp_path: Path) -> None:
 
 
 def test_load_config_event_ring_size_rejects_negative(tmp_path: Path) -> None:
+    """Issue #525: negative event_ring_size is rejected."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -464,10 +534,13 @@ def test_load_config_event_ring_size_rejects_negative(tmp_path: Path) -> None:
 
 
 def test_runtime_config_escalated_label_repair_max_per_pass_default() -> None:
+    """Issue #1088: RuntimeConfig.escalated_label_repair_max_per_pass defaults to 10."""
     assert RuntimeConfig().escalated_label_repair_max_per_pass == 10
 
 
 def test_load_config_escalated_label_repair_max_per_pass_override(tmp_path: Path) -> None:
+    """Issue #1088: runtime.escalated_label_repair_max_per_pass is configurable
+    from YAML."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -482,6 +555,7 @@ def test_load_config_escalated_label_repair_max_per_pass_override(tmp_path: Path
 def test_load_config_escalated_label_repair_max_per_pass_rejects_non_int(
     tmp_path: Path,
 ) -> None:
+    """Issue #1088: escalated_label_repair_max_per_pass must be an int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -499,6 +573,13 @@ def test_load_config_escalated_label_repair_max_per_pass_rejects_non_int(
 def test_load_config_escalated_label_repair_max_per_pass_rejects_bool(
     tmp_path: Path,
 ) -> None:
+    """Issue #1088: ``bool`` is a subclass of ``int`` in Python, so a bare
+    ``isinstance(x, int)`` check would silently accept ``true``/``false`` as
+    1/0. The parser explicitly rejects bool -- this pins that it keeps doing
+    so (event_ring_size's validator right above does NOT have this guard, so
+    this is a genuine behavioral difference between the two knobs, not
+    incidental).
+    """
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -516,6 +597,7 @@ def test_load_config_escalated_label_repair_max_per_pass_rejects_bool(
 def test_load_config_escalated_label_repair_max_per_pass_rejects_negative(
     tmp_path: Path,
 ) -> None:
+    """Issue #1088: negative escalated_label_repair_max_per_pass is rejected."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -532,6 +614,11 @@ def test_load_config_escalated_label_repair_max_per_pass_rejects_negative(
 def test_load_config_escalated_label_repair_max_per_pass_accepts_zero(
     tmp_path: Path,
 ) -> None:
+    """Issue #1088: 0 means unlimited (matching graphql_rate_limit_threshold's
+    "0 disables the guard" convention), so it must be accepted, not rejected --
+    unlike event_ring_size, which rejects 0 for the opposite reason (see
+    test_load_config_event_ring_size_rejects_zero above).
+    """
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -544,10 +631,16 @@ def test_load_config_escalated_label_repair_max_per_pass_accepts_zero(
 
 
 def test_runtime_config_gh_timeout_seconds_default() -> None:
+    """RuntimeConfig.gh_timeout_seconds defaults to 30.0 seconds (issue #1833:
+    lowered from 120.0 so a connect/hang failure fails fast; legitimately
+    long calls opt into gh_long_call_timeout_seconds instead).
+    """
     assert RuntimeConfig().gh_timeout_seconds == 30.0
 
 
 def test_load_config_gh_timeout_seconds_override(tmp_path: Path) -> None:
+    """runtime.gh_timeout_seconds is configurable from YAML and reaches
+    RuntimeConfig."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -560,6 +653,7 @@ def test_load_config_gh_timeout_seconds_override(tmp_path: Path) -> None:
 
 
 def test_load_config_gh_timeout_seconds_rejects_zero(tmp_path: Path) -> None:
+    """gh_timeout_seconds=0 would time out instantly, failing every gh call."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -572,6 +666,7 @@ def test_load_config_gh_timeout_seconds_rejects_zero(tmp_path: Path) -> None:
 
 
 def test_load_config_gh_timeout_seconds_rejects_negative(tmp_path: Path) -> None:
+    """Negative gh_timeout_seconds is rejected."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -584,6 +679,8 @@ def test_load_config_gh_timeout_seconds_rejects_negative(tmp_path: Path) -> None
 
 
 def test_load_config_gh_timeout_seconds_rejects_bool(tmp_path: Path) -> None:
+    """A bool must not silently pass the `isinstance(x, (int, float))` check
+    (bool is an int subclass in Python)."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -596,6 +693,7 @@ def test_load_config_gh_timeout_seconds_rejects_bool(tmp_path: Path) -> None:
 
 
 def test_load_config_gh_timeout_seconds_rejects_non_number(tmp_path: Path) -> None:
+    """gh_timeout_seconds must be a number, not a string."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -608,6 +706,7 @@ def test_load_config_gh_timeout_seconds_rejects_non_number(tmp_path: Path) -> No
 
 
 def test_load_config_runtime_throttle_resume_margin_default() -> None:
+    """RuntimeConfig.throttle_resume_margin_s defaults to 90 seconds."""
     from charlie_work.config import RuntimeConfig
 
     config = RuntimeConfig()
@@ -615,6 +714,7 @@ def test_load_config_runtime_throttle_resume_margin_default() -> None:
 
 
 def test_load_config_runtime_throttle_resume_margin_override(tmp_path: Path) -> None:
+    """runtime.throttle_resume_margin_s is read from YAML."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -629,6 +729,7 @@ def test_load_config_runtime_throttle_resume_margin_override(tmp_path: Path) -> 
 def test_load_config_runtime_throttle_resume_margin_rejects_non_int(
     tmp_path: Path,
 ) -> None:
+    """runtime.throttle_resume_margin_s must be an int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -645,6 +746,7 @@ def test_load_config_runtime_throttle_resume_margin_rejects_non_int(
 def test_load_config_runtime_throttle_resume_margin_rejects_negative(
     tmp_path: Path,
 ) -> None:
+    """runtime.throttle_resume_margin_s must be >= 0."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -659,6 +761,7 @@ def test_load_config_runtime_throttle_resume_margin_rejects_negative(
 
 
 def test_load_config_readiness_no_ci_minutes_rejects_bool_true(tmp_path: Path) -> None:
+    """Issue #474: YAML boolean true is not a valid integer timeout."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -674,6 +777,7 @@ def test_load_config_readiness_no_ci_minutes_rejects_bool_true(tmp_path: Path) -
 
 
 def test_load_config_readiness_no_ci_minutes_rejects_bool_false(tmp_path: Path) -> None:
+    """Issue #474: YAML boolean false silently disables the gate if treated as 0."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -689,6 +793,7 @@ def test_load_config_readiness_no_ci_minutes_rejects_bool_false(tmp_path: Path) 
 
 
 def test_load_config_readiness_no_ci_minutes_rejects_negative(tmp_path: Path) -> None:
+    """Issue #474: negative timeout is semantically meaningless."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -703,6 +808,7 @@ def test_load_config_readiness_no_ci_minutes_rejects_negative(tmp_path: Path) ->
 
 
 def test_load_config_readiness_no_ci_minutes_accepts_valid_int(tmp_path: Path) -> None:
+    """Issue #474: zero disables the gate; positive integers enable it."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -724,6 +830,7 @@ def test_load_config_readiness_no_ci_minutes_accepts_valid_int(tmp_path: Path) -
 
 
 def test_load_config_stale_checks_grace_minutes_rejects_bool_true(tmp_path: Path) -> None:
+    """Issue #1274 (W17): YAML boolean true is not a valid integer minutes value."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -738,6 +845,7 @@ def test_load_config_stale_checks_grace_minutes_rejects_bool_true(tmp_path: Path
 
 
 def test_load_config_stale_checks_grace_minutes_rejects_bool_false(tmp_path: Path) -> None:
+    """Issue #1274 (W17): YAML boolean false silently means 0 if treated as int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -753,6 +861,7 @@ def test_load_config_stale_checks_grace_minutes_rejects_bool_false(tmp_path: Pat
 
 
 def test_load_config_stale_checks_grace_minutes_rejects_negative(tmp_path: Path) -> None:
+    """Issue #1274 (W17): negative minutes is semantically meaningless."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -767,6 +876,7 @@ def test_load_config_stale_checks_grace_minutes_rejects_negative(tmp_path: Path)
 
 
 def test_load_config_stale_checks_grace_minutes_accepts_valid_int(tmp_path: Path) -> None:
+    """Issue #1274 (W17): zero and positive integers are both accepted."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -788,6 +898,7 @@ def test_load_config_stale_checks_grace_minutes_accepts_valid_int(tmp_path: Path
 
 
 def test_load_config_stale_checks_max_retriggers_rejects_bool_true(tmp_path: Path) -> None:
+    """Issue #1274 (W17): YAML boolean true is not a valid integer count."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -803,6 +914,7 @@ def test_load_config_stale_checks_max_retriggers_rejects_bool_true(tmp_path: Pat
 
 
 def test_load_config_stale_checks_max_retriggers_rejects_bool_false(tmp_path: Path) -> None:
+    """Issue #1274 (W17): YAML boolean false silently means 0 if treated as int."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -818,6 +930,7 @@ def test_load_config_stale_checks_max_retriggers_rejects_bool_false(tmp_path: Pa
 
 
 def test_load_config_stale_checks_max_retriggers_rejects_negative(tmp_path: Path) -> None:
+    """Issue #1274 (W17): a negative retrigger cap is semantically meaningless."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -832,6 +945,7 @@ def test_load_config_stale_checks_max_retriggers_rejects_negative(tmp_path: Path
 
 
 def test_load_config_stale_checks_max_retriggers_accepts_valid_int(tmp_path: Path) -> None:
+    """Issue #1274 (W17): zero (no retries) and positive counts are both accepted."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -852,9 +966,17 @@ def test_load_config_stale_checks_max_retriggers_accepts_valid_int(tmp_path: Pat
     assert config.review.stale_checks_max_retriggers == 5
 
 
+# ---------------------------------------------------------------------------
+# Issue #1132: foreign_issue_ref_confirm_passes / foreign_issue_ref_reprobe_hours
+# validation-branch unit tests (per-knob quartet, mirroring the
+# stale_checks_max_retriggers precedent above).
+# ---------------------------------------------------------------------------
+
+
 def test_load_config_foreign_issue_ref_confirm_passes_rejects_bool_true(
     tmp_path: Path,
 ) -> None:
+    """YAML boolean true is not a valid integer confirmation count."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -872,6 +994,7 @@ def test_load_config_foreign_issue_ref_confirm_passes_rejects_bool_true(
 def test_load_config_foreign_issue_ref_confirm_passes_rejects_bool_false(
     tmp_path: Path,
 ) -> None:
+    """YAML boolean false silently means 0 if treated as int; reject it."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -889,6 +1012,9 @@ def test_load_config_foreign_issue_ref_confirm_passes_rejects_bool_false(
 def test_load_config_foreign_issue_ref_confirm_passes_rejects_below_one(
     tmp_path: Path,
 ) -> None:
+    """A confirmation count below 1 disables the confirmation gate (parking on
+    the first not-found), which defeats the transient-failure bound the knob
+    exists to provide."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -905,6 +1031,8 @@ def test_load_config_foreign_issue_ref_confirm_passes_rejects_below_one(
 def test_load_config_foreign_issue_ref_confirm_passes_accepts_valid_int(
     tmp_path: Path,
 ) -> None:
+    """1 (one-pass park, original behavior) and >=2 (confirmation gate) are
+    both accepted."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -928,6 +1056,7 @@ def test_load_config_foreign_issue_ref_confirm_passes_accepts_valid_int(
 def test_load_config_foreign_issue_ref_reprobe_hours_rejects_bool_true(
     tmp_path: Path,
 ) -> None:
+    """YAML boolean true is not a valid integer re-probe cadence."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -945,6 +1074,7 @@ def test_load_config_foreign_issue_ref_reprobe_hours_rejects_bool_true(
 def test_load_config_foreign_issue_ref_reprobe_hours_rejects_bool_false(
     tmp_path: Path,
 ) -> None:
+    """YAML boolean false silently means 0 if treated as int; reject it."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -962,6 +1092,7 @@ def test_load_config_foreign_issue_ref_reprobe_hours_rejects_bool_false(
 def test_load_config_foreign_issue_ref_reprobe_hours_rejects_negative(
     tmp_path: Path,
 ) -> None:
+    """A negative re-probe cadence is semantically meaningless."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -978,6 +1109,8 @@ def test_load_config_foreign_issue_ref_reprobe_hours_rejects_negative(
 def test_load_config_foreign_issue_ref_reprobe_hours_accepts_valid_int(
     tmp_path: Path,
 ) -> None:
+    """0 (self-heal disabled, operator-only remedy) and positive cadences are
+    both accepted."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -999,6 +1132,11 @@ def test_load_config_foreign_issue_ref_reprobe_hours_accepts_valid_int(
 
 
 def test_load_config_stale_checks_defaults_when_absent(tmp_path: Path) -> None:
+    """Issue #1274 (W17): an absent `review` section (or absent keys within an
+    otherwise-present one) falls back to ReviewConfig's documented defaults --
+    no silent zero/None, matching the sibling
+    auto_merge.ci_run_never_created_grace_minutes default-fallback shape.
+    """
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(config_file, "review:\n  max_rework_cycles: 2\n")
     config = load_config(config_file)
@@ -1007,6 +1145,7 @@ def test_load_config_stale_checks_defaults_when_absent(tmp_path: Path) -> None:
 
 
 def test_api_worker_config_defaults() -> None:
+    """An absent api_worker section yields safe defaults and no behavior change."""
     config = load_config()
     assert config.api_worker.enabled is False
     assert config.api_worker.provider == ""
@@ -1045,6 +1184,7 @@ API_WORKER_SAMPLE = """api_worker:
 
 
 def test_load_config_api_worker_parses_and_round_trips(tmp_path: Path) -> None:
+    """A complete api_worker block parses into the expected frozen dataclasses."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(config_file, API_WORKER_SAMPLE)
     config = load_config(config_file)
@@ -1071,6 +1211,7 @@ def test_load_config_api_worker_parses_and_round_trips(tmp_path: Path) -> None:
 
 
 def test_api_worker_providers_mapping_is_immutable(tmp_path: Path) -> None:
+    """The providers registry is a MappingProxyType and cannot be mutated after load."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(config_file, API_WORKER_SAMPLE)
     config = load_config(config_file)
@@ -1087,6 +1228,7 @@ def test_api_worker_providers_mapping_is_immutable(tmp_path: Path) -> None:
 
 
 def test_load_config_api_worker_enabled_validates_active_provider(tmp_path: Path) -> None:
+    """When enabled, the named provider must exist and have positive pricing."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1168,6 +1310,7 @@ def test_load_config_api_worker_enabled_rejects_empty_api_key_env(tmp_path: Path
 def test_load_config_api_worker_enabled_rejects_non_positive_pricing(
     tmp_path: Path, field: str, value: float
 ) -> None:
+    """Active provider input/output pricing must be strictly positive."""
     config_file = tmp_path / "orchestrator.config.yaml"
     prices = {
         "input_usd_per_mtok": 3.0,
@@ -1199,6 +1342,7 @@ def test_load_config_api_worker_enabled_rejects_non_positive_pricing(
 def test_load_config_api_worker_enabled_accepts_zero_cached_input_pricing(
     tmp_path: Path,
 ) -> None:
+    """A provider with no cached-input discount may set cached_input_usd_per_mtok to 0."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1223,6 +1367,7 @@ def test_load_config_api_worker_enabled_accepts_zero_cached_input_pricing(
 def test_load_config_api_worker_enabled_rejects_negative_cached_input_pricing(
     tmp_path: Path,
 ) -> None:
+    """Cached-input pricing must be non-negative."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1313,6 +1458,7 @@ def test_load_config_api_worker_rejects_unknown_provider_key(tmp_path: Path) -> 
 def test_load_config_api_worker_rejects_bool_max_concurrent_sessions(
     tmp_path: Path, value: bool
 ) -> None:
+    """Boolean values are not valid ints for max_concurrent_sessions."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1360,6 +1506,7 @@ def test_load_config_api_worker_rejects_budget_negative(tmp_path: Path) -> None:
 
 
 def test_global_config_api_worker_layered_merge(tmp_path: Path) -> None:
+    """Fleet-level config sets api_worker; per-repo keys override it section-wise."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
     fleet_dir_path = tmp_path / "fleet"
@@ -1388,6 +1535,7 @@ def test_global_config_api_worker_layered_merge(tmp_path: Path) -> None:
 def test_global_config_api_worker_per_repo_overrides_scalar_and_keeps_global_providers(
     tmp_path: Path,
 ) -> None:
+    """Per-repo can override top-level api_worker keys without redeclaring providers."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
     fleet_dir_path = tmp_path / "fleet"
@@ -1414,6 +1562,7 @@ def test_global_config_api_worker_per_repo_overrides_scalar_and_keeps_global_pro
 def test_global_config_api_worker_per_repo_partial_budget_keeps_other_caps(
     tmp_path: Path,
 ) -> None:
+    """A repo-level partial api_worker.budget override must not reset other caps."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
     fleet_dir_path = tmp_path / "fleet"
@@ -1442,6 +1591,7 @@ def test_global_config_api_worker_per_repo_partial_budget_keeps_other_caps(
 def test_global_config_api_worker_per_repo_partial_providers_keeps_global_providers(
     tmp_path: Path,
 ) -> None:
+    """A repo-level partial api_worker.providers override must not replace the whole registry."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
     fleet_dir_path = tmp_path / "fleet"
@@ -1479,6 +1629,7 @@ def test_global_config_api_worker_per_repo_partial_providers_keeps_global_provid
 def test_global_config_non_api_worker_dict_section_is_replaced_not_merged(
     tmp_path: Path,
 ) -> None:
+    """Layered config only deep-merges api_worker; other sections keep old semantics."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
     fleet_dir_path = tmp_path / "fleet"
@@ -1523,6 +1674,11 @@ def test_label_config_is_frozen() -> None:
         labels.operator_queue = "x"  # type: ignore[misc]
 
 
+# ---------------------------------------------------------------------------
+# LabelConfig — operator_queue (issue #1266: mechanical-escalation routing)
+# ---------------------------------------------------------------------------
+
+
 def test_label_config_operator_queue_default() -> None:
     from charlie_work.config import LabelConfig
 
@@ -1530,6 +1686,14 @@ def test_label_config_operator_queue_default() -> None:
 
 
 def test_label_config_operator_queue_in_terminal_set() -> None:
+    """A mechanically-escalated issue must never re-enter dispatch.
+
+    ``operator_queue`` has to be a member of ``terminal`` -- that set is what
+    ``OrchestratorApp._is_dispatchable`` (and the standalone dispatch-backlog
+    reachability check) intersect against to exclude an issue from selection.
+    Without this membership, an operator-queued issue would still carry
+    ``automated-ready`` and get redispatched out from under the operator.
+    """
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1537,6 +1701,12 @@ def test_label_config_operator_queue_in_terminal_set() -> None:
 
 
 def test_label_config_operator_queue_in_workflow_labels() -> None:
+    """Unlike ``prose_only_deps``, operator_queue is actively added/removed by
+    automated ``labels.py`` transitions (the operator_queued/
+    redispatch_operator_queued edges, and the de-escalation cap-exhaustion
+    path), so it must be a ``workflow_labels`` member -- otherwise
+    ``_compute_remove`` would never strip it on a transition away from it.
+    """
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1544,6 +1714,7 @@ def test_label_config_operator_queue_in_workflow_labels() -> None:
 
 
 def test_label_config_operator_queue_in_all_for_bootstrap() -> None:
+    """The label is in ``all`` so bootstrap_labels creates it on GitHub."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1551,6 +1722,7 @@ def test_label_config_operator_queue_in_all_for_bootstrap() -> None:
 
 
 def test_label_config_operator_queue_not_in_active_set() -> None:
+    """A terminal escalation state is not an "actively being worked" state."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1558,6 +1730,8 @@ def test_label_config_operator_queue_not_in_active_set() -> None:
 
 
 def test_label_config_operator_queue_is_overridable(tmp_path: Path) -> None:
+    """The label string is configurable via the labels: section like every
+    other label -- issue #1266 forbids hardcoding it anywhere but here."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1569,6 +1743,12 @@ def test_label_config_operator_queue_is_overridable(tmp_path: Path) -> None:
     assert config.labels.operator_queue == "agent:needs-operator"
 
 
+# ---------------------------------------------------------------------------
+# LabelConfig — collect_gate_exempt (issue #1686: operator exemption for the
+# collect-only gate)
+# ---------------------------------------------------------------------------
+
+
 def test_label_config_collect_gate_exempt_default() -> None:
     from charlie_work.config import LabelConfig
 
@@ -1576,6 +1756,8 @@ def test_label_config_collect_gate_exempt_default() -> None:
 
 
 def test_label_config_collect_gate_exempt_in_all_for_bootstrap() -> None:
+    """The label must exist on the repo for operators to apply it, so it is a
+    member of ``all`` (what ``bootstrap_labels`` creates)."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1583,6 +1765,10 @@ def test_label_config_collect_gate_exempt_in_all_for_bootstrap() -> None:
 
 
 def test_label_config_collect_gate_exempt_not_in_workflow_labels() -> None:
+    """The exemption label is operator-managed only: the label state machine
+    must never add it or strip it via ``_compute_remove`` -- an operator's
+    exemption on a PR must persist until a human removes it (issue #1686: do
+    not strip it on synchronize)."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1590,6 +1776,7 @@ def test_label_config_collect_gate_exempt_not_in_workflow_labels() -> None:
 
 
 def test_label_config_collect_gate_exempt_not_in_terminal_or_active() -> None:
+    """It is not an issue-lifecycle state at all -- it lives on PRs."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1598,6 +1785,8 @@ def test_label_config_collect_gate_exempt_not_in_terminal_or_active() -> None:
 
 
 def test_label_config_collect_gate_exempt_is_overridable(tmp_path: Path) -> None:
+    """The label string is configurable via the labels: section like every
+    other label -- issue #1686 requires the name be declared exactly once."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1609,6 +1798,12 @@ def test_label_config_collect_gate_exempt_is_overridable(tmp_path: Path) -> None
     assert config.labels.collect_gate_exempt == "agent:collect-gate-exempt"
 
 
+# ---------------------------------------------------------------------------
+# LabelConfig — cross_repo_override (issues #1756-#1758: cross_repo_gate
+# positive-evidence redesign, Option B's operator recovery valve)
+# ---------------------------------------------------------------------------
+
+
 def test_label_config_cross_repo_override_default() -> None:
     from charlie_work.config import LabelConfig
 
@@ -1616,6 +1811,8 @@ def test_label_config_cross_repo_override_default() -> None:
 
 
 def test_label_config_cross_repo_override_in_all_for_bootstrap() -> None:
+    """The label must exist on the repo for operators to apply it, so it is a
+    member of ``all`` (what ``bootstrap_labels`` creates)."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1623,6 +1820,9 @@ def test_label_config_cross_repo_override_in_all_for_bootstrap() -> None:
 
 
 def test_label_config_cross_repo_override_not_in_workflow_labels() -> None:
+    """The override label is operator-managed only: the label state machine
+    must never add it or strip it via ``_compute_remove`` -- it must persist
+    across ordinary transitions until a human removes it."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1630,6 +1830,8 @@ def test_label_config_cross_repo_override_not_in_workflow_labels() -> None:
 
 
 def test_label_config_cross_repo_override_not_in_terminal_or_active() -> None:
+    """It is not an issue-lifecycle state -- it is a dispatch-time modifier
+    checked alongside, not instead of, the normal state machine."""
     from charlie_work.config import LabelConfig
 
     labels = LabelConfig()
@@ -1638,6 +1840,8 @@ def test_label_config_cross_repo_override_not_in_terminal_or_active() -> None:
 
 
 def test_label_config_cross_repo_override_is_overridable(tmp_path: Path) -> None:
+    """The label string is configurable via the labels: section like every
+    other label -- never hardcoded anywhere but here."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1649,7 +1853,18 @@ def test_label_config_cross_repo_override_is_overridable(tmp_path: Path) -> None
     assert config.labels.cross_repo_override == "agent:skip-cross-repo-gate"
 
 
+# --- Issue #600: runner_allocation is host-wide only; cross-validate floors ---
+
+
 def test_load_layered_config_rejects_per_repo_runner_allocation(tmp_path: Path) -> None:
+    """Issue #600: a per-repo ``runner_allocation`` section must be rejected.
+
+    The merge in ``load_layered_config`` is section-by-section with the per-repo
+    file winning per key, so without an explicit rejection a per-repo
+    ``orchestrator.config.yaml`` could silently override a host-wide knob. The
+    section is documented host-wide-only (see ``RunnerAllocationConfig``); make
+    the invalid state unrepresentable rather than merely unused.
+    """
     fleet = tmp_path / "fleet"
     fleet.mkdir()
     (fleet / "config.yaml").write_text("runner_allocation:\n  enabled: true\n", encoding="utf-8")
@@ -1666,6 +1881,7 @@ def test_load_layered_config_rejects_per_repo_runner_allocation(tmp_path: Path) 
 
 
 def test_load_layered_config_accepts_global_runner_allocation(tmp_path: Path) -> None:
+    """The rejection is scoped to the per-repo layer; the global layer keeps it."""
     fleet = tmp_path / "fleet"
     fleet.mkdir()
     (fleet / "config.yaml").write_text(
@@ -1674,12 +1890,17 @@ def test_load_layered_config_accepts_global_runner_allocation(tmp_path: Path) ->
     )
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
+    # No per-repo config at all -- the global layer stands alone.
     config = load_layered_config(repo_root, fleet_dir_override=str(fleet))
     assert config.runner_allocation.enabled is True
     assert config.runner_allocation.min_running_per_repo == 2
 
 
 def test_load_config_rejects_allocation_floor_above_scaling_floor(tmp_path: Path) -> None:
+    """Issue #600: when both features are enabled, the allocation floor must not
+    exceed the scaling floor -- allocation caps each repo's target at its
+    registered runner count, so a higher ``min_running_per_repo`` silently
+    degrades with nothing reconciling the two."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1696,6 +1917,7 @@ runner_allocation:
 
 
 def test_load_config_accepts_equal_floors_both_enabled(tmp_path: Path) -> None:
+    """Equal floors are the unambiguous single-source-of-truth case."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1714,6 +1936,9 @@ runner_allocation:
 
 
 def test_load_config_accepts_scaling_floor_above_allocation_floor(tmp_path: Path) -> None:
+    """``min_runners > min_running_per_repo`` is a legitimate buffer: registered
+    but parked runners that allocation promotes on demand. Only the unsatisfiable
+    direction (allocation > scaling) is rejected."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1731,6 +1956,9 @@ runner_allocation:
 
 
 def test_load_config_skips_floor_check_when_only_one_enabled(tmp_path: Path) -> None:
+    """The cross-section check fires only when both features are enabled; a
+    mismatched floor with one disabled is not a conflict (the disabled feature
+    imposes no floor)."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -1749,6 +1977,9 @@ runner_allocation:
 
 
 def test_main_ci_reclaim_defaults_enabled_with_ci_yml(tmp_path: Path) -> None:
+    """Issue #863/#815: an absent ``main_ci_reclaim`` block must still enable
+    the pass (rollback knob, not opt-in -- see MainCiReclaimConfig's
+    docstring), defaulting to this repo's actual workflow filename."""
     config = load_config(None)
     assert config.main_ci_reclaim.enabled is True
     assert config.main_ci_reclaim.workflow_filename == "ci.yml"
@@ -1811,11 +2042,20 @@ main_ci_reclaim:
 
 
 def test_build_config_from_data_require_worker_github_token_rejects_non_bool() -> None:
+    """Issue #1977: ``dispatch.require_worker_github_token`` still rejects a
+    non-bool -- but now via the unknown-key error, the field having been
+    removed outright (the #1853 bool-type check is gone with it).
+
+    The leaf name predates the removal and is kept verbatim: the
+    collect-only gate (issue #1538) fails a required check on any leaf-name
+    removal, rename included, absent the operator-applied
+    ``collect-gate-exempt`` label."""
     with pytest.raises(ConfigError, match="unknown key"):
         build_config_from_data({"dispatch": {"require_worker_github_token": "true"}})
 
 
 def test_build_config_from_data_archive_unreachable_local_commits_rejects_non_bool() -> None:
+    """Issue #1944: dispatch.archive_unreachable_local_commits must be a bool."""
     with pytest.raises(
         ConfigError,
         match=r"^dispatch\.archive_unreachable_local_commits: expected bool, got ",
@@ -1824,11 +2064,13 @@ def test_build_config_from_data_archive_unreachable_local_commits_rejects_non_bo
 
 
 def test_build_config_from_data_archive_unreachable_local_commits_accepts_bool() -> None:
+    """Issue #1944: a real bool value round-trips onto config.dispatch."""
     config = build_config_from_data({"dispatch": {"archive_unreachable_local_commits": False}})
     assert config.dispatch.archive_unreachable_local_commits is False
 
 
 def test_build_config_from_data_ci_capacity_headroom_ratio_rejects_non_number() -> None:
+    """Issue #1770: dispatch.ci_capacity_headroom_ratio must be a number."""
     with pytest.raises(
         ConfigError,
         match=r"^dispatch\.ci_capacity_headroom_ratio: expected number, got ",
@@ -1837,6 +2079,7 @@ def test_build_config_from_data_ci_capacity_headroom_ratio_rejects_non_number() 
 
 
 def test_build_config_from_data_ci_capacity_headroom_ratio_rejects_bool() -> None:
+    """Issue #1770: bool is an int subclass -- must be rejected explicitly."""
     with pytest.raises(
         ConfigError,
         match=r"^dispatch\.ci_capacity_headroom_ratio: expected number, got ",
@@ -1845,6 +2088,7 @@ def test_build_config_from_data_ci_capacity_headroom_ratio_rejects_bool() -> Non
 
 
 def test_build_config_from_data_ci_capacity_headroom_ratio_rejects_negative() -> None:
+    """Issue #1770: dispatch.ci_capacity_headroom_ratio must be >= 0."""
     with pytest.raises(
         ConfigError, match=r"^dispatch\.ci_capacity_headroom_ratio: expected >= 0, got "
     ):
@@ -1852,22 +2096,49 @@ def test_build_config_from_data_ci_capacity_headroom_ratio_rejects_negative() ->
 
 
 def test_build_config_from_data_ci_capacity_headroom_ratio_defaults_to_off() -> None:
+    """Issue #1770: unset ci_capacity_headroom_ratio preserves current behavior (0 = off)."""
     config = build_config_from_data({})
     assert config.dispatch.ci_capacity_headroom_ratio == 0.0
 
 
 def test_build_config_from_data_ci_capacity_headroom_ratio_accepts_float() -> None:
+    """Issue #1770: a configured ratio round-trips through build_config_from_data."""
     config = build_config_from_data({"dispatch": {"ci_capacity_headroom_ratio": 1.5}})
     assert config.dispatch.ci_capacity_headroom_ratio == 1.5
 
 
+# ---------------------------------------------------------------------------
+# Issue #1383: auto_merge.infra_blocked validation error paths.
+#
+# Mirrors the per-field rejection convention established for every other
+# auto_merge / review sub-section (e.g. stale_checks_*): unknown key,
+# wrong type per field, bool-for-int rejection, and negative-value
+# rejection. The happy path (YAML parse + round-trip) is covered in
+# test_charlie_work.py::test_infra_blocked_config_parses_from_yaml.
+# ---------------------------------------------------------------------------
+
+
 def test_provider_suspended_is_deterministic_escalation_failure_kind() -> None:
+    """Issue #1342: ``provider_suspended`` must sit in
+    DETERMINISTIC_ESCALATION_FAILURE_KINDS so a suspended provider account
+    escalates to an operator on the first occurrence instead of burning the
+    auto-redispatch cap on a deterministic external billing failure."""
     from charlie_work.config import DETERMINISTIC_ESCALATION_FAILURE_KINDS
 
     assert "provider_suspended" in DETERMINISTIC_ESCALATION_FAILURE_KINDS
 
 
+# ---------------------------------------------------------------------------
+# Issue #2048: heartbeat.stale_mention_parked_labels (HeartbeatConfig).
+# ---------------------------------------------------------------------------
+
+
 def test_heartbeat_config_defaults() -> None:
+    """Default HeartbeatConfig carries the fleet's shared non-lifecycle
+    triage taxonomy plus the tracker/umbrella/epic names issue #2048
+    enumerates. The drift-guard in
+    ``test_heartbeat_check_stale_issue_mentions_exclusions.py`` pins this
+    same default against the stdlib-only script's mirror."""
     cfg = HeartbeatConfig()
     assert cfg.stale_mention_parked_labels == (
         "blocked",
@@ -1884,6 +2155,8 @@ def test_heartbeat_config_defaults() -> None:
 
 
 def test_heartbeat_config_normalizes_bare_string_to_tuple() -> None:
+    """Same coercion contract as DispatchConfig.human_merge_labels: a bare
+    string wraps rather than iterates."""
     cfg = HeartbeatConfig(stale_mention_parked_labels="custom-park")
     assert cfg.stale_mention_parked_labels == ("custom-park",)
 
@@ -1894,11 +2167,15 @@ def test_heartbeat_config_normalizes_list_to_tuple() -> None:
 
 
 def test_orchestrator_config_heartbeat_section_defaults() -> None:
+    """The heartbeat section loads onto OrchestratorConfig with its default
+    when no config data is provided."""
     config = OrchestratorConfig()
     assert config.heartbeat == HeartbeatConfig()
 
 
 def test_build_config_from_data_heartbeat_section_loads() -> None:
+    """A configured ``heartbeat:`` section round-trips onto
+    ``OrchestratorConfig.heartbeat`` (list coerced to tuple)."""
     config = build_config_from_data(
         {"heartbeat": {"stale_mention_parked_labels": ["custom-park"]}}
     )
@@ -1906,11 +2183,14 @@ def test_build_config_from_data_heartbeat_section_loads() -> None:
 
 
 def test_build_config_from_data_heartbeat_section_bare_string() -> None:
+    """A bare string survives the build path as a one-element tuple."""
     config = build_config_from_data({"heartbeat": {"stale_mention_parked_labels": "custom-park"}})
     assert config.heartbeat.stale_mention_parked_labels == ("custom-park",)
 
 
 def test_build_config_from_data_heartbeat_rejects_non_list_parked_labels() -> None:
+    """Issue #2048: a non-list/non-string stale_mention_parked_labels raises
+    ConfigError rather than iterating a junk value in __post_init__."""
     with pytest.raises(
         ConfigError,
         match=r"^heartbeat\.stale_mention_parked_labels: expected list of label names or a string, got ",

@@ -1,3 +1,5 @@
+"""One-snapshot-per-round drift detection tests (issue #3528)."""
+
 from __future__ import annotations
 
 import dataclasses
@@ -183,3 +185,51 @@ def test_drift_snapshot_is_frozen(tmp_path: Path) -> None:
 
     with pytest.raises(dataclasses.FrozenInstanceError):
         snapshot.prs = ()
+
+
+def test_gather_drift_snapshot_reads_worker_sets_from_sidecars(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    from charlie_work.devin_shell import SessionRecord
+    from charlie_work.devin_shell import _sidecar_path as devin_sidecar_path
+    from charlie_work.paths import resolved_layout
+
+    config = _snapshot_config()
+    gh = FakeGitHub(prs=[], issues=[])
+    sessions_dir = resolved_layout(config, tmp_path).sessions_dir
+    sessions_dir.mkdir(parents=True, exist_ok=True)
+    started_at = datetime.now(UTC).isoformat().replace("+00:00", "Z")
+    for issue_number, pid in ((31, 1111), (32, 2222)):
+        log_path = sessions_dir / f"issue-{issue_number}.log"
+        log_path.write_text("worker log\n", encoding="utf-8")
+        record = SessionRecord(
+            issue_number=issue_number,
+            branch=f"agent/issue-{issue_number}-x",
+            worktree_path=f"/tmp/worktree-{issue_number}",
+            prompt_path=f"/tmp/prompt-{issue_number}.md",
+            command=("devin", "prompt.md"),
+            pid=pid,
+            started_at=started_at,
+            log_path=str(log_path),
+            error=None,
+            process_start_time=1000.0 + pid,
+        )
+        devin_sidecar_path(sessions_dir, issue_number).write_text(
+            json.dumps(record.to_dict()), encoding="utf-8"
+        )
+
+    monkeypatch.setattr(
+        "charlie_work.worker_fate.is_alive",
+        lambda pid, _process_start_time: pid == 1111,
+    )
+
+    snapshot = gather_drift_snapshot(gh, config, repo_root=tmp_path, now=datetime.now(UTC))
+
+    assert snapshot.live_worker_issues == frozenset({31})
+    assert snapshot.sidecar_issues == frozenset({31, 32})
+
+    without_root = gather_drift_snapshot(gh, config, repo_root=None, now=datetime.now(UTC))
+    assert without_root.live_worker_issues == frozenset()
+    assert without_root.sidecar_issues == frozenset()

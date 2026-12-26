@@ -1,3 +1,5 @@
+"""run_main_sync_pass: registry walk, self-exclusion, budget, containment, output."""
+
 from __future__ import annotations
 
 from collections.abc import Iterator
@@ -45,7 +47,7 @@ def test_syncs_registry_and_excludes_own_checkout_by_resolved_path(
     b.push_commit("x.txt", "1\n")
     _registry(monkeypatch, [("o/a", a.clone, tmp_path / "sa"), ("o/b", b.clone, tmp_path / "sb")])
 
-    result = _run(tmp_path, exclude=b.clone / "sub" / "..")
+    result = _run(tmp_path, exclude=b.clone / "sub" / "..")  # a different spelling of b
 
     by_repo = {r.repo: r for r in result.results}
     assert by_repo["o/a"].outcome == "advanced" and a.head() == tip_a
@@ -60,7 +62,7 @@ def test_budget_exhaustion_skips_and_puts_repo_first_next_pass(
     a = make_sync_repos(tmp_path / "a")
     b = make_sync_repos(tmp_path / "b")
     _registry(monkeypatch, [("o/a", a.clone, tmp_path / "sa"), ("o/b", b.clone, tmp_path / "sb")])
-    ticks = iter([0.0, 0.0, 999.0])
+    ticks = iter([0.0, 0.0, 999.0])  # deadline set, o/a starts in budget, o/b does not
 
     first = _run(tmp_path, exclude=tmp_path / "elsewhere", monotonic=lambda: next(ticks))
 
@@ -145,4 +147,4 @@ def test_dry_run_pass_writes_no_state(tmp_path: Path, monkeypatch: pytest.Monkey
         fleet_dir_override=str(tmp_path / "fleet"), exclude_root=tmp_path, dry_run=True
     )
     assert result.dry_run and result.results[0].outcome == "up_to_date"
-    assert load_sync_state(tmp_path / "fleet", "o/a").budget_skipped
+    assert load_sync_state(tmp_path / "fleet", "o/a").budget_skipped  # untouched

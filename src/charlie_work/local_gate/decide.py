@@ -1,3 +1,5 @@
+"""Pure decisions for the Local merge gate."""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -17,6 +19,8 @@ from charlie_work.local_gate.outcome import SuiteOutcome, classify_suite_outcome
 
 
 class NotGathered:
+    """Sentinel type for a fact the gather step did not need to read."""
+
     __slots__ = ()
 
     def __repr__(self) -> str:
@@ -26,7 +30,8 @@ class NotGathered:
 NOT_GATHERED = NotGathered()
 
 
-class FactNotGathered(ValueError): ...
+class FactNotGathered(ValueError):
+    """A decision row needed a fact the gather step left unread."""
 
 
 @dataclass(frozen=True)
@@ -99,14 +104,17 @@ class GateStep:
 
 
 def needs_liveness(facts: ClaimedFacts) -> bool:
+    """The claimed pid is probed only when no result settled the claim first."""
     return facts.result is None and facts.claim.pid is not None
 
 
 def needs_runner_file(facts: ClaimedFacts) -> bool:
+    """The runner pid file is read only for a claim that is not live."""
     return facts.result is None and facts.alive is not True
 
 
 def needs_reread(facts: ClaimedFacts) -> bool:
+    """The result is reread only when no live runner-file claim can heal the record."""
     if facts.result is not None:
         return False
     runner_file = facts.runner_file
@@ -120,6 +128,7 @@ def needs_reread(facts: ClaimedFacts) -> bool:
 
 
 def heal_updates(runner_file: RunnerFileFact, claim: GateClaim) -> dict[str, Any]:
+    """The three record keys rewritten when the runner file carries the live pid."""
     return {
         "local_suite_pid": runner_file.pid,
         "local_suite_process_start_time": runner_file.process_start_time,
@@ -136,6 +145,7 @@ def _selected_result(facts: ClaimedFacts) -> SuiteResultFact | None:
 
 
 def needs_base_sha(facts: ClaimedFacts) -> bool:
+    """The live base is read whenever a result payload can settle the claim."""
     return _selected_result(facts) is not None
 
 
@@ -149,6 +159,7 @@ def _pairing_drifted(facts: ClaimedFacts) -> bool:
 
 
 def needs_log_tail(facts: ClaimedFacts) -> bool:
+    """The log tail is read only for a result whose tested pairing still holds."""
     return _selected_result(facts) is not None and not _pairing_drifted(facts)
 
 
@@ -161,6 +172,7 @@ def reused_result_facts(
     base_sha_now: str | None | NotGathered,
     log_tail: str | None | NotGathered,
 ) -> ClaimedFacts:
+    """Stage the already-known facts of a reused passing suite result."""
     return ClaimedFacts(
         pr_number=pr_number,
         claim=claim,
@@ -251,6 +263,7 @@ def _end_step(
 
 
 def decide_claim(facts: ClaimedFacts, bounds: GateBounds = DEFAULT_BOUNDS) -> GateStep:
+    """Decide one claimed gate poll from the facts its gather step read."""
     result_fact = _selected_result(facts)
     if result_fact is not None:
         if facts.base_sha_now is NOT_GATHERED:
@@ -354,6 +367,8 @@ def decide_claim(facts: ClaimedFacts, bounds: GateBounds = DEFAULT_BOUNDS) -> Ga
 
     if facts.result_reread is NOT_GATHERED:
         raise FactNotGathered("result_reread")
+    # Dead pid + no usable result: the wrapper exited without reporting --
+    # never green. Relaunch bounded, then escalate the infrastructure anomaly.
     counters = facts.counters.bumped(RelaunchReason.ORPHAN)
     escalate = counters.orphan > bounds.max_orphans
     detail = None
@@ -382,6 +397,7 @@ def decide_left_approved(
     reviewed_patch_id: str | None,
     bounds: GateBounds = DEFAULT_BOUNDS,
 ) -> AbortStep:
+    """Decide the next "record left approved" abort streak and escalation."""
     count = streak.count
     if count and streak.patch_id != reviewed_patch_id:
         count = 0

@@ -1,3 +1,12 @@
+"""The Edge client handed to ci_fleet, and nowhere else.
+
+The client is read-only by construction: it accepts exactly the REST-GET
+``["api", PATH]`` argv ci_fleet sends for allocation and observation, and it
+refuses both runner-token mint POSTs with every other argv. Minting belongs to
+``ProvisioningGitHubClient`` at the provisioning and scale-down hand-offs only.
+This module does not change ci_fleet's one-method ``run(argv)`` protocol.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -13,7 +22,7 @@ from .github_transport.request import RestRequest
 
 @dataclass(frozen=True)
 class CiFleetClient:
-    transport: GitHubTransport
+    transport: GitHubTransport  # the owner's guarded transport
 
     def run(
         self,

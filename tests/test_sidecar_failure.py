@@ -1,3 +1,5 @@
+"""Real-file coverage for the shared Sidecar failure writer."""
+
 from __future__ import annotations
 
 import json

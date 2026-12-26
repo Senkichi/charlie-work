@@ -1,3 +1,5 @@
+"""Tests for the dashboard's read-only source layer (``dashboard/sources.py``)."""
+
 from __future__ import annotations
 
 import ast
@@ -18,12 +20,16 @@ from charlie_work.supervisor_lifecycle import write_supervisor_heartbeat
 
 NOW = datetime(2026, 10, 1, 12, 0, 0, tzinfo=UTC)
 
+# ci_fleet modules that start/park/terminate runners or observe GitHub (runners recon
+# sections 1 and 5): the dashboard must not be able to reach them.
 FORBIDDEN_CI_FLEET = frozenset(
     {"runner_slots", "runners", "runner_allocation_pass", "runner_allocation"}
 )
 
 
 def _register(fleet_dir: Path, repo_root: Path, name: str) -> Path:
+    """Register ``repo_root`` through the real registry writer; return its state dir."""
+
     class FakeGitHub(GitHub):
         def name_with_owner(self) -> str:
             return name
@@ -35,6 +41,11 @@ def _register(fleet_dir: Path, repo_root: Path, name: str) -> Path:
 
 
 def _write_snapshot(state_dir: Path, written_at: str, data: dict) -> None:
+    """Write the envelope exactly as status_snapshot.write_status_snapshot does.
+
+    The real writer needs a live OrchestratorApp (GitHub-backed ``status()``); this
+    mirrors its ``{"snapshot_written_at", "data"}`` envelope and atomic replace.
+    """
     path = state_dir / "status-snapshot.json"
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json.tmp")
@@ -55,6 +66,7 @@ def fleet(tmp_path: Path):
 
 def test_enumerate_repos_from_registry_only(fleet, tmp_path: Path) -> None:
     fleet_dir, state_a, state_b = fleet
+    # A stray events.db that is NOT in the registry must never be enumerated.
     stray = tmp_path / "stray" / ".var" / "charlie-work"
     instrumentation.log_event(stray / "state.json", "x", {})
     instrumentation.close_db(stray / "state.json")
@@ -87,7 +99,7 @@ def test_fleet_sources_paths(tmp_path: Path) -> None:
 
 def test_fleet_sources_default_follows_env(fleet) -> None:
     fleet_dir, _, _ = fleet
-    assert sources.fleet_sources().fleet_dir == fleet_dir
+    assert sources.fleet_sources().fleet_dir == fleet_dir  # conftest sets CHARLIE_WORK_FLEET_DIR
 
 
 def test_read_snapshot_age_from_injected_now(fleet) -> None:
@@ -157,6 +169,7 @@ def test_open_events_ro_and_latest_event(fleet) -> None:
         assert newest["payload"] == {"launched": 2}
         assert newest["level"] == "warning"
         assert sources.latest_event(conn, "never_logged") is None
+        # Read-only: a write through this connection must fail.
         with pytest.raises(sqlite3.OperationalError):
             conn.execute("DELETE FROM events")
     finally:
@@ -193,6 +206,14 @@ def test_global_events_db_readable(fleet) -> None:
 
 
 def test_orchestrator_events_db_follows_heartbeat_stamp(fleet, tmp_path: Path) -> None:
+    """Issue #2475: the supervisor's checkout DB resolves from its heartbeat.
+
+    ``self_deploy`` logs beside the checkout's own ``state.json``
+    (``supervise._self_deploy_state_path``); the heartbeat's
+    ``orchestrator_root`` is the durable record the dashboard derives the
+    same path from. The returned path must be the DB the writer actually
+    writes -- asserted by writing a real event through ``log_event``.
+    """
     fleet_dir, _, _ = fleet
     checkout = tmp_path / "daemon-checkout"
     log = checkout / ".var" / "charlie-work" / "state.json"
@@ -205,26 +226,27 @@ def test_orchestrator_events_db_follows_heartbeat_stamp(fleet, tmp_path: Path) -
     resolved = sources.orchestrator_events_db(str(fleet_dir))
 
     assert resolved == checkout / ".var" / "charlie-work" / "events.db"
-    assert resolved.exists()
+    assert resolved.exists()  # the DB the self-deploy writer just wrote
 
 
 def test_orchestrator_events_db_missing_or_malformed_is_none(tmp_path: Path) -> None:
+    """Absent, predating, unreadable, or wrongly-typed stamps all read as None."""
     fleet_dir = tmp_path / "fleet"
     heartbeat = fleet_dir / sources.HEARTBEAT_FILENAME
 
-    assert sources.orchestrator_events_db(str(fleet_dir)) is None
+    assert sources.orchestrator_events_db(str(fleet_dir)) is None  # no heartbeat
 
     write_supervisor_heartbeat(heartbeat, {"pid": 1})
-    assert sources.orchestrator_events_db(str(fleet_dir)) is None
+    assert sources.orchestrator_events_db(str(fleet_dir)) is None  # predates the stamp
 
     heartbeat.write_text("{not json", encoding="utf-8")
-    assert sources.orchestrator_events_db(str(fleet_dir)) is None
+    assert sources.orchestrator_events_db(str(fleet_dir)) is None  # unreadable
 
     write_supervisor_heartbeat(heartbeat, {"orchestrator_root": 42})
-    assert sources.orchestrator_events_db(str(fleet_dir)) is None
+    assert sources.orchestrator_events_db(str(fleet_dir)) is None  # non-string field
 
     write_supervisor_heartbeat(heartbeat, {"orchestrator_root": ""})
-    assert sources.orchestrator_events_db(str(fleet_dir)) is None
+    assert sources.orchestrator_events_db(str(fleet_dir)) is None  # empty string
 
 
 def test_sources_does_not_import_actuating_ci_fleet_modules() -> None:
@@ -238,6 +260,7 @@ def test_sources_does_not_import_actuating_ci_fleet_modules() -> None:
             imported.update((node.module or "").split("."))
             imported.update(alias.name for alias in node.names)
     assert imported.isdisjoint(FORBIDDEN_CI_FLEET), imported & FORBIDDEN_CI_FLEET
+    # Positive control: the walker does see imports, and detects a forbidden one.
     assert "sqlite3" in imported
     probe = ast.parse("from ci_fleet.runner_slots import park_runner_slot")
     probe_names = {

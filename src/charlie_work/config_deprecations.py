@@ -1,3 +1,18 @@
+"""Deprecated-config-key registry (issue #1976).
+
+A config key is deprecated iff it appears in ``DEPRECATED_CONFIG_KEYS`` --
+there is deliberately no second list, marker, or flag anywhere else. The
+registry entry carries the ``removal_issue`` that deletes the key, so the
+fleet retirement sweep (``config_retirement_sweep``) can mark that issue
+Ready once the key has been absent from every config layer of every
+registered repo for the ``runtime.config_retirement_quiet_days`` quiet
+window.
+
+``config.py`` imports this module at load time, so it must stay free of
+``charlie_work`` imports that could cycle back -- ``log_event`` is imported
+lazily inside ``emit_deprecated_key_reads`` for exactly that reason.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -7,6 +22,12 @@ from typing import Any, Mapping
 
 @dataclass(frozen=True)
 class DeprecatedConfigKey:
+    """One deprecated config key and the issue that retires it.
+
+    ``replacement`` is ``section.key`` form (e.g. ``"dispatch.max_limit"``),
+    or ``None`` when the knob was retired without a successor.
+    """
+
     section: str
     key: str
     replacement: str | None
@@ -17,10 +38,22 @@ class DeprecatedConfigKey:
         return f"{self.section}.{self.key}"
 
 
+#: THE registry. Membership is what makes a key "deprecated"; tests and the
+#: retirement sweep read this and nothing else. Empty is the resting state:
+#: issue #1979 removed the ``supervisor.<key>`` -> ``fleet_supervisor.<key>``
+#: entries (the #1978 relocation's legacy spellings) once the sweep proved
+#: them absent from every config layer of every registered repo, the same
+#: way #1977 removed ``dispatch.require_worker_github_token`` before them.
 DEPRECATED_CONFIG_KEYS: tuple[DeprecatedConfigKey, ...] = ()
 
 
 def deprecated_keys_in(data: Mapping[str, Any]) -> list[DeprecatedConfigKey]:
+    """Return the registered keys present in one raw config-layer mapping.
+
+    Presence means ``data[section][key]`` exists -- the *value* is irrelevant
+    to deprecation (a key set to its default is still a live reference the
+    removal PR would break).
+    """
     found: list[DeprecatedConfigKey] = []
     for entry in DEPRECATED_CONFIG_KEYS:
         section = data.get(entry.section)
@@ -30,6 +63,13 @@ def deprecated_keys_in(data: Mapping[str, Any]) -> list[DeprecatedConfigKey]:
 
 
 def repo_state_path(repo_root: Path, state_dir: str) -> Path:
+    """Resolve a repo's ``state.json`` path for ``runtime.state_dir``.
+
+    Mirrors ``paths.runtime_paths``'s root resolution (relative anchors on
+    ``repo_root``) without its phantom-dir warning -- config loading runs
+    long before any state exists on a fresh checkout, so warning here would
+    be the false positive #648's heuristic exists to avoid.
+    """
     from . import layout
 
     root = Path(state_dir)
@@ -45,6 +85,14 @@ def emit_deprecated_key_reads(
     state_path: Path,
     repo: str | None = None,
 ) -> None:
+    """Emit ``config_key_deprecated_read`` for each registered key in *data*.
+
+    Called by the config loaders at the point a layer file has just been
+    read into ``data``, so ``source_path`` is the file the key actually came
+    from -- never the merged view. Best-effort like every ``log_event`` call;
+    the retirement sweep re-derives presence from the files themselves, so a
+    dropped event never corrupts retirement state.
+    """
     from .instrumentation import log_event
 
     for entry in deprecated_keys_in(data):

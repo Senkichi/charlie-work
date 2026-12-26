@@ -1,3 +1,11 @@
+"""Payload-tolerance regression tests for the events.db readers (issue #1883).
+
+Split out of ``test_instrumentation.py`` to keep that module inside its
+frozen attachment budget: these tests exercise the degrade-not-crash
+boundary for event rows whose ``payload`` (or schema) no in-tree writer
+would produce — NULL, non-JSON text, non-dict JSON, and missing columns.
+"""
+
 from __future__ import annotations
 
 import json
@@ -15,11 +23,26 @@ from charlie_work.instrumentation import (
 
 @pytest.fixture(autouse=True)
 def _close_db_after_test(tmp_path: Path) -> None:
+    """Close the cached reader connection between tests (see test_instrumentation.py)."""
     yield
     close_db(tmp_path / "state.json")
 
 
 def _make_legacy_events_db(state_path: Path, rows: list[tuple[str, str, object]]) -> None:
+    """Create an events.db whose ``events`` table allows NULL payloads.
+
+    ``CREATE TABLE IF NOT EXISTS`` in ``_SCHEMA_SQL`` leaves a pre-existing
+    ``events`` table untouched, so a database file created by a different
+    (older/foreign) schema — or corrupted — can hold ``payload`` values no
+    in-tree writer would produce. This builds exactly such a table (the
+    current column set minus the ``NOT NULL`` on ``payload``) and inserts
+    ``(ts, kind, payload)`` rows verbatim.
+
+    Regression fixture for issue #1883: ``json.loads(row["payload"])`` on a
+    NULL payload raised ``TypeError: the JSON object must be str, bytes or
+    bytearray, not NoneType``, which escaped the readers' ``sqlite3.Error``
+    catch and crashed the calling fleet lane.
+    """
     import sqlite3
 
     db_path = state_path.parent / "events.db"
@@ -45,6 +68,7 @@ def _make_legacy_events_db(state_path: Path, rows: list[tuple[str, str, object]]
 
 
 def test_read_event_log_tolerates_null_payload(tmp_path: Path) -> None:
+    """A NULL payload degrades to ``{}`` instead of raising TypeError (#1883)."""
     state_path = tmp_path / "state.json"
     _make_legacy_events_db(
         state_path,
@@ -86,6 +110,7 @@ def test_events_by_correlation_id_tolerates_null_payload(tmp_path: Path) -> None
 
 
 def test_query_events_tolerates_malformed_payload_text(tmp_path: Path) -> None:
+    """A non-JSON payload degrades to ``{}`` rather than raising JSONDecodeError."""
     state_path = tmp_path / "state.json"
     _make_legacy_events_db(state_path, [("2025-01-01T00:00:00Z", "dispatch", "not json {")])
 
@@ -95,6 +120,9 @@ def test_query_events_tolerates_malformed_payload_text(tmp_path: Path) -> None:
 
 
 def test_query_events_tolerates_nondict_payload(tmp_path: Path) -> None:
+    """A payload that parses to a non-dict coerces to ``{}`` — consumers
+    call ``payload.get(...)`` unconditionally, so passing ``42`` or a list
+    through would trade a TypeError for an AttributeError (#1883)."""
     state_path = tmp_path / "state.json"
     _make_legacy_events_db(
         state_path,
@@ -109,6 +137,15 @@ def test_query_events_tolerates_nondict_payload(tmp_path: Path) -> None:
 
 
 def test_query_events_tolerates_missing_columns(tmp_path: Path) -> None:
+    """An ``events`` table missing a reader column degrades to ``[]``.
+
+    Same boundary as the NULL payload: ``SELECT *`` succeeds on a
+    foreign-schema table (here: every column but ``level``, which only newer
+    schema versions carry), then ``row["level"]`` raises ``IndexError`` —
+    also outside the old ``sqlite3.Error`` catch (#1883). ``user_version``
+    is set so the dedupe migration (which would fail first on a
+    narrower table) is skipped and the row-level read is what runs.
+    """
     import sqlite3
 
     state_path = tmp_path / "state.json"

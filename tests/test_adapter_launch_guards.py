@@ -1,3 +1,5 @@
+"""AST guards for the shared adapter launch phases."""
+
 from __future__ import annotations
 
 import ast
@@ -282,6 +284,7 @@ def _tail_patch_findings(tree: ast.AST) -> list[int]:
 
 
 def _can_name_a_tail_module(path: Path) -> bool:
+    """Whether ``path`` can spell a patch target this census resolves."""
     source = source_text(path)
     return any(module in source for module in _TAIL_PATCH_MODULES)
 

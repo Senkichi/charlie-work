@@ -1,3 +1,5 @@
+"""Tolerant accessors over a status-snapshot ``data`` dict (shared by the Now model)."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -19,6 +21,7 @@ def as_int(value: Any) -> int:
 
 
 def pos_int(value: Any) -> int | None:
+    """A positive int (issue/PR numbers), else ``None`` -- never a fake ``0``."""
     return value if isinstance(value, int) and not isinstance(value, bool) and value > 0 else None
 
 

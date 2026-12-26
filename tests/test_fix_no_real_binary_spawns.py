@@ -1,3 +1,15 @@
+"""Regression tests for the suite-wide real-CLI spawn guard (issue #569).
+
+Launch-path tests that omit ``command_template`` used to resolve the default
+template's bare ``"claude"`` through ``resolve_cli_binary`` and genuinely
+spawn the operator's real installed CLI — burning API quota (Sonnet *and*
+Opus configs), raising "your prompt came through empty" OS toasts, and
+flashing console windows from the orphan sessions' hook children — on every
+local suite run and every push through the self-hosted CI runner. The
+autouse ``_no_real_cli_binaries`` conftest fixture closes that hole; these
+tests pin its contract.
+"""
+
 from __future__ import annotations
 
 import shutil
@@ -13,6 +25,9 @@ from _claude_adapter_fixtures import _install_fake_create_worktree
 def test_default_template_launch_never_resolves_a_real_cli(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """A launch with no command_template must never spawn a real installed
+    claude: on machines where the CLI exists it is replaced by the harmless
+    interpreter fake; where it doesn't, the launch fails as before."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     _install_fake_create_worktree(monkeypatch, tmp_path)
@@ -35,6 +50,8 @@ def test_default_template_launch_never_resolves_a_real_cli(
 def test_explicit_absolute_path_still_resolves_normally(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Tests that pass explicit absolute paths (sys.executable fakes) keep
+    resolving unchanged through the guard."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     _install_fake_create_worktree(monkeypatch, tmp_path)

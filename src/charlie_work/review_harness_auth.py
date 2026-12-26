@@ -1,3 +1,12 @@
+"""Harness-authentication handling for a dead reviewer session (issue #3440).
+
+The stalled-review sweep classifies the session and delegates the rollback and
+ledger write here so ``stalled_review_reap`` stays within its recorded size
+band. Unlike a provider outage, a dead harness credential never arms the
+reviewer-quota backoff: availability is represented by the fleet-wide
+harness-auth block and its existing probe/expiry recovery machinery.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -18,6 +27,7 @@ class HarnessAuthOutcome(NamedTuple):
 
 
 def session_harness_auth_evidence(profile: Any, log_text: str, *, enabled: bool) -> str | None:
+    """The adapter's harness-auth evidence for one session log, when enabled."""
     if not enabled or profile is None or profile.harness_auth_evidence is None:
         return None
     return profile.harness_auth_evidence(log_text)
@@ -28,6 +38,7 @@ def harness_auth_evidence_from_files(
     log_path: Path,
     matcher: Callable[[str], str | None] | None,
 ) -> str | None:
+    """The harness-auth evidence recoverable from a session log or events file."""
     if matcher is None:
         return None
     try:
@@ -52,6 +63,13 @@ def apply_harness_auth_failure(
     repo: str,
     write_gate: WriteGate,
 ) -> HarnessAuthOutcome:
+    """Roll back a review claim burned by a harness authentication failure.
+
+    The death is a launch failure by construction, so it is always exempt from
+    the per-PR dispatch-attempt budget; no streak cap is needed. Recording it
+    through ``record_classified_death`` arms the same harness-wide block used
+    for worker deaths, including its existing probe and expiry recovery path.
+    """
     pr_state = state["prs"].get(pr_key, {})
     ledger_payload: dict[str, Any] = {}
     linked_issue = pr_state.get("issue_number")

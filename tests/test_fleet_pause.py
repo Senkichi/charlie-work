@@ -1,3 +1,10 @@
+"""Fleet pause/resume flag (issue #1776).
+
+Covers: the flag primitives (atomic write, fail-closed read), the supervisor
+honoring the flag at a pass boundary only, the pinned exit-code constant, the
+launcher refusing to start while the flag exists, and the status block.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -44,6 +51,7 @@ def _args(tmp_path: Path, **extra: Any) -> argparse.Namespace:
 
 
 def test_exit_code_constant_is_pinned_and_distinct() -> None:
+    # Cross-version wire contract (like EXIT_RESTART_REQUESTED): never renumber.
     assert EXIT_FLEET_PAUSED == 5
     assert len({EXIT_FLEET_PAUSED, EXIT_RESTART_REQUESTED, PREFLIGHT_REFUSAL_EXIT_CODE, 0, 1}) == 5
     assert is_exit_alertable(EXIT_FLEET_PAUSED) is False
@@ -63,6 +71,8 @@ def test_write_is_atomic_temp_then_replace(tmp_path: Path, patch_path_replace: A
     assert len(replaced) == 1
     tmp_used, target = replaced[0]
     assert target == path
+    # Unique temp name in the destination dir (issue #2265), still matching
+    # the ``*.json.tmp`` orphan-sweep glob.
     assert tmp_used.parent == path.parent
     assert tmp_used.name != path.with_suffix(path.suffix + ".tmp").name
     assert tmp_used.name.startswith(f"{path.stem}.")
@@ -77,6 +87,7 @@ def test_read_fails_closed_on_unreadable_flag(tmp_path: Path) -> None:
     assert read_fleet_pause(str(tmp_path)) is None
     assert fleet_pause_pending(str(tmp_path)) is False
     layout.fleet_pause_path(str(tmp_path)).write_text("{torn", encoding="utf-8")
+    # A torn flag must still mean "paused" -- failing open would resume the fleet.
     assert read_fleet_pause(str(tmp_path)) == {}
     assert fleet_pause_pending(str(tmp_path)) is True
 
@@ -89,6 +100,7 @@ def test_read_fails_closed_on_unreadable_flag(tmp_path: Path) -> None:
     ],
 )
 def test_read_fails_closed_on_a_non_utf8_flag(tmp_path: Path, payload: bytes) -> None:
+    """Reading must not raise: a pause the reader cannot decode is still a pause (#2766)."""
     path = layout.fleet_pause_path(str(tmp_path))
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(payload)
@@ -99,7 +111,7 @@ def test_read_fails_closed_on_a_non_utf8_flag(tmp_path: Path, payload: bytes) ->
 def test_pause_then_resume_commands(tmp_path: Path) -> None:
     result = run_fleet_pause(_args(tmp_path, reason="why"))
     assert result.ok and result.data["reason"] == "why"
-    assert "parked floor" in result.message
+    assert "parked floor" in result.message  # consequence is printed
     assert fleet_pause_pending(str(tmp_path))
 
     status = fleet_pause_status(str(tmp_path))
@@ -123,6 +135,7 @@ def test_dry_run_writes_nothing(tmp_path: Path) -> None:
 
 
 def _events_kinds(db_path: Path) -> list[str]:
+    """Read the ``kind`` column straight off disk, bypassing the conn cache."""
     conn = sqlite3.connect(str(db_path))
     try:
         return [row[0] for row in conn.execute("SELECT kind FROM events ORDER BY id")]
@@ -131,13 +144,16 @@ def _events_kinds(db_path: Path) -> list[str]:
 
 
 def _events_db_key(fleet: Path) -> str:
+    """The ``instrumentation._db_connections`` key for a fleet dir's events.db."""
     return str((fleet / "events.db").resolve())
 
 
 def test_pause_releases_the_events_db_connection(tmp_path: Path) -> None:
+    """Issue #2858: `fleet pause` closes the cached events.db connection."""
     result = run_fleet_pause(_args(tmp_path, reason="why"))
     assert result.ok
     assert _events_db_key(tmp_path) not in _instrumentation._db_connections
+    # The audit row still landed before the close.
     assert _events_kinds(tmp_path / "events.db") == ["fleet_paused"]
 
 
@@ -155,6 +171,7 @@ def test_slow_events_db_close_reports_one_stderr_line(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    """A close past the threshold prints one stderr line naming the db (#2858)."""
     clock = FakeClock()
     fake_host(clock=clock)
     real_close = _instrumentation.close_db
@@ -178,6 +195,8 @@ def test_fast_events_db_close_prints_nothing(
 ) -> None:
     result = run_fleet_pause(_args(tmp_path))
     assert result.ok
+    # The close really ran (paired slow-close test covers the notice); a fast
+    # one stays silent.
     assert _events_db_key(tmp_path) not in _instrumentation._db_connections
     assert capsys.readouterr().err == ""
 
@@ -185,6 +204,8 @@ def test_fast_events_db_close_prints_nothing(
 def test_pause_close_failure_keeps_the_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A raising close must not change the command's result (#2858)."""
+
     def _boom(state_path: Path) -> None:
         raise RuntimeError("close failed")
 
@@ -194,6 +215,7 @@ def test_pause_close_failure_keeps_the_result(
     assert result.ok
     assert result.data["reason"] == "why"
     assert fleet_pause_pending(str(tmp_path))
+    # The fake close leaked the cached connection; release it for real.
     _instrumentation.close_db(supervisor_heartbeat_path(str(tmp_path)))
 
 
@@ -238,6 +260,8 @@ def test_supervisor_reads_flag_at_pass_boundary_only(
         fleet_dir_override=str(tmp_path), clock=fc.monotonic, sleep=fc.sleep, max_passes=5
     )
 
+    # The flag landed mid-pass 1: that pass ran to completion (never
+    # interrupted) and the supervisor stopped at the next boundary.
     assert mock_fleet_loop.call_count == 1
     assert result.data["exit_reason"] == "fleet_paused"
     assert result.data["fleet_paused"] is True
@@ -245,6 +269,7 @@ def test_supervisor_reads_flag_at_pass_boundary_only(
     exit_call = _patch_self_deploy_for_fleet_tests["record_supervisor_exit"].call_args.kwargs
     assert exit_call["exit_code"] == EXIT_FLEET_PAUSED
     assert exit_call["reason"] == "fleet_paused"
+    # Never consumed by the supervisor: only `resume` removes it.
     assert fleet_pause_pending(str(tmp_path))
 
 
@@ -299,4 +324,5 @@ def test_launcher_refuses_to_start_while_paused(tmp_path: Path) -> None:
     assert proc.returncode == 0
     added = log.read_bytes()[len(before) :].decode("utf-8", errors="replace")
     assert "NOT started: fleet paused" in added
+    # It must not have reached the launch marker / supervisor.
     assert "fleet supervise-loop start" not in added

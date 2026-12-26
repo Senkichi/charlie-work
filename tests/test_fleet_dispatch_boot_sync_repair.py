@@ -1,3 +1,9 @@
+"""Boot-time pending-sync repair wiring tests for ``run_fleet_supervise``.
+
+Issue #2312. Kept out of ``test_fleet_dispatch_supervise_self_deploy.py``
+because that module is at the 800-line ratchet cap (issue #1442).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -29,7 +35,17 @@ def test_run_fleet_supervise_heals_pending_sync_before_config_load(
     tmp_path: Path,
 ) -> None:
     """Issue #2312: the pending-sync boot repair runs BEFORE the config load
-    and AFTER the fleet-supervisor lock is held."""
+    and AFTER the fleet-supervisor lock is held.
+
+    A deploy whose ``uv sync`` was deferred under live workers can leave the
+    checkout ahead of the venv; the layered config load below is exactly the
+    step that crashes on missing deps, so the marker/probe repair must
+    precede it -- a heal wired after ``load_layered_config`` would never
+    reach the host it exists to rescue. And because the repair can run a
+    real ``uv sync``, it may only run under the supervisor lock (round-2):
+    before the fix it ran unlocked, so a duplicate launch could double-sync
+    an incumbent mid-``uv sync``.
+    """
     cfg = OrchestratorConfig(
         supervisor=SupervisorConfig(
             poll_interval_seconds=5,

@@ -1,3 +1,11 @@
+"""Mutable scratch the apply shell threads through one sweep.
+
+Requests are frozen and hashable, so anything too big to hash (issue dicts, PR
+dicts, the working state copy, fates) lives here, keyed by issue number. This is
+shell-only bookkeeping: ``decide`` never sees it (it gets ``SweepFacts`` and the
+``observed`` results). The dataclass is deliberately mutable, like ``LockAcc``.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -55,6 +63,7 @@ class SweepContext:
         default_factory=lambda: {"live_handoff": {}, "no_pr": {}, "swept": {}}
     )
     scope_context: tuple[frozenset[str], str] | None = None
+    # Issue #2274: pre-phase log classifications, persisted once under the lock.
     pre_classified: dict[int, Any] = field(default_factory=dict)
 
     def issue_entry(self, number: int) -> dict[str, Any]:

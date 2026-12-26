@@ -1,3 +1,5 @@
+"""Pin the four harnesses' Sidecar failure-classification writers as one matrix."""
+
 from __future__ import annotations
 
 import json

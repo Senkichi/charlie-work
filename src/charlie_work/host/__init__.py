@@ -1,3 +1,10 @@
+"""Host ports: seams onto what the host provides (clock, process liveness, session counts, worker/reviewer launch).
+
+Leaf package: stdlib imports only at module top, so it cannot create import
+cycles. ``current()`` is the single registry read by both ``OrchestratorApp``
+and non-app modules; tests swap it through the ``fake_host`` fixture.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass

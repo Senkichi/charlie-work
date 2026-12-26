@@ -1,3 +1,11 @@
+"""Shared fakes/helpers for the doctor test modules.
+
+Hoisted verbatim out of ``tests/test_doctor.py`` (issue #1563, Track 1
+shoulder) when that module was split into seam-named siblings -- the
+``tests/_*.py`` hoisted-fixture convention is the sanctioned import target
+for shared test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
+"""
+
 from __future__ import annotations
 
 import json
@@ -16,12 +24,43 @@ from charlie_work.config import (
     ApiProviderConfig,
     ApiWorkerConfig,
 )
+from charlie_work.github_capabilities._base import GitHubRunResult
 
 
 @pytest.fixture(scope="module", autouse=True)
 def _warm_plain_git_template(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> _git_templates.EnvKey | None:
+    """Charge the ``plain`` git-template cold build to module setup (issue #3018).
+
+    A doctor module that builds repos with ``_worktree_fixtures._init_repo``
+    copies a per-process template whose first use in an xdist worker runs a
+    five-spawn ``git`` build (``init``/``config``/``add``/``commit``); every later
+    use is a spawn-free copy. Whichever test reaches ``_init_repo`` first on a
+    worker paid that build inside its own ``call`` phase, which is what the
+    ledger flagged (0.28 s -> 1.33 s): not a change to the code under test, only
+    which test the cold build landed on. The ledger alerts on ``call_us`` and
+    reports ``setup_us`` separately, so materializing one scratch repo here moves
+    the build into ``setup`` and leaves every ``call`` a copy. When the template is
+    already warm this is one extra copy. Same remedy as #2565 / #2968.
+
+    Opt-in by import: this module's helpers are shared by every doctor test file,
+    and an autouse fixture only activates in a module that imports it by name.
+
+    ``TemplateRegistry`` keys templates by ``(shape, env_fingerprint())``, which
+    covers every ``GIT_*`` variable except ``GIT_CEILING_DIRECTORIES``. The
+    function-scoped autouse ``conftest._isolate_git_env`` sets the
+    ``GIT_CONFIG_*`` trio only *after* module fixtures run, so a warm-up without
+    it would register a template under a fingerprint no ``call`` ever looks up
+    and the build would still land in a test. The trio is applied through
+    ``_git_templates.GIT_CONFIG_ENV`` -- the mapping conftest itself reads, so the
+    two cannot drift -- in a ``MonkeyPatch`` context.
+
+    Returns the fingerprint under which a ``plain`` template is *verifiably
+    registered* when setup ends, not the one merely assumed: ``None`` under
+    ``CI_FLEET_TEST_REUSE=off`` (no registry to warm) or when the build fell back
+    to the fresh path, so a pin test cannot pass on a warm-up that built nothing.
+    """
     if not _git_templates.reuse_enabled():
         return None
     from _worktree_fixtures import _init_repo
@@ -56,6 +95,13 @@ def _collect_allocation_checks(
 
 
 def _patch_resolve_to_diverge(monkeypatch: Any, literal: Path, redirected: Path) -> None:
+    """Make ``Path.resolve()`` return ``redirected`` for ``literal`` only.
+
+    Every other path resolves normally, so the rest of ``run_doctor`` is
+    unaffected. This is the "patch the resolution step" injection the issue
+    prescribes: the real ``fleet_dir_virtualization`` logic runs end-to-end,
+    only the filesystem's answer is forged.
+    """
     import os as _os
     import pathlib
 
@@ -90,6 +136,13 @@ def _write_sidecar(sessions_dir: Path, name: str, payload: dict) -> None:
 
 
 def _write_workflow_named(repo_root: Path, filename: str, body: str) -> None:
+    """Write a workflow file by name, tolerating an existing workflows dir.
+
+    Unlike ``_write_workflow`` (which always writes ``ci.yml`` and would raise
+    on a second ``mkdir``), this lets a test plant several workflow files in
+    one repo -- the multi-workflow scenario the issue #1508 matrix-scoping fix
+    targets.
+    """
     workflows = repo_root / ".github" / "workflows"
     workflows.mkdir(parents=True, exist_ok=True)
     (workflows / filename).write_text(body, encoding="utf-8")
@@ -118,6 +171,14 @@ def _write_allocation_stamp(
     skip_reason: str | None = None,
     now: Any = None,
 ) -> None:
+    """Write a state file aged ``age_seconds`` (negative = future-dated).
+
+    ``now`` is the reference instant the age is computed against; defaults to
+    the real wall clock. Pass a frozen value (issue #828) when the caller
+    also passes the same value to ``_collect_allocation_checks`` so a tight
+    downstream assertion cannot race an unbounded CI stall between the write
+    here and the probe's own clock read.
+    """
     import datetime
 
     from ci_fleet.charlie_work_adapter import ALLOCATION_STATE_FILENAME
@@ -135,12 +196,25 @@ def _write_allocation_stamp(
 
 
 def _write_supervisor_heartbeat(fleet_dir: Path, payload: dict) -> None:
+    """Plant a ``supervisor-heartbeat.json`` sidecar in the fleet dir.
+
+    The doctor probe's ``fleet_dir_override`` makes ``fleet_dir`` the
+    host-wide fleet directory, so the heartbeat lands beside the allocation
+    stamp exactly as the real supervisor writes it.
+    """
     from charlie_work.supervisor_lifecycle import HEARTBEAT_FILENAME
 
     (fleet_dir / HEARTBEAT_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
 
 
 def _config(**kwargs) -> OrchestratorConfig:
+    # The real default (review_dispatch.enabled=False, rescue.enabled=False)
+    # is exactly the "no automated review-to-verdict path" gap the new
+    # doctor check flags -- so every pre-existing test in this module that
+    # doesn't care about that check would otherwise trip it incidentally.
+    # Default review_dispatch on here; tests that specifically exercise the
+    # new check override it explicitly (see
+    # test_doctor_flags_no_automated_review_to_verdict_path).
     kwargs.setdefault("review_dispatch", ReviewDispatchConfig(enabled=True))
     return OrchestratorConfig(**kwargs)
 
@@ -149,8 +223,8 @@ class FakeDoctorGitHub:
     def __init__(self, labels: list[str] | None = None) -> None:
         self.labels = labels if labels is not None else []
 
-    def run(self, args, **kwargs):
-        return ""
+    def auth_status(self) -> GitHubRunResult:
+        return GitHubRunResult(ok=True, returncode=0, stdout="", stderr="", value="", error=None)
 
     def label_list(self):
         return [{"name": name} for name in self.labels]
@@ -172,6 +246,7 @@ def _api_worker_config(
 
 
 def _make_fleet_json(tmp_path: Path, state_dir: Path) -> Path:
+    """Create a fleet.json with one repo pointing at the given state_dir."""
     fleet_dir_path = tmp_path / "fleet"
     fleet_dir_path.mkdir(parents=True, exist_ok=True)
     fleet_json = fleet_dir_path / "fleet.json"

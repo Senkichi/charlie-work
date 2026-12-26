@@ -1,3 +1,9 @@
+"""Aviator stale-``blocked``-label tests for ``reconcile``.
+
+Split out of ``tests/test_reconcile.py`` (issue #1559, Track-1):
+``detect_aviator_stale_blocked`` and the matching ``apply_fixes`` lanes.
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -43,11 +49,12 @@ def test_detect_aviator_stale_blocked_finds_stale_blocked_pr() -> None:
 
 
 def test_detect_aviator_stale_blocked_ignores_pending_aviator_check() -> None:
+    """Aviator still queued (not failed) is the normal, non-stale state."""
     config = OrchestratorConfig()
     pr = {**_pr(1, "OPEN"), "headRefOid": "sha-1", "labels": [{"name": "blocked"}]}
     gh = FakeGitHub(prs=[pr], issues=[])
     gh.check_runs_by_sha["sha-1"] = [
-        _aviator_check_run(None, run_id=1),
+        _aviator_check_run(None, run_id=1),  # in_progress, no conclusion yet
         _passing_check_run("Tests passed", run_id=2),
     ]
 
@@ -55,6 +62,7 @@ def test_detect_aviator_stale_blocked_ignores_pending_aviator_check() -> None:
 
 
 def test_detect_aviator_stale_blocked_ignores_real_check_failure() -> None:
+    """A real CI failure alongside `blocked` must NOT be cleared -- #1329's shape."""
     config = OrchestratorConfig()
     pr = {**_pr(2, "OPEN"), "headRefOid": "sha-2", "labels": [{"name": "blocked"}]}
     gh = FakeGitHub(prs=[pr], issues=[])
@@ -73,6 +81,8 @@ def test_detect_aviator_stale_blocked_ignores_real_check_failure() -> None:
 
 
 def test_detect_aviator_stale_blocked_ignores_unrelated_aviator_failure_message() -> None:
+    """aviator/checks can fail for other reasons -- only the specific stale
+    'remove the blocked label' message is safe to auto-clear."""
     config = OrchestratorConfig()
     pr = {**_pr(3, "OPEN"), "headRefOid": "sha-3", "labels": [{"name": "blocked"}]}
     gh = FakeGitHub(prs=[pr], issues=[])
@@ -85,6 +95,7 @@ def test_detect_aviator_stale_blocked_ignores_unrelated_aviator_failure_message(
 
 
 def test_detect_aviator_stale_blocked_skips_gh_calls_when_not_blocked() -> None:
+    """Cost gate: commit_check_runs must only be called for blocked-labeled PRs."""
     config = OrchestratorConfig()
     prs = [{**_pr(n, "OPEN"), "headRefOid": f"sha-{n}"} for n in range(1, 6)]
     gh = FakeGitHub(prs=prs, issues=[])
@@ -94,10 +105,14 @@ def test_detect_aviator_stale_blocked_skips_gh_calls_when_not_blocked() -> None:
 
 
 def test_detect_aviator_stale_blocked_uses_latest_check_run_by_id() -> None:
+    """A rerun leaves stale AND fresh entries for the same name -- the higher
+    id (most recent) must win, not list order."""
     config = OrchestratorConfig()
     pr = {**_pr(4, "OPEN"), "headRefOid": "sha-4", "labels": [{"name": "blocked"}]}
     gh = FakeGitHub(prs=[pr], issues=[])
     gh.check_runs_by_sha["sha-4"] = [
+        # Stale failing run for "Tests passed" listed AFTER its fresh success --
+        # order must not matter, only id.
         _passing_check_run("Tests passed", run_id=10),
         {
             "id": 5,
@@ -147,6 +162,8 @@ def _aviator_blocked_pr_and_gh(pr_number: int, head_sha: str) -> tuple[dict[str,
 
 
 def test_detect_aviator_stale_blocked_does_not_readd_mergequeue_without_repo_root() -> None:
+    """Fail closed: without repo_root there is no way to check the review
+    decision, so re-queueing must not happen even though CI is green."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(
@@ -164,6 +181,8 @@ def test_detect_aviator_stale_blocked_does_not_readd_mergequeue_without_repo_roo
 def test_detect_aviator_stale_blocked_does_not_readd_mergequeue_when_not_approved(
     tmp_path: Path,
 ) -> None:
+    """job-cannon #1408/#1404: a PR carrying request_changes must never be
+    re-queued just because Aviator's own 'blocked' label went stale."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(
@@ -186,6 +205,8 @@ def test_detect_aviator_stale_blocked_does_not_readd_mergequeue_when_not_approve
 def test_detect_aviator_stale_blocked_does_not_readd_mergequeue_when_approved_at_stale_head(
     tmp_path: Path,
 ) -> None:
+    """An approval recorded for an old commit must not authorize a newer,
+    unreviewed head -- mirrors the head_moved check in ship_it's can_merge."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(
@@ -208,6 +229,8 @@ def test_detect_aviator_stale_blocked_does_not_readd_mergequeue_when_approved_at
 def test_detect_aviator_stale_blocked_readds_mergequeue_when_approved_at_live_head(
     tmp_path: Path,
 ) -> None:
+    """Once a PR is genuinely approved at its current head, unsticking the
+    stale 'blocked' label may still re-queue it for Aviator."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(
@@ -248,6 +271,11 @@ def _seed_requeue_count(
 def test_detect_aviator_stale_blocked_cap_suppresses_the_requeue_but_not_the_repair(
     tmp_path: Path,
 ) -> None:
+    """Issue #2743: reconcile is the second unbounded re-add path -- after a
+    queue-branch failure Aviator leaves ``blocked`` + failing aviator/checks,
+    which is exactly this detector's trigger. At the per-head requeue cap the
+    stale ``blocked`` repair still runs but the label must NOT be re-added,
+    or the cap merge_ready enforces is bypassed on every reconcile pass."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(
@@ -274,6 +302,10 @@ def test_detect_aviator_stale_blocked_cap_suppresses_the_requeue_but_not_the_rep
 def test_detect_aviator_stale_blocked_malformed_requeue_counter_is_not_capped(
     tmp_path: Path,
 ) -> None:
+    """Fail-open posture (issue #2743, kept through the #3095 reader
+    consolidation): a persisted ``consecutive_mergequeue_requeues`` that is
+    not int-coercible must yield "not capped" -- the stale-blocked repair
+    still re-adds the label rather than suppressing the re-queue forever."""
     from charlie_work.paths import runtime_paths
     from charlie_work.state import load_state, save_state
 
@@ -311,6 +343,7 @@ def test_detect_aviator_stale_blocked_malformed_requeue_counter_is_not_capped(
 def test_detect_aviator_stale_blocked_readds_below_the_cap_at_the_same_head(
     tmp_path: Path,
 ) -> None:
+    """Cap - 1 recorded reverts: the bounded re-add still applies."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(
@@ -337,6 +370,8 @@ def test_detect_aviator_stale_blocked_readds_below_the_cap_at_the_same_head(
 def test_detect_aviator_stale_blocked_readds_at_cap_under_a_new_head(
     tmp_path: Path,
 ) -> None:
+    """The counter is anchored to a head SHA: a pushed fix gets a fresh
+    queue budget even when the old head's count is at cap."""
     config = OrchestratorConfig()
     mergequeue_label = config.auto_merge.mergequeue_label or "mergequeue"
     config = replace(

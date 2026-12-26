@@ -1,3 +1,16 @@
+"""End-to-end: worker and rework prompts rendered through the REAL writers.
+
+``OrchestratorApp._write_worker_prompt`` / ``_write_rework_prompt`` are driven against
+consumer-shaped tmp repos, so what is asserted is the text a worker actually receives:
+
+* *extra-style*: a ``dev`` extra lists pytest, and the repo ships every skill the loop
+  declares -- the skills loop and ``--extra dev`` must survive unchanged.
+* *group-style*: dev tools live in a PEP 735 ``[dependency-groups]`` group and the repo
+  ships no skills -- the plain git/gh loop, ``uv run pytest``, and no ``--extra``.
+* *bare*: no ``pyproject.toml`` at the root -- no command is invented; the prompt points
+  at the repository's docs, and ``dispatch.test_command`` fills the gap when set.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -42,6 +55,8 @@ IMPACTED = "<impacted test files>"
 
 @dataclass(frozen=True)
 class Shape:
+    """A consumer layout plus the config it runs under."""
+
     name: str
     pyproject: str | None
     skills: tuple[str, ...] = ()
@@ -76,6 +91,7 @@ SHAPES: tuple[Shape, ...] = (
 def _render(
     root: Path, shape: Shape, worker_template: str | None = None, harness: str | None = None
 ) -> Rendered:
+    """Build ``shape`` under ``root`` and render both prompts through the real writers."""
     root.mkdir(parents=True, exist_ok=True)
     if shape.pyproject is not None:
         (root / "pyproject.toml").write_text(shape.pyproject, encoding="utf-8")
@@ -119,6 +135,11 @@ def _skill_tokens(prompt: str) -> set[str]:
     return set(SLASH_SKILL.findall(prompt)) & set(declared_skills())
 
 
+# ---------------------------------------------------------------------------
+# extra-style consumer: skills loop and --extra dev are preserved
+# ---------------------------------------------------------------------------
+
+
 def test_extra_style_worker_gets_the_skills_loop(tmp_path: Path) -> None:
     rendered = _render(tmp_path, _shape("extra-style"))
 
@@ -142,6 +163,12 @@ def test_extra_style_rework_names_preflight(tmp_path: Path) -> None:
 
 
 def test_skills_loop_step_text_is_intact_for_a_skills_consumer(tmp_path: Path) -> None:
+    """Steps 1 and 8-12 read exactly as they did before the loop became conditional.
+
+    cw#1771: step 11 no longer calls a PR-creation skill -- workers draft
+    their PR content into `.worker-outcome.json` and stop; the orchestrator
+    opens the PR. See ``push_pr_outcome.md``'s DEFAULT contract.
+    """
     worker = _render(tmp_path, _shape("extra-style")).worker
 
     assert "8. Use `/commit` to commit your changes with conventional format.\n" in worker
@@ -173,6 +200,11 @@ def test_devin_shell_loads_skills_from_the_claude_dir_too(tmp_path: Path) -> Non
     assert "`/preflight`" in rendered.rework
 
 
+# ---------------------------------------------------------------------------
+# group-style consumer: plain loop, no --extra
+# ---------------------------------------------------------------------------
+
+
 def test_group_style_prompts_name_no_slash_skill(tmp_path: Path) -> None:
     rendered = _render(tmp_path, _shape("group-style"))
 
@@ -183,6 +215,12 @@ def test_group_style_prompts_name_no_slash_skill(tmp_path: Path) -> None:
 
 
 def test_group_style_worker_carries_the_plain_git_gh_loop(tmp_path: Path) -> None:
+    """cw#1771: `gh pr create` survives only inside the "do not run" instruction.
+
+    This shape has no skills, so it renders `worker.md` plus the shared
+    (non-skills) `loop_finish_steps.md` and `push_pr_outcome.md` partials --
+    none of which tell the worker to actually invoke `gh pr create` anymore.
+    """
     worker = _render(tmp_path, _shape("group-style")).worker
 
     assert "git switch -c agent/issue-7-fix-x origin/main" in worker
@@ -209,6 +247,11 @@ def test_group_style_commands_have_no_extra_flag_and_no_flat_test_path(tmp_path:
         assert _full_suite(prompt) == "`uv run pytest -q --tb=short`"
         assert "--extra dev" not in prompt
         assert "test_<touched_module>" not in prompt
+
+
+# ---------------------------------------------------------------------------
+# bare consumer (no root pyproject): nothing invented; config fills the gap
+# ---------------------------------------------------------------------------
 
 
 def test_bare_repo_points_at_the_repositorys_own_docs(tmp_path: Path) -> None:
@@ -241,6 +284,11 @@ def test_configured_test_command_beats_derivation(tmp_path: Path) -> None:
         assert "--extra dev" not in prompt
 
 
+# ---------------------------------------------------------------------------
+# The conservative edges of the skills decision
+# ---------------------------------------------------------------------------
+
+
 def test_partial_skills_get_the_plain_loop(tmp_path: Path) -> None:
     rendered = _render(tmp_path, _shape("partial-skills"))
 
@@ -266,11 +314,19 @@ def test_claude_code_harness_loads_the_claude_skills_dir(tmp_path: Path) -> None
     assert "`/preflight`" in rendered.rework
 
 
+# ---------------------------------------------------------------------------
+# Every shape, every template
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.parametrize("shape", SHAPES, ids=lambda shape: shape.name)
 def test_no_shape_leaves_a_placeholder_or_the_flat_test_path(tmp_path: Path, shape: Shape) -> None:
     rendered = _render(tmp_path, shape)
 
     for prompt in (rendered.worker, rendered.rework):
+        # unresolved_rendered_identifiers exempts the identifiers the
+        # shipped sources' $$IDENT escapes declare (literal $TMPDIR, issue
+        # #1780).
         assert not unresolved_rendered_identifiers(prompt)
         assert "test_<touched_module>" not in prompt
         assert PRECEDENCE in prompt

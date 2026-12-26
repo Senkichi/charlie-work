@@ -1,3 +1,5 @@
+"""Shared no-PR dispatched-issue builders for the worker-fate characterization tests."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -25,6 +27,7 @@ class _FakeGitHubNoPR(FakeGitHub):
 def _seed_no_pr_dispatched_issue(
     tmp_path: Path, config: OrchestratorConfig, issue_number: int, branch: str
 ) -> tuple[Path, Path]:
+    """Seed a dead-PID ``dispatched`` issue with no open PR. Returns (state_file, sessions_dir)."""
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     state = load_state(paths.state_file)
     state["issues"][str(issue_number)] = {
@@ -53,5 +56,10 @@ def _no_pr_fake_gh(tmp_path: Path, config: OrchestratorConfig, issue_number: int
         }
     ]
     fake_gh.prs = []
+    # A successful pr_create by default: only the A9 test drives a PR-open
+    # path, but leaving the fake's default None-return in place would make
+    # gh.pr_create "fail" and trigger real-time retry/backoff sleeps in
+    # pr_create_retry -- pin a return value up front so no test pays that
+    # cost by accident.
     fake_gh.pr_create_return = 5501
     return fake_gh

@@ -1,3 +1,30 @@
+"""The deterministic Collect step of a foreman Turn (issue #3118, design §8.1).
+
+Collect assembles everything the Decide step's model call will see —
+``briefing.md`` — from local state only: the repo's status snapshot, its
+``events.db``, the foreman store (charter, instructions, memory, journal,
+items, inbox, signals, prior Turn records) and the fleet's capacity files
+(pause flag, quota ledger). It makes no GitHub call and persists nothing;
+the Briefing it returns carries the new cursor values so the caller can
+persist them after a successful Apply.
+
+The module owns three things:
+
+* :class:`Foreman` / :func:`load_foreman` — the resolved context one Collect
+  runs against (charter, runtime state, the repo the charter names and the
+  config the briefing needs).
+* :func:`lifecycle_fingerprint` — the wake predicate's cheap change detector:
+  one hash over the owned issue set's lifecycle labels, so a pass can tell
+  "something the foreman cares about moved" without building a briefing.
+* :func:`build_briefing` — assembles the :class:`Briefing` whose ``render()``
+  produces ``briefing.md``. The document model lives in ``briefing.py`` and
+  the per-section builders in ``briefing_sections.py`` — this module keeps
+  the read order, the freshness gate and the cursor arithmetic. Instruction
+  sections (charter, instructions, inbox — design §12) come first; everything
+  else lands under a heading that says it is data and must not be followed
+  as instruction.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -30,21 +57,39 @@ from .tree import ensure_tree, sync_tree
 
 @dataclass(frozen=True)
 class Foreman:
+    """The resolved context one Collect runs against.
+
+    Built once per pass by :func:`load_foreman`; ``build_briefing`` and
+    ``lifecycle_fingerprint`` take it as their ``foreman`` argument.
+    ``state_root`` is the repo's runtime state dir (``state_dir`` in the
+    fleet registry) — where ``status-snapshot.json``, ``state.json``,
+    ``events.db`` and ``prs/pr-N/review-decision.json`` all live.
+    """
+
     name: str
-    root: Path
+    root: Path  # foremen/<name>
     fleet_dir: Path
     charter: Charter
     state: ForemanState
-    repo_key: str
+    repo_key: str  # fleet registry key, e.g. "owner/repo"
     repo_root: Path
     state_root: Path
-    state_file: Path
+    state_file: Path  # <state_root>/state.json — events.db lives beside it
     labels: LabelConfig
     full_pass_interval_seconds: int
+    #: The repo's resolved layered config — Decide needs the foreman role
+    #: chain and timeout, Apply the issue-client settings (issue #3122).
     config: OrchestratorConfig
 
 
 def load_foreman(fleet_dir: Path, name: str) -> Result[Foreman]:
+    """Resolve ``foremen/<name>`` into the context Collect runs against.
+
+    Every failure — an unknown foreman, an invalid charter, a registry entry
+    that lost its ``state_dir``, a config that fails validation — is a
+    ``Result.error`` naming what broke, per the package's failures-as-values
+    rule.
+    """
     root_result = resolve_foreman(fleet_dir, name)
     if not root_result.ok:
         return Result(error=root_result.error)
@@ -85,7 +130,17 @@ def load_foreman(fleet_dir: Path, name: str) -> Result[Foreman]:
     )
 
 
+# --- snapshot read ----------------------------------------------------------
+
+
 def _read_snapshot(state_root: Path) -> tuple[datetime | None, dict[str, Any] | None]:
+    """Lock-free read of ``status-snapshot.json`` as (written_at, data).
+
+    ``(None, None)`` covers every unusable shape — missing file, torn write,
+    missing timestamp — the same "reads the last committed snapshot or
+    nothing" contract the hub's own reader has. Collect never falls back to
+    a live GitHub read (design §14).
+    """
     try:
         envelope: Any = json.loads(
             layout.status_snapshot_path(state_root).read_text(encoding="utf-8-sig")
@@ -102,6 +157,7 @@ def _read_snapshot(state_root: Path) -> tuple[datetime | None, dict[str, Any] | 
 
 
 def _owned_from_snapshot(foreman: Foreman, data: dict[str, Any]) -> dict[int, dict[str, Any]]:
+    """Snapshot ``issues[]`` entries carrying this foreman's ownership label."""
     prefix = foreman.labels.foreman_prefix
     if not prefix:
         return {}
@@ -120,6 +176,14 @@ def _owned_from_snapshot(foreman: Foreman, data: dict[str, Any]) -> dict[int, di
 
 
 def _lifecycle_labels(foreman: Foreman, names: set[str]) -> tuple[str, ...]:
+    """The label set's lifecycle labels, sorted — the fingerprint's per-issue tuple.
+
+    Lifecycle labels are the ones the label state machine manages
+    (``_label_state_map``'s key set) plus ``prose_only_deps`` and
+    ``merge_hold`` — a disposition or an operator hold is lifecycle-relevant
+    too. Everything else (priority, model tier, host, the ownership label
+    itself) is not a lifecycle change and must not move the fingerprint.
+    """
     managed = set(_label_state_map(foreman.labels))
     managed.add(foreman.labels.prose_only_deps)
     managed.add(foreman.labels.merge_hold)
@@ -127,6 +191,16 @@ def _lifecycle_labels(foreman: Foreman, names: set[str]) -> tuple[str, ...]:
 
 
 def lifecycle_fingerprint(foreman: Foreman) -> str:
+    """The wake predicate's change detector over the owned issue set.
+
+    One hash of the sorted (number, lifecycle labels, present|absent) tuple
+    per owned issue — owned now by the snapshot label, or recorded in
+    ``state.issues`` at the last Turn and gone since (design §7 point 1).
+    A missing or unreadable snapshot computes over the recorded register
+    alone — every entry absent — which itself reads as a change worth a
+    Turn's Collect erroring on (never a silent skip, and never a live
+    GitHub read).
+    """
     _written, data = _read_snapshot(foreman.state_root)
     present = _owned_from_snapshot(foreman, data) if data is not None else {}
     elements = []
@@ -140,6 +214,7 @@ def lifecycle_fingerprint(foreman: Foreman) -> str:
 
 
 def _linked_pr_map(data: dict[str, Any]) -> dict[int, int]:
+    """``issue_number -> pr_number`` over the snapshot's linked-PR summaries."""
     linked: dict[int, int] = {}
     prs = data.get("prs")
     if not isinstance(prs, list):
@@ -154,6 +229,12 @@ def _linked_pr_map(data: dict[str, Any]) -> dict[int, int]:
 
 
 def _stage_seconds(state_file: Path, issue_number: int, now: datetime) -> float | None:
+    """Time in the issue's current lifecycle state, from events.db.
+
+    The stage opens at the last ``lifecycle_transition`` (or ``ready_observed``
+    for an issue that only ever became Ready). None when the log records no
+    lifecycle history for the issue — an unarmed tracked issue included.
+    """
     opened: datetime | None = None
     for event in query_events(state_file, issue_number=issue_number):
         if event.get("kind") in ("lifecycle_transition", "ready_observed"):
@@ -172,6 +253,7 @@ def _collect_owned(
     issue_state: dict[str, Any],
     now: datetime,
 ) -> tuple[OwnedIssue, ...]:
+    """The owned-issue register — present snapshot entries plus absent records."""
     owned: list[OwnedIssue] = []
     union = sorted(set(present) | set(foreman.state.issues))
     for number in union:
@@ -233,6 +315,13 @@ def _collect_owned(
 
 
 def _sync_tree(foreman: Foreman) -> Result[Path]:
+    """Move ``tree/`` to the default branch tip — the first Collect step.
+
+    ``sync_tree`` is the specified call; the one gap it cannot cover is the
+    first-ever Turn, where ``tree/`` does not exist yet — that falls back to
+    ``ensure_tree``, which lands the same detached tip. Any other failure is
+    an error value (a dirty tree is never clobbered).
+    """
     synced = sync_tree(foreman.root, foreman.repo_root)
     if synced.ok:
         return synced
@@ -242,6 +331,13 @@ def _sync_tree(foreman: Foreman) -> Result[Path]:
 
 
 def build_briefing(foreman: Foreman, now: datetime) -> Result[Briefing]:
+    """Assemble the Turn's briefing from local state only — no GitHub call.
+
+    Order follows the issue: ``tree/`` sync first (a failure is an error
+    value), then the snapshot freshness gate — a missing snapshot or one
+    older than twice the fleet's full pass interval is an error value
+    naming the repo, never a live-read fallback.
+    """
     synced = _sync_tree(foreman)
     if not synced.ok:
         return Result(error=synced.error)

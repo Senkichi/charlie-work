@@ -1,3 +1,12 @@
+"""Phantom live-worker detection and sidecar handling during dispatch.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1548, Track-1 wave 2/8):
+the phantom-worker seam of ``dispatch()`` -- a live worker whose session
+record is gone frees its slot and reaps or preserves the sidecar depending on
+worktree/outcome state. Shared fakes and helpers in
+``tests/_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -32,6 +41,13 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 def test_dispatch_phantom_live_worker_frees_slot_and_reaps_sidecar(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """Issue #523: a live_worker_redispatch_averted result whose recorded PID is
+    dead must not count as a live worker slot. The phantom slot is freed, the
+    stale sidecar is reaped, active labels are stripped, ready is restored, and
+    the issue is re-dispatchable on the next pass."""
+
+    # Issue #2262: the dead-worker salvage probe needs a real git repo to
+    # prove the branch carries no commits (the verdict that permits requeue).
     _init_repo(tmp_path)
 
     def _fake_launch(issue_number, branch, prompt_text, **kwargs):
@@ -50,12 +66,23 @@ def test_dispatch_phantom_live_worker_frees_slot_and_reaps_sidecar(
         )
 
     monkeypatch.setattr("charlie_work.claude_code.launch_claude_worker", _fake_launch)
+    # Issue #523: the recorded PID is dead, so the result must not count as a
+    # live worker slot. Worker liveness everywhere reads the injected host
+    # probe (state-entry check, post-launch result check, and the
+    # sidecar-driven live-worker census); fake it all-dead so the outcome
+    # never depends on the host's real PID table — leaving it unfaked made
+    # the test's outcome depend on host state, not the code under test
+    # (process_utils.is_pid_alive treats OpenProcess/ERROR_ACCESS_DENIED as
+    # indeterminate-so-alive by design).
     fake_host(probe=FakeProcessProbe())
 
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     fake_gh.pr_list = lambda: []
+    # Simulate stale label state: issue_list returns only ready (so the issue
+    # is selectable), but issue_view still reports the stale in-progress label
+    # that a previous dispatch left behind.
     _original_issue_view = fake_gh.issue_view
 
     def _patched_issue_view(number: int):
@@ -70,6 +97,7 @@ def test_dispatch_phantom_live_worker_frees_slot_and_reaps_sidecar(
 
     fake_gh.issue_view = _patched_issue_view
 
+    # Plant a stale claude-code sidecar for the dead worker.
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     sidecar_path = sessions_dir / "issue-123.claude.json"
@@ -108,16 +136,21 @@ def test_dispatch_phantom_live_worker_frees_slot_and_reaps_sidecar(
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
     result = app.dispatch(limit=1)
 
+    # The phantom live worker is not counted as a live slot.
     assert result.data["live_worker_count"] == 0
     assert result.data["phantom_live_worker_count"] == 1
     assert result.data["attempted_count"] == 1
+    # The stale sidecar is reaped.
     assert not sidecar_path.exists()
+    # The slot is freed: worker_pid cleared, status no longer "dispatched".
     state = load_state(paths.state_file)
     assert state["issues"]["123"]["status"] == "dispatch_failed"
     assert "worker_pid" not in state["issues"]["123"]
     assert "worker_process_start_time" not in state["issues"]["123"]
+    # The stale in-progress label is removed; ready is not removed.
     assert (123, "agent:in-progress") in fake_gh.labels_removed
     assert (123, "automated-ready") not in fake_gh.labels_removed
+    # A session_failed_relabeled attention event is emitted.
     assert any(
         event["kind"] == "session_failed_relabeled"
         and event["payload"]["issue_number"] == 123
@@ -125,6 +158,7 @@ def test_dispatch_phantom_live_worker_frees_slot_and_reaps_sidecar(
         for event in state.get("events", [])
     )
 
+    # A second dispatch pass can still select the issue (slot is free).
     result2 = app.dispatch(limit=1)
     assert result2.data["attempted_count"] == 1
     assert result2.data["live_worker_count"] == 0
@@ -133,6 +167,15 @@ def test_dispatch_phantom_live_worker_frees_slot_and_reaps_sidecar(
 def test_dispatch_phantom_live_worker_no_active_labels_skips_relabel(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """Issue #523: a phantom live worker whose issue carries only a terminal
+    label (no active labels) must still free the slot and reap the sidecar,
+    but must NOT strip any label or add ``ready`` back -- the issue is
+    terminal-only and spurious relabeling would resurrect it. A
+    ``session_failed_relabeled`` event with empty ``removed_labels`` and
+    ``added_ready=False`` is still recorded so the slot-free is observable."""
+
+    # Issue #2262: the dead-worker salvage probe needs a real git repo to
+    # prove the branch carries no commits (the verdict that permits requeue).
     _init_repo(tmp_path)
 
     def _fake_launch(issue_number, branch, prompt_text, **kwargs):
@@ -151,12 +194,21 @@ def test_dispatch_phantom_live_worker_no_active_labels_skips_relabel(
         )
 
     monkeypatch.setattr("charlie_work.claude_code.launch_claude_worker", _fake_launch)
+    # Worker liveness everywhere reads the injected host probe; fake it
+    # all-dead so the outcome never depends on the host's real PID table
+    # (process_utils.is_pid_alive treats OpenProcess/ERROR_ACCESS_DENIED as
+    # indeterminate-so-alive by design).
     fake_host(probe=FakeProcessProbe())
 
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     fake_gh.pr_list = lambda: []
+    # issue_list returns only ``automated-ready`` so the issue is selectable
+    # (_is_dispatchable is label-only on the list view). issue_view -- the
+    # full_issue the phantom router reads -- reports only a terminal label,
+    # simulating an issue that was already escalated to a human while a stale
+    # dispatched sidecar lingered.
     _original_issue_view = fake_gh.issue_view
 
     def _patched_issue_view(number: int):
@@ -206,15 +258,22 @@ def test_dispatch_phantom_live_worker_no_active_labels_skips_relabel(
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
     result = app.dispatch(limit=1)
 
+    # The phantom live worker is not counted as a live slot.
     assert result.data["live_worker_count"] == 0
     assert result.data["phantom_live_worker_count"] == 1
+    # The stale sidecar is reaped regardless of label state.
     assert not sidecar_path.exists()
+    # The slot is freed: worker_pid cleared, status no longer "dispatched".
     state = load_state(paths.state_file)
     assert state["issues"]["123"]["status"] == "dispatch_failed"
     assert "worker_pid" not in state["issues"]["123"]
     assert "worker_process_start_time" not in state["issues"]["123"]
+    # No labels are touched: the terminal label is not stripped and ready is
+    # not added back (the issue is terminal-only).
     assert fake_gh.labels_removed == []
     assert (123, "automated-ready") not in fake_gh.labels_added
+    # A session_failed_relabeled event is still emitted with empty
+    # removed_labels and added_ready=False so the slot-free is observable.
     relabel_events = [
         e
         for e in state.get("events", [])
@@ -232,9 +291,23 @@ def test_dispatch_phantom_live_worker_no_active_labels_skips_relabel(
 def test_dispatch_phantom_live_worker_preserves_sidecar_for_completed_worktree(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """Issue #1122: a phantom live worker whose worktree is COMPLETED (clean,
+    ahead of base) must NOT have its sidecar reaped or labels stripped. The
+    sidecar is the key the reaper lane (``_classify_dead_sessions_and_update
+    _throttle_state``) iterates over to salvage pushed-but-unpublished work via
+    ``_attempt_salvage``. Reaping it here destroys the salvage path and
+    escalates review-ready work to a human.
+    """
+
+    # Set up a real git repo with a completed worktree (commits ahead of base).
     remote, repo_root = _init_bare_remote_and_clone(tmp_path)
     worktree_path, branch = _setup_completed_worktree(repo_root, 1122)
 
+    # Derived, not hardcoded: this removes a latent stale-date hazard in the
+    # fixture. It is NOT what fixes this test -- the phantom-live routing
+    # under test does not gate on started_at at all. The actual gate that
+    # made this test flip green/red across days is PID-liveness, not a time
+    # window (see the all-dead probe fake below).
     recent_started_at = (datetime.now(UTC) - timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     def _fake_launch(issue_number, branch, prompt_text, **kwargs):
@@ -253,6 +326,22 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_completed_worktree(
         )
 
     monkeypatch.setattr("charlie_work.claude_code.launch_claude_worker", _fake_launch)
+    # Issue #1122 fixture note: every liveness read — the state-entry check,
+    # the post-launch result check, and the sidecar-driven live-worker census
+    # (``_issues_with_live_workers`` -> ``worker.iter_workers().is_alive()``)
+    # — now reads the one injected host probe. Without the all-dead fake this
+    # fixture's specific PID (6262) can spuriously read as "alive":
+    # ``process_utils.is_pid_alive`` treats ``OpenProcess`` failing with
+    # ``ERROR_ACCESS_DENIED`` as indeterminate-so-alive by design
+    # (process_utils.py:293-301), and on this host PID 6262 currently returns
+    # that error while sibling fixture PIDs (4242, 5353, 7373) return
+    # ``ERROR_INVALID_PARAMETER`` (correctly read as dead) -- confirmed by
+    # direct ``OpenProcess`` probe, not assumed. That makes the unfaked read
+    # host-PID-table-state dependent rather than deterministic, which is what
+    # made this test pass on 2026-08-19 and fail on 2026-08-21 with no code
+    # change: it marks the issue live-dispatched and drops it out of the
+    # dispatch candidate set before the phantom-live-worker routing under
+    # test ever runs.
     fake_host(probe=FakeProcessProbe())
 
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
@@ -273,6 +362,7 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_completed_worktree(
 
     fake_gh.issue_view = _patched_issue_view
 
+    # Plant a stale claude-code sidecar pointing at the completed worktree.
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     sidecar_path = sessions_dir / "issue-123.claude.json"
@@ -311,12 +401,16 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_completed_worktree(
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
     result = app.dispatch(limit=1)
 
+    # The phantom live worker is detected but the sidecar is PRESERVED.
     assert result.data["phantom_live_worker_count"] == 1, repr(result.data)
     assert sidecar_path.exists(), "Sidecar must not be reaped so the reaper lane can salvage"
 
+    # Labels are NOT stripped: the issue stays in-progress until salvage moves
+    # it to pr_open, preventing re-dispatch into the occupied worktree.
     assert (123, "agent:in-progress") not in fake_gh.labels_removed
     assert (123, "automated-ready") not in fake_gh.labels_removed
 
+    # A session_failed_relabeled event is emitted with the preservation reason.
     state = load_state(paths.state_file)
     preserve_events = [
         e
@@ -335,8 +429,16 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_completed_worktree(
 def test_dispatch_phantom_live_worker_preserves_sidecar_for_push_succeeded_outcome(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """Issue #1122: a phantom live worker whose ``.worker-outcome.json`` reports
+    ``push_succeeded=true, pr_created=false`` must NOT have its sidecar reaped,
+    even if the worktree inspection does not return COMPLETED (e.g. the worktree
+    was reset or the commits are not visible locally). The outcome file is the
+    durable signal that the worker pushed a branch the orchestrator can salvage.
+    """
     from charlie_work.config import WORKER_OUTCOME_FILENAME
 
+    # Use a non-git directory so inspect_worktree_state returns UNKNOWN, proving
+    # the outcome-file check fires independently of the worktree-state check.
     worktree_path = tmp_path / "wt"
     worktree_path.mkdir(parents=True, exist_ok=True)
     (worktree_path / WORKER_OUTCOME_FILENAME).write_text(
@@ -360,6 +462,11 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_push_succeeded_outco
         )
 
     monkeypatch.setattr("charlie_work.claude_code.launch_claude_worker", _fake_launch)
+    # See the sibling completed-worktree test above: every liveness read —
+    # including the sidecar's PID — goes through the injected host probe, so
+    # the all-dead fake keeps the outcome off the host's real PID table
+    # (ERROR_ACCESS_DENIED from OpenProcess is treated as
+    # indeterminate-so-alive by design).
     fake_host(probe=FakeProcessProbe())
 
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
@@ -421,6 +528,7 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_push_succeeded_outco
     assert result.data["phantom_live_worker_count"] == 1, repr(result.data)
     assert sidecar_path.exists(), "Sidecar must not be reaped so the reaper lane can salvage"
 
+    # Labels are NOT stripped.
     assert (123, "agent:in-progress") not in fake_gh.labels_removed
 
     state = load_state(paths.state_file)
@@ -439,8 +547,25 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_push_succeeded_outco
 def test_dispatch_phantom_live_worker_reaps_sidecar_when_pr_created_omitted(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """B9 (wf-review-opus.md): an outcome that OMITS ``pr_created`` entirely
+    must NOT get the same preservation treatment as one that explicitly
+    declares ``pr_created: false``.
+
+    Sibling of ``test_dispatch_phantom_live_worker_preserves_sidecar_for_push_succeeded_outcome``
+    above, with ``pr_created`` left out of the outcome payload instead of
+    set to ``False``. The legacy check (restored by this fix) required an
+    explicit ``pr_created is False`` before crediting a declared push; the
+    worker-fate refactor briefly loosened this to ``pr_created is not
+    True``, which also admits the omitted/``None`` case -- an incomplete
+    self-report is not proof of "no PR was created". With the fix,
+    ``declared_push`` is false here, so (worktree state UNKNOWN, same as
+    the sibling test) the sidecar is reaped and labels ARE stripped, the
+    opposite of the sibling test's outcome.
+    """
     from charlie_work.config import WORKER_OUTCOME_FILENAME
 
+    # Issue #2262: the dead-worker salvage probe needs a real git repo to
+    # prove the branch carries no commits (the verdict that permits requeue).
     _init_repo(tmp_path)
 
     worktree_path = tmp_path / "wt"
@@ -466,6 +591,8 @@ def test_dispatch_phantom_live_worker_reaps_sidecar_when_pr_created_omitted(
         )
 
     monkeypatch.setattr("charlie_work.claude_code.launch_claude_worker", _fake_launch)
+    # Worker liveness reads the injected host probe; fake it all-dead so the
+    # outcome never depends on the host's real PID table.
     fake_host(probe=FakeProcessProbe())
 
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
@@ -527,6 +654,7 @@ def test_dispatch_phantom_live_worker_reaps_sidecar_when_pr_created_omitted(
     assert result.data["phantom_live_worker_count"] == 1, repr(result.data)
     assert not sidecar_path.exists(), "an omitted pr_created must not preserve the sidecar"
 
+    # Labels ARE stripped this time -- the opposite of the explicit-False sibling.
     assert (123, "agent:in-progress") in fake_gh.labels_removed
 
     state = load_state(paths.state_file)

@@ -1,3 +1,5 @@
+"""Ordered operation journal and scrubbing launch fake for local-merge-gate tests."""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
@@ -19,7 +21,8 @@ from _local_gate_async_fixtures import UNALLOCATABLE_PID
 GATE_KEY_PREFIXES = ("local_suite_", "local_gate_")
 
 
-class SimulatedCrash(Exception): ...
+class SimulatedCrash(Exception):
+    """A crash injected at a journaled gate operation boundary."""
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,8 @@ class JournalEntry:
 
 
 class ScrubbingFakeLaunch:
+    """A non-spawning ``launch_suite_gate`` double with the real launch's scrub."""
+
     def __init__(self, *, write_pid_file: bool = True) -> None:
         self._write_pid_file = write_pid_file
         self.calls: list[dict[str, Any]] = []

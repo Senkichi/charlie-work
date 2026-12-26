@@ -1,3 +1,9 @@
+"""Review-packet optional sections: test-adequacy, static/coverage probes, check carry-forward.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1554,
+Track-1 wave 8/8).
+"""
+
 from __future__ import annotations
 
 import json
@@ -19,8 +25,25 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 def test_check_carry_forward_tier1_whitespace_collision_bypasses_tier2(
     tmp_path: Path,
 ) -> None:
+    """Issue #1187 (audit #634 rework): ``git patch-id --stable`` strips
+    leading whitespace from ``+``/``-`` content lines, so two diffs that
+    differ ONLY in indentation depth produce the identical patch-id.  The
+    tier-1 fast path in ``_check_carry_forward`` previously matched on that
+    hash and returned ``"patch-id"`` immediately — it never consulted the
+    tier-2 line-content signature, which DOES preserve whitespace and WOULD
+    distinguish the two diffs.
+
+    In Python, an indentation-only change can alter control flow (e.g. moving
+    a ``return`` into or out of an ``if`` block).  Carrying forward an
+    approved verdict across such a change without review is a review-gate
+    bypass.  After the fix, the tier-1 patch-id match is no longer
+    sufficient: the tier-2 line-content signature is also validated, and
+    when it differs (a whitespace-only change that patch-id collapsed) the
+    carry-forward is REFUSED — the verdict is reported stale.
+    """
     from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 
+    # Diff reviewed at approval time: indent ``return True`` to 8 spaces.
     reviewed_diff = (
         "diff --git a/mod.py b/mod.py\n"
         "index 0c54d1a..8e25a7e 100644\n"
@@ -31,6 +54,10 @@ def test_check_carry_forward_tier1_whitespace_collision_bypasses_tier2(
         "-    return True\n"
         "+        return True\n"
     )
+    # Live diff: same logical change but indented to 12 spaces instead of 8.
+    # ``git patch-id --stable`` strips leading whitespace, so both produce
+    # the same hash.  The tier-2 signature preserves whitespace verbatim and
+    # differs.
     live_diff = (
         "diff --git a/mod.py b/mod.py\n"
         "index 0c54d1a..f80ba40 100644\n"
@@ -121,6 +148,7 @@ def test_check_carry_forward_tier1_whitespace_collision_bypasses_tier2(
 
 
 def test_test_adequacy_section_in_review_packet_when_enabled(tmp_path: Path) -> None:
+    """Integration test: verify test_adequacy_section appears in review packet when gate is enabled and passes (issue #180)."""
     from unittest.mock import patch
     from charlie_work.janitor import TestAdequacyFacts, TestAdequacyVerdict
 
@@ -133,6 +161,7 @@ def test_test_adequacy_section_in_review_packet_when_enabled(tmp_path: Path) -> 
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
 
+    # Mock check_test_adequacy to return a passing verdict with facts
     mock_facts = TestAdequacyFacts(
         added_product_loc=100,
         added_test_loc=50,
@@ -157,14 +186,17 @@ def test_test_adequacy_section_in_review_packet_when_enabled(tmp_path: Path) -> 
     packet = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456" / "review-prompt.md"
     packet_text = packet.read_text(encoding="utf-8")
 
+    # Verify the test-adequacy facts section appears in the packet
     assert "## Test-adequacy facts (Tier 1, deterministic)" in packet_text
+    # Verify no unresolved placeholder
     assert "$test_adequacy_section" not in packet_text
 
 
 def test_test_adequacy_section_not_in_review_packet_when_disabled(tmp_path: Path) -> None:
+    """Integration test: verify test_adequacy_section does not appear in review packet when gate is disabled (issue #180)."""
     config = OrchestratorConfig(
         test_adequacy=TestAdequacyConfig(
-            enabled=False,
+            enabled=False,  # Gate disabled
             exempt_marker="Test-exempt:",
         )
     )
@@ -179,11 +211,18 @@ def test_test_adequacy_section_not_in_review_packet_when_disabled(tmp_path: Path
     packet = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456" / "review-prompt.md"
     packet_text = packet.read_text(encoding="utf-8")
 
+    # Verify the test-adequacy facts section does NOT appear in the packet
     assert "## Test-adequacy facts (Tier 1, deterministic)" not in packet_text
+    # Verify no unresolved placeholder
     assert "$test_adequacy_section" not in packet_text
 
 
 def test_static_probe_section_not_in_review_packet_when_disabled(tmp_path: Path) -> None:
+    """When coverage_probe.enabled=False (default), the computed section is
+    empty and no dynamic probe content leaks into the packet. The STATIC
+    '## Static probe' heading + rubric prose (W20 item 2) are permanent
+    template text and remain present regardless -- mirrors the always-
+    present '## Test adequacy' template heading precedent."""
     from charlie_work.config import CoverageProbeConfig
 
     config = OrchestratorConfig(coverage_probe=CoverageProbeConfig(enabled=False))
@@ -209,10 +248,12 @@ def test_static_probe_section_not_in_review_packet_when_disabled(tmp_path: Path)
     packet = tmp_path / ".var" / "charlie-work" / "prs" / "pr-456" / "review-prompt.md"
     packet_text = packet.read_text(encoding="utf-8")
 
+    # Static template heading + rubric prose (W20 item 2) always present.
     assert "## Static probe" in packet_text
     assert "Name the production caller." in packet_text
     assert "Classify test strength." in packet_text
     assert "existence < type < status < value <" in packet_text
+    # No dynamic probe content and no unresolved placeholder.
     assert "Branch-coverage heuristic (W3)" not in packet_text
     assert "Static probe: no findings." not in packet_text
     assert "$static_probe_section" not in packet_text
@@ -221,11 +262,24 @@ def test_static_probe_section_not_in_review_packet_when_disabled(tmp_path: Path)
 def test_static_probe_section_in_review_packet_when_enabled_with_findings(
     tmp_path: Path,
 ) -> None:
+    """Integration test: findings from both probe halves land in
+    $static_probe_section, adjacent to (not folded into) ## Test adequacy.
+
+    ``repo_root`` (``tmp_path``) is given a real ``src/`` tree containing a
+    file that does NOT reference the flagged symbol, so
+    ``_collect_repo_referenced_names`` actually walks it and the line-295
+    collision filter runs live (issue #1260/#1261 review finding A5) instead
+    of short-circuiting on a missing ``src/`` directory. The flagged symbol
+    uses a distinctive name (not ``helper``) precisely so it cannot
+    accidentally collide with anything incidental in that tree.
+    """
     from charlie_work.config import CoverageProbeConfig
 
     config = OrchestratorConfig(coverage_probe=CoverageProbeConfig(enabled=True))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Real src/ tree under repo_root, unrelated to the diffed symbol below --
+    # exercises the collision filter live rather than short-circuiting it.
     unrelated_src = tmp_path / "src" / "unrelated_module.py"
     unrelated_src.parent.mkdir(parents=True, exist_ok=True)
     unrelated_src.write_text(
@@ -264,6 +318,9 @@ def test_static_probe_section_in_review_packet_when_enabled_with_findings(
     packet_text = packet.read_text(encoding="utf-8")
 
     assert "## Static probe" in packet_text
+    # compute_shard_checksum() is defined in src/feature.py, referenced only
+    # from the test, and absent from the real (live-walked) src/ tree -- the
+    # collision filter runs and correctly does not suppress it.
     assert "Unwired-symbol probe (W20)" in packet_text
     assert "compute_shard_checksum" in packet_text
     assert "$static_probe_section" not in packet_text
@@ -271,6 +328,8 @@ def test_static_probe_section_in_review_packet_when_enabled_with_findings(
 
 
 def test_static_probe_section_no_findings_renders_visible_clean_line(tmp_path: Path) -> None:
+    """Enabled + zero findings still renders visible text, not "" (mirrors
+    render_test_adequacy_section's own always-visible-when-enabled shape)."""
     from charlie_work.config import CoverageProbeConfig
 
     config = OrchestratorConfig(coverage_probe=CoverageProbeConfig(enabled=True))
@@ -298,6 +357,8 @@ def test_static_probe_section_no_findings_renders_visible_clean_line(tmp_path: P
 def test_static_probe_section_shows_visible_degradation_on_internal_error(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """An internal exception in the probe must render a visible warning
+    line in the packet, never a silently empty section (design item 7)."""
     from charlie_work.config import CoverageProbeConfig
 
     def _boom(diff, config):
@@ -320,6 +381,8 @@ def test_static_probe_section_shows_visible_degradation_on_internal_error(
 
 
 def test_coverage_probe_never_called_when_disabled(tmp_path: Path, monkeypatch) -> None:
+    """When coverage_probe.enabled=False (default), run_static_probe is
+    never invoked -- mirrors test_review_test_adequacy_disabled_is_noop."""
     from charlie_work.config import CoverageProbeConfig
 
     calls = {"n": 0}

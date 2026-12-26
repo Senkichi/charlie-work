@@ -1,3 +1,11 @@
+"""Issue #2127: the local merge gate separates infra outcomes from code defects.
+
+A timeout or a summary-less suite death (externally killed runner) is host
+weather, not something a worker can fix: it must relaunch (bounded) and never
+touch the merge-rework counters. A failure with a pytest terminal summary is a
+real code failure and still routes to rework unchanged.
+"""
+
 from __future__ import annotations
 
 import json
@@ -18,6 +26,7 @@ from charlie_work.local_gate_infra import (
 from charlie_work.state import load_state, load_state_locked, save_state, state_lock
 from charlie_work.workflow import OrchestratorApp
 
+# The gate delegate may only be imported after ``charlie_work.workflow`` (#1798).
 from charlie_work.orchestration.local_merge_gate import (  # noqa: E402
     LOCAL_SUITE_GATE_MAX_INFRA_RELAUNCHES,
 )
@@ -39,6 +48,10 @@ from _local_gate_async_fixtures import (  # noqa: E402
     _wait_for_result,
 )
 from _local_gate_journal import install_fake_launch
+
+# ---------------------------------------------------------------------------
+# classify_suite_outcome
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -76,6 +89,11 @@ def test_timed_out_wins_even_with_a_summary_looking_tail() -> None:
         classify_suite_outcome(timed_out=True, tail="=== 1 failed in 1.0s ===")
         is SuiteOutcome.SUITE_TIMED_OUT
     )
+
+
+# ---------------------------------------------------------------------------
+# derived_suite_timeout
+# ---------------------------------------------------------------------------
 
 
 def _ok(duration: float, ended: str) -> dict:
@@ -128,13 +146,28 @@ def test_reader_skips_truncated_files_and_reads_real_results(tmp_path: Path) -> 
     ):
         (gate_root / f"pr-{pr}").mkdir(parents=True)
         (gate_root / f"pr-{pr}" / "suite-result.json").write_text(body, encoding="utf-8")
-    (gate_root / "pr-5").mkdir()
+    (gate_root / "pr-5").mkdir()  # no result file at all
     assert effective_suite_timeout(tmp_path) == 6000
     assert effective_suite_timeout(tmp_path / "missing") == 3600
 
 
+# ---------------------------------------------------------------------------
+# Gate integration (real git repo; real or scrubbing-fake runner processes)
+# ---------------------------------------------------------------------------
+
+
 @pytest.fixture(autouse=True)
 def _no_windows_child_enumeration(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Keep ``kill_process_tree``'s child enumeration off the PowerShell path.
+
+    Every gate kill in this module -- the in-flight timeout, plus each
+    ``_kill_claimed_gate`` teardown -- enumerates the suite's children for the
+    ``killed_pids`` report, and on Windows that enumeration is one
+    ``Get-CimInstance Win32_Process`` spawn whose latency swings from ~0.3 s
+    to its 5 s timeout under host load. That bimodal ~4.5 s per kill is the
+    ledger-flagged regression (#2597). ``taskkill /T`` still fells the real
+    tree; the enumeration only feeds a report these tests never assert on.
+    """
     import charlie_work.process_utils as process_utils
 
     monkeypatch.setattr(process_utils, "_enumerate_child_pids", lambda _pid: [])
@@ -237,6 +270,7 @@ def test_in_flight_timeout_relaunches_and_records_effective_timeout(
 def test_derived_timeout_spares_a_run_within_the_longer_limit(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
+    """Three 1650s ok results derive a 6600s limit: a 3700s-old suite is NOT killed."""
     fake = install_fake_launch(monkeypatch)
     fake_host(probe=FakeProcessProbe({UNALLOCATABLE_PID: None}))
     app = _setup(lane_repo, SLEEP_SUITE)
@@ -326,6 +360,11 @@ def test_unescalate_reset_map_clears_the_infra_counter() -> None:
     assert "local_suite_infra_relaunch_count" in counters
 
 
+# ---------------------------------------------------------------------------
+# Durable-sample timeout (events.db, not pruned per-PR result dirs)
+# ---------------------------------------------------------------------------
+
+
 def test_timeout_derives_from_durable_events_without_result_files(tmp_path: Path) -> None:
     from charlie_work.instrumentation import log_event
 
@@ -336,7 +375,7 @@ def test_timeout_derives_from_durable_events_without_result_files(tmp_path: Path
             "local_suite_ok",
             {"pr_number": pr, "duration_seconds": 1500},
         )
-    dispatches = tmp_path / "dispatches"
+    dispatches = tmp_path / "dispatches"  # no pr-* result dirs at all
     dispatches.mkdir()
     assert effective_suite_timeout(dispatches, state_path) == 6000
 

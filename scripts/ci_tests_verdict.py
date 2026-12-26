@@ -1,4 +1,26 @@
-"""Verdict for charlie-work's aggregate ``Tests`` check (dedup spec component 2)."""
+"""Verdict for charlie-work's aggregate ``Tests`` check (dedup spec component 2).
+
+The aggregate ``needs`` the shard matrix, but ``needs.tests-shard.result`` is
+one value for the whole matrix, so per-shard conclusions are read from the
+jobs API (``gh api .../attempts/N/jobs``) and passed in as a JSON-lines file of
+``[name, conclusion]`` pairs.
+
+Verdicts:
+
+* ``pass``   -- every shard succeeded, or the push was covered and the shards
+  were skipped on purpose.
+* ``fail``   -- a shard failed, a shard is missing, shards were skipped on an
+  uncovered run, or the coverage job failed. A real failure wins over a
+  cancelled sibling: it is a code fault and the rework path is right.
+* ``cancel`` -- a shard, the coverage job or the collect-only gate was
+  cancelled or timed out (an infrastructure fault). The workflow then cancels
+  its own run so ``Tests`` ends ``cancelled``, which charlie-work's #841
+  infra-rerun path classifies as infra instead of dispatching code rework.
+
+A failed collect-only gate does not fail ``Tests``: the gate is its own
+required check, and ``Tests`` needs only the head collection it uploads.
+Unreadable input fails closed (``fail``).
+"""
 
 from __future__ import annotations
 

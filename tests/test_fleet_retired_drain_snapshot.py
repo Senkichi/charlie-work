@@ -1,3 +1,14 @@
+"""Drain rule for retired repos in the supervisor snapshot (issue #2754).
+
+``fleet stop --drain`` exits when ``fleet_live_worker_count`` reaches zero, and
+that sums ``_take_fleet_snapshot``. A retired repo that is still winding down
+must therefore stay in the snapshot until it is quiescent -- otherwise the
+supervisor can exit while the repo still has a worker running -- while a
+quiescent retired repo drops out entirely (no deltas, no per-pass noise).
+The session/review caps are a separate decision and still exclude every
+retired repo (``test_non_quiescent_retired_repo_is_excluded_from_fleet_caps``).
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +28,7 @@ def _now_iso() -> str:
 
 
 def _fleet(tmp_path: Path, *, retired: bool, worker: bool) -> Path:
+    """A one-repo fleet; ``worker`` seeds one worker sidecar in its sessions dir."""
     repo = tmp_path / "repo"
     repo.mkdir()
     config = repo / "orchestrator.config.yaml"
@@ -64,9 +76,15 @@ def _fleet(tmp_path: Path, *, retired: bool, worker: bool) -> Path:
 @pytest.mark.parametrize(
     ("retired", "worker", "alive", "in_snapshot", "live_workers"),
     [
+        # Positive control: the count machinery does see a live worker, so the
+        # retired rows below are the retirement rule, not an inert fixture.
         (False, True, True, True, 1),
+        # The drain rule: a winding-down retired repo's live worker still counts.
         (True, True, True, True, 1),
+        # A dead sidecar is unfinished reap work: still winding down, so the
+        # repo stays in the snapshot (its delta triggers the reaping pass).
         (True, True, False, True, 0),
+        # Quiescent retired repo: omitted entirely.
         (True, False, False, False, 0),
     ],
     ids=["active-live", "retired-live", "retired-pending-reap", "retired-quiescent"],
@@ -92,6 +110,7 @@ def test_retired_repo_leaves_the_snapshot_only_once_quiescent(
 def test_unreadable_live_work_keeps_a_retired_repo_in_the_drain_count(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """An error reading live work must fail toward keeping the drain alive."""
     fleet_dir = _fleet(tmp_path, retired=True, worker=True)
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_a, **_k: True)
 

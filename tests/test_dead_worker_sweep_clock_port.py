@@ -1,3 +1,5 @@
+"""D7: the dead-worker sweep reads time through the clock host port."""
+
 from __future__ import annotations
 
 import json
@@ -26,12 +28,22 @@ from charlie_work.workflow import _classify_dead_sessions_and_update_throttle_st
 def test_dead_session_reclaim_stamps_redispatch_from_clock_port(
     tmp_path: Path, fake_host: Callable[..., Any]
 ) -> None:
+    # Distinct from the real clock, so only the port can produce this stamp.
     frozen = datetime(2031, 3, 4, 5, 6, 7, tzinfo=UTC)
     fake_host(clock=FakeClock(frozen))
     config = OrchestratorConfig(
         auto_merge=AutoMergeConfig(required_checks=("Tests passed",)),
         devin=DevinConfig(dispatch_command=(sys.executable, "-c", "print('ok')")),
         worker=WorkerRoleConfig(harness="command"),
+        # Issue #2602 (ledger-regress): a devin-adapter dead session runs
+        # post_mortem.classify_and_record, whose default db_path resolves the
+        # host's real %APPDATA%\devin\cli\sessions.db. The fake worktree never
+        # exact-matches a row, so _find_matching_session fell back to
+        # normalizing every working_directory in the table -- a whole-table
+        # scan that grew with the shared host's session history (the 7.1x).
+        # Point the read at a path that never exists, the convention the
+        # sibling dead-sweep tests use, so the extraction misses fast and
+        # deterministically and the log-tail fallback covers classification.
         post_mortem=PostMortemConfig(db_path=str(tmp_path / "missing-sessions.db")),
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -72,6 +84,9 @@ def test_dead_session_reclaim_stamps_redispatch_from_clock_port(
 
 
 def test_read_clock_samples_the_port(tmp_path: Path, fake_host: Callable[..., Any]) -> None:
+    # Issue #2233: the sweep's ReadClock step must stamp SweepContext.now
+    # from host.current().clock so a fake clock freezes every downstream
+    # sweep decision -- under the unfixed code it read datetime.now(UTC).
     from charlie_work.dead_worker_sweep.apply_context import SweepContext
     from charlie_work.dead_worker_sweep.apply_requests_pre import read_clock
     from charlie_work.dead_worker_sweep.model import ReadClock

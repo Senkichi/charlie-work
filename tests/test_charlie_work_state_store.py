@@ -1,3 +1,9 @@
+"""state.json persistence: round-trip, on-disk validity, concurrent-access serialization, held-lock guard.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1554,
+Track-1 wave 8/8).
+"""
+
 from __future__ import annotations
 
 import contextlib
@@ -46,9 +52,17 @@ def test_state_json_is_valid_after_save(tmp_path: Path) -> None:
 
 
 def test_concurrent_state_access_serializes_with_lock(tmp_path: Path) -> None:
+    """Regression test for issue #16: concurrent load→save cycles must serialize.
+
+    Two threads incrementing a counter should never lose updates when using
+    the lock context manager. Without the lock, one thread can overwrite the
+    other's update (last writer wins).
+    """
     state_path = tmp_path / "state.json"
+    # Initialize state with a counter
     save_state(state_path, {"version": 1, "issues": {}, "prs": {}, "events": [], "counter": 0})
 
+    # Number of increments per thread
     increments_per_thread = 100
     errors = []
 
@@ -58,11 +72,13 @@ def test_concurrent_state_access_serializes_with_lock(tmp_path: Path) -> None:
                 with state_lock(state_path):
                     state = load_state(state_path)
                     current = state.get("counter", 0)
+                    # Simulate some work
                     state["counter"] = current + 1
                     save_state(state_path, state)
             except Exception as exc:
                 errors.append((thread_id, exc))
 
+    # Run two threads concurrently
     thread1 = threading.Thread(target=increment_counter, args=(1,))
     thread2 = threading.Thread(target=increment_counter, args=(2,))
 
@@ -72,8 +88,10 @@ def test_concurrent_state_access_serializes_with_lock(tmp_path: Path) -> None:
     thread1.join()
     thread2.join()
 
+    # Verify no errors occurred
     assert not errors, f"Errors during concurrent access: {errors}"
 
+    # Verify the counter is the sum of both increments (no lost updates)
     final_state = load_state(state_path)
     expected_count = increments_per_thread * 2
     assert final_state.get("counter") == expected_count, (
@@ -84,6 +102,11 @@ def test_concurrent_state_access_serializes_with_lock(tmp_path: Path) -> None:
 
 @contextlib.contextmanager
 def _hold_state_lock(lock_path: Path) -> Any:
+    """Hold a real, competing byte-range/exclusive lock on the state lock file.
+
+    This is used to force ``state_lock`` to time out without involving another
+    process, while still exercising the real platform locking primitive.
+    """
     lock_path.parent.mkdir(parents=True, exist_ok=True)
     if not lock_path.exists():
         lock_path.write_bytes(b"\x00")
@@ -130,6 +153,9 @@ def test_state_lock_guard_returns_skip_when_lock_held(
     method_name: str,
     args: tuple[Any, ...],
 ) -> None:
+    """Issue #398: if the state lock is held, public state-writing methods
+    return a clean skip CommandResult and leave state.json untouched.
+    """
     monkeypatch.setattr(state_module, "_LOCK_TIMEOUT_SECONDS", 0.05)
 
     config = OrchestratorConfig(
@@ -139,6 +165,16 @@ def test_state_lock_guard_returns_skip_when_lock_held(
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub(), dry_run=True)
 
+    # Issue #614: merge_ready's dry-run gate sits above the state_lock and
+    # returns a read-only verdict without acquiring the lock — so the
+    # state-lock guard is only reachable on the non-dry-run path.  The state
+    # lock is the first thing that path hits, so no side effects occur before
+    # the StateLockBusy exception.
+    # Issue #617: review() now has the same shape — its dry-run gate sits
+    # above the state_lock and returns a read-only plan without acquiring
+    # the lock.
+    # Issue #618: intake's dry-run gate also sits above the state_lock —
+    # dry-run skips the state merge entirely, so the lock guard never fires.
     if method_name in ("merge_ready", "review", "intake"):
         app.dry_run = False
 
@@ -168,6 +204,9 @@ def test_state_lock_guard_returns_skip_when_lock_held(
 
 
 def test_record_dead_worker_failure_kind_returns_new_state() -> None:
+    """Issue #1917: ``record_dead_worker_failure_kind`` is a value-style
+    update — it returns a new top-level mapping with copied ``issues`` and
+    a copied issue entry, and never mutates the caller's ``data``."""
     from charlie_work.state import record_dead_worker_failure_kind
 
     data = {
@@ -187,13 +226,17 @@ def test_record_dead_worker_failure_kind_returns_new_state() -> None:
     assert new_state is not data
     assert new_state["issues"] is not issues_before
     assert new_state["issues"]["42"]["dead_worker_failure_kind"] == "rate_limited"
+    # Untouched sibling entries are shared, not deep-copied.
     assert new_state["issues"]["43"] is data["issues"]["43"]
+    # The caller's mapping, issues dict, and entry are all unmutated.
     assert "dead_worker_failure_kind" not in data["issues"]["42"]
     assert data["issues"] is issues_before
     assert data["issues"]["42"] is entry_before
 
 
 def test_record_dead_worker_failure_kind_noop_for_missing_entry() -> None:
+    """The no-op contract: an untracked issue returns the input object
+    unchanged — the caller never invents an issue entry."""
     from charlie_work.state import record_dead_worker_failure_kind
 
     data = {"version": 1, "issues": {}, "prs": {}, "events": []}
@@ -203,6 +246,8 @@ def test_record_dead_worker_failure_kind_noop_for_missing_entry() -> None:
 
 
 def test_record_dead_worker_failure_kind_noop_for_non_dict_entry() -> None:
+    """Same no-op for a non-dict entry (corrupt/legacy shape) — the helper
+    must not stamp onto a scalar."""
     from charlie_work.state import record_dead_worker_failure_kind
 
     data = {"version": 1, "issues": {"42": "dispatched"}, "prs": {}, "events": []}
@@ -212,6 +257,7 @@ def test_record_dead_worker_failure_kind_noop_for_non_dict_entry() -> None:
 
 
 def test_record_dead_worker_failure_kind_noop_for_non_dict_issues() -> None:
+    """And for a non-dict ``issues`` mapping itself."""
     from charlie_work.state import record_dead_worker_failure_kind
 
     data = {"version": 1, "issues": "corrupt", "prs": {}, "events": []}
@@ -220,11 +266,15 @@ def test_record_dead_worker_failure_kind_noop_for_non_dict_issues() -> None:
 
 
 def test_clear_dead_worker_failure_kind_drops_stamp() -> None:
+    """Issue #1917: ``clear_dead_worker_failure_kind`` removes the field in
+    place and tolerates its absence — the single point of enforcement
+    every dispatch-epoch site calls."""
     from charlie_work.state import clear_dead_worker_failure_kind
 
     entry = {"status": "dispatched", "dead_worker_failure_kind": "rate_limited"}
     clear_dead_worker_failure_kind(entry)
     assert entry == {"status": "dispatched"}
 
+    # Absent-field tolerance: clearing twice (or an unstamped entry) is a no-op.
     clear_dead_worker_failure_kind(entry)
     assert entry == {"status": "dispatched"}

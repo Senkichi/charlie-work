@@ -1,4 +1,5 @@
 # ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
+"""Safety review fixes for the dashboard data layer (kill switch, registry, db open)."""
 
 from __future__ import annotations
 
@@ -20,6 +21,7 @@ def _run(capsys: pytest.CaptureFixture[str], *argv: str) -> tuple[int, dict]:
     return rc, json.loads(capsys.readouterr().out)
 
 
+# F1: a malformed `dashboard:` section must fail closed, never mean "enabled".
 @pytest.mark.parametrize("value", ["false", "[]", "'off'", "0"])
 def test_non_mapping_dashboard_section_fails_closed(fleet, capsys, value) -> None:
     (fleet.dir / "config.yaml").write_text(f"dashboard: {value}\n", encoding="utf-8")
@@ -30,8 +32,9 @@ def test_non_mapping_dashboard_section_fails_closed(fleet, capsys, value) -> Non
     assert not fleet.sources().db_path.exists()
 
 
+# F2: a corrupt registry is an error, distinct from an absent one.
 def test_read_registry_distinguishes_corrupt_from_absent(tmp_path: Path) -> None:
-    assert sources.read_registry(tmp_path / "fleet.json") == ({"repos": {}}, None)
+    assert sources.read_registry(tmp_path / "fleet.json") == ({"repos": {}}, None)  # control
     bad = tmp_path / "fleet.json"
     bad.write_text('{ "repos": {', encoding="utf-8")
     data, error = sources.read_registry(bad)
@@ -57,6 +60,7 @@ def test_empty_registry_is_still_ok(fleet, capsys) -> None:
     assert _run(capsys, "--fleet-dir", str(fleet.dir), "dashboard", "rollup")[1]["ok"] is True
 
 
+# F3: opening never unlinks a file another process may hold.
 def test_open_tolerates_a_peer_that_created_the_file_but_not_the_schema(tmp_path: Path) -> None:
     path = tmp_path / "dashboard.db"
     peer = sqlite3.connect(path)
@@ -65,7 +69,7 @@ def test_open_tolerates_a_peer_that_created_the_file_but_not_the_schema(tmp_path
     try:
         conn, rebuilt, err = rollup._open_dashboard_db(path)
         assert err is None and conn is not None and rebuilt is False
-        assert os.stat(path).st_ino == ino
+        assert os.stat(path).st_ino == ino  # same file, not unlinked and recreated
         conn.close()
     finally:
         peer.close()
@@ -92,6 +96,7 @@ def test_version_rebuild_happens_in_place_while_a_peer_is_connected(tmp_path: Pa
         peer.close()
 
 
+# F5: a fleet dir that does not exist must not grow a ghost dashboard.db.
 def test_missing_fleet_dir_is_an_error_and_creates_nothing(tmp_path: Path) -> None:
     db_path = tmp_path / "typo" / "nested" / "dashboard.db"
     result = rollup.run_rollup(
@@ -101,13 +106,18 @@ def test_missing_fleet_dir_is_an_error_and_creates_nothing(tmp_path: Path) -> No
     assert not (tmp_path / "typo").exists()
 
 
+# F4: a pass that loses the race must not re-ingest or re-report the winner's rows.
 class _PeerAfterWatermarkRead:
+    """Proxy for the dashboard connection: a peer pass commits right after the watermark read
+    if (and only if) this pass has not yet taken the write lock."""
+
     def __init__(self, real: sqlite3.Connection, peer_run) -> None:
         self._real, self._peer_run, self.peer_result = real, peer_run, None
 
     def execute(self, sql: str, *args):
         out = self._real.execute(sql, *args)
         if "FROM watermarks WHERE" in sql and not self._real.in_transaction:
+            # old code: lock not yet held, so a peer can commit between read and BEGIN
             self.peer_result = self._peer_run()
         return out
 
@@ -131,4 +141,5 @@ def test_concurrent_pass_does_not_double_report_ingested(fleet) -> None:
         peer.close()
     peer_ingested = proxy.peer_result.ingested if proxy.peer_result else 0
     assert mine.error is None
-    assert mine.ingested + peer_ingested == 21
+    # 19 handled events plus alpha's 2 global-kind copies (no global rows in this dst: admitted)
+    assert mine.ingested + peer_ingested == 21  # each counted once

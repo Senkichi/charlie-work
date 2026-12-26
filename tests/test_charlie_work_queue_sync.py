@@ -1,3 +1,9 @@
+"""Queue-sync merge-covered classification.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1550, Track-1
+wave 4/8).
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +23,9 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_queue_sync_merge_covered_happy_path_suppresses_finding(tmp_path: Path) -> None:
+    """A two-parent bot sync-merge whose sync parent is reachable from
+    pre-merge main is recognized as approval-covered: no finding, and the
+    suppression is audit-logged (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -37,9 +46,11 @@ def test_queue_sync_merge_covered_happy_path_suppresses_finding(tmp_path: Path) 
 
 
 def test_queue_sync_merge_covered_disabled_when_bot_login_unset(tmp_path: Path) -> None:
+    """Default config (queue_bot_login unset) leaves #502 behavior byte-for-byte
+    unchanged: an otherwise-perfect sync-merge shape still fires (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
-    config = OrchestratorConfig()
+    config = OrchestratorConfig()  # queue_bot_login defaults to None
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     paths.ensure()
     _arm_unauthorized_merge_tripwire(paths)
@@ -56,6 +67,8 @@ def test_queue_sync_merge_covered_disabled_when_bot_login_unset(tmp_path: Path) 
 
 
 def test_queue_sync_merge_covered_wrong_author_login_fires(tmp_path: Path) -> None:
+    """A merge whose author login is not the configured queue bot is not
+    recognized -- identity is conjunctive with reachability (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -74,6 +87,8 @@ def test_queue_sync_merge_covered_wrong_author_login_fires(tmp_path: Path) -> No
 
 
 def test_queue_sync_merge_covered_wrong_committer_login_fires(tmp_path: Path) -> None:
+    """A merge not committed by GitHub's web-flow bot is not recognized
+    (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -92,6 +107,8 @@ def test_queue_sync_merge_covered_wrong_committer_login_fires(tmp_path: Path) ->
 
 
 def test_queue_sync_merge_covered_wrong_committer_name_fires(tmp_path: Path) -> None:
+    """A merge whose ``commit.committer.name`` is not literally "GitHub" is
+    not recognized (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -110,6 +127,8 @@ def test_queue_sync_merge_covered_wrong_committer_name_fires(tmp_path: Path) -> 
 
 
 def test_queue_sync_merge_covered_single_parent_fires(tmp_path: Path) -> None:
+    """A live head with only one parent is not a merge commit at all --
+    condition 1 fails closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -128,6 +147,8 @@ def test_queue_sync_merge_covered_single_parent_fires(tmp_path: Path) -> None:
 
 
 def test_queue_sync_merge_covered_three_parents_fires(tmp_path: Path) -> None:
+    """A live head with three parents (octopus merge) fails condition 1
+    (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -150,6 +171,8 @@ def test_queue_sync_merge_covered_three_parents_fires(tmp_path: Path) -> None:
 
 
 def test_queue_sync_merge_covered_neither_parent_matches_fires(tmp_path: Path) -> None:
+    """A two-parent merge where neither parent is the approved head is not a
+    sync of that approval -- condition 2 fails closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -170,6 +193,8 @@ def test_queue_sync_merge_covered_neither_parent_matches_fires(tmp_path: Path) -
 
 
 def test_queue_sync_merge_covered_both_parents_match_fires(tmp_path: Path) -> None:
+    """A degenerate merge where both parents equal the approved head has
+    nothing to sync -- condition 2 requires exactly one match (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -188,6 +213,8 @@ def test_queue_sync_merge_covered_both_parents_match_fires(tmp_path: Path) -> No
 
 
 def test_queue_sync_merge_covered_compare_diverged_fires(tmp_path: Path) -> None:
+    """A sync parent that has diverged from pre-merge main carries content the
+    approval never covered -- condition 3 fails closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -206,6 +233,8 @@ def test_queue_sync_merge_covered_compare_diverged_fires(tmp_path: Path) -> None
 
 
 def test_queue_sync_merge_covered_compare_ahead_fires(tmp_path: Path) -> None:
+    """A sync parent reported "ahead" of pre-merge main is not covered
+    (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -224,6 +253,8 @@ def test_queue_sync_merge_covered_compare_ahead_fires(tmp_path: Path) -> None:
 
 
 def test_queue_sync_merge_covered_compare_none_fires(tmp_path: Path) -> None:
+    """gh.compare() returning None (an unanswerable question) keeps the
+    finding firing -- fail closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -242,6 +273,9 @@ def test_queue_sync_merge_covered_compare_none_fires(tmp_path: Path) -> None:
 
 
 def test_queue_sync_merge_covered_missing_merge_commit_oid_fires(tmp_path: Path) -> None:
+    """A merged PR record with no ``mergeCommitOid`` (e.g. a queue
+    fast-forward, or an older GraphQL-sourced record) cannot anchor
+    condition 3 -- fails closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -260,6 +294,8 @@ def test_queue_sync_merge_covered_missing_merge_commit_oid_fires(tmp_path: Path)
 
 
 def test_queue_sync_merge_covered_landing_commit_fetch_failure_fires(tmp_path: Path) -> None:
+    """gh.commit() failing for the landing merge commit (rate limit, 404,
+    transport error) is an ambiguous signal -- fails closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -278,6 +314,8 @@ def test_queue_sync_merge_covered_landing_commit_fetch_failure_fires(tmp_path: P
 
 
 def test_queue_sync_merge_covered_live_head_fetch_failure_fires(tmp_path: Path) -> None:
+    """gh.commit() failing for the live head itself is an ambiguous signal --
+    fails closed (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(queue_bot_login="aviator-app[bot]"))
@@ -296,6 +334,9 @@ def test_queue_sync_merge_covered_live_head_fetch_failure_fires(tmp_path: Path) 
 
 
 def test_queue_sync_merge_covered_lazy_for_matching_head(tmp_path: Path) -> None:
+    """When the approved head already matches the merged head, the queue-sync
+    predicate must never be evaluated -- no gh.commit()/gh.compare() calls
+    (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     class CountingFakeGitHub(FakeGitHub):
@@ -349,6 +390,9 @@ def test_queue_sync_merge_covered_lazy_for_matching_head(tmp_path: Path) -> None
 
 
 def test_queue_sync_merge_covered_lazy_for_unapproved_pr(tmp_path: Path) -> None:
+    """An unapproved (missing-decision) merged worker PR must not pay the
+    queue-sync predicate's gh.commit()/gh.compare() calls either -- it is
+    unconditionally a finding (issue #1194)."""
     from charlie_work.paths import runtime_paths
 
     class CountingFakeGitHub(FakeGitHub):

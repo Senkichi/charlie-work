@@ -1,3 +1,14 @@
+"""Issue #1842: kill primitives must never terminate the caller's own ancestry.
+
+``kill_process_tree`` self-guarded only ``os.getpid()`` — a target PID that is
+an *ancestor* of the caller (the pytest controller, ``uv``, the step's pwsh)
+slipped through, and ``taskkill /T /PID <ancestor>`` fells the whole subtree
+containing the caller. ``kill_orphan_pid`` had no self-guard at all. These
+tests pin both guards: a fabricated ancestor set (deterministic, both
+platforms) and the real parent PID exercised end-to-end against the live
+ppid snapshot.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -16,10 +27,20 @@ from charlie_work.subprocess_runner import RunResult
 
 
 def _patch_self_chain(monkeypatch: pytest.MonkeyPatch, chain: frozenset[int]) -> None:
+    """Install a fabricated ancestor set for ``_self_ancestor_pids``.
+
+    ``raising=False`` so the same test, run against unfixed code where the
+    helper does not exist, creates an inert attribute instead of erroring —
+    the kill itself is what the assertions observe.
+    """
     monkeypatch.setattr(_pu, "_self_ancestor_pids", lambda: chain, raising=False)
 
 
 def test_kill_process_tree_refuses_ancestor_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A target PID on the caller's ancestor chain must be refused outright —
+    before child enumeration, before start-time verification, before any
+    platform kill primitive runs.
+    """
     own_pid, ancestor_pid = 424242, 777
     monkeypatch.setattr(_pu.os, "getpid", lambda: own_pid)
     _patch_self_chain(monkeypatch, frozenset({own_pid, ancestor_pid, 1}))
@@ -32,6 +53,8 @@ def test_kill_process_tree_refuses_ancestor_pid(monkeypatch: pytest.MonkeyPatch)
         return RunResult(returncode=0, stdout="", stderr="", error=None)
 
     monkeypatch.setattr(_pu, "run_captured", fake_run_captured)
+    # POSIX leg: distinct pgids so the process-group guard passes and the
+    # ancestor guard is the only thing that can prevent the kill.
     monkeypatch.setattr(_pu.os, "getpgid", lambda pid: 1000 + pid, raising=False)
     monkeypatch.setattr(
         _pu.os,
@@ -47,6 +70,12 @@ def test_kill_process_tree_refuses_ancestor_pid(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_kill_orphan_pid_refuses_ancestor_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """``kill_orphan_pid`` must refuse a target on the caller's ancestor chain.
+
+    Orphan PIDs arrive from ``sweep_orphan_processes``'s CommandLine substring
+    match; a too-broad worktree needle legitimately matches this process's own
+    ancestry, so the same guard ``kill_process_tree`` carries applies here.
+    """
     own_pid, ancestor_pid = 424242, 777
     monkeypatch.setattr(_pu.os, "getpid", lambda: own_pid)
     _patch_self_chain(monkeypatch, frozenset({own_pid, ancestor_pid, 1}))
@@ -73,6 +102,9 @@ def test_kill_orphan_pid_refuses_ancestor_pid(monkeypatch: pytest.MonkeyPatch) -
 
 
 def test_kill_orphan_pid_still_kills_unrelated_pid(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Negative control: a PID outside the ancestor chain still reaches the
+    platform kill primitive — the guard narrows kills, it does not disable them.
+    """
     own_pid, ancestor_pid, orphan_pid = 424242, 777, 31337
     monkeypatch.setattr(_pu.os, "getpid", lambda: own_pid)
     _patch_self_chain(monkeypatch, frozenset({own_pid, ancestor_pid, 1}))
@@ -99,6 +131,13 @@ def test_kill_orphan_pid_still_kills_unrelated_pid(monkeypatch: pytest.MonkeyPat
 
 
 def _self_chain_or_skip(helper: Any, parent_pid: int) -> None:
+    """Require the real ppid snapshot to place ``parent_pid`` on our chain.
+
+    Distinguishes "snapshot substrate broken on this host" (skip — the guard
+    cannot fire on a chain it cannot see) from "guard absent or misfired"
+    (fail). A bounded retry absorbs a transient snapshot hiccup under xdist load,
+    the same convention the kill_process_tree tests already carry.
+    """
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
         if parent_pid in helper():
@@ -108,6 +147,10 @@ def _self_chain_or_skip(helper: Any, parent_pid: int) -> None:
 
 
 def test_kill_orphan_pid_refuses_real_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """End-to-end against the real snapshot: ``os.getppid()`` is a genuine,
+    live, killable ancestor — ``kill_orphan_pid`` must refuse it without any
+    fabricated chain.
+    """
     helper = getattr(_pu, "_self_ancestor_pids", None)
     parent_pid = os.getppid()
 
@@ -132,6 +175,9 @@ def test_kill_orphan_pid_refuses_real_parent(monkeypatch: pytest.MonkeyPatch) ->
     if helper is not None:
         _self_chain_or_skip(helper, parent_pid)
 
+    # A transient snapshot failure inside the kill call can slip the guard
+    # once; retry so the verdict reflects the guard, not the substrate. Under
+    # unfixed code every call reaches the spy, so the loop still fails.
     for _ in range(5):
         kill_orphan_pid(parent_pid)
         if not kill_attempts:
@@ -145,6 +191,13 @@ def test_kill_orphan_pid_refuses_real_parent(monkeypatch: pytest.MonkeyPatch) ->
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only: real ppid chain via psutil")
 def test_kill_process_tree_refuses_real_parent(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Windows end-to-end: ``os.getppid()`` resolved through the real psutil
+    snapshot must be refused before ``taskkill`` runs.
+
+    Windows-gated because on POSIX the pre-existing ``killpg`` group guard can
+    already refuse our parent's group, which would mask the ancestor check the
+    test means to exercise.
+    """
     helper = getattr(_pu, "_self_ancestor_pids", None)
     parent_pid = os.getppid()
 
@@ -174,6 +227,10 @@ def test_kill_process_tree_refuses_real_parent(monkeypatch: pytest.MonkeyPatch) 
 
 
 def test_self_ancestor_pids_walks_win32_snapshot(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Fabricated chain rows: the walk must return self plus the whole chain,
+    including the final ancestor whose own ppid is absent from the rows —
+    the same boundary ``quiesce.self_process_chain`` tests pin.
+    """
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(
         _sweep,
@@ -193,6 +250,15 @@ def test_self_ancestor_pids_walks_win32_snapshot(monkeypatch: pytest.MonkeyPatch
 def test_self_ancestor_pids_never_enumerates_the_host(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Issue #2332: the kill guard only ever consults rows on the caller's own
+    ancestor chain, so its row source must be chain-scoped. The host-wide
+    ``process_iter`` snapshot pays a ``ppid_map()`` enumeration plus a
+    handle open *per process* — seconds at a few hundred processes — on
+    every guarded kill call, while ``_win32_ancestor_rows`` pays one
+    ``ppid_map()`` enumeration per walk plus a handle open per ancestor hop
+    (issue #2362). The spy records instead of raising because
+    ``_self_ancestor_pids`` deliberately degrades on helper failure, which
+    would hide this regression."""
     monkeypatch.setattr(_sweep.os, "name", "nt")
     iter_calls: list[Any] = []
 
@@ -211,6 +277,9 @@ def test_self_ancestor_pids_never_enumerates_the_host(
 def test_self_ancestor_pids_scopes_gather_to_own_pid_and_hop_cap(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """``_self_ancestor_pids`` must hand ``_win32_ancestor_rows`` the caller's
+    own pid and the shared ``_MAX_ANCESTOR_CHAIN_HOPS`` cap — the two knobs
+    that keep the gather chain-scoped."""
     monkeypatch.setattr(_sweep.os, "name", "nt")
     calls: list[tuple[int, int]] = []
 
@@ -228,13 +297,19 @@ def test_self_ancestor_pids_scopes_gather_to_own_pid_and_hop_cap(
 def test_self_ancestor_pids_rejects_recycled_parent_pid(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Windows never reparents: 300's recorded parent (200) exited and its PID
+    was recycled by a process created *after* 300. A real parent always
+    predates its child, so the walk must stop at 300 instead of naming the
+    stranger (and everything above it) as an ancestor -- otherwise a freshly
+    launched merge-gate runner that inherited the number is unkillable.
+    """
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(
         _sweep,
         "_win32_ancestor_rows",
         lambda _pid, **_k: {
             300: _sweep._ProcRow(200, created=5_000),
-            200: _sweep._ProcRow(100, created=9_000),
+            200: _sweep._ProcRow(100, created=9_000),  # younger than its "child"
             100: _sweep._ProcRow(1, created=1_000),
         },
     )
@@ -246,6 +321,8 @@ def test_self_ancestor_pids_rejects_recycled_parent_pid(
 def test_self_ancestor_pids_keeps_older_parent_with_stamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Control for the recycled-pid test: with creation stamps present and
+    every parent older than its child, the whole chain is still returned."""
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(
         _sweep,
@@ -264,6 +341,10 @@ def test_self_ancestor_pids_keeps_older_parent_with_stamps(
 def test_kill_process_tree_kills_pid_that_only_recycled_an_ancestor_slot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """End to end through the real ``_self_ancestor_pids`` walk: a target whose
+    PID merely equals a stale parent link (younger than the caller) is a
+    stranger, not an ancestor, and must reach the platform kill primitive.
+    """
     own_pid, recycled_pid = 424242, 777
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(_sweep.os, "getpid", lambda: own_pid)
@@ -296,6 +377,10 @@ def test_kill_process_tree_kills_pid_that_only_recycled_an_ancestor_slot(
 def test_kill_process_tree_refuses_older_ancestor_with_stamps(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Control for the recycle end-to-end test: with creation stamps present
+    and a legitimate parent OLDER than the caller, the real
+    ``_self_ancestor_pids`` walk keeps it as an ancestor and
+    ``kill_process_tree`` refuses it -- no platform kill is reached."""
     own_pid, parent_pid, grandparent_pid = 424242, 777, 555
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(_sweep.os, "getpid", lambda: own_pid)
@@ -327,6 +412,8 @@ def test_kill_process_tree_refuses_older_ancestor_with_stamps(
 
 
 def test_self_ancestor_pids_terminates_on_cycle(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A cyclic ppid map must not spin the walk — it terminates on the
+    already-seen ancestor."""
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(
         _sweep,
@@ -341,6 +428,9 @@ def test_self_ancestor_pids_terminates_on_cycle(monkeypatch: pytest.MonkeyPatch)
 def test_self_ancestor_pids_degrades_to_self_when_snapshot_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A broken snapshot degrades to the pre-#1842 bare self-pid guard rather
+    than disabling reaping — or pretending to protect ancestors it cannot see.
+    """
     monkeypatch.setattr(_sweep.os, "name", "nt")
     monkeypatch.setattr(_sweep, "_win32_ancestor_rows", lambda _pid, **_k: {})
     monkeypatch.setattr(_sweep.os, "getpid", lambda: 424242)
@@ -349,13 +439,16 @@ def test_self_ancestor_pids_degrades_to_self_when_snapshot_fails(
 
 
 def test_posix_process_ppid_snapshot_parses_procfs(tmp_path: Path) -> None:
+    """Fabricated procfs: ``/proc/<pid>/stat`` ppid is the first field after
+    ``state``, split off comm on the LAST ``)`` (comm itself can hold spaces
+    and parens)."""
     rows = {100: 50, 200: 100, 50: 1}
     for pid, ppid in rows.items():
         proc_dir = tmp_path / str(pid)
         proc_dir.mkdir()
         comm = "we(rd)name" if pid == 200 else "python"
         (proc_dir / "stat").write_text(f"{pid} ({comm}) S {ppid} 1 2 3", encoding="utf-8")
-    (tmp_path / "notapid").mkdir()
+    (tmp_path / "notapid").mkdir()  # non-numeric entry is skipped
 
     assert _sweep._posix_process_ppid_snapshot(tmp_path) == {
         pid: _sweep._ProcRow(ppid) for pid, ppid in rows.items()
@@ -365,6 +458,12 @@ def test_posix_process_ppid_snapshot_parses_procfs(tmp_path: Path) -> None:
 def test_win32_process_ppid_snapshot_normalizes_single_result(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Rows come from the bulk ``cext.proc_times`` create-time map (UTC-derived
+    seconds, one unit for every row; #2372 — the ``process_iter``
+    ``create_time`` column pays a per-denied-process ``proc_info`` walk) plus
+    the bulk ppid map (#2353 — a per-row ``ppid`` column is O(n²) on Windows).
+    An unreadable creation time (``AccessDenied`` -> ``None``) yields
+    ``created is None`` so the link is kept, and a missing ppid maps to 0."""
     monkeypatch.setattr(_pc, "_bulk_ppid_map", lambda: {7: 3, 8: 7})
     monkeypatch.setattr(
         _pc,
@@ -382,6 +481,9 @@ def test_win32_process_ppid_snapshot_normalizes_single_result(
 def test_win32_process_ppid_snapshot_failure_returns_empty(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A psutil failure must yield ``{}`` so the ancestor guard degrades
+    rather than raising."""
+
     def boom() -> Any:
         raise _pc.psutil.Error("substrate broken")
 
@@ -391,6 +493,10 @@ def test_win32_process_ppid_snapshot_failure_returns_empty(
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows-only: real psutil snapshot")
 def test_win32_process_ppid_snapshot_real_rows_carry_creation_times() -> None:
+    """Integration guard against the recycled-PID fix silently disabling
+    itself: the REAL snapshot must give this process a creation time, and its
+    parent's (if listed) must not be newer -- a ``created`` that is always
+    ``None`` would make the walk fall back to trusting bare ppids again."""
     snapshot = _sweep._win32_process_ppid_snapshot()
     row = snapshot.get(os.getpid())
     assert row is not None, "own pid missing from the real snapshot"
@@ -405,6 +511,9 @@ def test_win32_process_ppid_snapshot_real_rows_carry_creation_times() -> None:
 def test_kill_orphan_pid_refuses_nonpositive_pid(
     monkeypatch: pytest.MonkeyPatch, bad_pid: int
 ) -> None:
+    """``pid <= 0`` is refused before the ancestor lookup and before any
+    platform kill primitive — a degenerate sweep entry must never reach
+    ``taskkill``/``os.kill``."""
     kill_attempts: list[Any] = []
     monkeypatch.setattr(
         _pu,
@@ -429,6 +538,9 @@ def test_kill_orphan_pid_refuses_nonpositive_pid(
 def test_kill_process_tree_ancestor_guard_precedes_fingerprint(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """The ancestor guard fires *before* start-time fingerprinting — a
+    matching fingerprint must not rescue a target that names a caller
+    ancestor (pins guard-before-fingerprint ordering)."""
     own_pid, ancestor_pid = 424242, 777
     fingerprint = 1_700_000_000.0
     monkeypatch.setattr(_pu.os, "getpid", lambda: own_pid)
@@ -463,12 +575,15 @@ def test_kill_process_tree_ancestor_guard_precedes_fingerprint(
 
     assert killed == []
     assert kill_attempts == []
-    assert fingerprint_calls == []
+    assert fingerprint_calls == []  # the guard refused before fingerprinting
 
 
 def test_ancestor_refusal_logs_warning(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Refusals are the only telemetry that can confirm or refute whether the
+    #1842 guard ever fires — both kill primitives must log them, not swallow
+    them."""
     own_pid, ancestor_pid = 424242, 777
     monkeypatch.setattr(_pu.os, "getpid", lambda: own_pid)
     _patch_self_chain(monkeypatch, frozenset({own_pid, ancestor_pid, 1}))
@@ -495,6 +610,12 @@ def test_snapshot_spawn_oserror_degrades_without_raising(
     caplog: pytest.LogCaptureFixture,
     exc_type: type[OSError],
 ) -> None:
+    """A substrate-level ``OSError`` (e.g. ``PermissionError`` from a denied
+    ``OpenProcess`` surfacing mid-enumeration) is not a ``SubprocessError``
+    — the snapshot must return ``{}``, ``_self_ancestor_pids`` must degrade
+    to ``{os.getpid()}`` with a warning, and both kill primitives must
+    return without raising.
+    """
     monkeypatch.setattr(_sweep.os, "name", "nt")
 
     def boom(*args: Any, **kwargs: Any) -> Any:
@@ -509,6 +630,7 @@ def test_snapshot_spawn_oserror_degrades_without_raising(
         assert _sweep._self_ancestor_pids() == frozenset({555})
     assert any("self-pid" in r.getMessage() for r in caplog.records)
 
+    # The kill primitives consult the degraded set and still function.
     kill_attempts: list[Any] = []
     monkeypatch.setattr(
         _pu,
@@ -533,13 +655,15 @@ def test_snapshot_spawn_oserror_degrades_without_raising(
     )
     monkeypatch.setattr(_pu, "_enumerate_child_pids", lambda _pid: [])
 
-    kill_orphan_pid(555)
+    kill_orphan_pid(555)  # degraded guard must still refuse the self-pid
     assert kill_attempts == []
     assert kill_process_tree(555) == []
 
     kill_orphan_pid(31337)
     killed = kill_process_tree(31337)
 
+    # The degraded guard covers only self-pid — an unrelated target still
+    # reaches the kill primitive (reaping is degraded, not disabled).
     assert len(kill_attempts) == 2
     assert 31337 in killed
 
@@ -547,6 +671,9 @@ def test_snapshot_spawn_oserror_degrades_without_raising(
 def test_self_ancestor_pids_degrades_when_snapshot_raises(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """If the row-gather helper itself raises (e.g. ``Path.cwd()`` on a deleted
+    cwd), ``_self_ancestor_pids`` degrades to ``{os.getpid()}`` with a warning
+    instead of propagating into the kill path."""
     monkeypatch.setattr(_sweep.os, "name", "nt")
 
     def boom(_pid: int, **_k: Any) -> dict[int, int]:
@@ -563,6 +690,10 @@ def test_self_ancestor_pids_degrades_when_snapshot_raises(
 def test_kill_primitives_survive_ancestor_lookup_raise(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """If the ancestor lookup itself raises, the kill boundary degrades to
+    the bare self-pid guard (with a warning) instead of propagating —
+    ``kill_orphan_pid`` is documented never-raise, and an escape here would
+    abort ``_sweep_orphan_processes_for_dead_sessions`` mid-pass."""
     monkeypatch.setattr(_pu.os, "getpid", lambda: 555)
 
     def boom() -> frozenset[int]:
@@ -595,8 +726,8 @@ def test_kill_primitives_survive_ancestor_lookup_raise(
     monkeypatch.setattr(_pu, "_enumerate_child_pids", lambda _pid: [])
 
     with caplog.at_level(logging.WARNING, logger="charlie_work.process_utils"):
-        kill_orphan_pid(555)
-        kill_orphan_pid(31337)
+        kill_orphan_pid(555)  # degraded guard refuses self
+        kill_orphan_pid(31337)  # unrelated target still killed
         killed_self = kill_process_tree(555)
         killed_other = kill_process_tree(31337)
 

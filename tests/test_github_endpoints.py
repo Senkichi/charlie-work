@@ -1,3 +1,12 @@
+"""Single-endpoint wrapper tests: ``check_graphql_rate_limit``,
+``compare_diff``, ``commit_check_runs``, and ``remove_pr_label`` -- thin
+``gh``/``gh api`` calls and their return-shape contracts.
+
+Split out of ``tests/test_github.py`` (issue #1572, Track 1 shoulder) --
+bodies are verbatim relocations; shared helpers live in
+``tests/_github_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,18 +18,20 @@ from _github_fixtures import _read_fixture
 
 
 def test_check_graphql_rate_limit_parses_live_payload(tmp_path: Path) -> None:
+    """Issue #398: the rate-limit guard must parse a live ``rate_limit`` payload."""
     rate_limit_json = _read_fixture("gh_rate_limit.json")
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok(rate_limit_json)]))
 
     sufficient, remaining, reset_at = gh.check_graphql_rate_limit(threshold=1500)
 
+    # Fixture has graphql.remaining == 4114, reset is a unix timestamp.
     assert sufficient is True
     assert remaining == 4114
     assert isinstance(reset_at, int)
     assert sent(http) == [("GET", "rate_limit", None)]
 
 
-_FAR_FUTURE_RESET = "4102444800"
+_FAR_FUTURE_RESET = "4102444800"  # 2100-01-01: never "already reset" on any host clock
 
 
 def _graphql_reply_with_window(remaining: int, resource: str = "graphql"):
@@ -37,6 +48,8 @@ def _graphql_reply_with_window(remaining: int, resource: str = "graphql"):
 
 
 def test_check_graphql_rate_limit_answers_from_observed_headers(tmp_path: Path) -> None:
+    """B15: a GraphQL window seen in a recent response answers the budget check
+    without a ``rate_limit`` call."""
     http = FakeAdapter("http", [_graphql_reply_with_window(4000)])
     gh, http, _ = make_github(tmp_path, http=http)
     gh._transport_v2.send(GraphQLRequest.of("query { viewer { login } }"))
@@ -44,11 +57,12 @@ def test_check_graphql_rate_limit_answers_from_observed_headers(tmp_path: Path) 
     result = gh.check_graphql_rate_limit(threshold=1500)
 
     assert result == (True, 4000, int(_FAR_FUTURE_RESET))
-    assert len(http.api_requests) == 1
+    assert len(http.api_requests) == 1  # the GraphQL read; no rate_limit request
     assert gh.check_graphql_rate_limit(threshold=4001) == (False, 4000, int(_FAR_FUTURE_RESET))
 
 
 def test_check_graphql_rate_limit_ignores_a_window_for_another_resource(tmp_path: Path) -> None:
+    """B15: only the ``graphql`` window answers; a core window does not."""
     replies = [
         _graphql_reply_with_window(10, resource="core"),
         ok(_read_fixture("gh_rate_limit.json")),
@@ -63,6 +77,7 @@ def test_check_graphql_rate_limit_ignores_a_window_for_another_resource(tmp_path
 
 
 def test_check_graphql_rate_limit_below_threshold_returns_insufficient(tmp_path: Path) -> None:
+    """Issue #398: when remaining points are below the threshold the guard reports insufficient."""
     rate_limit_json = _read_fixture("gh_rate_limit.json")
     gh, _, _ = make_github(tmp_path, http=FakeAdapter("http", [ok(rate_limit_json)]))
 
@@ -74,6 +89,9 @@ def test_check_graphql_rate_limit_below_threshold_returns_insufficient(tmp_path:
 
 
 def test_compare_diff_hits_three_dot_compare_with_diff_media_type(tmp_path: Path) -> None:
+    """compare_diff must call the three-dot compare endpoint with the diff
+    media type Accept header (not the default JSON compare metadata), and
+    return the raw response body unwrapped from GitHubRunResult."""
     diff = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n"
     gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok(diff)]))
 
@@ -85,6 +103,9 @@ def test_compare_diff_hits_three_dot_compare_with_diff_media_type(tmp_path: Path
 
 
 def test_compare_diff_returns_none_on_failure(monkeypatch, tmp_path: Path) -> None:
+    """A failed compare (404, GC'd SHA, API error) must return None, never
+    raise — errors are returned as values, per the GitHub wrapper's pattern."""
+
     reply = ok({"message": "Not Found"}, status=404)
     gh, http, _ = make_github(
         tmp_path, http=FakeAdapter("http", [reply]), runtime=RuntimeConfig(gh_max_retries=0)
@@ -96,6 +117,9 @@ def test_compare_diff_returns_none_on_failure(monkeypatch, tmp_path: Path) -> No
 
 
 def test_commit_check_runs_wraps_rest_endpoint(tmp_path: Path) -> None:
+    """reconcile.py's aviator_stale_blocked detection needs output.summary,
+    which gh pr checks --json cannot surface (its description field is always
+    empty for App-created Check Runs) -- this is the only path that can."""
     payload = {
         "check_runs": [
             {

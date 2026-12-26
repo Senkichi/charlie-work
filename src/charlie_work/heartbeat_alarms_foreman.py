@@ -1,3 +1,12 @@
+"""Foreman alarm evaluators (issue #3123, design §10).
+
+The five foreman heartbeat checks share one definition here — a third
+stdlib-only leaf beside ``heartbeat_alarms``/``heartbeat_alarms_fleet``, so
+``scripts/heartbeat_check.py`` and the dashboard evaluate the identical
+verdicts: rows/state values already read by the caller, ``now`` injected,
+``Finding`` out. Reads nothing and never touches the clock.
+"""
+
 from __future__ import annotations
 
 import statistics
@@ -8,6 +17,9 @@ from pathlib import Path
 try:
     from charlie_work.heartbeat_alarms import Finding, anomaly_finding, ok_finding, parse_iso
 except ImportError:  # pragma: no cover - exercised by the file-path-load subprocess test
+    # Loaded by file path (scripts/heartbeat_*.py with ``charlie_work`` not
+    # importable): resolve the sibling leaf the same way, sharing the module
+    # object the loader already registered so ``Finding`` has one identity.
     import importlib.util as _ilu
     import sys as _sys
 
@@ -27,9 +39,15 @@ except ImportError:  # pragma: no cover - exercised by the file-path-load subpro
         _mod.parse_iso,
     )
 
+#: A Turn's tokens spike past this multiple of the trailing median.
 FOREMAN_TURN_SPIKE_MULTIPLIER = 3
+#: How many Turns (before the newest) form the trailing-median baseline.
 FOREMAN_TURN_MEDIAN_WINDOW = 20
+#: Stale pass = this multiple of the pass interval without a completed pass.
 FOREMAN_PASS_STALE_MULTIPLIER = 2
+#: The ``state.degraded_reasons`` member the escalation breaker writes —
+#: mirrored from ``foreman.limits.DEGRADED_BREAKER`` (ADR-0010 forbids the
+#: import; the string is the on-disk contract).
 FOREMAN_BREAKER_REASON = "breaker"
 
 
@@ -39,6 +57,15 @@ def eval_foreman_turn_tokens(
     spike_multiplier: int = FOREMAN_TURN_SPIKE_MULTIPLIER,
     window: int = FOREMAN_TURN_MEDIAN_WINDOW,
 ) -> Finding:
+    """Alarm: a Turn's tokens exceed ``spike_multiplier``x the trailing median.
+
+    ``turn_tokens`` = ``input_tokens + output_tokens`` of every
+    ``foreman_turn_completed`` event in the foreman's own events.db, oldest
+    first. The median window is the ``window`` Turns *preceding* the newest,
+    so the spike itself cannot dilute its own baseline. A zero median means
+    the prior Turns recorded no usage (pre-instrumentation or free turns) —
+    no ratio exists, so the check is quiet rather than alarmed.
+    """
     check = f"foreman-turn-tokens {name}"
     if len(turn_tokens) < 2:
         return ok_finding(check, name, f"turns={len(turn_tokens)} (need 2+ for a trailing median)")
@@ -68,6 +95,13 @@ def eval_foreman_turns_per_day(
     bound: int | None,
     now: datetime,
 ) -> Finding:
+    """Alarm: the charter's ``max_turns_per_day`` bound was reached today.
+
+    ``turns_today``/``turns_today_date`` come from the foreman's state.json
+    (the counter a Turn's bookkeeping advances); ``bound`` is
+    ``charter.bounds.max_turns_per_day`` decoded by the caller, or ``None``
+    when the charter is unreadable (the check then only reports the counter).
+    """
     check = f"foreman-turns-per-day {name}"
     today = now.astimezone(timezone.utc).strftime("%Y-%m-%d")
     facts = f"turns_today={turns_today} date={turns_today_date or 'unset'} bound={bound}"
@@ -89,6 +123,12 @@ def eval_foreman_turns_per_day(
 
 
 def eval_foreman_breaker(name: str, degraded_reasons: Sequence[str]) -> Finding:
+    """Alarm: the escalation breaker has the foreman degraded.
+
+    ``degraded_reasons`` = ``state.degraded_reasons`` from the foreman's
+    state.json; ``"breaker"`` in it means the escalation-rate trip is active
+    (new issues stay unarmed until the item is resolved or the rate drops).
+    """
     check = f"foreman-breaker {name}"
     if FOREMAN_BREAKER_REASON in degraded_reasons:
         return Finding(
@@ -105,6 +145,12 @@ def eval_foreman_breaker(name: str, degraded_reasons: Sequence[str]) -> Finding:
 
 
 def eval_foreman_state(name: str, state: str, degraded_reasons: Sequence[str]) -> Finding:
+    """Alarm: ``faulted`` is an anomaly; a non-breaker ``degraded`` is a warn.
+
+    The unattended limit degrades a foreman until its stale decision item is
+    resolved — operator action is needed but it is the limit working, not a
+    fault, so it reports WARN rather than ANOMALY.
+    """
     check = f"foreman-state {name}"
     if state == "faulted":
         return Finding(
@@ -135,6 +181,15 @@ def eval_foreman_pass_freshness(
     now: datetime,
     stale_multiplier: float = FOREMAN_PASS_STALE_MULTIPLIER,
 ) -> Finding:
+    """Alarm: no foreman pass seen for ``stale_multiplier``x its interval.
+
+    ``newest_ts`` = ``MAX(ts)`` of the fleet-level ``foreman_pass_completed``
+    events (None = the pass has never completed while foremen exist);
+    ``interval_minutes`` = ``foreman.pass_interval_minutes`` from the fleet
+    config. The caller skips this check entirely when no foremen exist, the
+    foreman layer is disabled, or the fleet is paused — in all three the
+    supervise loop legitimately never spawns the pass.
+    """
     check = "foreman-pass-freshness"
     stale_min = stale_multiplier * interval_minutes
     if newest_ts is None:

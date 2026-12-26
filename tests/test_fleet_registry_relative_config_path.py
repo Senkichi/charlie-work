@@ -1,3 +1,9 @@
+"""A relative config_path in fleet.json means repo_root/<path> for every in-package reader.
+
+Retirement already anchors it there; the live-count walker, the deprecated-key
+retirement sweep and the CI env strip must read the same file.
+"""
+
 from __future__ import annotations
 
 import json

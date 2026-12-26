@@ -1,3 +1,13 @@
+"""Shared helpers for ``test_githublike_protocol*.py`` (issue #1284 sanctions
+bare-name ``tests/_*.py`` modules for cross-test-file helper sharing, as
+distinct from banned ``test_*.py`` -> ``test_*.py`` imports).
+
+Hoisted out of ``test_githublike_protocol.py`` in Track 2 L06 (issue #1590)
+so the new ``test_githublike_protocol_l06.py`` can reuse them without
+importing from another ``test_*.py`` module. Bodies are unchanged from their
+original location -- only this module boundary is new.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -34,6 +44,14 @@ def _compatible_signature(proto_sig: inspect.Signature, concrete_sig: inspect.Si
 
 
 def _lexical_github_defs() -> set[str]:
+    """Names GitHub defines directly via ``def`` in source (AST-derived).
+
+    Mirrors the member_count ratchet's own counting rule (only direct
+    ``FunctionDef``/``AsyncFunctionDef`` children of the ``ClassDef`` body),
+    so this reflects "lexically defined" independent of whatever
+    ``_install_delegates()`` has since added via ``setattr`` -- a class-level
+    assignment is not an AST ``FunctionDef`` node and would not show up here.
+    """
     tree = parsed(Path(_github_module.__file__))
     for node in ast.walk(tree):
         if isinstance(node, ast.ClassDef) and node.name == "GitHub":
@@ -41,6 +59,11 @@ def _lexical_github_defs() -> set[str]:
                 child.name
                 for child in node.body
                 if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
+                # Dunder-shaped names (including hand-written ones like
+                # __post_init__) are excluded from this comparison the same
+                # way they are excluded from `actual` below -- both sides
+                # must apply the identical filter or a real dataclass hook
+                # like __post_init__ reads as spurious "drift".
                 and not (child.name.startswith("__") and child.name.endswith("__"))
             }
     raise AssertionError("GitHub class definition not found in charlie_work/github.py source")

@@ -1,3 +1,6 @@
+"""Fresh ``dispatch --dry-run`` must not report "would dispatch" for an issue
+the live pass excludes as dispatch-blocked. The live parametrization is the control."""
+
 from __future__ import annotations
 
 import sys
@@ -47,6 +50,7 @@ def test_fresh_dry_run_matches_live_dispatch_blocked_exclusion(
         save_state(paths.state_file, state)
 
     fake_gh = FakeGitHub()
+    # Avoid the open-PR exclusion by closing the default fixture PR.
     fake_gh.prs[0]["state"] = "CLOSED"
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=dry_run)
     result = app.dispatch(limit=1)

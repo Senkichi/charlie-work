@@ -1,3 +1,13 @@
+"""Shared fixtures for the superseded-worker reap test modules (issue #1494).
+
+Hoisted out of ``tests/test_charlie_work_superseded_worker_reap.py`` during
+the PR #1926 rework review when that module grew past the 800-line cap and
+was split into a unit-level module and a lane-integration module. The
+``tests/_*.py`` hoisted-fixture convention is the sanctioned import target
+for shared test helpers (issue #1284; test modules may not import each
+other -- see ``tests/test_zero_cross_test_import_guard.py``).
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -21,6 +31,13 @@ PRIOR_START = 1234567890.0
 
 
 class _AliveDictProbe:
+    """Host probe reading a shared ``alive`` dict lazily.
+
+    Unlike ``FakeProcessProbe`` (which snapshots its map), this reads the
+    caller's dict on every call so the fake ``kill_process_tree`` flipping a
+    pid to dead is observed by the post-kill recheck.
+    """
+
     def __init__(self, alive: dict[int, bool]) -> None:
         self._alive = alive
 
@@ -66,6 +83,20 @@ def _patch_reap_internals(
     orphans: list[dict] | None = None,
     orphan_kill_calls: list[int] | None = None,
 ) -> None:
+    """Patch every seam ``_reap_superseded_workers`` touches.
+
+    ``alive`` maps pid -> liveness; the fake ``kill_process_tree`` flips the
+    pid to dead so the post-kill recheck observes the reap. Patching the
+    module-level names ``write_gate`` delegates to keeps a real ``WriteGate``
+    under test (dry-run short-circuit included).
+
+    The stall detector is no-oped: ``_dispatch_rework_impl`` runs
+    ``_detect_and_handle_stalled_sessions`` before candidate selection, and
+    a live seeded worker would otherwise be reaped by that lane first —
+    leaving the launch-trigger helper nothing to do. Issue #1494 is exactly
+    the case the stall lane does NOT cover, so these tests isolate it.
+    """
+
     monkeypatch.setattr(
         "charlie_work.workflow._detect_and_handle_stalled_sessions",
         lambda *a, **k: [],
@@ -104,6 +135,8 @@ def _gate(tmp_path: Path, *, dry_run: bool = False) -> WriteGate:
 
 
 def _rework_app(tmp_path: Path, config: OrchestratorConfig):
+    """Issue 123 in rework_requested + open PR 456 + rework prompt on disk —
+    the standard dispatch_rework candidate fixture."""
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
     class ReworkGitHub(FakeGitHub):

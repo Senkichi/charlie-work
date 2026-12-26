@@ -1,3 +1,9 @@
+"""Phantom live-worker dispatch: blocked and stale worker-outcome handling.
+
+Continues ``test_charlie_work_dispatch_phantom.py`` (split for the file-size
+ratchet); shared fakes live in ``tests/_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -31,6 +37,7 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def _dead_probe(monkeypatch: Any) -> None:
+    """Install an all-dead host probe so liveness reads never hit the host PID table."""
     import dataclasses
 
     from charlie_work import host as host_pkg
@@ -50,8 +57,17 @@ def _run_phantom_blocked_dispatch(
     *,
     with_commits: bool = True,
 ) -> tuple[Any, Path, FakeGitHub, Any]:
+    """Dispatch over a phantom live worker (dead PID; local commits ahead of
+    origin/main unless ``with_commits=False``) whose worktree carries
+    ``outcome_payload``; returns ``(result, sidecar_path, fake_gh, paths)``."""
     from charlie_work.config import WORKER_OUTCOME_FILENAME
 
+    # Issue #2262: the phantom lane's salvage probe runs against the app's
+    # repo_root (``tmp_path`` here -- the worker's worktree lives in the
+    # ``clone`` subdir). A real repo at tmp_path lets the probe reach the
+    # conclusive ``no_commits`` verdict (branch ref provably absent) the
+    # requeue path requires; on a non-git dir the probe is inconclusive and
+    # the lane defers instead.
     _init_repo(tmp_path)
     remote, repo_root = _init_bare_remote_and_clone(tmp_path)
     if with_commits:
@@ -82,6 +98,9 @@ def _run_phantom_blocked_dispatch(
         )
 
     monkeypatch.setattr("charlie_work.claude_code.launch_claude_worker", _fake_launch)
+    # Every liveness read — the post-launch result check and the sidecar's
+    # PID through ``worker_fate.is_alive`` — goes through the one injected
+    # host probe; the all-dead fake keeps the outcome off the host PID table.
     _dead_probe(monkeypatch)
 
     config = OrchestratorConfig(worker=WorkerRoleConfig(harness="claude-code"))
@@ -145,6 +164,18 @@ def _run_phantom_blocked_dispatch(
 def test_dispatch_phantom_live_worker_preserves_sidecar_for_blocked_outcome(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """B4 (wf-review-opus.md), rule 2: a phantom live worker with local
+    commits AND a fresh ``blocked`` outcome must NOT have its sidecar reaped
+    or its labels stripped/relabeled ``automated-ready``. Before the fix, a
+    ``Blocked`` fate was neither ``Stranded`` nor ``PushedWithoutPr`` and
+    ``declared_push`` was false, so control fell through to the reap-and-
+    ``ready`` path: the sidecar the reaper lane keys salvage/escalation off
+    was destroyed, and the issue was re-queued into the identical wall it
+    had just declared itself blocked on. Preserving it here instead defers
+    to the dead-session reaper lane, which already escalates a fresh
+    ``Blocked`` fate (``workflow.py``'s ``fates.get(issue_number) ==
+    Blocked`` branch) rather than redispatching.
+    """
     result, sidecar_path, fake_gh, paths = _run_phantom_blocked_dispatch(
         tmp_path,
         monkeypatch,
@@ -159,6 +190,8 @@ def test_dispatch_phantom_live_worker_preserves_sidecar_for_blocked_outcome(
     assert result.data["phantom_live_worker_count"] == 1, repr(result.data)
     assert sidecar_path.exists(), "Sidecar must not be reaped -- the reaper lane escalates Blocked"
 
+    # Labels are NOT stripped and `ready` is NOT restored: redispatching would
+    # re-queue the issue into the identical wall it declared itself blocked on.
     assert (123, "agent:in-progress") not in fake_gh.labels_removed
     assert (123, "automated-ready") not in fake_gh.labels_removed
     assert (123, "automated-ready") not in fake_gh.labels_added
@@ -197,6 +230,15 @@ def _phantom_reasons(paths: Any) -> list[str]:
 def test_dispatch_phantom_permission_denial_blocked_is_not_deferred_to_the_reaper_lane(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #2010: the reaper lane never escalates a permission-denial
+    ``blocked`` outcome, so it is never preserved as ``declared_blocked``. But
+    the exemption must not shadow the branch evidence either: a worker with
+    local commits ahead is ``Stranded`` (the blocked claim is dropped and the
+    fate re-resolved), so its sidecar and labels are PRESERVED for the reaper
+    lane's salvage, exactly as on origin/main (wf-r5). Reaping it here would
+    strand the unpublished commits. Positive control: the sibling test above,
+    same bed with a genuine blocked reason, is preserved as declared_blocked;
+    the no-commits sibling below is reaped-and-readied."""
     _result, sidecar_path, fake_gh, paths = _run_phantom_blocked_dispatch(
         tmp_path, monkeypatch, _PERMISSION_DENIAL_BLOCKED
     )
@@ -212,6 +254,10 @@ def test_dispatch_phantom_permission_denial_blocked_is_not_deferred_to_the_reape
 def test_dispatch_phantom_permission_denial_blocked_without_commits_is_reaped(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #2010, no-commits half: an exempt permission-denial ``blocked``
+    phantom worker with nothing ahead of origin/main has nothing to salvage, so
+    it takes the ordinary reap-and-ready path (sidecar reaped, active label
+    stripped, ``automated-ready`` restored)."""
     _result, sidecar_path, fake_gh, paths = _run_phantom_blocked_dispatch(
         tmp_path, monkeypatch, _PERMISSION_DENIAL_BLOCKED, with_commits=False
     )
@@ -226,6 +272,12 @@ def test_dispatch_phantom_permission_denial_blocked_without_commits_is_reaped(
 def test_dispatch_phantom_stale_outcome_emits_worker_evidence_stale(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """B6 (wf-r2-s6): the dispatch-time phantom-worker lane resolves a fate too.
+    A ``.worker-outcome.json`` older than the phantom worker's start is ignored
+    by rule 1 and must surface as a ``worker_evidence_stale`` warning. The lane
+    resolves inside ``state_lock``, so the report happens after the lock is
+    released -- this proves it is emitted at all, and once.
+    """
     import os
 
     from charlie_work.config import WORKER_OUTCOME_FILENAME
@@ -237,6 +289,7 @@ def test_dispatch_phantom_stale_outcome_emits_worker_evidence_stale(
     outcome_path.write_text(
         json.dumps({"push_succeeded": True, "pr_created": False}), encoding="utf-8"
     )
+    # Written well before the sidecar's ``started_at`` (2026-08-10T11:15:39Z).
     before_start = datetime(2026, 8, 1, tzinfo=UTC).timestamp()
     os.utime(outcome_path, (before_start, before_start))
 

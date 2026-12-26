@@ -1,3 +1,10 @@
+"""``section_variables()`` resolution and placeholder-expansion tests.
+
+Split out of ``tests/test_prompt_sections.py`` (issue #1570, Track 1
+shoulder) -- bodies are verbatim relocations; shared helpers live in
+``tests/_prompt_sections_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import re
@@ -49,6 +56,8 @@ def test_repo_local_section_overrides_package_section_by_filename(tmp_path: Path
 
 
 def test_repo_local_dir_without_override_falls_back_to_package_sections(tmp_path: Path) -> None:
+    # tmp_path has no worker_sections/ dir at all — every section must still
+    # come from the package default.
     package_sections = section_variables()
     merged_sections = section_variables(search_dirs=(tmp_path,))
 
@@ -98,10 +107,17 @@ def test_worker_templates_reference_section_variables_in_source() -> None:
 
         assert "$section_issue_metadata" in text
         assert "$section_scope_contract" in text
+        # The extracted blocks must be gone from the template body itself —
+        # otherwise this isn't deduplication, it's just an unused partial.
         assert "Do not perform opportunistic refactors." not in text
 
 
 def test_attacker_controlled_placeholders_not_expanded() -> None:
+    """Verify that attacker-controlled values containing $placeholders are not expanded.
+
+    This is the security fix for issue #8: an issue body containing $section_* or
+    $issue_number should render as literal text, not be expanded in a second pass.
+    """
     malicious_values = {
         "issue_number": 8,
         "issue_title": "Test issue",
@@ -120,16 +136,26 @@ def test_attacker_controlled_placeholders_not_expanded() -> None:
     for template_name in ("worker.md", "worker_claude_code.md"):
         prompt = render_prompt(template_name, malicious_values)
 
+        # The literal placeholder text should appear in the prompt
         assert "$section_scope_contract" in prompt, "Expected $section_scope_contract in prompt"
         assert "$issue_number" in prompt, "Expected $issue_number in prompt"
+        # The attacker's placeholders should NOT be expanded to their values
+        # (i.e., we should NOT see "This contains [resolved section text] and 8")
         assert "This contains $section_scope_contract and $issue_number" in prompt
 
 
 def test_legitimate_partial_placeholders_still_resolve() -> None:
+    """Verify that $placeholders inside worker_sections/*.md partials still resolve.
+
+    The fix must not break the legitimate use case: partials can contain $issue_number
+    and other placeholders, which should be resolved when the partial is rendered.
+    """
     for template_name in ("worker.md", "worker_claude_code.md"):
         prompt = render_prompt(template_name, ISSUE_VALUES)
 
+        # These should be resolved from the section partials
         assert "- Number: #123" in prompt
         assert "- Solve only issue #123." in prompt
         assert "- URL: https://example.test/issues/123" in prompt
+        # No leftover $section_ placeholders
         assert "$section_" not in prompt

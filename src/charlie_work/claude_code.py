@@ -1,3 +1,20 @@
+"""Claude Code worker adapter.
+
+Codifies the emergent manual Claude Code worker pattern recorded in the
+internal extraction dossier ("Claude Code worker loop"): in
+production practice, no adapter code ever spawned a worker process — a human
+created a git worktree, copied a junctioned venv in by hand, and pasted a
+rendered prompt into an interactive ``claude`` session running in that
+worktree. The worktree checkout alone gives the session the repo's tracked
+``.claude/settings.json`` permissions and hooks for free.
+
+This module promotes that into real code: create the worktree, hand the
+rendered prompt to a headless ``claude -p`` process, and record a sidecar
+JSON per worker so the orchestrator can reconcile state without parsing logs.
+Field names intentionally mirror the sibling ``devin_shell`` adapter's
+sidecar so ``doctor``/reconcile code can treat both worker kinds uniformly.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -45,6 +62,10 @@ from .state import _canonical_started_at, utc_now
 from .subprocess_runner import RunResult, resolve_cli_binary, run_captured
 from .tee_launch import TeeLaunchError, launch_tee
 
+# Facade re-export (issue #2836 review): the tool-scope pin lives in its own
+# domain module (``tool_scope``) so new code never lands in this over-cap
+# monolith; every existing consumer (tests, doctor, sibling adapters) imports
+# it from here.
 from .tool_scope import _apply_tool_scope  # noqa: F401
 from .throttle_signatures import (
     PERMISSION_DENIED_FAILURE_KIND,
@@ -61,7 +82,35 @@ PROMPT_FILENAME = CLAUDE_CODE_PROMPT_FILENAME
 logger = logging.getLogger(__name__)
 
 
+# Provider authentication failures (issue #484): matched against the log tail
+# of api-kind sessions only — a dead/invalid API key against a custom
+# Anthropic-compatible endpoint surfaces as 401/403 or an explicit
+# authentication/invalid-api-key error. Auth failures must NOT masquerade as
+# generic throttles: they are classified as ``provider_auth`` and enter the
+# existing ``throttled_until`` cooldown so routing preflight falls back until
+# the key is fixed (a dead key will not self-heal in minutes).
+#
+# Headless permission-denial classification (issue #2010) lives in
+# ``throttle_signatures`` beside the other log-tail signatures (consumed by
+# ``worker_fate.classify_failure``); re-exported here because this module is
+# the public home consumers (workflow, doctor, tests) import it from.
+# (Listed in ``__all__`` below.)
+
+
 def worker_permission_denied(sessions_dir: Path, issue_number: int, detail: str = "") -> bool:
+    """Whether a dead claude-code worker's outcome ``detail`` or log tail shows
+    the headless permission-denial signature (issue #2010). Never raises.
+
+    The log-tail check runs through
+    ``failure_classifier.signature_match_text`` (issue #2814 rework), in
+    permission mode (round 4): in a tee'd stream-json log a ``tool_result``
+    merely *quoting* "requires approval" / "command was denied" is the worker
+    observing a denial, not the CLI surfacing one — matching it raw would
+    both suppress a real deny and manufacture a fake one. But a REAL headless
+    denial reports ``is_error: false`` in the terminal ``result`` event (and
+    the assistant's final turn), so unlike the throttle/quota matchers this
+    one admits those lines. The tail's shape comes off the whole log head and
+    the cut flag drops the slice's partial first line."""
     if is_headless_permission_denial(detail):
         return True
     try:
@@ -84,12 +133,35 @@ def worker_permission_denied(sessions_dir: Path, issue_number: int, detail: str 
     )
 
 
+# N3 (wf-review-opus.md, wf-8-review-fixes): the matching pattern itself now
+# lives in ``throttle_signatures.is_provider_auth_failure`` (single point of
+# enforcement) instead of a byte-duplicate compiled here and again in
+# ``worker_fate.py`` — see that function's docstring for the word-boundary
+# 401/403 false-positive rationale.
+#
+# Provider account suspension / insufficient-balance classification (issue
+# #1342) moved to ``worker_fate._provider_suspension_in_tail`` as part of the
+# ``classify_failure`` merge (design doc §7); the classifier itself is now
+# ``worker_fate.classify_for``, which the sidecar writer below calls.
+
+
+# Default command templates. A headless (``-p``) worker cannot answer a
+# permission prompt, so any mode that prompts for Bash (acceptEdits/default/
+# plan) leaves it able to edit but never test/commit/push (issue #2010).
+# Workers therefore default to ``bypassPermissions`` -- the same trust level
+# as the Devin shell worker they replaced -- and never to a prompting mode.
+# Reviewers get a read-only plan
+# mode by default — a reviewer's judgment stays in its verdict, never in a
+# commit to the PR's real branch (see create_review_checkout's isolation
+# guarantee, which this pairs with: no branch checkout AND no write mode).
 _WORKER_COMMAND_TEMPLATE: tuple[str, ...] = (
     "claude",
     "-p",
     "--permission-mode",
     "bypassPermissions",
 )
+# Permission modes under which a headless worker cannot run un-allow-listed
+# Bash (issue #2010). Single source for the doctor check.
 PROMPTING_PERMISSION_MODES: frozenset[str] = frozenset({"acceptEdits", "default", "plan"})
 _REVIEW_COMMAND_TEMPLATE: tuple[str, ...] = ("claude", "-p", "--permission-mode", "plan")
 
@@ -105,23 +177,30 @@ class ClaudeWorkerRecord:
     started_at: str
     log_path: str
     error: str | None = None
-    failure_kind: str | None = None
-    process_start_time: float | None = None
-    reclaimed: str | None = None
-    last_activity_at: str | None = None
-    log_bytes: int | None = None
-    attempt_ref: str | None = None
-    attempt_ahead_of_main: int | None = None
-    rate_limit_defer_until: str | None = None
-    inconclusive_probe_deferred_count: int = 0
-    session_id: str | None = None
+    failure_kind: str | None = (
+        None  # "rate_limited" | "quota_exhausted" | "provider_auth" | "budget_exceeded" | ...
+    )
+    process_start_time: float | None = None  # Unix timestamp in seconds (process creation time)
+    reclaimed: str | None = None  # WorktreeInfo.reclaimed: see the value list in worktree.py
+    last_activity_at: str | None = None  # ISO timestamp from log_path.stat().st_mtime
+    log_bytes: int | None = None  # log_path.stat().st_size
+    attempt_ref: str | None = None  # refs/charlie/attempts/issue-<n>/attempt-<k> (issue #261)
+    attempt_ahead_of_main: int | None = None  # commit count ahead of base_ref at snapshot time
+    rate_limit_defer_until: str | None = (
+        None  # ISO timestamp when the stall kill is deferred (issue #247)
+    )
+    inconclusive_probe_deferred_count: int = 0  # Signal-1 deferral counter (issue #338)
+    session_id: str | None = None  # unique session id for worktree writer marker (issue #400)
     adapter_kind: str = "claude-code"
     provider: str = ""
-    xdist_cap: str | None = None
-    uv_no_sync: str | None = None
+    xdist_cap: str | None = None  # resolved PYTEST_XDIST_AUTO_NUM_WORKERS at launch (issue #646)
+    uv_no_sync: str | None = None  # resolved UV_NO_SYNC at launch, or None if no .venv (#646)
+    # ISO timestamp of the stalled lane's one pipe-holder release for this dispatch
+    # (issue #2794). A relaunch writes a fresh record, so the marker never outlives it.
     tool_released_at: str | None = None
 
     def __post_init__(self) -> None:
+        """Enforce a canonical ISO-8601 UTC ``started_at`` at construction time."""
         canonical = _canonical_started_at(self.started_at, self.process_start_time)
         if canonical != self.started_at:
             object.__setattr__(self, "started_at", canonical)
@@ -175,10 +254,19 @@ _ADAPTER_SIDECAR_SUFFIXES: dict[str, str] = {
     "claude-cloud": "cloud",
 }
 
+# Adapter kinds whose sessions are ``ClaudeWorkerRecord`` sidecars written by
+# ``launch_claude_worker``. Callers branch on membership here -- never on a
+# hand-written ``("claude-code", "api")`` tuple -- so a new kind sharing this
+# record shape is picked up everywhere by adding one suffix above.
 CLAUDE_RECORD_KINDS: frozenset[str] = frozenset(_ADAPTER_SIDECAR_SUFFIXES)
 
 
 def _sidecar_suffix(adapter_kind: str) -> str:
+    """Return the dotted sidecar suffix for ``adapter_kind``.
+
+    This is the single mapping from adapter identity to filename suffix;
+    every sidecar path derivation in this module routes through it.
+    """
     try:
         return _ADAPTER_SIDECAR_SUFFIXES[adapter_kind]
     except KeyError as exc:
@@ -204,6 +292,14 @@ def _log_path(
 
 
 def _rotate_old_log(log_path: Path) -> None:
+    """Rename an existing log file to ``.1`` before a new launch overwrites it.
+
+    Preserves the previous session's log for post-mortem analysis when a
+    re-dispatch overwrites the same deterministic log path. Best-effort:
+    OSError is swallowed (the old log may not exist on a first dispatch, or
+    may be locked on Windows). Only one generation is kept (``.1``); an
+    existing ``.1`` file is removed first.
+    """
     if not log_path.exists():
         return
     rotated = log_path.with_suffix(log_path.suffix + ".1")
@@ -218,6 +314,12 @@ def _rotate_old_log(log_path: Path) -> None:
 def _events_path(
     sessions_dir: Path, issue_number: int, *, rework: bool = False, review: bool = False
 ) -> Path:
+    """Path to the structured events.jsonl file for Claude Code stream-json output.
+
+    This file is created only when tee_stream_json is enabled. It contains
+    structured JSONL events from Claude Code's --output-format stream-json mode,
+    enabling downstream parsing of tool_call_count, turn_count, tokens, and cost_usd.
+    """
     if review:
         suffix = "-review.events.jsonl"
     elif rework:
@@ -228,6 +330,13 @@ def _events_path(
 
 
 def iter_stream_json_events(text: str) -> Iterator[dict[str, Any]]:
+    """Yield parsed stream-json events from tee'd JSONL text.
+
+    Claude Code's ``--output-format stream-json`` emits one JSON object per
+    line. Both the plaintext ``.log`` and the ``.events.jsonl`` sidecar carry
+    this format when ``tee_stream_json`` is enabled. Non-JSON lines (plain
+    stderr noise, truncated tails) are skipped, not raised.
+    """
     for line in text.splitlines():
         line = line.strip()
         if not line.startswith("{"):
@@ -241,6 +350,19 @@ def iter_stream_json_events(text: str) -> Iterator[dict[str, Any]]:
 
 
 def extract_event_text(event: dict[str, Any]) -> str:
+    """Assistant-visible text carried by one stream-json event.
+
+    Real stream-json shapes (``--output-format stream-json``):
+
+    - ``{"type": "assistant", "message": {"content": [{"type": "text", ...}]}}``
+      — concatenates ``text`` blocks. ``thinking`` blocks are deliberately
+      excluded: they can contain draft verdicts the model later revised.
+    - ``{"type": "result", "result": "<final output text>"}``
+
+    Legacy/simplified shape (``{"type": "assistant_message", "content": ...}``
+    with string, block-list, or dict content) is still honored so any adapter
+    emitting it keeps working. Returns ``""`` for events carrying no text.
+    """
     event_type = event.get("type")
 
     if event_type == "assistant":
@@ -278,6 +400,12 @@ def extract_event_text(event: dict[str, Any]) -> str:
 
 @dataclass(frozen=True)
 class ClaudeProgress:
+    """Progress metrics parsed from Claude Code's stream-json events.
+
+    This dataclass holds cumulative counts and usage metrics extracted from
+    the events.jsonl file produced when tee_stream_json is enabled.
+    """
+
     tool_call_count: int = 0
     turn_count: int = 0
     tokens: int | None = None
@@ -285,6 +413,23 @@ class ClaudeProgress:
 
 
 def iter_claude_events(events_path: Path) -> Iterator[dict[str, Any]]:
+    """Yield parsed JSON event dicts from a Claude Code stream-json events file.
+
+    This is the single parsing primitive for ``events.jsonl``: it owns the
+    tolerant line-by-line read (partial/trailing lines and malformed JSON are
+    skipped, never raised; a missing file yields nothing). Higher-level
+    consumers — ``parse_claude_events`` (progress metrics) and
+    ``api_budget.usage_from_events`` (token usage for spend accounting) —
+    iterate this generator so the JSONL parsing logic is implemented once and
+    reused, never duplicated.
+
+    Args:
+        events_path: Path to the events.jsonl file.
+
+    Yields:
+        Each parsed JSON object that is a dict. Non-dict JSON values are
+        skipped.
+    """
     if not events_path.exists():
         return
     try:
@@ -296,14 +441,45 @@ def iter_claude_events(events_path: Path) -> Iterator[dict[str, Any]]:
                 try:
                     event = json.loads(line)
                 except json.JSONDecodeError:
+                    # Skip malformed lines (including partial trailing lines
+                    # written while the file is being appended to live).
                     continue
                 if isinstance(event, dict):
                     yield event
     except OSError:
+        # File read error — treat as no events (absence is not an error).
         return
 
 
 def parse_claude_events(events_path: Path) -> ClaudeProgress | None:
+    """Parse Claude Code's stream-json events file and extract progress metrics.
+
+    Reads the events.jsonl file via ``iter_claude_events`` (the shared parsing
+    primitive), accumulating tool_call_count and turn_count, and taking the
+    last-seen cumulative usage fields (tokens, cost_usd).
+
+    Two schemas are handled:
+
+    * The real ``--output-format stream-json`` schema: ``assistant`` events
+      carry ``message.content`` blocks (tool calls appear as ``tool_use``
+      blocks); the terminal ``result`` event reports authoritative
+      ``num_turns`` / ``total_cost_usd`` / ``usage``.
+    * A legacy/simplified schema (``tool_call`` / ``user_message`` /
+      ``assistant_message`` event types and top-level ``tokens`` / ``cost_usd``
+      fields), kept for adapters that emit it.
+
+    Tolerates partial/incomplete final lines (file is being appended to live).
+    Malformed/unparseable lines are skipped, not raised.
+
+    Returns None if the file doesn't exist (devin workers, or claude workers
+    launched without the tee_stream_json flag) — absence is a valid, non-error state.
+
+    Args:
+        events_path: Path to the events.jsonl file
+
+    Returns:
+        ClaudeProgress with accumulated metrics, or None if file doesn't exist
+    """
     tool_call_count = 0
     turn_count = 0
     tokens = None
@@ -312,6 +488,10 @@ def parse_claude_events(events_path: Path) -> ClaudeProgress | None:
     for event in iter_claude_events(events_path):
         event_type = event.get("type")
 
+        # Real stream-json schema (--output-format stream-json):
+        # assistant events carry message.content blocks; tool calls
+        # appear as tool_use blocks; the final result event reports
+        # authoritative num_turns / total_cost_usd / usage.
         if event_type == "assistant":
             turn_count += 1
             message = event.get("message")
@@ -354,6 +534,7 @@ def parse_claude_events(events_path: Path) -> ClaudeProgress | None:
                 if final_tokens:
                     tokens = final_tokens
 
+        # Legacy/simplified schema kept for adapters that emit it.
         if event_type == "tool_call":
             tool_call_count += 1
         if event_type in ("user_message", "assistant_message"):
@@ -363,6 +544,7 @@ def parse_claude_events(events_path: Path) -> ClaudeProgress | None:
         if "cost_usd" in event and isinstance(event["cost_usd"], (int, float)):
             cost_usd = float(event["cost_usd"])
 
+    # If we parsed no valid events, return None
     if tool_call_count == 0 and turn_count == 0 and tokens is None and cost_usd is None:
         return None
 
@@ -408,6 +590,13 @@ def _error_record(
     model: str = "",
     error_class: str = launch_events.LAUNCH_ERR_INTERNAL,
 ) -> ClaudeWorkerRecord:
+    """The single ClaudeWorkerRecord-with-error constructor — issue #2246's
+    launch seam. Every error record produced anywhere emits exactly one
+    ``launch_failed`` event here, so no launch path can return an error value
+    without one (or emit two). ``role`` splits the numbered ref: a reviewer's
+    ``issue_number`` field is really the PR number, so reviewer events carry
+    it as ``pr_number`` and leave ``issue_number`` unset (the linked issue is
+    not known at this layer)."""
     record = ClaudeWorkerRecord(
         issue_number=issue_number,
         branch=branch,
@@ -442,6 +631,34 @@ def _error_record(
 def _sanitize_review_command_template(
     command_template: tuple[str, ...] | None,
 ) -> tuple[str, ...]:
+    """Hard-pin the read-only reviewer posture onto ``command_template``.
+
+    A review launch must always carry ``--permission-mode plan`` — this is
+    an invariant, not a default a caller-supplied (or config-forwarded)
+    ``command_template`` can defeat. ``ClaudeCodeConfig.command`` is a single
+    field shared with worker dispatch (workers want ``acceptEdits``); if an
+    operator's worker-tuning override were honored verbatim for reviewers
+    too, it would silently grant write access to reviewer sessions,
+    defeating ``create_review_checkout``'s paired guarantee (no branch
+    checkout AND no write mode). See PR #397 round-2 review.
+
+    Every occurrence of ``--permission-mode`` is stripped from the template
+    first — the bare flag plus its following value token (if any), and any
+    token of the form ``--permission-mode=<value>`` — and a single
+    authoritative ``--permission-mode plan`` is then appended as the final
+    tokens. Removing every occurrence before appending the forced value
+    (rather than patching the first match in place) is the invariant: CLI
+    argument parsers generally apply last-flag-wins semantics, so a template
+    with duplicate ``--permission-mode`` flags (e.g. a caller-supplied
+    override appended after a legitimate one) would otherwise let a later,
+    unsanitized occurrence silently win at runtime even though the first
+    occurrence was "fixed". See PR #397 round-3 review. This only touches
+    the permission-mode flag — it does not discard the rest of the
+    template — so a caller with a legitimate reason to vary the executable
+    or other flags (e.g. a test double standing in for the ``claude``
+    binary) is not blocked, only write access is. A ``None`` template
+    resolves to the standard read-only default.
+    """
     if command_template is None:
         return _REVIEW_COMMAND_TEMPLATE
     filtered: list[str] = []
@@ -460,6 +677,21 @@ def _sanitize_review_command_template(
 
 
 def _apply_model_pin(command_template: tuple[str, ...], model: str) -> tuple[str, ...]:
+    """Hard-pin ``--model {model}`` onto ``command_template``.
+
+    Neither the worker nor the reviewer command template names a model by
+    default, so a bare ``claude -p ...`` subprocess resolves its model from
+    ambient global CLI state (e.g. whatever an interactive session on this
+    machine last set via ``/model``) rather than anything charlie-work
+    controls. That ambient state is not guaranteed to be available for
+    headless fleet dispatch — see ``ClaudeCodeConfig.model``. Every
+    occurrence of ``--model`` (bare flag + value, or ``--model=value``) is
+    stripped first and a single authoritative pin appended, mirroring
+    ``_sanitize_review_command_template``'s last-flag-wins handling of
+    ``--permission-mode``. Safe to apply uniformly to both workers and
+    reviewers: unlike ``--permission-mode``, ``--model`` has no bearing on
+    write access or the reviewer's read-only posture.
+    """
     filtered: list[str] = []
     skip_next = False
     for token in command_template:
@@ -476,6 +708,12 @@ def _apply_model_pin(command_template: tuple[str, ...], model: str) -> tuple[str
 
 
 def _apply_effort_pin(command_template: tuple[str, ...], effort: str) -> tuple[str, ...]:
+    """Hard-pin ``--effort {effort}`` onto ``command_template``.
+
+    Mirrors ``_apply_model_pin``: strips any existing ``--effort`` flag (both
+    space-separated and ``=``-joined forms) and appends a single authoritative
+    pin. An empty ``effort`` string is a no-op — the CLI uses its default.
+    """
     if not effort:
         return command_template
     filtered: list[str] = []
@@ -494,6 +732,19 @@ def _apply_effort_pin(command_template: tuple[str, ...], effort: str) -> tuple[s
 
 
 def _review_effort_arm(pr_number: int, fraction: float, salt: str) -> bool:
+    """Deterministically assign a PR to the review_effort experiment's
+    treatment arm.
+
+    Pure function of ``(pr_number, fraction, salt)`` — no ``random``/``time``
+    involved — so the same PR always lands in the same arm across rework
+    rounds and re-dispatches (arm-hopping across rounds would contaminate
+    the per-PR quality signal the experiment measures). Hashes
+    ``f"{salt}:{pr_number}"`` with sha256 and maps the first 8 bytes to a
+    uniform float in [0, 1); the PR is "treatment" iff that value is below
+    ``fraction``.
+
+    Returns True for "treatment", False for "control".
+    """
     digest = hashlib.sha256(f"{salt}:{pr_number}".encode()).digest()
     point = int.from_bytes(digest[:8], "big") / 2**64
     return point < fraction
@@ -504,6 +755,32 @@ def resolve_review_effort(
     reviewer: ReviewerRoleConfig,
     claude_code: ClaudeCodeConfig,
 ) -> tuple[str, str | None]:
+    """Resolve the ``--effort`` string for a reviewer session, plus which
+    effort_experiment arm (if any) the PR was assigned to.
+
+    Returns ``(effort, arm)``:
+      - When ``reviewer.effort_experiment_fraction <= 0.0`` (the default),
+        the experiment is disabled: ``arm`` is ``None`` and ``effort`` is
+        ``reviewer.effort`` when set, else ``claude_code.effort`` — exactly
+        the pre-experiment behavior.
+      - Otherwise, ``arm`` is ``"treatment"`` or ``"control"`` per
+        ``_review_effort_arm``, and ``effort`` is ``reviewer.effort`` for
+        treatment or ``claude_code.effort`` for control.
+
+    Only meaningful for reviewer (``review=True``) launches; callers must
+    gate on that themselves (worker launches always use ``claude_code.effort``).
+
+    Reads ``reviewer.*`` (``ReviewerRoleConfig``) exclusively -- the legacy
+    ``review_dispatch.review_effort``/``review_effort_experiment_fraction``/
+    ``review_effort_experiment_salt`` fields these mirrored under role-config
+    Phase 1's dual-accept bridge were deleted whole in Phase 2 (Track E), the
+    same deletion that removed the bridge itself. There is no fallback to a
+    ``review_dispatch`` value here for the same reason ``devin.adapter`` was
+    deleted rather than silently ignored: an old key that's still read halfway
+    is worse than one that errors loudly at load (config.py's ``validate_section``
+    already rejects any surviving ``review_dispatch.review_effort*`` key as
+    unknown before this function ever runs).
+    """
     fraction = reviewer.effort_experiment_fraction
     if fraction <= 0.0:
         return (reviewer.effort or claude_code.effort, None)
@@ -513,6 +790,13 @@ def resolve_review_effort(
 
 
 def _apply_max_turns_pin(command_template: tuple[str, ...], max_turns: int) -> tuple[str, ...]:
+    """Hard-pin ``--max-turns {max_turns}`` onto ``command_template``.
+
+    Mirrors ``_apply_model_pin``: strips any existing ``--max-turns`` flag
+    (both space-separated and ``=``-joined forms) and appends a single
+    authoritative pin. A ``max_turns`` of 0 or less is a no-op — the CLI
+    uses its default (unlimited).
+    """
     if max_turns <= 0:
         return command_template
     filtered: list[str] = []
@@ -531,12 +815,42 @@ def _apply_max_turns_pin(command_template: tuple[str, ...], max_turns: int) -> t
 
 
 def run_quota_probe(*, repo_root: Path, config: OrchestratorConfig) -> bool:
+    """Run a single, cheap, read-only Haiku-model CLI call to check whether an
+    active quota/rate-limit throttle has actually recovered (e.g. an operator
+    switched the ambient Claude Code CLI to a different subscription
+    account).
+
+    Deliberately NOT ``launch_claude_worker``: no worktree, no branch, no
+    sidecar, no Popen -- this is a single bounded, synchronous subprocess via
+    ``subprocess_runner.run_captured``, mirroring how other short-lived,
+    timeout-bounded external calls in this codebase are made (CLAUDE.md's
+    non-blocking-adapter invariant applies to worker/reviewer dispatch, not
+    to a deliberate, bounded health-check call like this one). Runs in
+    ``repo_root`` itself -- never mutates it: reuses ``_REVIEW_COMMAND_TEMPLATE``
+    (``--permission-mode plan``) capped to a single turn, so it is read-only
+    and cheap regardless of what the probe prompt asks.
+
+    Returns True ("green") only when the process exits 0 AND its combined
+    stdout+stderr shows no quota/auth/rate-limit throttle signature --
+    reusing the exact patterns ``worker_fate.classify_for`` applies to a
+    real worker's log tail (single point of enforcement, PR #262 findings
+    F1/F5) so a session that exits 0 with an embedded, in-band throttle
+    message is never misread as recovery. Never raises: ``run_captured``
+    already converts timeouts, missing binaries, and non-zero exits into a
+    ``RunResult`` value.
+    """
     probe = config.quota_probe
     command = _apply_model_pin(_REVIEW_COMMAND_TEMPLATE, probe.model)
     command = _apply_max_turns_pin(command, 1)
+    # Issue #2836: the probe gets the reviewer's tool scope so it does not pay
+    # the full default tool-schema block on a call that only exists to look
+    # at a throttle signature.
     command = _apply_tool_scope(
         command, config.claude_code.reviewer_tools, config.claude_code.isolate_mcp
     )
+    # Load no settings files: quota is account-level, so the probe needs none, and
+    # running in ``repo_root`` would otherwise fire the operator's SessionStart
+    # hooks (a git fetch + fast-forward) inside the probe's timeout.
     command = (*command, "--setting-sources", "")
     command = (resolve_cli_binary(command[0]), *command[1:])
     result = run_captured(
@@ -564,6 +878,14 @@ def _render_command(
     issue_number: int,
     branch: str,
 ) -> tuple[str, ...]:
+    # Same placeholder set as devin_shell so the two adapters' command
+    # templates are drop-in compatible: {prompt_path} {issue_number} {branch}.
+    # One literal allowance (issue #2836): the inline ``--mcp-config
+    # {"mcpServers":{}}`` token _apply_tool_scope appends carries literal
+    # braces and must pass through byte-identical, not through str.format
+    # (which would raise KeyError on `"mcpServers"` treated as field name).
+    # Everything else keeps the old format-everything behavior, including an
+    # unknown placeholder raising into the render-error record path.
     values = {
         "prompt_path": str(prompt_path),
         "issue_number": str(issue_number),
@@ -604,27 +926,154 @@ def launch_claude_worker(
     cli_pins: Callable[[tuple[str, ...]], tuple[str, ...]] | None = None,
     env_filter: Callable[[dict[str, str]], dict[str, str]] | None = None,
 ) -> ClaudeWorkerRecord:
+    """Create an isolated worktree/checkout and launch a headless Claude Code
+    worker (or reviewer) in it.
+
+    Never raises: worktree-creation failures and process-launch (``OSError``)
+    failures both come back as an error record. If the worktree was created
+    but the process failed to launch, the worktree is removed best-effort so
+    a failed launch doesn't leak a half-made worktree.
+
+    If ``rework`` is True, the worktree is created in rework mode (reuse existing
+    worktree or attach to existing branch instead of creating a new branch).
+
+    If ``review`` is True, this launches a reviewer session in its OWN
+    isolated, detached-HEAD checkout (``worktree.create_review_checkout``),
+    keyed by PR number under ``sessions_dir`` — never the worker's branch-slug
+    worktree under ``worktrees_dir``. ``head_sha`` is required in this mode
+    (the PR's live head SHA the reviewer must check out); a missing value
+    raises ``ValueError``, which — like every other failure in this
+    function — comes back as an error record rather than propagating.
+    In review mode, ``command_template`` always ends up carrying
+    ``--permission-mode plan`` (read-only) — see
+    ``_sanitize_review_command_template``. This is a hard-pinned invariant,
+    not a default: any ``--permission-mode`` value the caller supplies
+    (including one forwarded from ``ClaudeCodeConfig.command``, a field
+    shared with worker dispatch) is overridden to ``"plan"`` before launch,
+    so no config combination can grant a reviewer write access. This closes
+    the gap where an operator customizing worker behavior (e.g. uncommenting
+    the example config's ``acceptEdits`` override) would otherwise silently
+    grant write access to reviewer sessions too, defeating
+    ``create_review_checkout``'s paired guarantee (no branch checkout AND
+    no write mode). See PR #397 round-2 review. Logs/sidecars get a distinct
+    ``-review`` suffix so reviewer processes don't mix with worker processes.
+
+    If ``recovery`` is provided (a dict with state file dispatch record), this is
+    a dead-worker recovery re-dispatch. The worktree layer will inspect the
+    leftover worktree/branch and either clean it (no commits) or reuse it (has
+    commits/dirty work). Not applicable to ``review`` mode.
+
+    ``adapter_kind`` selects which sidecar suffix to write (``claude-code`` ->
+    ``issue-<n>.claude.json``, ``api`` -> ``issue-<n>.api.json``). ``provider``
+    is recorded on the sidecar but does not change the launch command in this
+    issue; it is reserved for future adapter-specific command rendering.
+
+    ``resolved_review_effort``, when provided on a ``review=True`` launch, is
+    used verbatim as the ``--effort`` pin instead of re-deriving it via
+    ``resolve_review_effort``. Callers that already computed the
+    review_effort_experiment arm at claim time (e.g. ``dispatch_reviews``,
+    which persists the arm to state/telemetry before launching) should pass
+    it through here so there is exactly ONE computation of the arm on the
+    production path, rather than two calls to the same pure function that
+    merely agree by convention. When omitted (direct callers, unit tests),
+    the effort is resolved internally as a fallback.
+
+    ``model_override``, when provided, is pinned as the ``--model`` value
+    instead of ``resolved_config.worker.model``. The api adapter
+    (``api_worker.launch_api_worker``) passes the resolved provider's model
+    here so the ``--model`` flag — which the Claude Code CLI gives precedence
+    over ``ANTHROPIC_MODEL`` — selects the provider's model rather than the
+    worker's. The reviewer launch site (``dispatch_reviews``) passes
+    ``resolved_config.reviewer.model`` here for the same reason. When
+    omitted (the default), the worker role's configured model is pinned
+    instead — the single enforcement point stays ``_apply_model_pin``, never
+    an ``adapter_kind`` branch. Model-pin safety (the 2026-07-22 ambient-
+    model outage class): whichever of ``model_override``/
+    ``resolved_config.worker.model`` is used, an empty string is replaced
+    with ``_DEFAULT_CLAUDE_MODEL`` here so ``--model`` is never pinned to an
+    empty value -- an empty ``--model <value>`` would fall through to
+    whatever ambient CLI/global state happens to be active for this
+    headless process, exactly the failure this pin exists to prevent.
+
+    ``cli_pins`` replaces the Claude ``--model``/``--effort`` pins with the
+    caller's own (``opencode_worker`` pins ``--model provider/model``); the
+    caller then owns the never-empty-model guarantee for its CLI.
+
+    ``env_filter`` rewrites the finished child environment, after the sanitized
+    base, harness defaults and ``env`` are merged, so it also removes variables
+    inherited from the orchestrator's own environment.
+
+    ``max_turns_override``, when provided on a ``review=True`` launch, is
+    pinned as the ``--max-turns`` value instead of
+    ``resolved_config.review_dispatch.review_max_turns``. Issue #1439: the
+    dispatch path resolves a structure-aware cap (raised for diffs touching
+    large files, escalated one step per consecutive turn-limit miss) and
+    passes it here so the reviewer runs with that budget rather than the flat
+    config default. When omitted (``None``), the flat config default is used
+    exactly as before -- preserving every direct caller and unit test that
+    does not opt into the structure-aware cap.
+    """
     sessions_dir.mkdir(parents=True, exist_ok=True)
     log_path = _log_path(sessions_dir, issue_number, rework=rework, review=review)
+    # Rotate the previous session's log before the new launch overwrites it.
+    # This preserves the old log for post-mortem analysis on re-dispatch.
     _rotate_old_log(log_path)
+    # Rotate the previous events.jsonl on EVERY launch, not just tee'd ones:
+    # adapters that leave tee_stream_json off (opencode) still route through
+    # this function, and the format-agnostic readers in verdict_parsing would
+    # otherwise misread an earlier round's claude/api transcript as this
+    # session's metrics and summary text. Same invariant devin_shell's
+    # unconditional rotation enforces for its launches (issue #2036).
     _events_path_old = _events_path(sessions_dir, issue_number, rework=rework, review=review)
     _rotate_old_log(_events_path_old)
     session_id = str(uuid.uuid4())
 
     if review and adapter_kind != "opencode":
+        # Hard-pinned, not a default: see _sanitize_review_command_template
+        # and PR #397 round-2 review. No caller-supplied command_template
+        # (including one forwarded from ClaudeCodeConfig.command) can result
+        # in a reviewer session running with write access. opencode carries
+        # the same guarantee in env (OPENCODE_CONFIG_CONTENT deny policy) and
+        # its own template sanitizer -- --permission-mode is invalid argv for
+        # it.
         command_template = _sanitize_review_command_template(command_template)
     elif command_template is None:
         command_template = _WORKER_COMMAND_TEMPLATE
     resolved_config = config or OrchestratorConfig()
+    # Issue #1245: the api adapter passes its provider's model so the
+    # ``--model`` flag (which the Claude Code CLI prefers over
+    # ``ANTHROPIC_MODEL``) selects the provider's model, not the worker's.
+    # Default to worker.model (role-config Phase 1.5) for every other
+    # caller — single enforcement point stays _apply_model_pin, never an
+    # adapter_kind branch. Model-pin safety (2026-07-22 ambient-model
+    # outage class): an empty resolved value (worker.model/reviewer.model
+    # may be "" -- see WorkerRoleConfig/ReviewerRoleConfig) always falls
+    # back to _DEFAULT_CLAUDE_MODEL here, so --model is never pinned empty.
     pinned_model = (
         model_override if model_override is not None else resolved_config.worker.model
     ) or _DEFAULT_CLAUDE_MODEL
+    # Issue #2246: shared context for the launch_failed event every error
+    # record below emits via _error_record -- state-dir resolution is a pure
+    # path computation (no event is written on the success path).
     launch_state_path = launch_events.state_path_for(repo_root, resolved_config)
     launch_role = "reviewer" if review else "worker"
+    # A non-Claude CLI sharing this launch path (opencode_worker) supplies its
+    # own flag pins; the Claude --model/--effort pins below would be invalid
+    # argv for it. On a review+cli_pins launch the claude review pins
+    # (--permission-mode, --effort, --max-turns, tool scope) are likewise
+    # skipped -- that adapter's read-only posture lives in its env config.
     if cli_pins is not None:
         command_template = cli_pins(command_template)
     else:
         command_template = _apply_model_pin(command_template, pinned_model)
+    # Reviewer sessions may pin their own effort independently of worker
+    # effort (empty string means fall back to claude_code.effort), optionally
+    # split into a per-PR randomized treatment/control experiment — see
+    # resolve_review_effort. Worker (non-review) launches always use
+    # claude_code.effort unconditionally. When the caller already resolved
+    # the arm at claim time (resolved_review_effort passed), use it directly
+    # so the arm is computed exactly once on the production path; only
+    # direct callers/tests that don't pass it fall back to resolving here.
     if review:
         effort = (
             resolved_review_effort
@@ -637,6 +1086,10 @@ def launch_claude_worker(
         effort = resolved_config.claude_code.effort
     if cli_pins is None:
         command_template = _apply_effort_pin(command_template, effort)
+        # Issue #2836: narrow the tool surface and (by default) drop MCP
+        # servers for every Claude launch. Skipped on the cli_pins path — that
+        # is the non-Claude CLI (opencode), where these flags are invalid and
+        # the caller owns the argv.
         _claude_code_cfg = resolved_config.claude_code
         command_template = _apply_tool_scope(
             command_template,
@@ -644,6 +1097,15 @@ def launch_claude_worker(
             _claude_code_cfg.isolate_mcp,
         )
     if review and adapter_kind != "opencode":
+        # Cap agentic turns for reviewer sessions to prevent unbounded
+        # codebase exploration and runaway token spend. 0 = unlimited.
+        # Issue #1439: ``max_turns_override`` (resolved by the dispatch path
+        # from the packet's structure multiplier + the per-PR turn-limit miss
+        # streak) takes precedence over the flat config default so a PR
+        # threading a monolith gets a raised budget. ``None`` preserves the
+        # pre-#1439 flat ``review_max_turns`` behaviour for direct callers.
+        # opencode has no --max-turns equivalent: its reviewer's turn bound is
+        # the same watchdog/reap cadence a devin-shell reviewer runs under.
         _review_max_turns = (
             max_turns_override
             if max_turns_override is not None
@@ -693,9 +1155,16 @@ def launch_claude_worker(
         return _write_record(sessions_dir, record)
     worktree = prepared.worktree
 
+    # The rework pre-merge hit a real conflict (worktree.py's
+    # _merge_update_rework_branch): the worktree still launches, but the
+    # worker must resolve it before touching the review feedback. Append the
+    # notice to this session's disposable prompt file rather than failing
+    # closed (see worktree.ReworkMergeConflict).
     if worktree.rework_conflict is not None:
         prompt_text = apply_rework_conflict_notice(prompt_text, worktree.rework_conflict)
 
+    # Issue #2289: the worktree was seeded from a throttle-killed attempt's
+    # preserved work -- tell the worker to continue it, not restart.
     if worktree.resumed_attempt is not None:
         prompt_text = apply_resume_notice(prompt_text, worktree.resumed_attempt)
 
@@ -744,17 +1213,50 @@ def launch_claude_worker(
         )
         return _write_record(sessions_dir, record)
 
+    # Resolve argv[0] to the real binary before spawning. On Windows, npm
+    # installs `claude` as a `claude.CMD` shim; `Popen(shell=False)` with the
+    # bare name goes straight to CreateProcessW, which does not do the
+    # PATHEXT-based extension search cmd.exe does, so it cannot find the shim
+    # and fails with WinError 2 (issue #487) even though `claude` runs fine
+    # from an interactive shell. resolve_cli_binary unwraps the shim to its
+    # underlying .exe (rather than stopping at shutil.which's .CMD path,
+    # which would route through cmd.exe and mangle `|`-containing args via
+    # caret-escaping — see its docstring). No-op on POSIX or for binaries
+    # that aren't npm .cmd/.bat shims (e.g. the test doubles below).
     if command:
         command = (resolve_cli_binary(command[0]), *command[1:])
 
+    # If tee_stream_json is enabled, extend the command with --output-format stream-json
+    # and set up a tee to write to both plaintext log and events file. Skipped
+    # on the cli_pins path: --output-format/--verbose are invalid argv for the
+    # non-Claude CLI (opencode emits --format json natively in its template).
     events_path = None
     if tee_stream_json and cli_pins is None:
         command = command + ("--output-format", "stream-json")
+        # The installed Claude Code CLI hard-rejects `--print` +
+        # `--output-format=stream-json` without `--verbose` ("Error: When
+        # using --print, --output-format=stream-json requires --verbose"),
+        # crashing the process before it does any work. Pair the flags
+        # unconditionally, but idempotently — a caller-supplied
+        # command_template may already carry --verbose.
         if "--verbose" not in command:
             command = command + ("--verbose",)
         events_path = _events_path(sessions_dir, issue_number, rework=rework, review=review)
 
     feed_stdin = "{prompt_path}" not in "".join(command_template)
+    # Workers inherit the orchestrator's environment, with config-provided
+    # overrides merged on top — e.g. PYTEST_XDIST_AUTO_NUM_WORKERS to bound a
+    # worker's local `pytest -n auto` so a fleet of them doesn't oversubscribe
+    # the shared host (see docs/RUNBOOK.md "Local host saturation ceiling
+    # (claude-code adapter)"). `env` is a validated mapping (see config.py).
+    # Sanitize the base environment to prevent VIRTUAL_ENV/UV_PROJECT_ENVIRONMENT
+    # leaks from the orchestrator and to isolate GitHub CLI credentials
+    # (GH_TOKEN/GITHUB_TOKEN dropped, GH_CONFIG_DIR forced to a worktree-local
+    # empty directory) so workers do not inherit the orchestrator's admin token
+    # or stored gh auth state (issue #502), and to give this session its own
+    # TMP/TEMP/TMPDIR so a concurrent session on the same host cannot collide
+    # on a shared temp path (issue #1767). To give workers a scoped GitHub
+    # token, set claude_code.worker_env={"GH_TOKEN": "<scoped-PAT>"}.
     try:
         sanitized_env = sanitize_env(worktree.path, config=config)
     except OSError as exc:
@@ -775,15 +1277,22 @@ def launch_claude_worker(
             error_class=launch_events.LAUNCH_ERR_ENV,
         )
         return _write_record(sessions_dir, record)
+    # Issue #2096: harness defaults (background tasks off) sit between the
+    # sanitized base and the operator `worker_env`.
+    # Test-ledger context: tags this worker's pytest runs; an operator worker_env key wins.
     worker_env = build_worker_env(
         sanitized_env, {**ledger_env("worker", issue_number), **(env or {})}
     )
     if env_filter is not None:
         worker_env = env_filter(worker_env)
+    # Issue #646: resolve what sanitize_env()+worker_env actually settled on,
+    # purely for the launch-time diagnostic log below (does not affect
+    # worker_env itself, which already carries the real values).
     xdist_cap, xdist_cap_source = resolve_pytest_cap(sanitized_env, env)
     uv_no_sync, uv_no_sync_source = resolve_uv_no_sync(worktree.path, sanitized_env, env)
 
     def _spawn_failed(error: str, error_class: str) -> ClaudeWorkerRecord:
+        # Shared spawn-stage failure path: teardown, error record, Sidecar.
         teardown_checkout(prepared)
         record = _error_record(
             issue_number=issue_number,
@@ -803,6 +1312,16 @@ def launch_claude_worker(
         return _write_record(sessions_dir, record)
 
     try:
+        # If tee_stream_json is enabled, the tee is a separate splitter child
+        # process (``tee_splitter.py``) that owns the pipe's read end: the
+        # worker CLI's stdout is wired to the splitter's stdin, so the pipe
+        # survives the launching supervisor process exiting (self-deploy
+        # restart, fleet pause). Destination pre-create, splitter spawn, and
+        # the stdin handoff live in ``tee_launch.launch_tee`` (issue #2814
+        # rework round 4 extraction); a TeeLaunchError here is the same
+        # pre-spawn launch error record every other launch step produces,
+        # while the WORKER spawn's OSError is re-raised into the shared
+        # handler below.
         if tee_stream_json and events_path:
             tee_result = launch_tee(
                 command=command,
@@ -817,6 +1336,7 @@ def launch_claude_worker(
                 return _spawn_failed(tee_result.error, launch_events.LAUNCH_ERR_SPAWN)
             process = tee_result.process
         else:
+            # Original behavior: direct stdout to log file
             with log_path.open("w", encoding="utf-8", errors="replace") as log_handle:
                 if feed_stdin:
                     with prompt_path.open("r", encoding="utf-8") as prompt_handle:
@@ -845,6 +1365,9 @@ def launch_claude_worker(
         return _spawn_failed(f"failed to launch claude: {exc}", launch_events.LAUNCH_ERR_SPAWN)
 
     def announce(spawned: SpawnedWorker) -> None:
+        # Issue 646: launch-time INFO log (which Adapter ran where, at what cap,
+        # when). Paired with the exit-side census, _log_worker_census in
+        # dead_worker_sweep/effects_sessions.py; join on session_id/pid/worktree.
         logger.info(
             "worker launch: adapter=%s issue=%s worktree=%s pid=%s session_id=%s "
             "xdist_cap=%s(%s) uv_no_sync=%s(%s) at=%s",
@@ -900,6 +1423,16 @@ def launch_claude_worker(
 def read_worker_records(
     sessions_dir: Path, *, adapter_kind: str | None = "claude-code"
 ) -> list[ClaudeWorkerRecord]:
+    """Load Claude adapter sidecars from ``sessions_dir``.
+
+    By default only ``claude-code`` sidecars (``issue-*.claude.json``) are
+    returned, preserving the behavior expected by existing callers. Pass
+    ``adapter_kind="api"`` to read only ``issue-*.api.json`` sidecars, or
+    ``adapter_kind=None`` to read every known adapter kind.
+
+    Malformed sidecars are skipped rather than raising — a corrupt file from
+    a crashed write must not take down reconciliation for every other worker.
+    """
     if not sessions_dir.is_dir():
         return []
     if adapter_kind is None:
@@ -928,11 +1461,23 @@ def read_worker_records(
 def probe_claude(
     repo_root: Path, *, command: tuple[str, ...] = ("claude", "--version")
 ) -> RunResult:
+    """Check the ``claude`` CLI is on PATH and runnable, for ``doctor``.
+
+    ``command`` defaults to the package-default binary so callers that do not
+    configure a custom ``claude_code.command`` get the standard probe.  Pass a
+    custom tuple to exercise a configured wrapper binary.
+
+    argv[0] is resolved through ``resolve_cli_binary`` for the same reason as
+    ``launch_claude_worker`` (issue #487): a bare ``"claude"`` on Windows
+    cannot be found by ``CreateProcessW`` since npm installs it as a
+    ``claude.CMD`` shim.
+    """
     resolved_command = (resolve_cli_binary(command[0]), *command[1:]) if command else command
     return run_captured(list(resolved_command), cwd=repo_root, timeout_seconds=15)
 
 
 def _get_process_start_time(pid: int) -> float | None:
+    """Process creation time as a Unix timestamp (delegates to ``process_utils``)."""
     return _process_utils.get_process_start_time(pid)
 
 

@@ -1,3 +1,47 @@
+"""The dead-session lane: reap dead sessions, classify their failures, update throttle state.
+
+``classify_dead_sessions`` is called from the production loop to detect provider
+throttling from worker deaths and set the cooldown window in ``state.json``. Every
+decision it makes is a pure function in ``decide_dead_sessions``; this module reads
+the world (GitHub, state, the worktree), asks, and applies the answer in the same
+order the lane always did. The no-open-PR reclaim and the open-PR rework routing
+live in ``dead_sessions_reclaim``.
+
+Also reconciles labels for dead sessions with no open PR (issue #118): a dead worker
+with no open PR is recoverable and is relabeled as dispatchable (remove active
+labels, ensure the ready label is present).
+
+Issue #252: a dead worker with a clean worktree and unpushed commits
+(completed-but-unpublished) gets its branch pushed and a PR created, and the issue
+moves to ``pr_open`` instead of being re-dispatched.
+
+Issue #266: launch-failure sidecars (``pid=None``, ``error`` set) are terminal by
+construction and are reaped immediately, reported in the returned list.
+
+Issue #295: dead or launch-failed rework sessions with an open PR and a
+request_changes verdict (or a rework prompt on disk) are restored to
+``rework_requested`` so ``dispatch_rework`` can re-select them.
+
+``persist_inconclusive_probe_counter`` (issue #343 Finding 2) controls whether this
+lane persists Signal-1's inconclusive-probe deferral counter for a not-alive,
+pid-bearing worker. It defaults to True so the function is self-sufficient when
+called on its own. ``loop()`` always runs the sibling stall lane (``run_stalled_sweep``,
+the sole writer of this counter for an ALIVE-but-stalled worker and the first lane to
+see every worker each pass) immediately before this one and passes False, so the
+counter is not incremented twice in one pass (0->1 in the stall lane, ->2 here), which
+halved the deferral grace period and opened Finding 1's pass-2 phantom-sidecar window.
+``classify_worker_health``'s own cap check reads whatever value is on the sidecar, so
+suppressing the write here never changes the DEAD-vs-deferred decision.
+
+``now`` (issue #822) is the injectable clock for the pass: it seeds the worker-health
+and probe timing and is forwarded to every throttle classification, so one instant
+serves the whole pass. It defaults to ``datetime.now(UTC)``.
+
+Collaborators that the suite patches on their defining module (``worker``,
+``worker_fate``, ``post_mortem``, ``state``, ``worker_literal_tmp``) are looked up as
+module attributes at call time.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -52,6 +96,8 @@ from .effects_rework import _reap_restore_rework_requested
 
 @dataclass(frozen=True)
 class SessionPass:
+    """Everything one sweep pass reads once and every worker shares."""
+
     sessions_dir: Path
     state_file: Path
     gh: GitHubLike
@@ -67,6 +113,13 @@ class SessionPass:
 def _open_prs_by_issue(
     gh: GitHubLike, config: OrchestratorConfig
 ) -> dict[int, list[dict[str, Any]]]:
+    """Open PRs keyed by the issue they link, for the "no open PR" guard.
+
+    Issue #1229: branch-name-derived issue numbers are validated against the
+    open-issue set so a stale branch name (e.g. ``agent/issue-709-...`` left over
+    from a merged PR, reused by an unrelated issue-less PR) cannot bind a phantom
+    open PR to a dead worker's issue and skip its escalation/salvage.
+    """
     prs = gh.pr_list()
     open_prs_by_issue: dict[int, list[dict[str, Any]]] = {}
     branch_validator = build_branch_issue_validator(gh)
@@ -85,6 +138,7 @@ def _open_prs_by_issue(
 
 
 def _escalate_launch_failure(ctx: SessionPass, w: worker.WorkerView, failure_kind: str) -> None:
+    """A deterministic launch failure with no open PR: salvage first, else escalate."""
     gh, config, write_gate, state_file = ctx.gh, ctx.config, ctx.write_gate, ctx.state_file
     try:
         issue = gh.issue_view(w.issue_number)
@@ -93,6 +147,10 @@ def _escalate_launch_failure(ctx: SessionPass, w: worker.WorkerView, failure_kin
     issue_labels = label_names(issue) if issue else set()
     active_labels = issue_labels & config.labels.active
 
+    # Issue #1130: before escalating a ``worktree_unsafe`` launch failure, attempt
+    # salvage -- redispatch found the worktree holding unpushed commits, exactly the
+    # work salvage exists to recover. Issue #807: the ``ahead_count > 0`` gate below
+    # filters shim dirt (no commits ahead) so salvage only fires for genuine commits.
     salvaged_from_unsafe = False
     if wants_unsafe_salvage(
         failure_kind,
@@ -122,7 +180,13 @@ def _escalate_launch_failure(ctx: SessionPass, w: worker.WorkerView, failure_kin
                 state_file=state_file,
                 failure_kind=failure_kind,
                 issue_title=issue.get("title") if issue else None,
+                # Issue #1241: pass the live issue so the shared supersession
+                # check's closed-issue branch fires here too.
                 issue=issue,
+                # cw#1771: read from the REAL worktree dir, never the ``repo_root``
+                # fallback passed as ``worktree_path`` above -- a stray
+                # `.worker-outcome.json` at the main checkout root must never be
+                # mistaken for this branch's drafted PR content.
                 worker_outcome=(read_worker_outcome(wt_path) if wt_path.is_dir() else None),
                 write_gate=write_gate,
             )
@@ -178,6 +242,21 @@ def _persist_failure(
     *,
     launch_failure: bool,
 ) -> None:
+    """Persist the classification and throttle window on the issue entry.
+
+    Issue #1917: the classification lands on the issue entry so the state.json-keyed
+    orphan sweep -- which runs after the sidecar is reaped -- can exempt
+    provider-throttle outcomes from its timed reap and orphan-redispatch cap.
+
+    ``launch_failure`` selects the audit-trail source; each ``persist_failure`` call
+    carries its ``source=`` as a string literal (the repo-wide audit guard), kept equal
+    to the plan's ``*_PERSIST_SOURCE`` constants by a test.
+    """
+    # The dead session's stamped role-chain entry rides the evidence so the
+    # per-repo window it arms is attributed to the ``(harness, model)`` that
+    # died, not the adapter as a whole (issue #2279). The sidecar still
+    # exists here: ``plan_dead_reap`` orders ``PersistFailure`` before
+    # ``ReapSidecar``.
     evidence = worker_fate.FailureEvidence.from_classification(
         failure_kind,
         throttled_until,
@@ -210,6 +289,7 @@ def _persist_failure(
 
 
 def _run_steps(steps: tuple[Step, ...], handlers: dict[type, Callable[[Any], None]]) -> None:
+    """Execute a decided plan in order; an unhandled step type is a wiring bug (KeyError)."""
     for step in steps:
         handlers[type(step)](step)
 
@@ -225,6 +305,7 @@ def _reap_entry(w: worker.WorkerView, failure_kind: str | None) -> dict[str, Any
 
 
 def _reap_launch_failed(ctx: SessionPass, w: worker.WorkerView, profile: Any) -> dict[str, Any]:
+    """Issue #266: a launch-failure sidecar is terminal; classify, stamp, escalate, reap."""
     config, write_gate, state_file = ctx.config, ctx.write_gate, ctx.state_file
     failure_kind: str | None = "launch_failed"
     throttled_until = None
@@ -240,6 +321,9 @@ def _reap_launch_failed(ctx: SessionPass, w: worker.WorkerView, profile: Any) ->
     _run_steps(
         steps,
         {
+            # A throttle-caused launch failure must persist its window just like the
+            # dead-session branch -- otherwise the governor relaunches straight into
+            # the same throttled provider.
             PersistFailure: lambda _: _persist_failure(
                 ctx,
                 w,
@@ -258,6 +342,8 @@ def _reap_launch_failed(ctx: SessionPass, w: worker.WorkerView, profile: Any) ->
                 state_dir=state_file.parent,
                 write_gate=ctx.write_gate,
             ),
+            # Issue #295: a launch-failed rework session must still be returned to
+            # rework_requested so its owning lane can re-dispatch it.
             RestoreRework: lambda _: _reap_restore_rework_requested(
                 state_file,
                 ctx.gh,
@@ -276,6 +362,11 @@ def _reap_launch_failed(ctx: SessionPass, w: worker.WorkerView, profile: Any) ->
 def _emit_provider_suspended(
     ctx: SessionPass, w: worker.WorkerView, failure_kind: str | None
 ) -> None:
+    """Issue #1342: a distinct error-level event on the FIRST detection of a suspension.
+
+    ``provider_suspended`` is terminal (no cooldown) and escalates on this same pass;
+    the sidecar was just reaped, so the event fires once per episode.
+    """
     with state_mod.state_lock(ctx.state_file):
         state = state_mod.load_state(ctx.state_file)
         state = ctx.write_gate.append_event(
@@ -299,11 +390,14 @@ def _emit_background_exit(
     failure_kind: str | None,
     ahead_count: int,
 ) -> None:
+    """Issue #2096: visible and countable, not a generic orphan."""
     with state_mod.state_lock(ctx.state_file):
         state = state_mod.load_state(ctx.state_file)
         state = ctx.write_gate.append_event(
             state,
             # event-consumer: audit-only -- operator-visible forensic record of a
+            # worker that exited 0 with uncommitted work (issue #2096); the
+            # reap and escalation decisions key off ``failure_kind``, not this event
             BACKGROUND_EXIT_FAILURE_KIND,
             {
                 "issue_number": w.issue_number,
@@ -324,7 +418,11 @@ def _reap_dead(
     *,
     persist_inconclusive_probe_counter: bool,
 ) -> dict[str, Any] | None:
+    """A not-alive worker: confirm death, classify, stamp, reap, then reclaim or route."""
     config, state_file = ctx.config, ctx.state_file
+    # Issue #755: the confirmed-dead decision (including the
+    # max_inconclusive_probe_deferrals grace period and counter) is owned by one
+    # helper shared with reconcile.detect_drift.
     if not worker.is_worker_confirmed_dead(
         w,
         config,
@@ -334,6 +432,8 @@ def _reap_dead(
     ):
         return None
 
+    # Inspect the worktree before classifying and relabeling: the single
+    # enforcement point for issue #252.
     worktree_path = Path(w.worktree_path)
     inspection = inspect_worktree_state(
         worktree_path,
@@ -356,6 +456,8 @@ def _reap_dead(
     )
 
     def record_post_mortem() -> None:
+        # Diagnostic; for a completed worktree its worker_blocked verdict is ignored
+        # because the worktree itself proves the work was completed.
         post_mortem.classify_and_record(
             ctx.sessions_dir, config, w, now=_host_current().clock.now()
         )
@@ -365,6 +467,8 @@ def _reap_dead(
     failure_kind: str | None = None
     throttled_until = None
     if profile is not None and profile.record_failure is not None:
+        # session_completed (issue #656): the inspection is ground truth that the
+        # session produced real work, so log-tail marker matching is skipped.
         extra = {"session_completed": True} if classification.session_completed else {}
         failure_kind, throttled_until = profile.record_failure(
             ctx.sessions_dir,
@@ -388,12 +492,14 @@ def _reap_dead(
                 throttled_until,
                 launch_failure=False,
             ),
+            # Reap the sidecar to prevent phantom sessions from PID recycling (#113).
             ReapSidecar: lambda _: w.reap_sidecar(
                 ctx.sessions_dir,
                 api_config=config.api_worker,
                 state_dir=state_file.parent,
                 write_gate=ctx.write_gate,
             ),
+            # Issue #1780: fires at most once per session: the sidecar was just reaped.
             WarnLiteralTmp: lambda _: worker_literal_tmp.emit_literal_tmp_path_warning(
                 state_file, w, ctx.write_gate
             ),
@@ -425,11 +531,20 @@ def classify_dead_sessions(
     now: datetime | None = None,
     fleet_dir_override: str | None = None,
 ) -> list[dict[str, Any]]:
+    """Check for dead sessions, classify their failures, and update throttle state.
+
+    Returns one row per reaped session. See the module docstring for the lane's
+    contract and the issues that shaped it.
+    """
     write_gate = require_write_gate(write_gate)
     now_for_health = now if now is not None else _host_current().clock.now()
 
     repo_root = getattr(gh, "repo_root", None)
     open_prs = _open_prs_by_issue(gh, config)
+    # Issue #1244: pre-compute fleet info for the cross-repo scope tripwire. The
+    # managed-repo set is derived from the fleet registry, never a hardcoded list,
+    # and computed once before the worker loop because the registry is read from disk
+    # and ``gh.name_with_owner()`` is a network call.
     ctx = SessionPass(
         sessions_dir=sessions_dir,
         state_file=state_file,
@@ -447,6 +562,8 @@ def classify_dead_sessions(
 
     reaped: list[dict[str, Any]] = []
     for w in worker.iter_workers(sessions_dir):
+        # The Adapter seam (design doc section 7): one profile lookup per worker,
+        # reused by every classification branch.
         profile = worker_fate.profile_for(w.adapter_kind)
         if w.pid is None and w.error is not None:
             reaped.append(_reap_launch_failed(ctx, w, profile))

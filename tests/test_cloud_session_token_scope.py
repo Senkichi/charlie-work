@@ -1,3 +1,11 @@
+"""The fire token reaches the watcher process and the fire request, and nothing else.
+
+A secret-store launch prefix puts the token variable into the watcher's
+environment. The watcher takes the value into its driver and removes the
+variable before any child process (git, the claude CLI and the hooks both run)
+starts.
+"""
+
 from __future__ import annotations
 
 import os
@@ -26,6 +34,9 @@ def _git(cwd: Path, *args: str) -> None:
         check=True,
         capture_output=True,
     )
+
+
+# --- take_variable --------------------------------------------------------------------
 
 
 def test_take_variable_returns_the_value_and_removes_the_variable() -> None:
@@ -65,6 +76,9 @@ def test_take_variable_of_an_unset_name_is_empty() -> None:
     assert environ == {"PATH": "p"}
 
 
+# --- the driver ------------------------------------------------------------------------
+
+
 def test_the_driver_fires_with_the_token_it_was_given_not_the_one_in_env(tmp_path: Path) -> None:
     posts: list[Mapping[str, str]] = []
 
@@ -91,7 +105,11 @@ def test_the_driver_without_a_token_fires_nothing(tmp_path: Path) -> None:
     assert posts == []
 
 
+# --- the watcher's start path ---------------------------------------------------------
+
+
 def _effective(env: Mapping[str, str] | None) -> Mapping[str, str]:
+    """What a child started with ``env`` sees: None means the parent's own environment."""
     return os.environ if env is None else env
 
 
@@ -104,6 +122,19 @@ def _holds_token(env: Mapping[str, str] | None) -> bool:
 
 @pytest.fixture(scope="module")
 def started_watcher(tmp_path_factory: pytest.TempPathFactory):
+    """Run ``watch.main`` against a real origin with an earlier unfinished session.
+
+    Returns the git environments, the CLI environments, the fire headers, the
+    visibility lookup's environments, and whether the watcher had removed the token
+    from its own process environment when it returned. The session never reports, so
+    the run ends at its deadline.
+
+    Module-scoped: the six consumers only read the one run's artifacts, so the
+    arrangement and the deadline run are paid once per module instead of once
+    per test (ledger #3827). Module fixtures run outside the function-scoped
+    git-isolation fixture, so apply its ``GIT_CONFIG_*`` values here; otherwise
+    deep Windows basetemp paths can fail object writes.
+    """
     with pytest.MonkeyPatch.context() as monkeypatch:
         result = _started_watcher_run(tmp_path_factory, monkeypatch)
     yield result
@@ -191,6 +222,7 @@ def _started_watcher_run(
 
 
 def test_started_watcher_is_module_scoped() -> None:
+    """One deadline run serves every consumer; function scope would re-run it per test."""
     marker = getattr(started_watcher, "_fixture_function_marker", None)
     assert marker is not None and marker.scope == "module"
 
@@ -201,7 +233,7 @@ def test_the_watcher_ran_the_session_to_its_deadline(started_watcher) -> None:
     assert code == watch.EXIT_TIMEOUT
     assert len(gh_envs) == 1
     assert len(git_envs) > 5
-    assert len(cli_envs) == 2
+    assert len(cli_envs) == 2  # the earlier session's stop, then this session's stop
     assert len(fires) == 1
 
 

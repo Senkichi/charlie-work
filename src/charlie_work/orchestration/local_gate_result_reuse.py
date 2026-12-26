@@ -1,3 +1,10 @@
+"""Reuse a passing suite result at the local merge gate (#2125).
+
+Split out of ``local_merge_gate.py`` (shrink-only file-size ratchet). The
+pure keying/fail-closed decision is ``local_suite_runner.reusable_gate_result``;
+this is the one ``OrchestratorApp`` delegate that acts on it.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -22,6 +29,13 @@ def _local_gate_try_reuse(
     gate_head: str | None,
     gate_base: str | None,
 ) -> bool | None:
+    """Settle the gate from a prior passing result, or return None to launch.
+
+    Must run before ``launch_suite_gate``, which scrubs the prior result. A
+    passing suite for this exact (head, base) pair settles through the normal
+    gather/decide/apply path: no new suite process, same drift check, same
+    merge bookkeeping.
+    """
     paths = local_suite_runner.suite_gate_paths(self.paths.dispatches, int(pr_key))
     reused = local_suite_runner.reusable_gate_result(
         paths, head_sha=gate_head, base_sha=gate_base, suite_argv=argv

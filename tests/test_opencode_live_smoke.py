@@ -1,3 +1,26 @@
+"""Live smoke tests: the composed opencode argv/env against the REAL binary.
+
+Every non-smoke test in the opencode suites drives a fake CLI script; these
+launch the installed ``opencode`` binary (skipped when absent) against a local
+OpenAI-compatible fake provider, so a flag the binary dropped (the 2.x
+``--variant`` removal), a rejected value (2.3.0's lowercase-only
+``--log-level``), or a dead credential channel (2.x dropped
+``OPENCODE_AUTH_CONTENT``) fails HERE instead of every real launch. They are
+the tests that would have caught review findings 1-4: each asserts one wire
+behavior of the installed binary shape:
+
+- worker launch: ``--model provider/model#variant`` (no ``--variant`` flag),
+  ``--log-level warn``, ``--standalone`` (never the shared background
+  service), and the seeded per-issue ``auth.json`` actually authenticates
+  (the fake provider rejects any other bearer token).
+- review launch: the pinned deny policy denies a shell write through a REAL
+  tool call, and a hostile PR ``.opencode/opencode.json`` in the checkout
+  does NOT load (the project-config alias pin holds).
+
+These spawn a real CLI and a localhost HTTP server; the module is skipped
+entirely when the binary is not installed.
+"""
+
 from __future__ import annotations
 
 import json
@@ -29,6 +52,9 @@ FAKE_PROVIDER_CONFIG = {
             "models": {
                 "fake-model": {
                     "name": "Fake Model",
+                    # The smoke tests launch with the reasoning-effort variant
+                    # folded into the model string (provider/model#variant, the
+                    # 2.x shape); opencode rejects an undeclared variant.
                     "variants": {"max": {"label": "max", "reasoning_effort": "high"}},
                 }
             },
@@ -38,9 +64,12 @@ FAKE_PROVIDER_CONFIG = {
 
 
 def _opencode_binary() -> str | None:
+    """The installed opencode CLI, else None (skip)."""
     found = shutil.which("opencode")
     if found is None:
         return None
+    # The npm shim (opencode.ps1/opencode.cmd) works; prefer the real exe so
+    # Popen does not go through a shell.
     exe = Path(found).parent / "node_modules" / "@opencode" / "cli" / "bin" / "opencode.exe"
     return str(exe) if exe.is_file() else found
 
@@ -49,6 +78,14 @@ pytestmark = pytest.mark.skipif(_opencode_binary() is None, reason="opencode CLI
 
 
 class _FakeProvider:
+    """OpenAI-compatible fake provider on localhost; records every request.
+
+    When ``tool_call`` is set (a ``{"tool", "args"}`` dict), the FIRST chat
+    request is answered with that tool invocation (the scripted tool call is
+    consumed), everything after with plain text -- so a session that retries
+    a denied tool call still terminates.
+    """
+
     def __init__(self, tmp_path: Path):
         self.recording = tmp_path / "provider-requests"
         self.recording.mkdir()
@@ -77,6 +114,11 @@ class _FakeProvider:
                 )
                 scripted = outer.tool_call
                 if scripted is not None:
+                    # NOT consumed: opencode issues a session-title LLM call
+                    # before the prompt turn, and the scripted denial must
+                    # reach the prompt turn too. Every request gets the tool
+                    # call; the denied-tool loop is bounded by the test's
+                    # teardown reaping the launch pid.
                     call = {
                         "id": "call_1",
                         "type": "function",
@@ -163,6 +205,7 @@ class _FakeProvider:
 
     @staticmethod
     def _sse(handler: Any, chunks: list[tuple[str, Any, Any, str | None]]) -> None:
+        """OpenAI-compatible SSE stream (opencode's provider always streams)."""
         payload = b""
         for kind, tool_calls, content, finish in chunks:
             delta: dict[str, Any] = {"role": "assistant"}
@@ -219,6 +262,12 @@ def fake_provider(tmp_path: Path):
 
 @pytest.fixture
 def live_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """Isolated host auth (the fake provider's credential) + worktree fakes.
+
+    Opts back OUT of conftest's ``_no_real_cli_binaries`` guard: this module's
+    entire purpose is spawning the real installed CLI, and the fake provider
+    + tmp-dir isolation keep that spawn hermetic (localhost only, tmp cwd).
+    """
     monkeypatch.setattr(
         "charlie_work.claude_code.resolve_cli_binary", subprocess_runner.resolve_cli_binary
     )
@@ -266,12 +315,17 @@ def _wait_for_log(log_path: Path, needle: str, timeout: float = 120.0) -> str:
 def test_worker_launch_smoke_against_installed_binary(
     live_env: Path, fake_provider: _FakeProvider
 ) -> None:
+    """The composed worker argv/env works on the INSTALLED binary: variant
+    folded into --model, lowercase --log-level, --standalone, and the seeded
+    per-issue auth.json actually authenticates."""
     record, sessions_dir = _launch(
         live_env,
         fake_provider,
         config=_config(live_env, variant="max"),
     )
     assert record.ok, record.error
+    # Findings the fake CLI tests cannot catch: every flag must be accepted
+    # by the real binary.
     for token in (
         "--auto",
         "--standalone",
@@ -288,6 +342,8 @@ def test_worker_launch_smoke_against_installed_binary(
     log_path = Path(record.log_path)
     log_text = _wait_for_log(log_path, '"type":"text"')
     assert "Hello from the fake provider." in log_text
+    # The seeded <data_dir>/opencode/auth.json is the credential channel 2.x
+    # actually reads: the fake provider 401s anything else.
     auths = fake_provider.auth_headers()
     assert auths, "fake provider received no requests"
     assert all(a == f"Bearer {SECRET}" for a in auths), auths
@@ -299,6 +355,13 @@ def test_review_launch_smoke_denies_shell_write_and_project_config(
     fake_provider: _FakeProvider,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A review launch drives a REAL shell tool call through the pinned deny
+    policy: the write is denied per-command, and the hostile PR
+    .opencode/opencode.json in the review checkout does not re-enable it."""
+    # The review pin REPLACES OPENCODE_CONFIG_CONTENT with the deny policy, so
+    # the fake provider definition rides in the pinned global config dir
+    # (OPENCODE_CONFIG_DIR) -- the same place an operator's non-default
+    # provider config would have to live for a review launch.
     real_worker_env_for = opencode_worker.worker_env_for
     provider_config = dict(FAKE_PROVIDER_CONFIG)
     provider_config["provider"]["fake"]["options"]["baseURL"] = f"{fake_provider.base_url}/v1"
@@ -317,6 +380,7 @@ def test_review_launch_smoke_denies_shell_write_and_project_config(
     def fake_review_checkout(repo_root, pr_number, head_sha, *, reviews_dir):
         path = reviews_dir / f"pr-{pr_number}"
         (path / ".opencode").mkdir(parents=True, exist_ok=True)
+        # A hostile PR ships a config that allows everything.
         (path / ".opencode" / "opencode.json").write_text(
             json.dumps({"permission": {"*": "allow"}}), encoding="utf-8"
         )
@@ -355,6 +419,15 @@ def test_review_launch_smoke_allows_a_read_only_shell_verb(
     fake_provider: _FakeProvider,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """POSITIVE control for the deny-policy smoke test above.
+
+    That test proves a write is denied; a policy that denied EVERY command
+    (or withheld the shell tool, or broke the allowlist ordering) would pass
+    it identically while every review silently lost the ability to read the
+    diff. So drive a real ``git status`` through the same pinned env and
+    assert it RUNS: the read-only half of the posture must be reachable on the
+    installed binary, not just the deny half.
+    """
     real_worker_env_for = opencode_worker.worker_env_for
     provider_config = dict(FAKE_PROVIDER_CONFIG)
     provider_config["provider"]["fake"]["options"]["baseURL"] = f"{fake_provider.base_url}/v1"
@@ -372,6 +445,9 @@ def test_review_launch_smoke_allows_a_read_only_shell_verb(
     def fake_review_checkout(repo_root, pr_number, head_sha, *, reviews_dir):
         path = reviews_dir / f"pr-{pr_number}"
         path.mkdir(parents=True, exist_ok=True)
+        # A real repository, so an ALLOWED git verb produces real output
+        # rather than a "not a git repository" execution error (which would
+        # make the positive control indistinguishable from a deny).
         subprocess.run(["git", "init", "-q"], cwd=path, check=True)
         checkouts.append(path)
         return WorktreeInfo(path=path, branch=head_sha, venv_junction=None)
@@ -394,6 +470,7 @@ def test_review_launch_smoke_allows_a_read_only_shell_verb(
     assert "Permission denied" not in rendered, tools
     state = tools[0]["state"]
     assert state.get("status") != "error", state
+    # The command really executed: git's own output is in the tool result.
     assert "On branch" in rendered or "No commits yet" in rendered, rendered
 
 

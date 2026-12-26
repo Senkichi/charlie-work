@@ -1,3 +1,15 @@
+"""Janitor external-API check: the typed Request construction arm.
+
+The ``_check_external_api_fixtures`` warning matched only argv-shaped calls
+(``<x>.run(["api", ...])``, ``gh api``, HTTP client libraries). Product code
+now reaches GitHub by building typed requests, so an added construction of
+``RestRequest(``, ``RestRequest.of(``, ``GraphQLRequest.of(``, ``JsonRead(``,
+``RunListRead(`` or ``CliRequest(`` in a product file must warn the same way.
+A request moved unchanged is cleared by naming its source line in the PR body
+with the phrase ``verbatim move from <path>.py:<line>``. The check still only
+warns; it never blocks.
+"""
+
 from __future__ import annotations
 
 import pytest
@@ -58,6 +70,7 @@ _CONSTRUCTIONS = [
 
 @pytest.mark.parametrize(("line", "named"), _CONSTRUCTIONS)
 def test_request_construction_in_product_file_warns(line: str, named: str) -> None:
+    """Each of the six typed constructions, added to a product file, warns and is named."""
     verdict = run_janitor(_green_pr(), _green_checks(), _config(), pr_diff=_product_diff(line))
 
     assert verdict.ok is True
@@ -67,6 +80,7 @@ def test_request_construction_in_product_file_warns(line: str, named: str) -> No
 
 
 def test_request_construction_split_over_lines_warns() -> None:
+    """A construction whose arguments start on the next line still warns."""
     diff = _product_diff(
         "    request = RestRequest.of(",
         '        "GET",',
@@ -81,6 +95,7 @@ def test_request_construction_split_over_lines_warns() -> None:
 
 
 def test_request_construction_in_test_file_does_not_warn() -> None:
+    """Test files stay excluded: a construction added under tests/ never warns."""
     diff = _product_diff(
         '    request = RestRequest.of("GET", "repos/{owner}/{repo}/pulls")',
         path="tests/test_example.py",
@@ -92,6 +107,7 @@ def test_request_construction_in_test_file_does_not_warn() -> None:
 
 
 def test_request_name_without_a_call_does_not_warn() -> None:
+    """Naming a request type without constructing it (isinstance, annotation) never warns."""
     diff = _product_diff(
         "    if isinstance(request, RestRequest):",
         "        typed: CliRequest | None = None",
@@ -103,6 +119,7 @@ def test_request_name_without_a_call_does_not_warn() -> None:
 
 
 def test_verbatim_move_source_line_in_body_clears_the_warning() -> None:
+    """Naming the source line of a verbatim move in the PR body suppresses the warning."""
     diff = _product_diff(
         '    request = RestRequest.of("GET", "repos/{owner}/{repo}/actions/runs")'
     )
@@ -121,6 +138,7 @@ def test_verbatim_move_source_line_in_body_clears_the_warning() -> None:
 
 
 def test_warning_text_names_the_verbatim_move_clearance() -> None:
+    """The warning tells the author how a verbatim move is cleared."""
     diff = _product_diff("    request = CliRequest(CliCommand.AUTH_STATUS)")
     verdict = run_janitor(_green_pr(), _green_checks(), _config(), pr_diff=diff)
 

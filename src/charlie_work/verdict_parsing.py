@@ -1,3 +1,16 @@
+"""Reviewer-verdict-parsing free-function family (issue #1283 Phase A).
+
+Extracted verbatim from ``workflow.py``: the free-function family that parses
+a reviewer session's raw text/JSON output into a structured verdict (fenced
+JSON extraction, stream-json event decoding, mtime-gated file fallback
+recovery), plus the reviewer-session-summary reconstruction used when no
+verdict is found and the frozen dataclass that summary returns.
+``workflow.py`` re-exports every symbol here via a facade import block
+(mirroring ``config.py``'s ``RunnerAllocationConfig`` re-export pattern and
+this repo's own ``dispatch_selection.py``/``escalation.py`` precedents), so
+existing import paths and monkeypatch targets keep working unchanged.
+"""
+
 from __future__ import annotations
 
 import json
@@ -12,10 +25,20 @@ from .claude_code import extract_event_text, iter_stream_json_events, parse_clau
 from .config import OrchestratorConfig
 from .review_harness_auth import harness_auth_evidence_from_files
 
+# Sentinel value for the terminating-cause dict when no signal could be
+# captured at all (issue #1354). The ``cause`` key inside the dict is the
+# single field the acceptance criterion requires; the rest of the dict
+# carries whatever diagnostic detail WAS recoverable.
 CAUSE_UNKNOWN: dict[str, Any] = {"cause": "unknown"}
 
+# Legacy fence regex (origin/main's, verbatim; any language tag, NOT
+# line-anchored), used only via the monotone composition in
+# ``_extract_verdict_from_text``. ``workflow.py`` re-exports this name.
 _VERDICT_FENCE_RE = re.compile(r"```(?:[a-zA-Z0-9_+-]*)\s*\n(.*?)```", re.DOTALL)
 
+# Absolute path ending in .md, as reviewers reference their summary files in
+# final output (e.g. "Full review written to `C:\...\review.md`"). Colons,
+# quotes, and whitespace terminate the match so "path:line" refs don't bleed.
 _REVIEW_MD_PATH_RE = re.compile(r"(?:[A-Za-z]:[\\/]|~[\\/]|/)[^\s`\"'<>|*?:]+\.md")
 
 _REVIEW_FALLBACK_FILE_MAX_BYTES = 1024 * 1024
@@ -24,6 +47,37 @@ _REVIEW_FALLBACK_MAX_CANDIDATES = 8
 
 
 def _validate_review_verdict(data: Any) -> dict[str, Any] | None:
+    """Validate one decoded JSON candidate as a review verdict.
+
+    A valid verdict must contain:
+
+    - ``decision`` in ``{"approved", "request_changes", "blocked"}``
+    - ``summary`` as a non-empty string, for EVERY decision including
+      ``approved`` (issue #597), and not an unfilled ``<...>`` template
+      placeholder
+    - ``required_changes``, if present, must be a list of strings. This
+      function does not require it to be non-empty: an empty or absent
+      ``required_changes`` on a ``request_changes``/``blocked`` verdict is
+      repaired downstream, at ``record_review`` (issue #792), which derives
+      it from ``summary`` or marks it ``findings_channel: "vacuous"`` when
+      nothing is derivable -- never by rejecting the verdict here. Rejecting
+      an empty ``required_changes`` at this layer would recreate the
+      unbounded re-review loop that gate is designed to avoid: see
+      ``record_review``'s derivation block and
+      ``test_record_review_never_rejects_for_empty_required_changes``.
+
+    ``approved`` used to be exempt from the non-empty-summary rule, on the
+    reasoning that ``record_review`` only rejects empty summaries where a
+    reason is actionable. That exemption is what let a contentless approval
+    through: an approval with no stated reason is indistinguishable from a
+    reviewer that never formed an opinion, and approvals are the one decision
+    that leads directly to a merge. Requiring a reason costs a reviewer one
+    sentence; not requiring it cost ten unreviewed merges. A rejected verdict
+    is fail-safe here -- the caller records no verdict and the review is
+    retried, rather than merging on a verdict nobody stands behind.
+
+    Returns the normalized verdict dict, or ``None`` if invalid.
+    """
     if not isinstance(data, dict):
         return None
 
@@ -37,6 +91,8 @@ def _validate_review_verdict(data: Any) -> dict[str, Any] | None:
     stripped_summary = summary.strip()
     if not stripped_summary:
         return None
+    # An unfilled template placeholder ("<concise summary of the review>") is
+    # prompt boilerplate that leaked into the verdict, never a real summary.
     if stripped_summary.startswith("<") and stripped_summary.endswith(">"):
         return None
 
@@ -56,6 +112,13 @@ def _validate_review_verdict(data: Any) -> dict[str, Any] | None:
 
 
 def _legacy_extract_verdict_from_text(text: str) -> dict[str, Any] | None:
+    """Extract the last valid fenced JSON verdict block from plain text.
+
+    Accepts fences with or without a ``json`` language tag, scanning from the
+    last fence (the final output) backwards.
+
+    legacy path: delete after soak when markdown_guard_disagreement stays at zero (follow-up issue).
+    """
     for match in reversed(list(_VERDICT_FENCE_RE.finditer(text))):
         candidate = match.group(1).strip()
         if not candidate:
@@ -71,6 +134,7 @@ def _legacy_extract_verdict_from_text(text: str) -> dict[str, Any] | None:
 
 
 def _scan_extract_verdict_from_text(text: str) -> dict[str, Any] | None:
+    """Last valid verdict among the fences ``markdown_fence.scan`` recognises."""
     for body in markdown_fence.fence_bodies_latest_first(text):
         candidate = body.strip()
         if not candidate:
@@ -88,6 +152,12 @@ def _scan_extract_verdict_from_text(text: str) -> dict[str, Any] | None:
 def _extract_verdict_from_text(
     text: str, *, on_disagreement: markdown_guard.DisagreementCallback | None = None
 ) -> dict[str, Any] | None:
+    """Extract the last valid fenced JSON verdict block from plain text.
+
+    Monotone: the legacy (origin/main) and scan-based extractions both run and
+    the MORE SEVERE wins (ties: legacy), so this never approves where
+    origin/main did not; a disagreement emits ``markdown_guard_disagreement``.
+    """
     return markdown_guard.choose_more_severe(
         _legacy_extract_verdict_from_text(text),
         _scan_extract_verdict_from_text(text),
@@ -98,10 +168,25 @@ def _extract_verdict_from_text(
 
 
 def _strip_fenced_blocks(text: str) -> str:
+    """Drop fenced blocks for the plaintext-log summary fallback (cosmetic, scan-only)."""
     return markdown_fence.strip_fenced_blocks(text)
 
 
 def _extract_verdict_from_stream_json(raw_text: str) -> dict[str, Any] | None:
+    """Extract a verdict from tee'd stream-json JSONL text.
+
+    With ``tee_stream_json`` enabled the sidecar log is JSONL where every
+    fence lives *inside* a JSON string (``\\n`` as escape sequences), so a
+    regex over the raw text can never match. Decode the events and accept a
+    fence ONLY from the final output: the ``result`` event's text, or —
+    absent a usable one (session killed before the result line) — the single
+    last assistant text. Never scan further back: a mid-session draft or an
+    echo of the review prompt's own few-shot example (which contains a
+    literal ``"decision": "approved"`` fence) must not be recorded as the
+    session's verdict when the reviewer produced no final one. A fence-less
+    final output returns ``None`` so the caller's no-verdict path
+    (turn-limit summary + retry) handles it as designed.
+    """
     result_text: str | None = None
     last_assistant_text: str | None = None
     for event in iter_stream_json_events(raw_text):
@@ -122,6 +207,14 @@ def _extract_verdict_from_stream_json(raw_text: str) -> dict[str, Any] | None:
 
 
 def _parse_review_verdict_from_log(log_path: Path) -> dict[str, Any] | None:
+    """Extract a fenced JSON verdict block from a reviewer's sidecar log.
+
+    Handles both log formats: plaintext logs (fences matched directly) and
+    stream-json JSONL logs produced by ``tee_stream_json`` (fences are
+    JSON-escaped inside event strings, so events are decoded first). Returns
+    the parsed dict on success, or ``None`` if no valid block is found.
+    Malformed/truncated logs and 0-byte logs both return ``None``.
+    """
     try:
         log_text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -131,6 +224,12 @@ def _parse_review_verdict_from_log(log_path: Path) -> dict[str, Any] | None:
 
 
 def _session_mtime_cutoff(started_at: str | None) -> datetime | None:
+    """Oldest mtime a file may have and still belong to the session.
+
+    ``started_at`` minus ``_REVIEW_FALLBACK_MTIME_SLACK_S``. ``None`` when
+    ``started_at`` is missing or unparseable: then there is no safe gate, and
+    callers must treat every file as stale.
+    """
     if not started_at:
         return None
     try:
@@ -147,6 +246,28 @@ def _session_mtime_cutoff(started_at: str | None) -> datetime | None:
 def _parse_review_verdict_from_events(
     events_path: Path, *, started_at: str | None
 ) -> dict[str, Any] | None:
+    """Extract a fenced JSON verdict block from a reviewer's events.jsonl.
+
+    Fallback for when ``_parse_review_verdict_from_log`` fails: the log may be
+    truncated or the verdict block split across tee buffer boundaries, but the
+    structured events.jsonl carries the assistant's text in discrete JSONL
+    lines. Decodes real stream-json events (``assistant``/``result``) as well
+    as the legacy ``assistant_message`` shape.
+
+    The file is mtime-gated to the reviewer session's ``started_at``, like
+    ``_parse_review_verdict_from_files``. ``issue-N-review.events.jsonl`` is
+    written only by the claude-code reviewer, and it is keyed by PR, not by
+    session. A devin-shell reviewer never writes one. So when a devin review
+    of the next round ends without a verdict, this path used to parse the
+    *previous* claude-code round's events file and record that old verdict
+    against the new head. The prompt quotes those findings, so they looked
+    plausible (issue #2029: eight verdicts fleet-wide on 2026-09-29).
+    A missing or unparseable ``started_at`` means there is no safe gate, so the
+    fallback is skipped.
+
+    Returns the parsed dict on success, or ``None`` if no valid block is found
+    in a file written during this session.
+    """
     cutoff = _session_mtime_cutoff(started_at)
     if cutoff is None:
         return None
@@ -164,6 +285,39 @@ def _parse_review_verdict_from_files(
     packet_dir: Path,
     started_at: str | None,
 ) -> tuple[dict[str, Any], str] | None:
+    """Last-resort verdict recovery from files the reviewer wrote (issue #566).
+
+    Reviewers sometimes write their review summary (verdict block included) to
+    a Markdown file and merely *reference* it in final output instead of
+    re-emitting the fenced JSON. Before counting a completed review as a
+    failed attempt, scan ``.md`` paths mentioned in the reviewer's decoded
+    output text, newest-mention-first.
+
+    **Nothing inside ``packet_dir`` is ever a candidate (issue #597).** Review
+    sessions launch with a hard-pinned ``--permission-mode plan`` (see
+    ``claude_code._force_review_permission_mode``), so a reviewer cannot write
+    any file, anywhere — every file in the packet directory is authored by the
+    orchestrator itself. ``review-prompt.md`` is one of them, and it embeds an
+    example verdict block. Globbing ``packet_dir`` for ``*.md`` therefore did
+    not recover reviewer verdicts; it parsed the orchestrator's own
+    instructions and recorded whatever the example said. Because the example
+    read ``"decision": "approved"``, a reviewer that emitted no verdict had an
+    approval manufactured for it, which then took the merge label. Ten PRs
+    across two repos merged unreviewed that way. ``_extract_verdict_from_stream_json``
+    already guarded against this exact echo; this path was added later and
+    bypassed that guard.
+
+    ``packet_dir`` is still taken as a parameter because it defines the
+    exclusion zone: a reviewer that *mentions* a packet path in its prose must
+    not pull the prompt back in through the mention branch either.
+
+    Every candidate is mtime-gated to the reviewer session's ``started_at``
+    (minus slack): a stale review file from a previous round must never
+    resurrect an old verdict for a new head. Without a parseable
+    ``started_at`` there is no safe gate, so no fallback is attempted.
+
+    Returns ``(verdict, source_path)`` or ``None``.
+    """
     cutoff = _session_mtime_cutoff(started_at)
     if cutoff is None:
         return None
@@ -190,6 +344,9 @@ def _parse_review_verdict_from_files(
                 seen.add(raw)
                 candidates.append(Path(raw).expanduser())
 
+    # Issue #597: the packet directory is orchestrator-authored territory (see
+    # this function's docstring). Never read anything inside it -- not via a
+    # glob, and not via a path the reviewer happened to mention in its prose.
     try:
         excluded_root = packet_dir.resolve()
     except OSError:
@@ -202,6 +359,10 @@ def _parse_review_verdict_from_files(
             return False
         return resolved == excluded_root or excluded_root in resolved.parents
 
+    # Stat-filter BEFORE capping: the cap bounds expensive file reads, and
+    # spurious path-looking mentions in the reviewer's text (nonexistent,
+    # stale, oversized) must not starve genuine candidates out of the read
+    # budget.
     readable: list[Path] = []
     for candidate in candidates:
         if _inside_packet_dir(candidate):
@@ -233,6 +394,16 @@ def _parse_review_verdict_from_files(
 
 
 def _reviewer_session_metrics(events_path: Path, verdict_source: str) -> dict[str, Any] | None:
+    """Parse reviewer session telemetry for a recorded verdict (perf/spend visibility).
+
+    Returns a dict of ``tokens``/``cost_usd``/``turn_count``/``tool_call_count``/
+    ``verdict_source`` for ``record_review`` to fold into the ``record_review``
+    event and the PR's state entry, or ``None`` when the events.jsonl sidecar
+    is missing or unparseable (devin workers, or a claude-code session launched
+    without tee_stream_json). Never raises: ``parse_claude_events`` already
+    tolerates a missing/malformed file, and a missing telemetry file must never
+    block recording the verdict itself.
+    """
     progress = parse_claude_events(events_path)
     if progress is None:
         return None
@@ -245,15 +416,51 @@ def _reviewer_session_metrics(events_path: Path, verdict_source: str) -> dict[st
     }
 
 
+# Why a reviewer session ended without a structured verdict. These are the
+# ``reason`` values on ``review_verdict_missed`` events; they have disjoint
+# remediations, so collapsing them into one label points every diagnostic at
+# the wrong fix (issue #588).
 REVIEW_MISS_TURN_LIMIT = "turn_limit_summary_posted"
 REVIEW_MISS_LAUNCH_FAILED = "launch_failed"
 REVIEW_MISS_DIED_MID_SESSION = "died_mid_session"
 
+# Default markers for _extract_review_session_summary's session-limit
+# reclassification (issue #651/#652). These are the NARROW
+# RuntimeConfig.session_limit_markers, NOT the broad throttle_error_markers:
+# a claude-code reviewer launches with tee_stream_json=True (claude_code.py),
+# making log_path and events_path byte-identical, so any marker matched
+# against the log tail is also present in the parsed assistant text. The
+# generic markers
+# in throttle_error_markers ("rate limit", "usage limit") legitimately appear
+# in this codebase's rate-limit/quota domain review commentary and would
+# false-positive on real review work. session_limit_markers contains only the
+# CLI's own specific session-limit death message phrasing, which is safe to
+# match against reviewer text. Callers pass their config's list explicitly so
+# a new session-limit phrasing only needs a config change.
 _DEFAULT_REVIEW_SESSION_LIMIT_MARKERS = OrchestratorConfig().runtime.session_limit_markers
 
 
 @dataclass(frozen=True)
 class ReviewSessionOutcome:
+    """A reviewer session that ended without producing a structured verdict.
+
+    ``did_substantial_work`` is the distinction that matters downstream: a
+    session that completed turns and then died is a PR-level outcome (the
+    review didn't fit its budget), while one that never reached its first turn
+    is an environmental failure that says nothing about the PR.
+
+    ``terminating_cause`` (issue #1354) captures whatever signal exists for
+    HOW the session ended: the ``result`` event's ``is_error`` /
+    ``api_error_status`` / ``terminal_reason`` / ``stop_reason`` / ``subtype``
+    fields when the stream-json terminal event is present, plus the process
+    exit code from the durable terminal-status record when available. When the
+    stream was cut before the ``result`` event (the observed death mode for
+    ``died_mid_session``), ``result_event`` is ``"absent"`` and the last
+    event type is recorded so a reader can distinguish a mid-turn cut from a
+    post-turn crash. When nothing could be captured at all, the dict is
+    ``{"cause": "unknown"}``.
+    """
+
     text: str
     reason: str
     turn_count: int
@@ -266,22 +473,70 @@ class ReviewSessionOutcome:
         return self.reason != REVIEW_MISS_LAUNCH_FAILED
 
 
+# Crash-comment noise suppression (issue #1269, W12). These are the only
+# two headings `_extract_review_session_summary` ever emits (see the
+# `parts = [...]` assignments below) -- they are the wire contract between
+# this emitter and two independent downstream consumers that need to
+# recognize a posted crash summary after the fact: the collector-side
+# filter in `workflow._collect_external_findings` (stops new ingestion) and
+# the render-side guard in `rework_prompts._render_required_changes_section`
+# (retroactively cleans records already persisted before the collector fix
+# shipped, or before the provenance-marker stamping fix that predates it,
+# #1242/55cecd9, existed at all). Read from these constants, never
+# re-declare the literal strings.
 REVIEW_SESSION_FAILED_HEADING = "## Reviewer session failed to start"
 REVIEW_SESSION_SUMMARY_HEADING = "## Reviewer session summary (no verdict produced)"
 
 
 def body_has_crash_signature(text: str) -> bool:
+    """True when ``text`` is (or GitHub-quotes) a reviewer-session crash summary.
+
+    Matches on a **prefix**, not a substring -- mirroring
+    ``_is_orchestrator_comment``'s rationale in ``workflow.py``: GitHub's
+    "Quote reply" inserts the quoted body as a blockquote (every line
+    prefixed with ``"> "``) above new text. A genuine human reply that
+    quotes a crash comment to discuss or dispute it would ``lstrip()`` to
+    something that does NOT start with either heading -- the heading text
+    only appears after the ``"> "`` marker, which ``lstrip()`` does not
+    strip. A substring (``in``) check would still match that quoted crash
+    heading and wrongly discard the human's reply along with it; the prefix
+    check catches the crash comment itself (which starts with the heading
+    at column 0, modulo leading blank lines) while preserving the reply.
+
+    Content-based, not marker-based, by deliberate departure from
+    ``docs/plans/rework-findings-channel.md``'s (issue #1242) "one marker,
+    no prose matching anywhere" principle: that principle governs vacuity
+    detection over the orchestrator's *own current* output, where a marker
+    is always available because the same code that would emit one is the
+    code being asked to recognize it. A crash comment posted before the
+    ``ORCHESTRATOR_COMMENT_MARKER`` provenance stamp existed carries no
+    marker to match, ever -- recognizing it is only possible by its
+    content, which is exactly what this function does. Precedented by
+    ``rescue_review.LEGACY_VACUOUS_SUMMARY``: an exact-string match against a
+    specific, known, historical placeholder, not a general classifier over
+    reviewer prose (a general classifier was evaluated and rejected for
+    ``_summary_is_vacuous``, per that function's own docstring, because it
+    misclassified genuine terse findings as content-free).
+    """
     stripped = text.lstrip()
     return stripped.startswith(REVIEW_SESSION_FAILED_HEADING) or stripped.startswith(
         REVIEW_SESSION_SUMMARY_HEADING
     )
 
 
+# Devin CLI's headless (--print, ``auto`` permission mode) rejection notice: an
+# exec the classifier does not auto-approve is auto-rejected and the whole
+# session ENDS with no result event (issue #2011). The signature lands in the
+# process log, so it is matched there.
 EXEC_REJECTED_LOG_SIGNATURE = "rejected a tool call that requires confirmation"
 CAUSE_REVIEWER_EXEC_REJECTED = "reviewer_exec_rejected"
 
 
 def _log_reports_exec_rejection(log_path: Path) -> bool:
+    """True when the reviewer's log carries Devin's exec-rejection signature.
+
+    Never raises: an unreadable/missing log is "no signal".
+    """
     try:
         text = log_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
@@ -289,6 +544,12 @@ def _log_reports_exec_rejection(log_path: Path) -> bool:
     return EXEC_REJECTED_LOG_SIGNATURE in text.lower()
 
 
+# Fields extracted from the stream-json ``result`` event's terminal payload
+# (issue #1354). These are the fields that diagnose WHY the session ended:
+# ``is_error`` / ``subtype`` / ``api_error_status`` / ``terminal_reason`` /
+# ``stop_reason``. Verified against a live Claude Code stream-json result
+# event captured from a sibling repo's issue-1736 review events.jsonl (see
+# ``tests/fixtures/claude_code_result_event_success.json``).
 _RESULT_EVENT_CAUSE_FIELDS: tuple[str, ...] = (
     "is_error",
     "subtype",
@@ -304,8 +565,39 @@ def _extract_terminating_cause(
     *,
     exit_code: int | None = None,
 ) -> dict[str, Any]:
+    """Extract whatever signal exists for HOW a reviewer session ended.
+
+    Issue #1354: ``died_mid_session`` deaths left no diagnosable cause in the
+    ``review_verdict_missed`` payload. This function reconstructs the
+    terminating condition from two sources:
+
+    1. The stream-json ``result`` event (the terminal event Claude Code
+       emits on a clean exit). When present, its ``is_error`` /
+       ``api_error_status`` / ``terminal_reason`` / ``stop_reason`` /
+       ``subtype`` fields are the authoritative cause. When absent, the
+       stream was cut before the CLI could emit its terminal event -- the
+       observed death mode for mid-session deaths -- and ``result_event``
+       is set to ``"absent"`` with the last event type recorded so a reader
+       can distinguish a mid-turn cut from a post-turn crash.
+
+    2. The process exit code (from the durable terminal-status record written
+       by ``start_terminal_status_watcher``, passed in by the caller as
+       ``exit_code``). This is the only signal when the events file is
+       missing or empty (e.g. a reviewer that crashed before its first
+       flush).
+
+    Returns ``{"cause": "unknown"}`` only when neither source yields any
+    signal. Never raises: a missing/unreadable events file or a malformed
+    result event is treated as "no signal", not an error.
+
+    The ``events_path`` is the structured ``.events.jsonl`` sidecar; the
+    ``log_path`` is the raw process log (byte-identical to ``events_path``
+    for a tee'd claude-code launch). Both are tried so the function works
+    whether the caller has the events sidecar, the raw log, or both.
+    """
     cause: dict[str, Any] = {}
 
+    # Source 1: the stream-json result event.
     result_event: dict[str, Any] | None = None
     last_event_type: str | None = None
     scanned = False
@@ -327,6 +619,10 @@ def _extract_terminating_cause(
                 last_event_type = str(etype)
             if etype == "result":
                 result_event = event
+                # Don't break here -- keep scanning so last_event_type
+                # reflects the true last event (the result event IS the
+                # last event in a clean exit, but if there are post-result
+                # system events we want to know).
 
     if result_event is not None:
         cause["result_event"] = "present"
@@ -334,18 +630,30 @@ def _extract_terminating_cause(
             if field_name in result_event:
                 cause[field_name] = result_event[field_name]
     elif scanned:
+        # Only record "absent" when we actually scanned an events file --
+        # a missing events file is not a stream cut, it's "no signal".
         cause["result_event"] = "absent"
         if last_event_type is not None:
             cause["last_event_type"] = last_event_type
 
+    # Source 2: the process exit code from the terminal-status watcher.
     if exit_code is not None:
         cause["exit_code"] = exit_code
 
+    # If we captured nothing at all, return the explicit unknown sentinel.
     if not cause:
         return dict(CAUSE_UNKNOWN)
 
+    # Always include the ``cause`` summary key the acceptance criterion
+    # requires. When a result event is present, the cause is the result
+    # event's subtype/terminal_reason; when absent, the cause is the
+    # stream-cut signal; when only an exit code is available, the cause
+    # is the exit code.
     if "cause" not in cause:
         if result_event is None and _log_reports_exec_rejection(log_path):
+            # Issue #2011: the session ran, then ended on a rejected exec.
+            # Distinct from a stream cut (and from exit_code:N, which a
+            # rejected-exec session also carries).
             cause["cause"] = CAUSE_REVIEWER_EXEC_REJECTED
         elif result_event is not None:
             terminal_reason = result_event.get("terminal_reason")
@@ -375,7 +683,63 @@ def _extract_review_session_summary(
     exit_code: int | None = None,
     harness_auth_evidence: Callable[[str], str | None] | None = None,
 ) -> ReviewSessionOutcome | None:
+    """Summarize and classify a reviewer session that produced no verdict.
+
+    When a reviewer hits the ``--max-turns`` limit (or dies for any other
+    reason after doing substantial work), the structured verdict block is
+    missing but the events.jsonl contains the assistant's analysis text and
+    tool-call metrics. This function reconstructs a human-readable summary
+    from those events so the work is not silently lost.
+
+    It also classifies *why* the verdict is missing. A session that never
+    reached its first turn did not hit a turn limit -- it never ran -- and the
+    text recovered from its log is the process's own error output, not
+    analysis. Reporting the two identically hid a 25-hour outage in which 19
+    reviewers died on a rejected argv while every signal said "turn limit"
+    (issue #588).
+
+    A session whose only output is a provider session-limit notice (e.g.
+    Claude Code's "hit your session limit") is also environmental, not a
+    PR-level outcome: ``parse_claude_events`` counts that notice as one turn,
+    so it fails the ``turn_count == 0`` check and would otherwise fall through
+    to ``REVIEW_MISS_DIED_MID_SESSION`` -- the same bucket as a session that
+    genuinely did substantial review work. That misclassification silently
+    defeats the #583 throttle-rollback guard (``did_substantial_work`` reads
+    ``reason != REVIEW_MISS_LAUNCH_FAILED`` and is persisted as
+    ``review_turn_limit_summary_posted``), letting a global session-limit
+    outage burn a PR's ``review_dispatch_attempt_count`` budget with zero
+    actual review work performed (issue #651). When the raw process log's tail
+    matches a session-limit marker AND the session made no tool calls, classify
+    as ``REVIEW_MISS_LAUNCH_FAILED`` so the rollback guard fires.
+
+    The match is against the raw process log tail (last 2048 chars), mirroring
+    the stalled-session sweep pattern at the ``log_text =
+    Path(w.log_path).read_text(...)`` call below. Because reviewer launches
+    force ``tee_stream_json=True`` (claude_code.py), ``log_path`` and
+    ``events_path`` are byte-identical -- the raw log tail IS the events
+    content, so matching against the raw tail does NOT avoid matching the
+    reviewer's own parsed assistant text (issue #652 review). The
+    false-positive protection comes from the NARROW
+    ``session_limit_markers`` list (specific CLI death-message phrasing like
+    "hit your session limit", NOT generic domain terms like "rate limit" /
+    "usage limit" that legitimately appear in this codebase's rate-limit/quota
+    review commentary), and the ``tool_call_count == 0`` guard ensures a
+    session that made any tool calls (real review actions) is never
+    reclassified regardless of what the tail contains.
+
+    ``session_limit_markers`` defaults to
+    ``RuntimeConfig.session_limit_markers`` so the marker list stays
+    config-driven (single point of enforcement in
+    ``throttle_signatures.match_throttle_tail``); callers pass their config's
+    list explicitly. ``throttle_error_markers``/``quota_error_markers`` default
+    to the ``RuntimeConfig`` sets and feed only the ``provider_error_digest``
+    leg, where broad markers are safe (``_log_died_on_provider_error``).
+
+    Returns ``None`` if the events file is missing and the log contains no
+    recoverable text (nothing to summarize).
+    """
     progress = parse_claude_events(events_path)
+    # Also try the plaintext log as a fallback for assistant text.
     assistant_texts: list[str] = []
 
     if events_path.exists():
@@ -388,6 +752,14 @@ def _extract_review_session_summary(
             if text.strip():
                 assistant_texts.append(text.strip())
 
+    # Fallback: if no events.jsonl, try the log. recover_review_log_texts
+    # decodes stream-json tees AND opencode --format json logs (the cli_pins
+    # path never tees); the prose fallback strips fenced blocks. Call sites
+    # go through the module attribute (not a from-import) so the
+    # verdict_log_extraction monkeypatch seam stays live -- the modules are
+    # mutually dependent, and a top-level from-import here would bind the
+    # partially-initialized module's attributes (ImportError/AttributeError
+    # in one import order) instead of resolving them at call time.
     oc_progress = None
     if not assistant_texts:
         try:
@@ -397,6 +769,10 @@ def _extract_review_session_summary(
         recovered, oc_progress = verdict_log_extraction.recover_review_log_texts(log_text)
         assistant_texts.extend(recovered)
         if not assistant_texts and oc_progress is not None:
+            # Recognized opencode JSONL with no assistant text or error event
+            # (killed mid-tool-call, for example): the raw-prose fallback
+            # must NOT run -- the log's non-event lines would be raw JSONL,
+            # dumped verbatim into the PR comment.
             assistant_texts.append("(the session produced no assistant text before it ended)")
         if not assistant_texts:
             stripped = _strip_fenced_blocks(log_text)
@@ -424,6 +800,9 @@ def _extract_review_session_summary(
         else _DEFAULT_REVIEW_SESSION_LIMIT_MARKERS
     )
 
+    # A session with no turns and no tool calls never reached its first turn:
+    # the process died at launch and whatever text we recovered is its error
+    # output, not reviewer analysis.
     throttle_markers = (
         throttle_error_markers
         if throttle_error_markers is not None
@@ -446,14 +825,45 @@ def _extract_review_session_summary(
             log_path, throttle_markers, quota_markers
         )
     ):
+        # An opencode reviewer with no tool calls that died on a provider
+        # throttle/quota error did no review work: environmental, not
+        # PR-level. Broad markers are safe because provider_error_digest
+        # strips every non-error record (#652's boundary). This branch sits
+        # BEFORE the turn-limit branch -- unlike the unchanged raw-tail guard
+        # below -- so a one-turn cap cannot relabel an output-less provider
+        # death as ``turn_limit_summary_posted`` and defeat #583's rollback
+        # guard. Its ``oc_progress`` gate is a type guard, redundant by
+        # construction: a non-empty digest implies a session_progress value.
         reason = REVIEW_MISS_LAUNCH_FAILED
     elif max_turns > 0 and turn_count >= max_turns:
+        # Pre-existing precedence, deliberately NOT reordered with the digest
+        # branch above: a capped claude-code session keeps classifying here.
         reason = REVIEW_MISS_TURN_LIMIT
     elif tool_call_count == 0 and verdict_log_extraction._log_tail_throttled(log_path, markers):
+        # A session with no tool calls whose raw log tail carries a provider
+        # session-limit notice died on the notice, not after review work. The
+        # notice counts as one turn, so it fails the 0/0 check above and would
+        # otherwise land in died_mid_session -- silently defeating the #583
+        # rollback guard and burning the PR's budget during a global outage
+        # (issue #651).
+        #
+        # Safe because (issue #652): (1) only the NARROW session_limit_markers
+        # are matched -- a tee'd claude-code reviewer's log IS its events
+        # content, so generic phrasing ("rate limit") would false-positive on
+        # the reviewer's own commentary; the opencode leg is the separate,
+        # broad-marker-safe digest checked above. (2) ``tool_call_count == 0``
+        # means no review work happened. This branch keeps its original place
+        # AFTER the turn-limit branch; only the opencode digest branch above
+        # moved ahead of it.
         reason = REVIEW_MISS_LAUNCH_FAILED
     else:
         reason = REVIEW_MISS_DIED_MID_SESSION
 
+    # Issue #2011: a session ended by Devin's exec rejection did run; the
+    # "failed to start" heading would be false. ``reason`` is deliberately left
+    # untouched (launch_failed / died_mid_session) because it feeds the #583
+    # rollback guard and many consumers; only the comment text and the
+    # terminating cause distinguish it.
     exec_rejected = _log_reports_exec_rejection(log_path)
 
     if exec_rejected:
@@ -486,6 +896,8 @@ def _extract_review_session_summary(
                 f"The automated reviewer ran for {turn_count} turns "
                 f"({tool_call_count} tool calls) but did not produce a structured verdict.\n"
             )
+        # Include the last few assistant messages — earlier turns are usually
+        # tool-use planning; the final messages contain the analysis.
         parts.append("\n### Recent analysis from the reviewer:\n")
 
     recent = assistant_texts[-3:]
@@ -517,10 +929,37 @@ def _extract_review_session_summary(
     )
 
 
+# Issue #1485: a verdict extracted from a dead reviewer's log/events/file
+# (verdict_source = "log", "events", or "file:<path>") was reconstructed
+# from an incomplete session, not emitted as a clean structured completion.
+# Such a verdict may contain factual claims (e.g. "already merged",
+# "duplicate", "byte-identical") that are objectively wrong because the
+# reviewer was cut off mid-analysis. A provenance caveat must accompany
+# these verdicts when they are surfaced as operator instructions, so a
+# human reading them knows to re-verify factual claims before acting on
+# a destructive-adjacent action like closing a PR.
+
+# The ``verdict_source`` values that indicate an extracted (reconstructed)
+# verdict rather than a clean structured completion. ``None`` means the
+# verdict was recorded by a direct caller (operator CLI, CI gate) with no
+# parser involved -- those are trusted. ``"log"``/``"events"``/``"file:*"``
+# all come from the reap path (``_reap_review_verdicts``) scraping a dead
+# reviewer's artifacts.
 _EXTRACTED_VERDICT_SOURCES: frozenset[str] = frozenset({"log", "events"})
 
 
 def is_extracted_verdict_source(verdict_source: str | None) -> bool:
+    """Return True when ``verdict_source`` indicates a reconstructed verdict.
+
+    A verdict with ``verdict_source`` of ``"log"``, ``"events"``, or
+    ``"file:<path>"`` was extracted from a dead reviewer's session
+    artifacts rather than emitted as a clean structured completion. Such
+    verdicts may be incomplete or contain objectively wrong factual claims
+    (issue #1485).
+
+    ``None`` (a direct operator/CI-gate call with no parser involved) is
+    NOT extracted -- those verdicts are trusted.
+    """
     if verdict_source is None:
         return False
     if verdict_source in _EXTRACTED_VERDICT_SOURCES:
@@ -529,6 +968,19 @@ def is_extracted_verdict_source(verdict_source: str | None) -> bool:
 
 
 def provenance_caveat_for(verdict_source: str | None) -> str | None:
+    """Return the provenance caveat text for an extracted verdict, or ``None``.
+
+    Issue #1485: when a review verdict was reconstructed from a partial
+    session log (``verdict_source`` = ``"log"``/``"events"``/``"file:*"``),
+    it may be incomplete or contain objectively wrong factual claims. This
+    returns a caveat string that callers should surface alongside the
+    verdict's ``required_changes`` so a human knows to re-verify before
+    acting.
+
+    Returns ``None`` for a non-extracted verdict (``verdict_source`` is
+    ``None``), so callers can conditionally render without a separate
+    ``is_extracted_verdict_source`` check.
+    """
     if not is_extracted_verdict_source(verdict_source):
         return None
     return (

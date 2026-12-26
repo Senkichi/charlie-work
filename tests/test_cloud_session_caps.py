@@ -1,3 +1,13 @@
+"""Cloud sessions are counted against their own cap, not the host's session caps.
+
+``claude-cloud`` workers run off the fleet host (``HarnessCapabilities.remote``), so
+they must not eat ``fleet.global_max_concurrent_sessions`` slots, and local workers
+must not eat the cloud cap. The cloud cap is 0 when ``cloud.enabled`` is false or
+``cloud.trigger_id`` or ``cloud.fire_token_env`` is empty (the repo has no cloud task to
+fire, or no token to fire it with), whatever ``fleet.max_concurrent_sessions_by_harness``
+says; otherwise that map's entry for the harness, else ``cloud.max_concurrent_sessions``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -52,6 +62,8 @@ def _config(
         worker=WorkerRoleConfig(
             harness=primary.harness, model=primary.model, fallbacks=tuple(fallbacks)
         ),
+        # The tree-headroom term ships ON and would clamp a 5-wide request on a small
+        # host; pin both host-load knobs to 0 so only the caps under test act.
         dispatch=DispatchConfig(
             default_limit=5,
             host_load_max_pytest_processes=0,
@@ -74,6 +86,11 @@ def _app(tmp_path: Path, config: OrchestratorConfig) -> OrchestratorApp:
 
 
 def _live(fake_host, *, cloud: int = 0, local: int = 0) -> FakeSessionCounter:
+    """Script the fleet census: ``cloud`` claude-cloud and ``local`` claude-code workers.
+
+    The total includes both, as the real walker's does; the governor is what keeps
+    the remote ones out of the host cap.
+    """
     by_kind = {k: v for k, v in {"claude-cloud": cloud, "claude-code": local}.items() if v}
     total = cloud + local
     counter = FakeSessionCounter(
@@ -90,10 +107,13 @@ def _permit(app: OrchestratorApp, requested: int = 5) -> WorkerLaunchPermit:
     return permit
 
 
+# --- the two counts are kept apart ---------------------------------------------------
+
+
 def test_remote_sessions_do_not_count_against_the_host_cap(tmp_path: Path, fake_host) -> None:
     _live(fake_host, cloud=3)
     app = _app(tmp_path, _config(LOCAL, total_cap=3))
-    with _permit(app, 3) as permit:
+    with _permit(app, 3) as permit:  # the whole host cap is free
         assert permit.max_launches == 3
         assert permit.role_selection.entry == LOCAL
         assert permit.governor.clamped_by is None
@@ -125,8 +145,11 @@ def test_local_sessions_do_not_count_against_the_cloud_cap(tmp_path: Path, fake_
     )
     with _permit(app) as permit:
         assert permit.role_selection.entry == CLOUD
-        assert permit.max_launches == 2
+        assert permit.max_launches == 2  # the whole cloud cap is free
         assert permit.governor.harness_live_counts == {"claude-cloud": 0}
+
+
+# --- the cloud cap -------------------------------------------------------------------
 
 
 def _assert_cloud_is_passed_over(
@@ -136,6 +159,7 @@ def _assert_cloud_is_passed_over(
     live: int,
     caps: Mapping[str, int] | None = None,
 ) -> None:
+    """A cloud-first chain moves to its next entry; a lone cloud entry defers."""
     _live(fake_host, cloud=live)
     chained = _app(tmp_path / "chained", _config(CLOUD, LOCAL, cloud=cloud, caps=caps))
     with _permit(chained) as permit:
@@ -271,12 +295,15 @@ def test_explicit_per_harness_cap_overrides_the_section_default(tmp_path: Path, 
         ),
     )
     with _permit(_app(tmp_path, config)) as permit:
-        assert permit.role_selection.entry == LOCAL
+        assert permit.role_selection.entry == LOCAL  # one live, explicit cap 1: full
         assert permit.governor.harness_caps == {"claude-cloud": 1}
     _live(fake_host, cloud=0)
     with _permit(_app(tmp_path / "again", config)) as permit:
         assert permit.role_selection.entry == CLOUD
-        assert permit.max_launches == 1
+        assert permit.max_launches == 1  # not the section's 5
+
+
+# --- the one cap reader ----------------------------------------------------------------
 
 
 def test_a_chain_without_a_remote_harness_reads_no_cloud_cap() -> None:
@@ -329,6 +356,9 @@ def test_an_unusable_cloud_reads_cap_zero_whatever_the_map_says(cloud: CloudConf
 def test_the_explicit_map_entry_wins_and_other_entries_pass_through() -> None:
     config = _config(CLOUD, caps={"claude-cloud": 1, "devin-shell": 2})
     assert effective_harness_caps(config) == {"claude-cloud": 1, "devin-shell": 2}
+
+
+# --- a harness whose every cap is zero needs no fleet accounting ---------------------
 
 
 def _refuse_the_lock(_fleet_dir_override: str | None) -> None:
@@ -394,7 +424,11 @@ def test_remoteness_is_read_from_the_registry_not_from_a_name(
     assert host_live_count(7, {"elsewhere": 3, "claude-code": 2}) == 4
 
 
+# --- a cap-0 first entry in the lock-free gates ------------------------------------------
+
+
 def _cap0_chain_app(tmp_path: Path, *, total_cap: int = 0) -> OrchestratorApp:
+    """Cloud first, but unusable in this repo: its effective ceiling is exactly 0."""
     cloud = CloudConfig(trigger_id="task-1")
     config = _config(CLOUD, LOCAL, cloud=cloud, total_cap=total_cap)
     app = _app(tmp_path, config)
@@ -448,7 +482,7 @@ def test_empty_pass_reports_the_local_harness_fleet_throttle_window(
 ) -> None:
     _live(fake_host)
     app = _cap0_chain_app(tmp_path / "launching")
-    app.gh.issues = []
+    app.gh.issues = []  # the empty-pass lane: no ready issue can launch
     peer = _cap0_chain_app(tmp_path / "peer")
     fleet = Path(str(app.fleet_dir_override))
     fleet.mkdir(parents=True, exist_ok=True)
@@ -504,15 +538,20 @@ def test_a_tier_label_skips_a_cap0_family_entry_and_serves_the_local_one(
     assert tiered == [(LOCAL, "sonnet")]
 
 
+# --- the host count --------------------------------------------------------------------
+
+
 def test_host_live_count_leaves_out_remote_kinds_and_ghosts_stay_in() -> None:
+    # 6 live: 2 cloud, 3 local sidecars, 1 ghost (counted in the total, never in a kind).
     assert host_live_count(6, {"claude-cloud": 2, "claude-code": 3}) == 4
     assert host_live_count(0, {}) == 0
-    assert host_live_count(2, {"claude-cloud": 5}) == 0
+    assert host_live_count(2, {"claude-cloud": 5}) == 0  # never negative
 
 
 def test_the_census_total_still_counts_remote_sessions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Self-deploy and boot repair defer on this total: the watcher runs from the venv."""
     from charlie_work import live_session_count
 
     class _View:

@@ -1,3 +1,9 @@
+"""Now page review fixes: staleness, layout, numerals, controls, landmarks, alerts.
+
+Structure and CSS-rule tests (no browser); the staleness rule itself runs under node when
+node is on PATH. Pixels are checked by the screenshot pass, not here.
+"""
+
 from __future__ import annotations
 
 import json
@@ -23,6 +29,7 @@ def _css(name: str) -> str:
 
 
 def _rules(css: str, media: str | None = None) -> list[tuple[list[str], str]]:
+    """(selectors, declarations) of top-level rules, or of the rules in one @media block."""
     if media is not None:
         start = css.index(f"@media {media}")
         depth, i = 0, css.index("{", start)
@@ -40,6 +47,7 @@ def _rules(css: str, media: str | None = None) -> list[tuple[list[str], str]]:
 
 
 def _decl(css: str, selector: str, prop: str, media: str | None = None) -> str | None:
+    """The last value ``prop`` gets from a rule naming ``selector`` exactly."""
     value = None
     for sels, body in _rules(css, media):
         if selector in sels:
@@ -49,6 +57,9 @@ def _decl(css: str, selector: str, prop: str, media: str | None = None) -> str |
     return value
 
 
+# ---- (1) client-side staleness -------------------------------------------------------
+
+
 def test_page_carries_the_stable_status_region_and_poll_interval() -> None:
     page = _page()
     tags = _parse(page).tags
@@ -56,7 +67,7 @@ def test_page_carries_the_stable_status_region_and_poll_interval() -> None:
     assert region == [
         {"id": "client-status", "class": "client-status", "role": "status", "aria-live": "polite"}
     ]
-    assert page.index('id="client-status"') < page.index('id="now"')
+    assert page.index('id="client-status"') < page.index('id="now"')  # outside the swap
     assert 'data-poll="15"' in render_fragment(ModelState(model=_model()), 15)
     scripts = [a["src"] for t, a in tags if t == "script"]
     assert scripts.index("/static/staleness.js") < scripts.index("/static/dashboard.js")
@@ -69,13 +80,22 @@ def test_dashboard_js_wires_every_htmx_failure_event_and_success() -> None:
     assert re.search(r'addEventListener\("htmx:afterSwap", function \(\) \{ pollOk\(\)', js)
     assert "setInterval(checkStale, 1000)" in js
     css = _css("now.css")
-    assert "html.is-stale #now .n" in css
+    assert "html.is-stale #now .n" in css  # the class the JS toggles mutes the numbers
 
 
 _NODE = shutil.which("node")
 
 
 def _node_eval(script: str) -> subprocess.CompletedProcess[str]:
+    """``node -e`` once; on a first-spawn timeout, retry once under a longer budget.
+
+    A first-touch exec of node.exe on a hosted windows-latest runner can outlast
+    the normal budget (cold binary, Defender scan, shard CPU contention) -- the
+    30 s spawn timed out once in 383 CI-context executions (issue #2740). The
+    killed spawn leaves the OS and AV caches warm, so a single retry covers the
+    slow-exec tail. A second ``TimeoutExpired`` propagates: a node that still
+    cannot answer is a real failure, never something to skip.
+    """
     try:
         return subprocess.run([_NODE, "-e", script], capture_output=True, text=True, timeout=30)
     except subprocess.TimeoutExpired:
@@ -84,6 +104,13 @@ def _node_eval(script: str) -> subprocess.CompletedProcess[str]:
 
 @pytest.fixture(scope="module")
 def _staleness_js_api() -> dict[str, object]:
+    """The ``staleness.js`` API evaluated once under node, shared by the module.
+
+    Booting the interpreter dominates the assertions: on hosted windows-latest a
+    first-touch exec of node.exe costs seconds (cold binary, AV, shard load), so
+    the spawn belongs to module setup, not to one test's call time. Keep the
+    spawn here for any future node-backed check in this module.
+    """
     if _NODE is None:
         pytest.skip("node not on PATH")
     path = static_dir_traversable().joinpath("staleness.js")
@@ -104,6 +131,7 @@ def _staleness_js_api() -> dict[str, object]:
 
 
 def test_node_eval_retries_once_on_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A first-spawn timeout earns one retry under a longer budget (issue #2740)."""
     timeouts: list[float] = []
 
     def fake_run(cmd: list[object], **kwargs: object) -> subprocess.CompletedProcess[str]:
@@ -118,6 +146,8 @@ def test_node_eval_retries_once_on_timeout(monkeypatch: pytest.MonkeyPatch) -> N
 
 
 def test_node_eval_second_timeout_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A spawn that times out twice is a real setup error, not a silent skip."""
+
     def always_timeout(cmd: list[object], **kwargs: object) -> subprocess.CompletedProcess[str]:
         raise subprocess.TimeoutExpired(cmd=cmd, timeout=kwargs["timeout"])
 
@@ -129,12 +159,15 @@ def test_node_eval_second_timeout_propagates(monkeypatch: pytest.MonkeyPatch) ->
 @pytest.mark.skipif(_NODE is None, reason="node not on PATH")
 def test_staleness_rule_under_node(_staleness_js_api: dict[str, object]) -> None:
     out = _staleness_js_api
-    assert out["fresh"] is None
+    assert out["fresh"] is None  # exactly 2x poll: still fresh
     assert out["stale"] == {"since": 0, "unreachable": False}
     assert out["down"] == {"since": 1000, "unreachable": True}
-    assert out["oldFail"] == {"since": 60000, "unreachable": False}
-    assert out["badPoll"] == {"since": 0, "unreachable": False}
+    assert out["oldFail"] == {"since": 60000, "unreachable": False}  # fail before last ok
+    assert out["badPoll"] == {"since": 0, "unreachable": False}  # falls back to 20s
     assert out["msg"].startswith("Not updating — last update 14:26:12")
+
+
+# ---- (2) layout: fills the window, one column below 1151px ----------------------------------
 
 
 def test_wide_layout_is_exactly_the_window_high_with_the_needs_list_scrolling() -> None:
@@ -142,7 +175,7 @@ def test_wide_layout_is_exactly_the_window_high_with_the_needs_list_scrolling() 
     assert _decl(css, ".grid", "grid-template-areas") == '"needs progress" "needs flow"'
     assert _decl(css, ".shell", "height", "(min-width: 1151px)") == "100vh"
     assert _decl(css, ".list", "overflow") == "auto" and _decl(css, ".list", "min-height") == "0"
-    assert _decl(css, ".shell", "max-width") is None
+    assert _decl(css, ".shell", "max-width") is None  # no fixed content width on Now
     assert "1600px" not in css
 
 
@@ -161,7 +194,10 @@ def test_type_scale_is_fluid_and_hidden_means_hidden() -> None:
     for var in ("--n-hero", "--n-h", "--n-num", "--n-body", "--n-small", "--n-gap"):
         assert re.search(rf"{var}:\s*clamp\(", css), var
     assert _decl(css, "body.now [hidden]", "display") == "none !important"
-    assert "outline: none" not in css and "outline:none" not in css
+    assert "outline: none" not in css and "outline:none" not in css  # focus rings stay
+
+
+# ---- (3) numerals ------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("selector", [".fresh .n", ".hn"])
@@ -176,6 +212,9 @@ def test_ages_are_inter_and_big_numbers_are_tabular() -> None:
     assert _decl(css, ".age", "font-family") == "var(--lj-sans)"
     assert "tabular-nums" in (_decl(css, ".age", "font-variant-numeric") or "")
     assert "tabular-nums" in (_decl(css, "body.now .num", "font-variant-numeric") or "")
+
+
+# ---- (5) charts: decorative svg is hidden from assistive tech, the chart is operable ------
 
 
 def test_decorative_svgs_are_aria_hidden_and_the_chart_is_a_labelled_group() -> None:
@@ -195,6 +234,9 @@ def test_toggles_expose_their_state() -> None:
     assert sum(a["aria-pressed"] == "true" for a in seg) == 2
 
 
+# ---- (6) over-cap is not colour-only ---------------------------------------------------
+
+
 def test_over_cap_is_stated_in_words_with_a_glyph() -> None:
     cap = replace(_model().capacity, reviewers_live=8, reviewers_cap=6)
     page = _page(_model(capacity=cap))
@@ -212,17 +254,21 @@ def test_no_rule_puts_aligned_numerals_back_in_fraunces() -> None:
 
 
 def test_focus_is_ink_weight_not_a_second_colour() -> None:
+    """Colour has one job: --lj-warn marks "needs you" (the count and the selected tile)."""
     css = _css("now-page.css")
     users = [
         sels[0] for sels, body in _rules(css) if "--lj-warn" in body or "--n-accent-bg" in body
     ]
     assert users == [
-        "body.now",
+        "body.now",  # the --n-accent-bg definition
         ".hero .num",
         'body.now .tile[aria-pressed="true"]',
         '.tile[aria-pressed="true"] .num',
     ]
     assert all("--lj-danger" not in body for sels, body in _rules(css) if "dot" not in sels[-1])
+
+
+# ---- (8) landmarks -----------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -266,6 +312,9 @@ def test_row_age_is_text_so_each_row_has_at_most_one_link() -> None:
     assert not re.search(r'<a [^>]*class="age', page)
 
 
+# ---- (9) banners are announced once ---------------------------------------------------
+
+
 def test_banners_carry_a_stable_alert_key_and_js_dedupes_on_it() -> None:
     frag = render_fragment(
         ModelState(model=_model(), collector_error="E", collector_failing_since=NOW),
@@ -276,4 +325,4 @@ def test_banners_carry_a_stable_alert_key_and_js_dedupes_on_it() -> None:
     assert sorted(keys) == ["collector", "stall"] and 'role="alert"' not in frag
     js = static_asset("dashboard.js").read_text(encoding="utf-8")
     assert 'querySelectorAll("#now [data-alert]")' in js
-    assert "alertKeys.split" in js
+    assert "alertKeys.split" in js  # only keys not seen on the previous swap are spoken

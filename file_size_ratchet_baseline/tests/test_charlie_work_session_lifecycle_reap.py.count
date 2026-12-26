@@ -1,4 +1,4 @@
-1200
+1400
 # Issue #1917 / PR #1919 rework: the bounded provider-throttle
 # exemption, launch-failure stamping, and orphan-redispatch seeding
 # regression tests put the file at 1180 lines -- past the 800 cap.

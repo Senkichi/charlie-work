@@ -1,3 +1,13 @@
+"""Stage drill-down (``/flow/<stage>``): the issues behind one Flow number on Now.
+
+Label stages, Dispatchable and Active list issues from the same snapshot read the Now model
+was built from (``ModelState.sources``), through the same stage definitions
+(``now_model.counted_stages``, ``LabelConfig.active``), so the list and the number come
+from one tick. Done (24h) is a throughput, not a snapshot stock: it lists the merges
+``dashboard.db`` holds for the last 24h, per registered repo, with the repo drill-down's
+first-signal dedup.
+"""
+
 from __future__ import annotations
 
 import sqlite3
@@ -28,18 +38,19 @@ class StageItem:
 
 @dataclass(frozen=True)
 class StageListing:
-    key: str
+    key: str  # the URL slug
     name: str
-    count: int | None
+    count: int | None  # the number Now shows (None: unknown)
     items: tuple[StageItem, ...]
-    merges: tuple[tuple[str, MergeRow], ...]
-    as_of: datetime | None
-    unreadable: tuple[str, ...]
+    merges: tuple[tuple[str, MergeRow], ...]  # Done (24h) only: (repo, merge)
+    as_of: datetime | None  # the snapshot tick (or the rollup read, for Done)
+    unreadable: tuple[str, ...]  # repos whose snapshot could not be read (not counted)
     note: str | None
-    repo: str | None = None
+    repo: str | None = None  # the one repo the list is narrowed to (None: the fleet)
 
 
 def stage_names(sources: SourcesRead | None) -> dict[str, str]:
+    """URL slug -> display name for every stage Now links (derived, never a second list)."""
     names = ["Dispatchable"] + [n for n, _ in counted_stages(_labels(sources))]
     out = {slug(n): n for n in names}
     out["active"] = "Active"
@@ -52,7 +63,7 @@ def _labels(sources: SourcesRead | None) -> LabelConfig:
 
 
 def _now_count(model: NowModel, name: str, key: str, repo: str | None) -> int | None:
-    if repo is not None:
+    if repo is not None:  # Now's per-repo ledger counts the label stages and Dispatchable
         flow = next((r for r in model.repos if r.repo == repo), None)
         stages = flow.stages if flow else ()
         return next((s.count for s in stages if s.name == name), None)
@@ -117,6 +128,10 @@ def stage_listing(
     repo: str | None = None,
     tz: tzinfo | None = None,
 ) -> StageListing | DrillError:
+    """The items behind the Now stage ``key`` (a URL slug such as ``in-progress``).
+
+    ``repo`` narrows the list to one registered repo (the repo page links that way).
+    """
     names = stage_names(sources)
     if key not in names:
         return DrillError("not_found", "no such Flow stage")

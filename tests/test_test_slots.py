@@ -1,3 +1,11 @@
+"""Host test-slot pool (issue #2124): config, env arming, event drain, and the plugin.
+
+The plugin tests drive a *real* inner ``pytest`` subprocess against a generated
+project, with real OS file locks, because the contract is exactly about
+processes: a killed holder frees its slot, the gate takes slot 0 while every
+agent slot is held, a timeout exits (never hangs) with the distinct code.
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +25,9 @@ from charlie_work.test_slots import SlotPoolConfig, arm_env, drain_wait_timeouts
 
 PLUGIN_PATH = test_slots.plugin_dir() / "test_slot_plugin.py"
 plugin = load_script_module(PLUGIN_PATH, "test_slot_plugin_under_test")
+
+
+# ---------------------------------------------------------------- config / env
 
 
 def test_plugin_dir_holds_only_the_plugin() -> None:
@@ -82,11 +93,19 @@ def test_drain_emits_each_record_once_and_claims_it(tmp_path: Path) -> None:
     assert drain_wait_timeouts(tmp_path, seen.append) == 0
 
 
+# --------------------------------------------------------------- real processes
+
+
 def _env(slot_dir: Path, *, role: str = "agent", count: int = 2, min_items: int = 3, **extra):
     env = {
         k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "CHARLIE_TEST_SLOT"))
     }
     env.update(
+        # The spawned suite needs only ``test_slot_plugin`` (explicit via
+        # PYTEST_PLUGINS) plus xdist for the ``-n`` tests (explicit ``-p``);
+        # entry-point autoload would re-import every installed plugin in every
+        # inner run -- the dominant share of its startup under a loaded host
+        # (issue #2390).
         PYTEST_DISABLE_PLUGIN_AUTOLOAD="1",
         PYTHONPATH=str(test_slots.plugin_dir()),
         PYTEST_PLUGINS="test_slot_plugin",
@@ -104,6 +123,9 @@ def _env(slot_dir: Path, *, role: str = "agent", count: int = 2, min_items: int 
 def _project(tmp_path: Path, n_tests: int, *, ready: Path | None = None, hold: float = 0) -> Path:
     proj = tmp_path / "proj"
     proj.mkdir(exist_ok=True)
+    # Keep the inner run's rootdir at the project: a basetemp inside a
+    # checkout would otherwise let the spawned pytest inherit that repo's
+    # addopts (e.g. "-n auto" spawns an xdist fleet for a 2-item suite).
     (proj / "pytest.ini").write_text("[pytest]\n", encoding="utf-8")
     body = textwrap.dedent(
         f"""
@@ -136,6 +158,7 @@ def _pytest(proj: Path, env: dict, *args: str, **popen) -> subprocess.Popen:
 
 
 def _locked(slot_dir: Path, k: int) -> bool:
+    """True when slot ``k`` is currently held by someone else."""
     handle = plugin._try_lock(slot_dir / f"slot-{k}.lock")
     if handle is None:
         return True
@@ -187,13 +210,13 @@ def test_killed_holder_releases_its_slot(tmp_path: Path) -> None:
         assert _locked(slots, 1)
     finally:
         _force_kill(holder)
-    assert not _locked(slots, 1)
+    _wait_for(lambda: not _locked(slots, 1))
 
 
 def test_run_under_threshold_never_takes_a_slot(tmp_path: Path) -> None:
     slots = tmp_path / "slots"
     env = _env(slots, min_items=3)
-    assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"
+    assert env["PYTEST_DISABLE_PLUGIN_AUTOLOAD"] == "1"  # issue #2390 regression pin
     proc = _pytest(_project(tmp_path, 2), env)
     out, _ = proc.communicate(timeout=120)
     assert proc.returncode == 0, out
@@ -214,7 +237,7 @@ def test_run_at_threshold_takes_an_agent_slot_and_releases_it(tmp_path: Path) ->
 
 def test_gate_acquires_slot_zero_while_every_agent_slot_is_held(tmp_path: Path) -> None:
     slots, ready = tmp_path / "slots", tmp_path / "ready"
-    holder = _hold_slot(slots, 1)
+    holder = _hold_slot(slots, 1)  # count=2 -> the only agent slot
     try:
         proc = _pytest(
             _project(tmp_path, 3, ready=ready, hold=3),
@@ -266,6 +289,8 @@ def test_xdist_only_the_controller_takes_a_slot(tmp_path: Path) -> None:
     _wait_for(ready.exists)
     assert _locked(slots, 1)
     out, _ = proc.communicate(timeout=120)
+    # A worker that also tried to take the (single) agent slot would block on
+    # the controller's lock and the run would end in the host-busy exit code.
     assert proc.returncode == 0, out
 
 
@@ -297,6 +322,9 @@ def test_plugin_is_inert_without_count(tmp_path: Path) -> None:
     out, _ = proc.communicate(timeout=120)
     assert proc.returncode == 0, out
     assert not slots.exists()
+
+
+# ------------------------------------------------------------------- wiring
 
 
 def _app(tmp_path: Path, config):

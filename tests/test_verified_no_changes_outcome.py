@@ -1,3 +1,10 @@
+"""Issue #2185: ``verified_no_changes`` -- the worker's zero-diff success outcome.
+
+A verification-only ticket completes correctly with no commit. The sweep must
+close it (not reap it as a dead worker and redispatch), but only when the
+worktree proves nothing was left undone.
+"""
+
 from __future__ import annotations
 
 import json
@@ -39,6 +46,11 @@ _NUMBER = 56
 _DETAIL = "ran synthetic, contract, adversarial and slow sets: 412 passed"
 
 
+# ---------------------------------------------------------------------------
+# Prompt <-> consumer pin
+# ---------------------------------------------------------------------------
+
+
 def _json_examples(text: str) -> list[dict[str, Any]]:
     return [json.loads(block) for block in re.findall(r"```json\n(.*?)\n```", text, re.DOTALL)]
 
@@ -46,6 +58,7 @@ def _json_examples(text: str) -> list[dict[str, Any]]:
 def test_prompt_section_example_uses_the_consumer_literal() -> None:
     (example,) = _json_examples(_SECTION.read_text(encoding="utf-8"))
     assert example["outcome"] == VERIFIED_NO_CHANGES_OUTCOME
+    # The consumer accepts exactly what the brief tells the worker to write.
     assert is_verified_no_changes(example)
     assert "detail" in example
 
@@ -83,6 +96,11 @@ def test_close_request_is_a_registered_request_type() -> None:
     assert CloseVerifiedNoChanges in REQUEST_TYPES
 
 
+# ---------------------------------------------------------------------------
+# Sweep behaviour (real git worktree)
+# ---------------------------------------------------------------------------
+
+
 def _git(args: list[str], cwd: Path) -> None:
     subprocess.run(
         ["git", "-c", "user.name=t", "-c", "user.email=t@t", *args],
@@ -94,6 +112,7 @@ def _git(args: list[str], cwd: Path) -> None:
 
 
 def _repo_with_worktree(tmp_path: Path, config: OrchestratorConfig) -> Path:
+    """Repo + bare origin, and ``_BRANCH``'s worktree cut at the base (no commits)."""
     remote = tmp_path / "remote"
     remote.mkdir()
     _git(["init", "--bare", str(remote)], cwd=tmp_path)
@@ -148,6 +167,7 @@ def test_clean_zero_diff_completion_closes_the_issue_without_redispatch(
     assert events_of(paths, "worker_verified_no_changes_ignored") == []
     entry = issue_entry(paths, _NUMBER)
     assert entry["status"] == "closed"
+    # No redispatch bookkeeping: the #1243 cap never saw this issue.
     assert "orphan_redispatch_at" not in entry
     assert (_NUMBER, config.labels.ready) not in gh.labels_added
 
@@ -190,6 +210,7 @@ def test_escalated_issue_is_ignored(tmp_path: Path, monkeypatch) -> None:
 
 def test_missing_worktree_is_ignored(tmp_path: Path, monkeypatch) -> None:
     config, paths, gh, worktree = _bed(tmp_path)
+    # The outcome survives only via the terminal record; the worktree is gone.
     _git(["worktree", "remove", "--force", str(worktree)], cwd=tmp_path / "repo")
     terminal = sessions_dir_for(tmp_path) / f"issue-{_NUMBER}.claude.terminal.json"
     terminal.write_text(
@@ -211,11 +232,17 @@ def test_missing_worktree_is_ignored(tmp_path: Path, monkeypatch) -> None:
 
 
 def test_verified_close_wins_over_a_stale_pushed_branch(tmp_path: Path, monkeypatch) -> None:
+    """A fresh claim plus a remote branch ahead of base yields ONE winner: the close.
+
+    The pushed-orphan candidate lane must not open a salvage PR on the issue the
+    claim just closed (the stale branch is left for the operator).
+    """
     config, paths, gh, worktree = _bed(tmp_path)
     (worktree / "stale.txt").write_text("stale\n", encoding="utf-8")
     _git(["add", "stale.txt"], cwd=worktree)
     _git(["commit", "-m", "wip: stale push"], cwd=worktree)
     _git(["push", "origin", _BRANCH], cwd=worktree)
+    # The worktree is back at the base; only the remote branch is ahead.
     _git(["reset", "--hard", "main"], cwd=worktree)
 
     run_sweep(tmp_path, paths, config, gh, monkeypatch=monkeypatch)

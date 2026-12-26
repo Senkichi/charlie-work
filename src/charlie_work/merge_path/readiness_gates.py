@@ -1,3 +1,9 @@
+"""Stage-3 gate predicates: cross-PR revert verdict and the human-merge fold-in.
+
+Pure. Split out of ``decide.py`` (800-line cap). ``decide_readiness`` and the
+live shell share these so the preview and the live path cannot drift.
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -14,6 +20,12 @@ def decide_revert(
     issue_number: int | None,
     issue_status: str | None,
 ) -> RevertVerdict:
+    """The cross-PR revert gate: block, and whether to route the bound issue to rework.
+
+    Needs no check data, so live applies the route before it reads ``pr_checks``
+    (legacy order). DETECTED and UNDETERMINED both fail the sync gate closed;
+    only DETECTED on a bound issue not already routed requests rework.
+    """
     detected = False
     undetermined = False
     route = False
@@ -23,6 +35,7 @@ def decide_revert(
             detected = True
             route = issue_number is not None and issue_status not in REWORK_ALREADY_ROUTED_STATUSES
         elif revert is RevertStatus.UNDETERMINED:
+            # Fail closed, never route.
             sync_failed = True
             undetermined = True
     return RevertVerdict(sync_failed, detected, undetermined, route)
@@ -52,6 +65,11 @@ def with_human_merge(
     issue_status: str | None,
     issue_reason_class: str | None,
 ) -> Readiness:
+    """Fold the human-merge read into a readiness decided before it was taken.
+
+    Live reads the human-merge labels only after the stall and infra exits
+    (legacy order), so it decides those first and folds the read in here.
+    """
     hold, unavailable = human_merge
     return replace(
         readiness,
@@ -69,6 +87,12 @@ def deescalation_read_needed(
     human_merge_hold: bool,
     human_merge_check_unavailable: bool,
 ) -> bool:
+    """The issue's escalation entry is consumed: a policy escalation could be lifted.
+
+    Only a bound issue under configured human-merge labels whose label has
+    verifiably gone can be de-escalated (issue #1598); ``decide_readiness`` and
+    the live gather share this predicate.
+    """
     return bool(
         cfg.human_merge_labels
         and issue_number is not None

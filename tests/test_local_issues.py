@@ -1,3 +1,5 @@
+"""Tests for local_issues.py: LocalFileGitHub, a GitHubLike over markdown files."""
+
 from __future__ import annotations
 
 import inspect
@@ -51,6 +53,9 @@ def gh(tmp_path: Path, issues_dir: Path) -> LocalFileGitHub:
     return LocalFileGitHub(repo_root=tmp_path, issues_dir=issues_dir)
 
 
+# -- 8. Protocol completeness, derived from GitHubLike -------------------------
+
+
 def _iter_like_protocols() -> list[type]:
     return [c for c in GitHubLike.__mro__ if c.__name__.endswith("Like")]
 
@@ -73,6 +78,7 @@ def _derived_members() -> dict[str, Any]:
 
 
 def test_derived_protocol_member_set_is_non_vacuous() -> None:
+    """Positive control: the collector actually finds a real, sizeable surface."""
     derived = _derived_members()
     assert {"issue_list", "add_issue_label", "pr_list", "merge_pr", "dry_run"} <= set(derived)
     assert len(derived) > 30
@@ -90,6 +96,7 @@ def test_local_file_github_satisfies_githublike_isinstance(tmp_path: Path) -> No
 
 
 def test_local_file_github_method_signatures_match_protocol_keyword_names() -> None:
+    """A renamed keyword parameter would break every keyword-argument caller."""
     derived = _derived_members()
     mismatches = []
     for name, proto_member in derived.items():
@@ -101,6 +108,9 @@ def test_local_file_github_method_signatures_match_protocol_keyword_names() -> N
         if impl_params != proto_params:
             mismatches.append((name, proto_params, impl_params))
     assert mismatches == []
+
+
+# -- 9. issue_list --------------------------------------------------------------
 
 
 def test_issue_list_label_filter_is_and(issues_dir: Path, tmp_path: Path) -> None:
@@ -170,6 +180,9 @@ def test_issue_list_dict_shape_and_url(issues_dir: Path, tmp_path: Path) -> None
     assert d["url"] == "local://docs/issues/001_widget.md"
 
 
+# -- 10. issue_view / are_issues_open -------------------------------------------
+
+
 def test_issue_view_missing_returns_empty_dict(gh: LocalFileGitHub) -> None:
     assert gh.issue_view(999) == {}
 
@@ -180,6 +193,9 @@ def test_are_issues_open_excludes_closed_and_missing(issues_dir: Path, tmp_path:
     client = LocalFileGitHub(repo_root=tmp_path, issues_dir=issues_dir)
 
     assert client.are_issues_open([1, 2, 999]) == {1}
+
+
+# -- 11. Real label state machine ------------------------------------------------
 
 
 def _labels_on_disk(repo_root: Path, issues_dir: Path, number: int) -> set[str]:
@@ -210,6 +226,9 @@ def test_labels_transition_drives_real_state_machine(issues_dir: Path, tmp_path:
     assert final_labels == {"bug", cfg.done}
 
 
+# -- 12. Idempotence without writes ----------------------------------------------
+
+
 def test_add_existing_label_is_idempotent_no_write(issues_dir: Path, tmp_path: Path) -> None:
     path = _write_issue(issues_dir, 1, labels="[bug]")
     client = LocalFileGitHub(repo_root=tmp_path, issues_dir=issues_dir)
@@ -234,10 +253,16 @@ def test_remove_absent_label_is_idempotent_no_write(issues_dir: Path, tmp_path: 
     assert path.stat().st_mtime_ns == before_mtime
 
 
+# -- 13. Missing issue number ------------------------------------------------------
+
+
 def test_missing_issue_number_returns_false_never_raises(gh: LocalFileGitHub) -> None:
     assert gh.add_issue_label(999, "x") is False
     assert gh.remove_issue_label(999, "x") is False
     assert gh.close_issue(999) is False
+
+
+# -- 14. close_issue -----------------------------------------------------------------
 
 
 def test_close_issue_sets_state_and_stamps_resolved(issues_dir: Path, tmp_path: Path) -> None:
@@ -249,7 +274,7 @@ def test_close_issue_sets_state_and_stamps_resolved(issues_dir: Path, tmp_path: 
     text = path.read_text(encoding="utf-8")
     fresh = LocalFileGitHub(repo_root=tmp_path, issues_dir=issues_dir)
     assert fresh.issue_view(1)["state"] == "CLOSED"
-    assert "state: open" in text.split("---\n", 2)[2]
+    assert "state: open" in text.split("---\n", 2)[2]  # body line untouched
 
     today = datetime.now(UTC).date().isoformat()
     assert f'resolved: "{today}"' in text
@@ -274,6 +299,9 @@ def test_close_issue_does_not_overwrite_existing_resolved(
     assert 'resolved: "2020-01-01"' in path.read_text(encoding="utf-8")
 
 
+# -- 15. dry_run ----------------------------------------------------------------------
+
+
 def test_dry_run_add_remove_close_and_comment_are_no_ops(issues_dir: Path, tmp_path: Path) -> None:
     path = _write_issue(issues_dir, 1, labels="[bug]")
     body_file = tmp_path / "comment.txt"
@@ -292,6 +320,9 @@ def test_dry_run_add_remove_close_and_comment_are_no_ops(issues_dir: Path, tmp_p
 
     assert client.issue_comment(1, body_file) is None
     assert path.read_bytes() == before
+
+
+# -- 16. Null-object surface -----------------------------------------------------------
 
 
 def test_null_object_reads(gh: LocalFileGitHub) -> None:
@@ -335,18 +366,6 @@ def test_null_object_commit_fails_as_value(gh: LocalFileGitHub) -> None:
     assert result.error
 
 
-def test_run_allow_failure_returns_structured_failure(gh: LocalFileGitHub) -> None:
-    result = gh.run(["issue", "list"], allow_failure=True)
-    assert isinstance(result, GitHubRunResult)
-    assert result.ok is False
-    assert result.error
-
-
-def test_run_raises_without_allow_failure(gh: LocalFileGitHub) -> None:
-    with pytest.raises(GitHubError):
-        gh.run(["issue", "list"])
-
-
 def test_merge_pr_and_pr_comment_raise(gh: LocalFileGitHub, tmp_path: Path) -> None:
     with pytest.raises(GitHubError):
         gh.merge_pr(1, "squash")
@@ -367,15 +386,16 @@ def test_name_with_owner(tmp_path: Path) -> None:
     assert client.name_with_owner() == f"local/{tmp_path.name}"
 
 
+# -- 17. Warm-cache contract for issue_dependencies ------------------------------------
+
+
 @dataclass(frozen=True)
 class _SpyLocalFileGitHub(LocalFileGitHub):
     calls: list[list[str]] = field(default_factory=list, compare=False, repr=False)
 
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> Any:
-        self.calls.append(list(args))
-        return super().run(args, json_output=json_output, allow_failure=allow_failure)
+    def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
+        self.calls.append(["issue_blocked_by", str(issue_number)])
+        return super().issue_blocked_by(issue_number)
 
 
 def test_issue_dependencies_warms_cache_and_skips_the_api_call(
@@ -395,6 +415,7 @@ def test_issue_dependencies_warms_cache_and_skips_the_api_call(
 def test_issue_dependencies_cache_miss_does_log_a_warning(
     tmp_path: Path, issues_dir: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Positive control: proves the previous test's assertions can fail."""
     spy = _SpyLocalFileGitHub(repo_root=tmp_path, issues_dir=issues_dir)
     spy._list_cache.clear()
 
@@ -404,6 +425,9 @@ def test_issue_dependencies_cache_miss_does_log_a_warning(
     assert deps == []
     assert len(spy.calls) == 1
     assert any(record.levelno >= logging.WARNING for record in caplog.records)
+
+
+# -- 18. Containment --------------------------------------------------------------------
 
 
 def test_issues_dir_outside_repo_root_raises_relative_escape(tmp_path: Path) -> None:
@@ -421,6 +445,9 @@ def test_issues_dir_outside_repo_root_raises_absolute_sibling(tmp_path: Path) ->
     sibling.mkdir()
     with pytest.raises(ValueError):
         LocalFileGitHub(repo_root=repo_root, issues_dir=sibling)
+
+
+# -- 19. issue_comment --------------------------------------------------------------------
 
 
 def test_issue_comment_missing_issue_raises(gh: LocalFileGitHub, tmp_path: Path) -> None:
@@ -446,6 +473,9 @@ def test_issue_comment_appends_and_is_visible_via_issue_view(
     assert "a real comment" in view["comments"][0]["body"]
 
 
+# -- scan-problem policy --------------------------------------------------------
+
+
 def test_broken_issue_file_warns_once_per_instance_and_pass_continues(
     issues_dir: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -459,7 +489,7 @@ def test_broken_issue_file_warns_once_per_instance_and_pass_continues(
         gh.issue_view(1)
         gh.issue_list(labels=["a"])
 
-    assert [i["number"] for i in first] == [1]
+    assert [i["number"] for i in first] == [1]  # the pass went on without #2
     skipped = [r for r in caplog.records if "local issue file skipped" in r.getMessage()]
     assert len(skipped) == 1, [r.getMessage() for r in skipped]
     assert "002_broken.md" in skipped[0].getMessage()
@@ -468,6 +498,8 @@ def test_broken_issue_file_warns_once_per_instance_and_pass_continues(
 def test_fresh_instance_warns_again(
     issues_dir: Path, tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Dedupe is per instance: the fleet loop rebuilds the client each pass,
+    so a still-broken file is reported once per pass, never silenced for good."""
     (issues_dir / "002_broken.md").write_text("---\nstate: [x\n---\n", encoding="utf-8")
 
     with caplog.at_level(logging.WARNING, logger="charlie_work.local_issues"):
@@ -497,6 +529,7 @@ def test_duplicate_issue_number_warns_and_neither_claimant_is_served(
 
 
 def test_missing_issues_dir_raises_github_error(tmp_path: Path) -> None:
+    """No directory is not "zero issues": defer the pass, as a gh outage would."""
     gh = LocalFileGitHub(repo_root=tmp_path, issues_dir=tmp_path / "docs" / "issues")
 
     with pytest.raises(GitHubError, match="issues directory does not exist"):

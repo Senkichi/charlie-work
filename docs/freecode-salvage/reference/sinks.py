@@ -17,6 +17,8 @@ class RotatingPolicy:
 
 
 class JsonlFileSink:
+    """Daily JSONL decision-log sink with bounded size rotation."""
+
     def __init__(self, log_dir: Path, *, policy: RotatingPolicy | None = None) -> None:
         self.log_dir = log_dir
         self.policy = policy or RotatingPolicy()
@@ -65,6 +67,8 @@ class JsonlFileSink:
 
 
 class HmacChainSink:
+    """Adds per-line HMAC chain fields before delegating to another sink."""
+
     def __init__(self, inner: JsonlFileSink, *, seed: bytes) -> None:
         if not seed:
             raise ValueError("HMAC seed must be non-empty")

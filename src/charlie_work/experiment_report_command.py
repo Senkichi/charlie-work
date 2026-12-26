@@ -1,3 +1,32 @@
+"""CLI command layer for the per-PR experiment read-out (issue #1701).
+
+``charlie experiment-report --experiment review_effort`` is the
+operator-facing entry point for the reviewer-effort experiment that has
+been recording arm assignments in ``events.db`` since 2026-07-26 without a
+consumer.  Workers cannot reach the live ``events.db``, so the deliverable
+is a read-only command the operator runs against runtime state.
+
+Read-only contract (asserted by the acceptance tests):
+
+* ``instrumentation._get_db`` mutates on first open -- WAL pragmas, schema
+  creation/migration, and the legacy ``events.jsonl`` import.  The command
+  therefore gates on ``events.db`` existence *before* calling
+  :func:`charlie_work.instrumentation.query_events`, and refuses outright
+  when an unmigrated ``events.jsonl`` sits next to the database (reading
+  then would trigger the auto-migration -- a write).  With a normal WAL
+  database and no stray ``events.jsonl``, ``query_events`` is pure SELECT
+  on an already-migrated schema, so the command performs no writes at all:
+  ``state.json`` and ``events.db`` come out byte-identical.
+* ``--experiment`` selects the session-metrics key that carries the arm:
+  ``review_effort`` -> ``review_effort_arm``; a value already ending in
+  ``_arm`` is used verbatim.  The implementation never names an arm value;
+  arms are derived from whatever values the key recorded.
+
+``cli`` is imported lazily inside the run function for the same
+circular-import / ``-m`` guard reasons documented in
+:mod:`charlie_work.private_slug_check_command`.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -18,6 +47,7 @@ from .command_result import CommandResult
 def register_experiment_report_subparser(
     subparsers: argparse._SubParsersAction,
 ) -> None:
+    """Register the ``experiment-report`` subcommand on *subparsers*."""
     parser = subparsers.add_parser(
         "experiment-report",
         help=(
@@ -90,6 +120,11 @@ def register_experiment_report_subparser(
 
 
 def _parse_windows(args: argparse.Namespace) -> tuple[Any, Any, list[tuple[Any, Any]]]:
+    """Parse ``--since``/``--until``/``--exclude-window`` into datetimes.
+
+    Raises ``ValueError`` naming the offending flag; the caller turns that
+    into a ``CommandResult(False, ...)`` (errors as values).
+    """
     since = parse_window_bound(getattr(args, "since", None))
     until = parse_window_bound(getattr(args, "until", None))
     if since is not None and until is not None and since > until:
@@ -105,6 +140,14 @@ def _parse_windows(args: argparse.Namespace) -> tuple[Any, Any, list[tuple[Any, 
 
 
 def _state_prs_snapshot(state_path: Path) -> dict[int, dict[str, Any]] | None:
+    """Pure read of ``state.json``'s ``prs`` map for merge-status ground truth.
+
+    ``state.load_state`` is deliberately NOT used: its corruption path
+    quarantines the file (a rename -- a write), and this command's contract
+    is that it performs no writes.  A missing or unreadable file degrades
+    to ``None``, which build_report reports as event-only merge coverage
+    rather than failing the read-out.
+    """
     try:
         raw = json.loads(state_path.read_bytes().decode("utf-8-sig"))
     except (OSError, ValueError):
@@ -120,13 +163,25 @@ def _state_prs_snapshot(state_path: Path) -> dict[int, dict[str, Any]] | None:
 
 
 def run_experiment_report_command(args: argparse.Namespace) -> CommandResult:
-    from . import cli
+    """Read-only per-PR experiment read-out from ``events.db``.
+
+    Fetches the full event log through ``instrumentation.query_events``
+    (window filtering lives in :func:`build_report` so ``--exclude-window``
+    has one inclusive semantics), builds the report, and returns the text
+    rendering as ``message``; under ``--json`` the structured report is the
+    ``data`` payload.
+    """
+    from . import cli  # deferred: see module docstring
     from . import instrumentation
 
     ctx = cli.bootstrap_command(args)
     state_path = ctx.paths.state_file
     metrics_key = metrics_key_for_experiment(getattr(args, "experiment"))
 
+    # Read-only gate: _get_db would create/migrate the database on open, so
+    # a missing database must never reach query_events. An unmigrated
+    # events.jsonl would trigger the legacy import -- also a write -- so the
+    # command refuses rather than mutate the log it is meant only to read.
     db_path = instrumentation._db_path(state_path)
     if not db_path.exists():
         return CommandResult(

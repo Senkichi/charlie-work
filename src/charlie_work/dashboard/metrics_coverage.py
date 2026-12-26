@@ -1,3 +1,18 @@
+"""Which buckets a series may speak about (spec sections 3/4).
+
+*Coverage* is per source (repo) and per KIND: a series derived from kinds K covers a source
+from the moment every kind in K had been seen there (``any_kind`` specs, whose kinds are
+alternative evidence of the same fact, from the first of them) until the source's last event
+of any kind. Fleet-wide, a kind starts at its earliest sighting in any in-scope source, so
+the series' ``coverage_start`` is when its LAST contributing kind began. Nothing is claimed
+before it, per repo or fleet-wide: a share or count built from a kind that did not yet exist
+would otherwise read as a real zero or a fake 100%.
+
+*Liveness* separates a quiet bucket from a blackout: a count bucket inside coverage is a real
+zero only if the source wrote something in it (``pulse`` rows, hourly, from the rollup);
+otherwise the bucket is absent.
+"""
+
 from __future__ import annotations
 
 import sqlite3
@@ -13,7 +28,12 @@ if TYPE_CHECKING:
     from .metrics_base import MetricQuery
 
 _HOUR = timedelta(hours=1)
+#: Sources that are not a registered repo: the global DB and the supervisor's own
+#: checkout DB (issue #2475). Both are excluded from ``sources="repos"`` scopes --
+#: the orchestrator checkout's near-continuous bookkeeping pulse would otherwise
+#: mark repo-quiet buckets as real zeros for every repo-scoped metric.
 _NON_REPO_SOURCES = (FLEET_SOURCE, ORCHESTRATOR_SOURCE)
+#: scope name -> (SQL predicate, predicate args). "repos" is per-registered-repo only.
 _SCOPE_SQL = {
     "repos": (" AND source NOT IN (?, ?)", _NON_REPO_SOURCES),
     "fleet": (" AND source = ?", (FLEET_SOURCE,)),
@@ -23,9 +43,9 @@ _SCOPE_SQL = {
 
 @dataclass(frozen=True)
 class Coverage:
-    start: str | None
-    end: str | None
-    spans: dict[str, tuple[str, str]] = field(default_factory=dict)
+    start: str | None  # fleet-wide: when the last contributing kind began
+    end: str | None  # latest event of any kind in scope
+    spans: dict[str, tuple[str, str]] = field(default_factory=dict)  # source -> own span
 
 
 def load_coverage(
@@ -56,6 +76,7 @@ def load_coverage(
 
 
 def overlapping(q: MetricQuery, lo: str, hi: str) -> frozenset[int]:
+    """Bucket indexes overlapping ``[lo, hi]``."""
     a, b = parse_ts(lo), parse_ts(hi)
     return frozenset(
         i
@@ -67,6 +88,7 @@ def overlapping(q: MetricQuery, lo: str, hi: str) -> frozenset[int]:
 def alive_buckets(
     db: sqlite3.Connection, q: MetricQuery, stream: str, sources: str
 ) -> dict[str, frozenset[int]]:
+    """Per source, the buckets in which it wrote anything on ``stream`` (hourly resolution)."""
     where, extra = _SCOPE_SQL[sources]
     first_hour = q.start.strftime("%Y-%m-%dT%H")
     args = (stream, first_hour, q.end_iso[:13], *extra)
@@ -87,6 +109,8 @@ def alive_buckets(
 
 @dataclass(frozen=True)
 class Scope:
+    """Per-source active (inside coverage) and alive (source wrote) bucket sets."""
+
     cov: Coverage
     active: dict[str, frozenset[int]]
     alive: dict[str, frozenset[int]]
@@ -100,9 +124,11 @@ class Scope:
         return frozenset().union(*self.alive.values())
 
     def active_for(self, repo: str | None) -> frozenset[int]:
+        """Buckets a sample of ``repo`` may land in (None / unknown repo: the fleet's union)."""
         return self.active[repo] if repo in self.active else self.all_active
 
     def zero_for(self, repo: str | None) -> frozenset[int]:
+        """Buckets where an empty count is a real zero for ``repo``."""
         if repo in self.active:
             return self.active[repo] & self.alive.get(repo, frozenset())
         return self.all_active & self.all_alive

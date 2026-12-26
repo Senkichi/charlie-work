@@ -1,3 +1,23 @@
+"""Issue #1340: review-decision.json never resynced after a log-extracted
+verdict -- file says pending while state.json carries the decision.
+
+Regression tests for two coordinated fixes:
+
+1. ``_reap_review_verdicts`` now threads ``verdict_source`` (the parser-level
+   provenance -- "log", "events", "file:<source>") into ``record_review``, which
+   persists it into ``review-decision.json`` so a later reader can distinguish
+   a log-extracted verdict (dead reviewer) from a clean structured completion.
+
+2. ``review()``'s pending-reset decision-file write is now inside the
+   ``state_lock`` and, when a stale-head terminal verdict is voided back to
+   "pending", the state.json ``decision``/``reviewed_head_sha`` fields are
+   cleared in the same locked section. Without this, a head advance after a
+   log-extracted approval left the file at "pending" while state.json retained
+   ``decision: "approved"`` -- a file-trusting consumer (the packet-current
+   skip in ``loop()``) saw "pending" while state-trusting paths acted on the
+   stale approval.
+"""
+
 from __future__ import annotations
 
 import json
@@ -19,6 +39,9 @@ from charlie_work.workflow import OrchestratorApp
 def test_log_extracted_verdict_persists_verdict_source_in_decision_file(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """A log-extracted verdict (dead reviewer) must carry
+    ``verdict_source: "log"`` in review-decision.json, and the file and
+    state.json must agree on the decision."""
     prs = [
         {
             "number": 100,
@@ -76,6 +99,11 @@ def test_log_extracted_verdict_persists_verdict_source_in_decision_file(
 def test_review_pending_reset_keeps_file_and_state_in_agreement_after_log_verdict(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """After a log-extracted approval is recorded, a subsequent ``review()``
+    call with a moved head must void the decision file back to "pending" AND
+    clear state.json's ``decision``/``reviewed_head_sha`` in the same locked
+    section, so the two stores never diverge (file "pending" while state
+    carries "approved")."""
     prs = [
         {
             "number": 100,
@@ -107,6 +135,7 @@ def test_review_pending_reset_keeps_file_and_state_in_agreement_after_log_verdic
 
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
 
+    # Step 1: reap the log-extracted verdict -- both stores agree on "approved".
     app._reap_review_verdicts(reviews_dir)
 
     decision_path = app.paths.prs / "pr-100" / "review-decision.json"
@@ -114,6 +143,10 @@ def test_review_pending_reset_keeps_file_and_state_in_agreement_after_log_verdic
     assert json.loads(decision_path.read_text(encoding="utf-8"))["decision"] == "approved"
     assert state["prs"]["100"]["decision"] == "approved"
 
+    # Step 2: the PR head advances (e.g. a rework push or carry-forward). The
+    # next loop pass calls review() for the new head. The stale approval
+    # pinned to sha-100 must be voided -- in BOTH stores, not just the file.
+    # FakeGitHub needs issue #10 to exist for review()'s issue_view call.
     app.gh.issues.append(
         {
             "number": 10,
@@ -143,10 +176,16 @@ def test_review_pending_reset_keeps_file_and_state_in_agreement_after_log_verdic
 
 
 def test_review_fresh_packet_does_not_clear_existing_state_decision(tmp_path: Path) -> None:
+    """When ``review()`` writes a fresh pending template (no prior decision
+    file), it must NOT inject a ``decision: "pending"`` key into state.json --
+    that would clobber a state-only decision from a concurrent path. The
+    state-clear only fires when a stale terminal verdict is actually voided."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     app = OrchestratorApp(tmp_path, paths, config, FakeGitHub())
 
+    # No prior review-decision.json -- the fresh-packet path, not the
+    # stale-void path.
     decision_path = paths.prs / "pr-456" / "review-decision.json"
     assert not decision_path.exists()
 
@@ -157,6 +196,10 @@ def test_review_fresh_packet_does_not_clear_existing_state_decision(tmp_path: Pa
     assert after_decision["decision"] == "pending"
 
     state = load_state(app.paths.state_file)
+    # The fresh-packet path must not inject a "decision" key -- only the
+    # stale-void path does, and only when a terminal verdict was actually
+    # voided. Injecting "pending" here would mask a state-only decision
+    # written by a concurrent record_review that hasn't written its file yet.
     assert "decision" not in state["prs"]["456"], (
         "the fresh-packet pending write must not inject a decision key into "
         "state.json -- only the stale-void path clears state, and only when "

@@ -1,4 +1,5 @@
 # ruff: noqa: F811  (the imported ``fleet_module`` fixture is re-bound as a test parameter)
+"""Drill-down routes over real HTTP on synthetic fleets (rolled-up dashboard.db, events.db)."""
 
 from __future__ import annotations
 
@@ -60,6 +61,12 @@ def _collect(now):
 
 @pytest.fixture(scope="module")
 def served(fleet_module) -> Iterator[Any]:
+    """The served fleet, built once for the whole module.
+
+    Every consumer issues GETs only, so one fleet + rollup + server covers all
+    of them; the ~40 seed events, rollup and listener previously rebuilt per
+    test (ledger #3381 flagged the shard carrying this file).
+    """
     for i, (kind, payload) in enumerate(
         [
             ("loop_started", {"pass": 1}),
@@ -71,7 +78,7 @@ def served(fleet_module) -> Iterator[Any]:
             instrumentation.log_event(
                 fleet_module.alpha / "state.json", kind, payload, correlation_id=CID
             )
-    for ts, kind, p in [
+    for ts, kind, p in [  # issue 900: dispatched, PR opened, review claimed (still reviewing)
         ("2026-10-01T09:00:00Z", "dispatch", {"issue_numbers": [900]}),
         (
             "2026-10-01T09:40:00Z",
@@ -106,6 +113,7 @@ def served(fleet_module) -> Iterator[Any]:
 def test_unconfigured_history_db_resolves_independently_of_cwd(
     tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """No configured dashboard.db must mean the same missing path from any cwd."""
     from charlie_work.dashboard import server_drill
 
     ctx = server_drill.DrillContext(state=None, history_db=None, repos=lambda: (), now=NOW)
@@ -126,7 +134,7 @@ def _get(server, path: str) -> tuple[int, str, http.client.HTTPResponse]:
 
 OK_PATHS = (
     f"/repo/{ALPHA}",
-    f"/repo/{BETA}",
+    f"/repo/{BETA}",  # the no-remote lane: /repo/local/<name>
     f"/repo/{ALPHA}?view=runners",
     f"/issue/{ALPHA}/2199",
     f"/pr/{ALPHA}/2208",
@@ -149,12 +157,12 @@ def test_each_drill_route_renders_in_house_style(served, path: str) -> None:
     assert resp.getheader("Content-Security-Policy") == CSP
     assert body.startswith("<!doctype html>") and body.count("<h1") == 1
     assert '<nav class="crumbs"' in body and '<a class="crumb" href="/now">Now</a>' in body
-    assert "as of <b><time" in body and "(local)" in body
+    assert "as of <b><time" in body and "(local)" in body  # same header as Now
     assert 'class="fresh"' in body and 'id="theme-toggle"' in body
     assert '<link rel="stylesheet" href="/static/drill.css">' in body
-    parsed = _parse(body)
+    parsed = _parse(body)  # the parser, not a regex: a regex misses `</script >`
     assert all(a.get("src", "").startswith("/static/") for t, a in parsed.tags if t == "script")
-    assert all(b == "" for b in parsed.script_bodies)
+    assert all(b == "" for b in parsed.script_bodies)  # no inline script (CSP)
     assert " style=" not in body and "<style" not in body
     assert HOSTILE not in body
 
@@ -167,7 +175,7 @@ NOT_FOUND = (
     "/repo/owner%2Falpha/x",
     "/issue/owner/alpha/abc",
     "/issue/owner/alpha/0",
-    "/issue/owner/alpha/99999",
+    "/issue/owner/alpha/99999",  # valid but never seen
     "/pr/owner/alpha/-3",
     "/pass/owner/alpha/bad%20id",
     "/pass/owner/alpha/deadbeef0000",
@@ -192,11 +200,11 @@ def test_pass_page_is_ordered_dense_and_escapes_hostile_payload(served) -> None:
     _, body, _ = _get(served, f"/pass/{ALPHA}/{CID}")
     assert body.index("loop_started") < body.index("merge_failed")
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in body and HOSTILE not in body
-    assert "\x1b" not in body
-    assert '<span aria-hidden="true">✕</span> error' in body
+    assert "\x1b" not in body  # control characters stripped by the model
+    assert '<span aria-hidden="true">✕</span> error' in body  # glyph + word, not colour
     local = NOW.replace(hour=8).astimezone().strftime("%H:%M:%S")
     assert f'<time datetime="2026-10-01T08:00:00Z">{local}</time>' in body
-    assert f'href="/repo/{ALPHA}"' in body
+    assert f'href="/repo/{ALPHA}"' in body  # breadcrumb back through the repo
 
 
 def test_repo_page_links_passes_and_marks_the_section_now_linked(served) -> None:
@@ -209,15 +217,16 @@ def test_repo_page_links_passes_and_marks_the_section_now_linked(served) -> None
 
 def test_issue_page_draws_stage_lanes_in_local_time(served) -> None:
     _, body, _ = _get(served, f"/pr/{ALPHA}/2208")
-    assert 'href="/issue/owner/alpha/2199"' in body
-    assert "&lt;script&gt;" in body and "Merged" in body
+    assert 'href="/issue/owner/alpha/2199"' in body  # the PR's issue
+    assert "&lt;script&gt;" in body and "Merged" in body  # snapshot title escaped; timeline
     _, issue, _ = _get(served, f"/issue/{ALPHA}/900")
     assert '<svg class="lane-chart"' in issue
+    # in progress 09:00 -> 09:40, PR open 09:40 -> 10:00, reviewing 10:00 -> now (12:00, open)
     assert "Longest in Reviewing: 2h00m (67% of staged time), approx." in issue
     assert "40m00s · 1 visit · approx." in issue and "2h00m · 1 visit · open · approx." in issue
-    assert 'stroke-dasharray="4 4"' in issue
+    assert 'stroke-dasharray="4 4"' in issue  # approx. bands are dashed, not colour alone
     start = NOW.replace(hour=9).astimezone().strftime("%Y-%m-%d %H:%M")
-    assert f'<time datetime="2026-10-01T09:00:00Z">{start}</time>' in issue
+    assert f'<time datetime="2026-10-01T09:00:00Z">{start}</time>' in issue  # local window
     assert 'href="/pr/owner/alpha/901"' in issue
     assert "Needs rework</text>" in issue and "not visited" in issue
 
@@ -262,6 +271,6 @@ def test_drill_css_uses_only_tokens_and_is_served(served) -> None:
     used = set(re.findall(r"var\((--[\w-]+)", css))
     assert used and used <= defined, sorted(used - defined)
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|transparent", css)
-    assert not re.search(r"^\s*--[\w-]+\s*:", css, re.M)
+    assert not re.search(r"^\s*--[\w-]+\s*:", css, re.M)  # no new custom properties
     status, _, resp = _get(served, "/static/drill.css")
     assert status == 200 and resp.getheader("Content-Type") == "text/css; charset=utf-8"

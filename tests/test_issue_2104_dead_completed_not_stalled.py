@@ -1,3 +1,9 @@
+"""Issue #2104: a DEAD worker that already handed off is not labelled ``stalled``.
+
+Drives ``_detect_and_handle_stalled_sessions`` end to end. The control is a live,
+non-progressing worker, which keeps ``failure_kind="stalled"``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -28,6 +34,7 @@ def _setup(
     outcome_age: timedelta = timedelta(0),
     terminal_exit_code: int | None = None,
 ):
+    """``outcome``: True = declared push, dict = literal payload; ``outcome_age`` backdates it."""
     sessions_dir, state_file, _log = _make_stalled_devin_session(
         tmp_path, ISSUE, "Doing work.\n.worker-outcome.json is written\n"
     )
@@ -105,6 +112,7 @@ def test_dead_worker_with_clean_terminal_exit_is_not_stamped_stalled(
 def test_dead_worker_with_stale_outcome_still_gets_the_stalled_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    # A leftover .worker-outcome.json from a prior dispatch (older than dispatched_at).
     state = _setup(
         tmp_path, monkeypatch, alive=False, outcome=True, outcome_age=timedelta(hours=2)
     )

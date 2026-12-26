@@ -1,3 +1,12 @@
+"""``charlie fleet retire`` / ``unretire`` (issue #2754).
+
+The command edits ``fleet.retired`` in the repo's **own**
+``orchestrator.config.yaml`` -- never the fleet-wide layer -- so retirement
+is a deliberate per-repo decision. It leaves the fleet registry entry alone:
+``fleet_registry.touch_repo`` derives the registry's ``retired`` field from
+this file on the next touch/pass.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -22,14 +31,18 @@ _RETIRED_LINE = re.compile(
 
 
 def _config_path(args: argparse.Namespace, repo_root: Path) -> Path:
+    """The repo's own config file, whether or not it exists yet."""
     resolved = find_config_path(repo_root, getattr(args, "config", None))
     return resolved if resolved is not None else repo_root / DEFAULT_CONFIG_FILENAME
 
 
 def _read_text(path: Path) -> str:
+    """Read *path* verbatim, preserving its newline style (CRLF stays CRLF)."""
     if not path.exists():
         return ""
     try:
+        # ``newline=""`` disables universal-newline translation; the text is
+        # handed back exactly as written so a render can preserve CRLF.
         with path.open("r", encoding="utf-8", newline="") as handle:
             return handle.read()
     except OSError as exc:
@@ -53,6 +66,12 @@ def _parse_config(text: str, path: Path) -> dict[str, Any]:
 def _flow_mapping_end(
     lines: list[str], fleet_index: int, value_start: int
 ) -> tuple[int, int] | None:
+    """``(line, column)`` of the ``}`` closing the flow mapping at *value_start*.
+
+    *value_start* is the column on ``fleet_index`` where the value text begins.
+    Quote-aware so a brace inside a quoted scalar does not unbalance the scan;
+    ``#`` starts a comment only at the start of a line or after whitespace.
+    """
     depth = 0
     started = False
     in_single = False
@@ -98,6 +117,13 @@ def _render_flow_fleet(
     match: re.Match[str],
     retired: bool,
 ) -> list[str] | None:
+    """Rewrite a flow-style ``fleet: {...}`` as a block mapping, keeping keys.
+
+    Returns ``None`` when the flow text is not a mapping (``_set_retired``
+    rejects that before rendering). The sibling keys and their order are
+    preserved; the closing line's trailing comment moves to the ``fleet:``
+    line.
+    """
     value_start = match.start("rest") + (
         len(match.group("rest")) - len(match.group("rest").lstrip())
     )
@@ -127,6 +153,19 @@ def _render_flow_fleet(
 
 
 def _render_retired(text: str, retired: bool) -> str:
+    """Return *text* with only ``fleet.retired`` changed.
+
+    A full ``yaml.safe_dump`` round-trip would delete every comment and
+    reflow the operator's file. This edits the one line in place (or inserts
+    the one line into an existing ``fleet:`` block) and leaves every other
+    byte untouched. A flow-style mapping is rewritten as a block so sibling
+    keys survive, and the file's newline style is preserved.
+
+    ``_set_retired`` re-parses the result and refuses to write unless it
+    yields ``{**data, "fleet": {**fleet, "retired": retired}}``, so a render
+    that cannot be expressed surgically fails closed instead of corrupting
+    the operator's file.
+    """
     value = "true" if retired else "false"
     newline = "\r\n" if "\r\n" in text else "\n"
     lines = text.splitlines()
@@ -139,6 +178,9 @@ def _render_retired(text: str, retired: bool) -> str:
         rest = match.group("rest").strip()
         if rest.startswith("{") and _render_flow_fleet(lines, index, match, retired) is not None:
             return newline.join(lines) + newline
+        # ``fleet: null`` / any other scalar cannot be edited in place;
+        # replace the value with a block mapping. A plain inline comment
+        # stays as written.
         if rest and not rest.startswith("#"):
             lines[index] = "fleet:"
         break
@@ -159,6 +201,8 @@ def _render_retired(text: str, retired: bool) -> str:
             and not stripped.startswith("#")
         ):
             break
+        # A comment at column 0 inside the block is still part of the block
+        # for our purposes: comments carry no indentation requirement.
         block_end += 1
     insert_at = block_end
     while insert_at > fleet_index + 1 and (
@@ -216,6 +260,11 @@ def _set_retired(args: argparse.Namespace, *, retired: bool) -> CommandResult:
 
     dry_run = bool(getattr(args, "dry_run", False))
     rendered = _render_retired(text, retired)
+    # The single write point is also the single verification point (issue
+    # #2754 rework): the surgical renderer must reproduce the loaded document
+    # with exactly this one leaf changed. A duplicate ``retired:`` key, an
+    # unhandled flow shape, or any other render that would not round-trip
+    # fails closed -- we report the error and write nothing.
     expected = {**data, "fleet": {**fleet, "retired": retired}}
     try:
         reparsed = yaml.safe_load(rendered)
@@ -235,6 +284,8 @@ def _set_retired(args: argparse.Namespace, *, retired: bool) -> CommandResult:
             {},
         )
     if not dry_run:
+        # Bytes, not text: ``write_text_atomic`` would translate ``\n`` to the
+        # platform newline and turn a rendered CRLF file into CRCRLF.
         write_bytes_atomic(path, rendered.encode("utf-8"))
     return CommandResult(
         True,
@@ -253,8 +304,10 @@ def _set_retired(args: argparse.Namespace, *, retired: bool) -> CommandResult:
 
 
 def run_fleet_retire(args: argparse.Namespace) -> CommandResult:
+    """Set ``fleet.retired: true`` in the repo's own config."""
     return _set_retired(args, retired=True)
 
 
 def run_fleet_unretire(args: argparse.Namespace) -> CommandResult:
+    """Set ``fleet.retired: false`` in the repo's own config."""
     return _set_retired(args, retired=False)

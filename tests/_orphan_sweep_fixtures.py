@@ -1,3 +1,21 @@
+"""Shared dead-worker orphan-sweep fixtures (issues #1911/#1915).
+
+Hoisted out of ``tests/test_orphaned_worker_completed_outcome_sweep.py`` so
+the #1915 review-drain sibling module
+(``tests/test_orphaned_worker_review_drain.py``) reuses the same
+bed/outcome/sweep helpers -- test modules must not import each other, so
+shared fixtures live in the ``tests/_*.py`` hoisted-fixture convention
+(``tests/test_zero_cross_test_import_guard.py``).
+
+``_dead_worker_rework_bed`` seeds a dead-PID ``dispatched`` issue whose open
+PR carries a ``decision`` verdict on the unchanged live head ``abc123``.
+``janitor_green=True`` upgrades the PR fixture to the full field set
+``run_janitor`` inspects (``state``/``mergeStateStatus``/``body``/title), so
+a real ``OrchestratorApp.review()`` can be used as the sweep's
+``review_callback`` instead of a stub; the minimal dict still parses as an
+open PR either way, so the fake-callback tests keep their behavior.
+"""
+
 from __future__ import annotations
 
 import json
@@ -25,6 +43,7 @@ from charlie_work.worktree import worktree_path_for_branch
 
 
 def _janitor_green_orphan_pr(issue_number: int, pr_number: int, head_sha: str) -> dict[str, Any]:
+    """Full janitor-green PR shape for a real ``OrchestratorApp.review()``."""
     return {
         "number": pr_number,
         "title": f"Fix #{issue_number}: thing",
@@ -49,6 +68,23 @@ def _dead_worker_rework_bed(
     janitor_green: bool = False,
     flat_decision_extra: dict[str, Any] | None = None,
 ) -> tuple[Any, Any, Any, str]:
+    """Seed the shared #1911 scenario.
+
+    Returns ``(config, paths, fake_gh, dispatched_at)``: a dead-PID dispatched
+    issue 207 whose open PR 100 carries a ``decision`` verdict on the
+    unchanged live head ``abc123``, with ``gh.repo_root`` pointed at
+    ``tmp_path`` so the sweep resolves a real worktrees dir.
+    ``pr_state_status`` sets the PR state entry's ``status`` field -- the
+    post-approval rework lanes mark it ``rework_requested`` while leaving
+    ``decision="approved"`` (issue #1109).
+
+    ``config`` overrides the default bed config (e.g. to pin
+    ``auto_merge.required_checks`` for a stale-CI verdict);
+    ``janitor_green`` swaps the minimal PR dict for the full shape a real
+    ``review()`` needs; ``flat_decision_extra`` is merged into the flat
+    ``review-decision.json`` payload (e.g. ``required_changes`` for the
+    stale-CI citation shape, issue #1111).
+    """
     if config is None:
         config = OrchestratorConfig(
             devin=DevinConfig(),
@@ -94,7 +130,7 @@ def _dead_worker_rework_bed(
         if janitor_green
         else {
             "number": 100,
-            "headRefOid": "abc123",
+            "headRefOid": "abc123",  # Unchanged since request_changes
             "isCrossRepository": False,
             "headRepository": {"owner": {"login": "test"}, "name": "repo"},
             "headRefName": "agent/issue-207",

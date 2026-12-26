@@ -1,3 +1,17 @@
+"""CLI: scan | baseline | check-file | check-tree | backtest.
+
+Exit codes:
+- `scan`: 0 clean; 1 if any file failed to parse (G6 — fail toward CI).
+- `baseline`: 0 on success; 1 if `--ratchet` was requested but no baseline
+  file exists yet to ratchet.
+- `check-file` / `check-tree`: 0 clean; 1 if any Finding is `block` or
+  `error`. `check-tree --report-only` always exits 0 (Week-1 shadow mode).
+  # WEEK-2: flip enforcement by deleting `--report-only` from the CI workflow
+  # invocation (the exit-code logic below already supports it: `return 1 if
+  # blocking else 0` unconditionally).
+- `backtest`: 0 if the backtest passed its gate criteria, else 1.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -86,8 +100,17 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
     root = Path(args.root).resolve()
     excludes = load_excludes(root)
     scan = scan_tree(root, excludes)
+    # Issue #1839: find_baseline returns whichever layout exists -- the
+    # per-entry directory or the legacy single file -- so a ratchet always
+    # writes back in the committed layout.
     baseline_path = baseline_dir.find_baseline(root)
 
+    # ``--refreeze`` (issue #1614): ratchet the entries against a LIVE fence
+    # AND recompute the frozen per-kind statistics. It is the only ratchet-
+    # shaped path that may raise the frozen boundary (a full ``baseline``
+    # regen is the other). ``--ratchet`` alone uses the FROZEN fence and
+    # preserves kind_stats verbatim -- it may lower entries and may not raise
+    # the frozen boundary.
     if args.refreeze:
         if baseline_path is None:
             print(f"error: no baseline at {root} to refreeze", file=sys.stderr)
@@ -110,6 +133,9 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
             print(f"error: no baseline at {root} to ratchet", file=sys.stderr)
             return 1
         document = baseline_dir.load(baseline_path)
+        # Issue #1614: saturate against the frozen fence when present so a
+        # ratchet cannot churn entries for files the PR never touched. Fall
+        # back to live recomputation for pre-#1614 baselines (no kind_stats).
         kind_stats = kind_stats_of(document)
         if kind_stats:
             verdicts = saturate_all_with_fences(scan.points, kind_stats)
@@ -130,6 +156,9 @@ def _cmd_baseline(args: argparse.Namespace) -> int:
         generated_at=generated_at,
         floor=FLOOR,
     )
+    # A fresh generation writes the current (per-entry directory) layout
+    # unless a legacy single file is what this checkout already commits --
+    # then the write stays in the layout the reader expects to find.
     baseline_path = baseline_path or (root / BASELINE_DIRNAME)
     baseline_dir.dump(document, baseline_path)
     print(f"baseline written: {baseline_path} ({len(document['entries'])} entries)")
@@ -158,6 +187,14 @@ def _git_show(root: Path, spec: str) -> str | None:
 
 
 def _git_cat_file_batch(root: Path, object_ids: list[str]) -> dict[str, str] | None:
+    """Read blob objects through one ``git cat-file --batch`` child process.
+
+    The base-ref baseline can carry many per-entry files; spawning a
+    ``git`` process per member would make the CI guard's cost depend on the
+    host's process spawn speed. Returns None on any malformed or incomplete
+    response so the caller keeps its fail-closed "nothing to diff against"
+    posture.
+    """
     if not object_ids:
         return {}
     try:
@@ -204,6 +241,20 @@ def _git_cat_file_batch(root: Path, object_ids: list[str]) -> dict[str, str] | N
 
 
 def _load_previous_baseline_document(root: Path, base_ref: str) -> dict[str, object] | None:
+    """Fetch the committed baseline as it read at `base_ref`, for the G4
+    diff-based ratchet-tamper guard (finding #1). Returns None -- meaning
+    "nothing to diff against, skip that check for this run" -- whenever it
+    genuinely can't be resolved: the ref doesn't exist, the baseline didn't
+    exist yet at that ref (freeze-on-adopt's first commit), the stored
+    content is malformed, or this isn't a git checkout at all. Never raises:
+    the base-ref lookup is a bonus check, not a precondition for
+    `check-tree` to run at all.
+
+    Issue #1839: tries the per-entry ``.attachment-budgets/`` directory at
+    the ref first (``git ls-tree`` + one batched ``git cat-file`` read), then
+    falls back to the legacy ``.attachment-budgets.json`` file so the guard
+    still diffs across the layout migration commit itself.
+    """
     try:
         listing = subprocess.run(
             [
@@ -247,6 +298,8 @@ def _load_previous_baseline_document(root: Path, base_ref: str) -> dict[str, obj
             for repo_path, object_id in entries:
                 text = objects.get(object_id)
                 if text is None:
+                    # A listed object that won't read back is a corrupt snapshot;
+                    # the same fail-closed stance as a TamperError below.
                     return None
                 files[repo_path[len(prefix) :]] = text
             try:

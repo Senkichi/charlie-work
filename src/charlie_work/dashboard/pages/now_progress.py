@@ -1,3 +1,12 @@
+"""The Progress panel: one chart, a metric toggle (Merged | Escalated), a range toggle.
+
+All eight (metric, range) series ship in one ``data-progress`` JSON attribute (the CSP
+forbids inline script); ``now.js`` / ``now-chart.js`` draw the chart, the headline, the
+subtitle and the per-repo split drawer from it, and keep the choice in the URL hash so it
+survives the htmx refresh. The headline and subtitle sentences are built here, once, so the
+page and the script cannot disagree about wording. A missing ``dashboard.db`` is one line.
+"""
+
 from __future__ import annotations
 
 import json
@@ -14,6 +23,7 @@ from ..now_progress_data import (
 from .now_fmt import esc, repo_url
 from .routes import routed
 
+# metric -> (singular, plural, toggle verb for tooltips)
 _UNIT = {
     "merged": ("PR merged", "PRs merged", "merged"),
     "escalated": ("escalation", "escalations", "escalated"),
@@ -26,6 +36,7 @@ def _round(x: float) -> int:
 
 
 def headline(s: ProgressSeries) -> tuple[str, str]:
+    """``(sentence, comparison)``: "315 PRs merged in the last 7 days", "up 28% vs prior"."""
     one, many, _ = _UNIT[s.metric]
     total = _round(sum(v for _, v in s.points))
     phrase = RANGES[s.range_key][3]

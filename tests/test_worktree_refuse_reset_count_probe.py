@@ -1,3 +1,5 @@
+"""The reset guard must raise a probe failure, never permit, when the commit count fails."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -44,6 +46,7 @@ def test_reset_guard_raises_probe_failure_when_count_fails(
     _init_repo(repo)
     branch = "agent/issue-1-count-fail"
     _seed_diverged_branch(repo, branch)
+    # Control: unfaulted, the unpushed commit is counted and the reset refused.
     control = _worktree_refuse_to_reset_reason(repo, branch, "main")
     assert control is not None and "1 local commit(s)" in control
 

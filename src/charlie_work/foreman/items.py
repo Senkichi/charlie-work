@@ -1,3 +1,20 @@
+"""``items.json``: the foreman's typed questions, permissions, and reports.
+
+An *item* (CONTEXT.md) is how a foreman surfaces something that needs a
+human: a ``decision`` (pick an option), a ``permission`` (approve an action —
+the optional ``command`` field is what would run), or a ``report`` (something
+worth knowing, no response needed). Items have a small lifecycle —
+``open`` -> ``answered``/``dismissed``, or ``snoozed`` until a timestamp —
+and carry a ``notified_at`` stamp so a notify consumer can tell which open
+items the operator has not yet been told about.
+
+The whole file is a single JSON document written through
+``write_json_atomic``; reads tolerate a missing or corrupt file as empty,
+matching the cache semantics of the rest of the store. Mutators are stricter:
+a corrupt ``items.json`` is an error value, never an overwrite of whatever
+was there.
+"""
+
 from __future__ import annotations
 
 import json
@@ -30,6 +47,8 @@ _ITEM_ID_RE = re.compile(r"it-(\d+)")
 
 @dataclass(frozen=True)
 class Item:
+    """One decision, permission, or report surfaced to the operator."""
+
     id: str
     kind: str
     status: str = STATUS_OPEN
@@ -99,6 +118,7 @@ def _from_record(raw: Any) -> Item | None:
 
 
 def _raw_records(raw: Any) -> list[Any] | None:
+    """The raw record list — ``{"items": [...]}`` or a bare top-level list."""
     records = raw.get("items") if isinstance(raw, dict) else raw if isinstance(raw, list) else ()
     return records if isinstance(records, list) else None
 
@@ -111,6 +131,7 @@ def _decode_items(raw: Any) -> tuple[Item, ...]:
 
 
 def load_items(foreman_root: Path) -> tuple[Item, ...]:
+    """Read every item, oldest-first; a missing/corrupt file reads as empty."""
     try:
         path = items_path(foreman_root)
     except ValueError:
@@ -123,6 +144,12 @@ def load_items(foreman_root: Path) -> tuple[Item, ...]:
 
 
 def _load_items_strict(foreman_root: Path) -> Result[tuple[Item, ...]]:
+    """``items.json`` decode for mutators: absent reads empty, corrupt is an error.
+
+    ``load_items`` tolerates corruption because readers may treat the store as
+    a cache; a mutator may not — writing ``{"items": [...]}`` over a file it
+    could not read would silently destroy whatever was there.
+    """
     try:
         path = items_path(foreman_root)
     except ValueError as exc:
@@ -146,6 +173,14 @@ def _load_items_strict(foreman_root: Path) -> Result[tuple[Item, ...]]:
 
 
 def _parse_utc(value: str) -> datetime | None:
+    """Parse an aware ISO-8601 timestamp, normalized to UTC; ``None`` if invalid.
+
+    Naive timestamps are rejected — without an offset a wall-clock string is
+    ambiguous, and comparing it against ``Z``-normalized deadlines silently
+    shifts the deadline by the host timezone. ``OverflowError`` is a parse
+    failure too: ``astimezone`` raises it when an extreme-offset timestamp
+    near ``datetime.min``/``max`` has no UTC representation.
+    """
     text = value.strip()
     if text.endswith(("Z", "z")):
         text = text[:-1] + "+00:00"
@@ -159,6 +194,7 @@ def _parse_utc(value: str) -> datetime | None:
 
 
 def _format_utc(moment: datetime) -> str:
+    """The ``Z``-suffix shape ``utc_now`` writes — the canonical stored form."""
     return moment.replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
@@ -183,10 +219,22 @@ def _mutate_items(
     foreman_root: Path,
     mutate: Callable[[tuple[Item, ...]], Result[tuple[tuple[Item, ...], Item]]],
 ) -> Result[Item]:
+    """One locked load-mutate-save pass over ``items.json``.
+
+    ``mutate`` receives the strictly-decoded items and returns the replacement
+    list plus the item to hand back. The per-file lock on ``items.json.lock``
+    covers the strict load, the mutation step, and the atomic write: two
+    mutators cannot interleave a read-modify-write (a second creator minting
+    the same id, an answer landing on a stale read), and a busy lock is an
+    error value rather than a hang.
+    """
     try:
         path = items_path(foreman_root)
     except ValueError as exc:
         return Result(error=str(exc))
+    # Both the lock acquire and ``write_json_atomic`` mkdir the parent — an
+    # item write to a removed foreman must refuse, not silently re-materialize
+    # a charterless ``foremen/<name>/``.
     if not path.parent.is_dir():
         return Result(error=f"{path.name}: parent directory {path.parent} does not exist")
     lock = acquire_byte_range_lock(path.with_name(path.name + ".lock"))
@@ -209,6 +257,13 @@ def _mutate_items(
 
 
 def open_items(items: tuple[Item, ...], *, now: str | None = None) -> tuple[Item, ...]:
+    """Items still awaiting the operator: ``open``, or ``snoozed`` past ``until``.
+
+    Deadlines are compared as parsed datetimes, not strings — a lexicographic
+    compare of unvalidated strings orders ``+02:00`` forms wrong. A stored
+    ``snoozed_until`` that fails to parse is treated as expired (the item
+    resurfaces: fail-visible rather than silently hidden).
+    """
     moment = _parse_utc(now if now is not None else utc_now())
     open_list: list[Item] = []
     for item in items:
@@ -235,6 +290,11 @@ def create_item(
     item_id: str | None = None,
     created_at: str | None = None,
 ) -> Result[Item]:
+    """Create one item and persist it; returns the stored ``Item``.
+
+    Validation is by kind: a ``decision`` or ``permission`` needs a question
+    and at least two options; a ``report`` needs text and takes no options.
+    """
     if kind not in ITEM_KINDS:
         return Result(error=f"item.kind {kind!r}: must be one of {sorted(ITEM_KINDS)}")
     options = tuple(options)
@@ -277,6 +337,13 @@ def create_item(
 def _update(
     foreman_root: Path, item_id: str, update: Callable[[Item], Result[Item]], *, verb: str
 ) -> Result[Item]:
+    """Find ``item_id``, run ``update(item) -> Result[Item]``, and persist.
+
+    ``update`` carries the verb's validation so the whole read-modify-write —
+    strict load, validate, replace, save — runs inside ``_mutate_items``'
+    lock instead of loading twice across an unprotected gap.
+    """
+
     def step(items: tuple[Item, ...]) -> Result[tuple[tuple[Item, ...], Item]]:
         index = next((i for i, item in enumerate(items) if item.id == item_id), None)
         if index is None:
@@ -297,6 +364,8 @@ def answer_item(
     note: str | None = None,
     answered_at: str | None = None,
 ) -> Result[Item]:
+    """Record the operator's answer: an option index or the option's exact text."""
+
     def step(item: Item) -> Result[Item]:
         if item.status != STATUS_OPEN and item.status != STATUS_SNOOZED:
             return Result(error=f"item {item_id!r}: already {item.status}")
@@ -325,6 +394,12 @@ def answer_item(
 def snooze_item(
     foreman_root: Path, item_id: str, *, until: str, snoozed_at: str | None = None
 ) -> Result[Item]:
+    """Hide an item until an aware ISO-8601 ``until`` timestamp.
+
+    ``until`` must carry an offset (``Z`` or ``±HH:MM``); it is normalized to
+    UTC ``Z`` before storing so ``open_items`` compares instants, not strings.
+    Unparseable or naive input is an error value.
+    """
     deadline = _parse_utc(until) if until and until.strip() else None
     if deadline is None:
         return Result(
@@ -344,6 +419,8 @@ def snooze_item(
 def dismiss_item(
     foreman_root: Path, item_id: str, *, dismissed_at: str | None = None
 ) -> Result[Item]:
+    """Close an item without an answer."""
+
     def step(item: Item) -> Result[Item]:
         if item.status in (STATUS_ANSWERED, STATUS_DISMISSED):
             return Result(error=f"item {item_id!r}: already {item.status}")
@@ -360,6 +437,7 @@ def dismiss_item(
 
 
 def mark_notified(foreman_root: Path, item_id: str, *, at: str | None = None) -> Result[Item]:
+    """Stamp ``notified_at`` so a notify pass does not re-send the same item."""
     return _update(
         foreman_root,
         item_id,

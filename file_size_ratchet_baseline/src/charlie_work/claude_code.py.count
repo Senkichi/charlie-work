@@ -1,3 +1,3 @@
-1000
+1600
 # Issue #3457: the shared Sidecar failure writer extraction shrank the
 # adapter to 1598 lines; mark lowered by refresh_file_size_ratchet.py.

@@ -1,3 +1,16 @@
+"""The Turn — Collect → Decide → Apply and its ``turns/`` bookkeeping (design §6, §8).
+
+Split out of ``pass_run.py`` for the file-size ratchet: ``_run_turn`` drives
+one foreman's Turn — or resumes a crash survivor at Apply — and
+``_finish_turn`` lands its journal/state bookkeeping exactly once,
+``_record_failure`` owns the consecutive-failure counter that moves a
+foreman to ``faulted``, and the ``_new_turn_id`` / ``_resumable_turn`` /
+``_read_turn_meta`` / ``_write_complete`` / ``_prune_turns`` helpers own the
+``turns/`` directory lifecycle. ``pass_run`` re-exports the public surface
+so its ``__all__`` and the tests' ``pass_run.EVENT_TURN_*`` /
+``pass_run._resumable_turn`` spellings keep working.
+"""
+
 from __future__ import annotations
 
 import json
@@ -34,16 +47,23 @@ from .wake import (
 EVENT_TURN_COMPLETED = "foreman_turn_completed"
 EVENT_TURN_FAILED = "foreman_turn_failed"
 
+#: Three consecutive failed Turns move a foreman to ``faulted`` (design §10).
 FAULT_LIMIT = 3
 
+#: Turn directories beyond the newest N are pruned after each Turn (§6).
 TURN_RETENTION = 50
 
 
 def _stamp(now: datetime) -> str:
+    """The ``journal.utc_now`` timestamp shape for ``now``."""
     return now.astimezone(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+# --- Turn directory management ------------------------------------------------
+
+
 def _new_turn_id(foreman_root: Path, now: datetime, *, dry_run: bool) -> str:
+    """Mint ``turn-<UTC seconds>`` (or ``dry-`` for --dry-run), suffixed on collision."""
     prefix = fpaths.DRY_TURN_DIR_PREFIX if dry_run else fpaths.TURN_DIR_PREFIX
     base = f"{prefix}{now.astimezone(UTC).strftime('%Y%m%dT%H%M%SZ')}"
     turn_id = base
@@ -59,6 +79,11 @@ def _new_turn_id(foreman_root: Path, now: datetime, *, dry_run: bool) -> str:
 
 
 def _resumable_turn(foreman_root: Path) -> str | None:
+    """The newest ``turn-*`` dir holding ``actions.json`` without ``complete.json``.
+
+    The set is at most one under the Turn lock, but a stray second candidate
+    resolves newest-first so an abandoned older dir can never starve it.
+    """
     try:
         root = fpaths.turns_root(foreman_root)
     except ValueError:
@@ -82,6 +107,7 @@ def _resumable_turn(foreman_root: Path) -> str | None:
 
 
 def _read_turn_meta(foreman_root: Path, turn_id: str) -> dict[str, Any] | None:
+    """The ``turn.json`` sidecar for a resumable Turn, or ``None``."""
     try:
         path = fpaths.turn_meta_path(foreman_root, turn_id)
     except ValueError:
@@ -94,6 +120,7 @@ def _read_turn_meta(foreman_root: Path, turn_id: str) -> dict[str, Any] | None:
 
 
 def _write_complete(foreman_root: Path, turn_id: str, outcomes: tuple) -> None:
+    """Write ``complete.json`` — the marker that closes a Turn to resume."""
     try:
         write_json_atomic(
             fpaths.complete_path(foreman_root, turn_id),
@@ -105,10 +132,15 @@ def _write_complete(foreman_root: Path, turn_id: str, outcomes: tuple) -> None:
             },
         )
     except (OSError, ValueError):
-        pass
+        pass  # the marker is best-effort; a missing one only means a resume
 
 
 def _prune_turns(foreman_root: Path, *, keep: int = TURN_RETENTION) -> None:
+    """Keep the newest ``keep`` Turn directories; remove the rest (design §6).
+
+    Name order is the age order — ids embed the UTC start timestamp. Foreign
+    entries (not ours, or resolving outside ``turns/``) are never touched.
+    """
     try:
         root = fpaths.turns_root(foreman_root)
     except ValueError:
@@ -135,8 +167,11 @@ def _prune_turns(foreman_root: Path, *, keep: int = TURN_RETENTION) -> None:
         except OSError:
             return
         if root_resolved not in resolved.parents:
-            continue
+            continue  # a junction landing outside turns/ is foreign — never delete
         shutil.rmtree(doomed, ignore_errors=True)
+
+
+# --- failure accounting ---------------------------------------------------------
 
 
 def _record_failure(
@@ -148,6 +183,18 @@ def _record_failure(
     now: datetime,
     dry_run: bool,
 ) -> str:
+    """Increment ``consecutive_failures``; ``faulted`` + report item at the limit.
+
+    A dry Turn's failure changes nothing durable (issue #3234): the
+    ``foreman_turn_failed`` event still lands — with ``dry_run`` in the
+    payload so an operator can find it — and the turn dir stays, but the
+    counter, the foreman's state, the journal, the item store and the
+    notifier are all untouched. A preview documented as zero-effect cannot
+    fault a paused foreman.
+
+    Returns the detail text for the pass outcome. Best-effort: a state save
+    that fails still reports the original error.
+    """
     root = foreman.root
     state_now = fstate.read_state_snapshot(root)
     failures = state_now.consecutive_failures + (0 if dry_run else 1)
@@ -193,13 +240,20 @@ def _record_failure(
         repo=foreman.repo_key,
     )
     if not dry_run:
+        # Issue #3123: notify runs after EVERY Turn, not only successful ones — a
+        # faulted foreman's report item above is exactly the notification that
+        # must not wait for a Turn that will never come.
         notify_unnotified_items(
             root, resolve_fleet_notify(foreman.config.notify, foreman.state_root)
         )
     return detail
 
 
+# --- the Turn -----------------------------------------------------------------
+
+
 def _apply_gh(foreman: Foreman, *, dry_run: bool) -> Any:
+    """The issue client for Apply — the repo's configured backend."""
     return github_client_for(foreman.repo_root, foreman.config, github=GitHub, dry_run=dry_run)
 
 
@@ -210,6 +264,13 @@ def _finish_turn(
     applied: Any,
     now: datetime,
 ) -> ForemanPassOutcome:
+    """Journal line, cursor/fingerprint persist, marker, notify, usage event.
+
+    Idempotent on ``state.last_turn_id``: a pass resuming a Turn whose
+    bookkeeping already landed (crash between state save and marker write)
+    only repairs the marker — it must not double-count turns or re-append
+    the journal line.
+    """
     root = foreman.root
     wake = str(meta.get("wake") or "")
     state_now = fstate.read_state_snapshot(root)
@@ -259,7 +320,7 @@ def _finish_turn(
                 error=f"state.json: {saved.error}",
                 turn_id=turn_id,
                 now=now,
-                dry_run=False,
+                dry_run=False,  # _finish_turn only runs for live Turns
             )
             return ForemanPassOutcome(foreman.name, "failed", turn_id=turn_id, detail=detail)
         _write_complete(root, turn_id, applied.outcomes)
@@ -287,6 +348,9 @@ def _finish_turn(
         )
     else:
         _write_complete(root, turn_id, applied.outcomes)
+    # Items raised by this Apply (or stamped-but-unsent earlier) go to the
+    # notify sink here — design §8.3's "item store, then notify" tail. The
+    # file_path sentinel resolves against the foreman's own state root.
     notify_unnotified_items(root, resolve_fleet_notify(foreman.config.notify, foreman.state_root))
     _prune_turns(root)
     counts = (
@@ -311,6 +375,7 @@ def _run_turn(
     no_decide: bool,
     now: datetime,
 ) -> ForemanPassOutcome:
+    """One Turn: Collect → Decide → Apply → bookkeeping, or a resume at Apply."""
     root = foreman.root
     if resume_id is not None:
         meta = _read_turn_meta(root, resume_id)
@@ -499,6 +564,9 @@ def _run_turn(
         ]
         detail_doc: dict[str, Any] = {"turn_summary": result.turn_summary, "plan": plan}
         if decided.permission_denials:
+            # Issue #3245: the envelope's permission_denials are the only
+            # trace of a Decide the permission layer blinded — the dry-run
+            # plan output must say so, or a readless plan reads as a pass.
             detail_doc["permission_denials"] = {
                 "count": decided.permission_denials,
                 "first_tool": decided.first_denied_tool,

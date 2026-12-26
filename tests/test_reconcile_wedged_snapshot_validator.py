@@ -1,3 +1,5 @@
+"""Snapshot-backed branch-issue validation for mergequeue-wedged detection (issue #3559)."""
+
 from __future__ import annotations
 
 from dataclasses import replace

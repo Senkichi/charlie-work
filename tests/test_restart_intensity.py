@@ -1,3 +1,5 @@
+"""Decision-table tests for the Restart-intensity cap owner."""
+
 from __future__ import annotations
 
 import ast
@@ -295,7 +297,20 @@ def test_judge_blocked_environment_rows(
                 Remedy.SALVAGE_STRANDED_COMMITS,
             ),
         ),
-        (0, 0, 0, BEFORE, None, False, Exhausted(Cap.NO_OP, "mechanical", 0)),
+        (
+            0,
+            0,
+            0,
+            BEFORE,
+            None,
+            False,
+            Exhausted(
+                Cap.WORKER_DEATH_LOOP,
+                "mechanical",
+                0,
+                Remedy.SALVAGE_STRANDED_COMMITS,
+            ),
+        ),
         (1, 0, 0, AFTER, None, False, Exhausted(Cap.NO_OP, "mechanical", 1)),
     ],
 )
@@ -316,7 +331,12 @@ def test_judge_stall_rows(
 def test_judge_stall_precedence_per_moment() -> None:
     history = _stall_history(redispatch=8, deaths=4)
 
-    assert judge_stall(history, _caps(3), moment=BEFORE) == Exhausted(Cap.NO_OP, "mechanical", 4)
+    assert judge_stall(history, _caps(3), moment=BEFORE) == Exhausted(
+        Cap.WORKER_DEATH_LOOP,
+        "mechanical",
+        4,
+        Remedy.SALVAGE_STRANDED_COMMITS,
+    )
     assert judge_stall(history, _caps(3), moment=AFTER) == Exhausted(
         Cap.WORKER_DEATH_LOOP,
         "mechanical",
@@ -427,13 +447,13 @@ def test_judges_at_before_match_todays_dispatch_precheck_expressions() -> None:
             prior_redispatch = _windowed_redispatch_at(entry, window_minutes=WINDOW_MINUTES)
             prior_deaths = _windowed_worker_death_at(entry, window_minutes=WINDOW_MINUTES)
             no_op_count = max(0, len(prior_redispatch) - len(prior_deaths))
-            if no_op_count >= cap:
-                return Cap.NO_OP
             if (
                 _paired_death_count(redispatch_at=prior_redispatch, worker_death_at=prior_deaths)
                 >= cap
             ):
                 return Cap.WORKER_DEATH_LOOP
+            if no_op_count >= cap:
+                return Cap.NO_OP
         return None
 
     for entry in _generated_entries():

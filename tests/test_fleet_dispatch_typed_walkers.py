@@ -1,3 +1,5 @@
+"""The config-only fleet_dispatch walkers read through the typed Fleet registry."""
+
 from __future__ import annotations
 
 import json

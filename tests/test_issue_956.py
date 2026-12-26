@@ -1,3 +1,9 @@
+"""Regression tests for issue #956: deduplicate the salvage-PR path.
+
+These target the extracted ``_open_salvage_pr`` helper and the two wrappers
+that call it (``_attempt_salvage`` and ``_open_pr_for_orphaned_branch``).
+"""
+
 import json
 from pathlib import Path
 from typing import Any
@@ -14,6 +20,7 @@ def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
 
 
 def test_open_salvage_pr_creates_pr_and_moves_labels(tmp_path: Path) -> None:
+    """The helper opens a PR, derives the title from the issue title, and swaps labels."""
     from charlie_work.workflow import _open_salvage_pr
 
     config = OrchestratorConfig()
@@ -47,6 +54,7 @@ def test_open_salvage_pr_creates_pr_and_moves_labels(tmp_path: Path) -> None:
 
 
 def test_open_salvage_pr_falls_back_to_fixed_title(tmp_path: Path) -> None:
+    """When no issue title is supplied, the helper keeps the historical title pattern."""
     from charlie_work.workflow import _open_salvage_pr
 
     config = OrchestratorConfig()
@@ -68,6 +76,7 @@ def test_open_salvage_pr_falls_back_to_fixed_title(tmp_path: Path) -> None:
 
 
 def test_open_salvage_pr_returns_none_on_pr_create_failure(tmp_path: Path) -> None:
+    """A failed ``pr_create`` must return no PR number and must not touch labels."""
     from charlie_work.workflow import _open_salvage_pr
 
     config = OrchestratorConfig()
@@ -92,6 +101,7 @@ def test_open_salvage_pr_returns_none_on_pr_create_failure(tmp_path: Path) -> No
 
 
 def test_open_salvage_pr_returns_pr_and_error_on_label_write_failure(tmp_path: Path) -> None:
+    """If the PR is created but a label write fails, the helper still reports the PR."""
     from charlie_work.workflow import _open_salvage_pr
 
     config = OrchestratorConfig()
@@ -116,6 +126,7 @@ def test_open_salvage_pr_returns_pr_and_error_on_label_write_failure(tmp_path: P
 
 
 def test_open_salvage_pr_refuses_missing_repo_root() -> None:
+    """A missing ``repo_root`` must be reported as a value, never passed to git/gh."""
     from charlie_work.workflow import _open_salvage_pr
 
     config = OrchestratorConfig()
@@ -139,6 +150,7 @@ def test_open_salvage_pr_refuses_missing_repo_root() -> None:
 
 
 def test_open_pr_for_orphaned_branch_refuses_missing_repo_root() -> None:
+    """The orphan-branch wrapper must accept ``repo_root=None`` and guard the call."""
     from charlie_work.workflow import _open_pr_for_orphaned_branch
 
     config = OrchestratorConfig()
@@ -162,6 +174,7 @@ def test_open_pr_for_orphaned_branch_refuses_missing_repo_root() -> None:
 
 
 def test_open_pr_for_orphaned_branch_uses_issue_title(tmp_path: Path) -> None:
+    """The orphan-branch wrapper must derive the PR title from the issue title."""
     from charlie_work.workflow import _open_pr_for_orphaned_branch
 
     config = OrchestratorConfig()
@@ -189,6 +202,7 @@ def test_open_pr_for_orphaned_branch_uses_issue_title(tmp_path: Path) -> None:
 def test_attempt_salvage_records_salvaged_event(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The salvage wrapper records a ``session_salvaged`` event on success."""
     from charlie_work.state import load_state
     from charlie_work.workflow import _attempt_salvage
 
@@ -230,6 +244,7 @@ def test_attempt_salvage_records_salvaged_event(
 def test_attempt_salvage_records_label_write_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A failed label swap after a successful PR create is still reported as an event."""
     from charlie_work.state import load_state
     from charlie_work.workflow import _attempt_salvage
 
@@ -269,6 +284,10 @@ def test_attempt_salvage_records_label_write_failure(
 def test_attempt_salvage_dry_run_threads_to_push_branch(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Issue #1326: a dry-run WriteGate threads ``dry_run=True`` into
+    ``push_branch``, so no real ``git push`` is issued. The push_branch mock
+    captures the kwarg and asserts it was passed.
+    """
     from charlie_work.workflow import _attempt_salvage
 
     state_file = tmp_path / "state.json"
@@ -283,6 +302,8 @@ def test_attempt_salvage_dry_run_threads_to_push_branch(
         push_calls.append({"args": args, "kwargs": kwargs})
         return (True, None)
 
+    # Issue #1317: push_branch is called bare-name from inside _attempt_salvage,
+    # which lives in dead_worker_sweep/effects_pr.py -- patch it there.
     monkeypatch.setattr("charlie_work.dead_worker_sweep.effects_pr.push_branch", fake_push_branch)
 
     salvaged, error = _attempt_salvage(
@@ -303,4 +324,7 @@ def test_attempt_salvage_dry_run_threads_to_push_branch(
 
     assert len(push_calls) == 1
     assert push_calls[0]["kwargs"].get("dry_run") is True
+    # Under dry-run, push_branch returns (True, None) and _attempt_salvage
+    # proceeds to _open_salvage_pr, whose gh.pr_create is gated at the
+    # GitHub client sink level (returns 0). The salvage itself is "ok".
     assert salvaged is True

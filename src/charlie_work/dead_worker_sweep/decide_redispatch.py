@@ -1,3 +1,12 @@
+"""Issue #1243 per-issue redispatch cap for the no-open-PR orphan lane (pure).
+
+Counts dead *dispatches* (not sweep passes) in a windowed timestamp list on the
+entry and compares the branch head fingerprint across attempts: a moving head is
+progress (the salvage path's job), an unchanged one counts toward the cap.
+Provider-throttle deaths never count (#1917). A failed remote head probe is not
+head progress.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Mapping
@@ -12,7 +21,7 @@ from .decide_common import orphan_head_fingerprint, windowed_orphan_redispatch_a
 
 @dataclass(frozen=True)
 class RedispatchVerdict:
-    exceeded: bool
+    exceeded: bool  # cap exceeded with no progress: escalate
     redispatch_count: int
     orphan_redispatch_at: tuple[str, ...]
     current_head: str

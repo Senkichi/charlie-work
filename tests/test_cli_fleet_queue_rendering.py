@@ -1,3 +1,5 @@
+"""Human-readable rendering for ``charlie fleet`` queue inspection commands."""
+
 from __future__ import annotations
 
 import json

@@ -1,3 +1,5 @@
+"""The claude-cloud harness is registered everywhere a worker harness must be."""
+
 from __future__ import annotations
 
 import os
@@ -246,6 +248,7 @@ def test_iter_workers_discovers_a_cloud_sidecar(tmp_path: Path) -> None:
     [view] = iter_workers(sessions_dir)
     assert view.issue_number == 41
     assert view.adapter_kind == "claude-cloud"
+    # Liveness follows the watcher's pid, like any other process-backed worker.
     assert replace(view, pid=os.getpid(), process_start_time=None).is_alive() is True
     assert replace(view, pid=999_999_937, process_start_time=None).is_alive() is False
 

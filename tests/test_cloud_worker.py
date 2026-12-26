@@ -1,3 +1,10 @@
+"""Tests for the claude-cloud launcher (``cloud_worker``).
+
+Modelled on tests/test_opencode_worker.py: ``create_worktree`` is faked and the
+process launch is stubbed with a spy that records what it was asked to run and
+starts a harmless stand-in, so the real watcher never runs.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -18,6 +25,7 @@ from charlie_work.worktree import WorktreeInfo
 
 @pytest.fixture(autouse=True)
 def worktree_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict[str, Any]]:
+    """The keyword arguments of every faked ``create_worktree`` call."""
     calls: list[dict[str, Any]] = []
 
     def fake_create_worktree(repo_root, branch, **kwargs):
@@ -32,6 +40,7 @@ def worktree_calls(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> list[dict
 
 @pytest.fixture
 def spawned(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """Every ``popen_worker`` call, with a no-op interpreter started in its place."""
     calls: list[dict[str, Any]] = []
     real_popen_worker = claude_code.popen_worker
 
@@ -45,6 +54,7 @@ def spawned(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
 
 @pytest.fixture(autouse=True)
 def unread_visibility(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No launch in this file asks git or ``gh`` about the test directory."""
     monkeypatch.setattr(cloud_worker, "repo_visibility", lambda repo: None)
 
 
@@ -170,7 +180,7 @@ def test_launch_runs_exactly_the_watcher_command(
         part.format(prompt_path=record.prompt_path, issue_number=7, branch="agent/issue-7-x")
         for part in cloud_worker.watcher_command(sessions_dir, repo_root, config)
     ]
-    assert list(record.command) == expected
+    assert list(record.command) == expected  # nothing appended: no model pin, no CLI flags
     assert [list(call["args"]) for call in spawned] == [expected]
     assert (sessions_dir / "issue-7.cloud.json").exists()
 
@@ -182,6 +192,7 @@ def test_the_watcher_is_told_the_visibility_read_by_the_launcher(
     monkeypatch: pytest.MonkeyPatch,
     found: str | None,
 ) -> None:
+    """The watcher's environment has no ``gh`` login, so it cannot read it itself."""
     asked: list[tuple[Path, dict[str, Any]]] = []
 
     def lookup(repo: Path, **kwargs: Any) -> str | None:
@@ -193,7 +204,7 @@ def test_the_watcher_is_told_the_visibility_read_by_the_launcher(
     record, repo_root, _ = _launch(tmp_path, _cloud_config())
 
     assert record.error is None
-    assert asked == [(repo_root, {})]
+    assert asked == [(repo_root, {})]  # in the launcher's own environment
     [call] = spawned
     args = list(call["args"])
     if found is None:
@@ -206,6 +217,7 @@ def test_the_watcher_is_told_the_visibility_read_by_the_launcher(
 def test_the_visibility_the_launcher_read_reaches_the_watch_run(
     tmp_path: Path, spawned: list[dict[str, Any]], monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The launched command, parsed by the watcher's own entry point."""
     monkeypatch.setattr(cloud_worker, "repo_visibility", lambda repo: "PRIVATE")
     record, _, _ = _launch(tmp_path, _cloud_config())
     assert record.error is None
@@ -280,6 +292,7 @@ def test_an_allowed_public_repo_is_not_looked_up_by_the_launcher(
 def test_launch_materializes_no_venv(
     tmp_path: Path, spawned: list[dict[str, Any]], worktree_calls: list[dict[str, Any]]
 ) -> None:
+    # The worktree needs no virtualenv: nothing runs tests on the host.
     record, _, _ = _launch(tmp_path, _cloud_config())
     assert record.error is None
     assert not (Path(record.worktree_path) / ".venv").exists()
@@ -308,6 +321,8 @@ def test_the_watcher_environment_never_carries_a_billing_variable(
     real_sanitize_env = claude_code.sanitize_env
 
     def parent_env_with_mixed_case_keys(*args, **kwargs):
+        # os.environ folds names to upper case on Windows, so the parent's
+        # spelling variants are injected into the sanitized copy directly.
         return {
             **real_sanitize_env(*args, **kwargs),
             "Anthropic_Api_Key": "parent-key",
@@ -347,6 +362,7 @@ def _cloud_settings() -> Any:
 
 @pytest.fixture
 def launch_failed_events(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The keyword arguments of every ``launch_failed`` emit, from either seam that makes one."""
     emitted: list[dict[str, Any]] = []
 
     def record(*_args: Any, **kwargs: Any) -> None:

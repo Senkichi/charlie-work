@@ -1,3 +1,15 @@
+"""One repo's unparseable config is an error row, never an aborted fleet command.
+
+``fleet status``, ``fleet review-queue`` and ``fleet operator-queue`` isolate
+per-repo failures, but their handlers caught only ``RepoNotFoundError``,
+``ConfigError``, ``GitHubError`` and ``OSError``. ``load_layered_config``
+lets a YAML parse error out unwrapped (pinned in
+``tests/test_charlie_work_load_config.py``), so one malformed
+``orchestrator.config.yaml`` raised out of the whole command and hid every
+other repo's report. These pins run the real loader against a temp-dir
+fleet.json holding one good repo and one repo whose config is not valid YAML.
+"""
+
 from __future__ import annotations
 
 import json
@@ -60,7 +72,8 @@ def test_unparseable_repo_config_becomes_an_error_row(tmp_path: Path, fleet_comm
     assert result.data["errors"][0]["error"]
 
 
-class _Interrupt(BaseException): ...
+class _Interrupt(BaseException):
+    """A BaseException that is not an Exception, like PassDeadlineExceeded."""
 
 
 def test_fleet_status_still_forwards_a_base_exception(

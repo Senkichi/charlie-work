@@ -1,3 +1,9 @@
+"""Shared fixtures for _process_rescue_review tests, split out of
+tests/test_feat_rescue_tier.py so the config-threading finding test (issue
+#2795) can live in tests/test_rescue_review.py without pushing either file
+over its size cap.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path

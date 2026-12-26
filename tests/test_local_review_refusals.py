@@ -1,3 +1,13 @@
+"""``record_local_review`` refusal branches carry stable ``reason`` tokens (issue #2476).
+
+The local-lane mirror of ``test_charlie_work_record_review.py``'s parametrized
+guard: ``_reap_review_verdicts`` emits ``result.data["reason"]`` as the
+``review_verdict_missed`` event's reason (the free-text message moves to
+``detail``), so every ``CommandResult(False, ...)`` branch must set it -- a
+branch that forgets it degrades to the opaque ``record_review_refused``
+fallback.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -23,6 +33,12 @@ def repo() -> Path:
 
 
 def _adopted(repo: Path) -> tuple[OrchestratorApp, str]:
+    """Park issue 7's branch and build its review packet.
+
+    Same setup as ``test_local_lane.TestRecordLocalReview._adopted`` -- after
+    this, ``prs["7"]`` is a ``local`` lane record in ``reviewing`` status with
+    a packet pinned to the branch head.
+    """
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
     head = _make_branch(repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -67,6 +83,10 @@ def _set_pr_status(app: OrchestratorApp, pr_number: int, status: str) -> None:
         ),
         pytest.param("pr_terminal_state", {}, "record_merged", id="pr_terminal_state"),
         pytest.param("pr_escalated", {}, "record_escalated", id="pr_escalated"),
+        # The other head_moved_during_build site (``reviewed_head`` equal to
+        # the packet head while the live branch moved -- the CAS-guard
+        # variant) was tokenized before #2476; this pins the
+        # no-``reviewed_head`` divergence site.
         pytest.param(
             "head_moved_during_build", {}, "advance_branch", id="head_moved_during_build"
         ),
@@ -86,8 +106,10 @@ def test_refusals_carry_reason_token(
 ) -> None:
     app, head = _adopted(repo)
     if prepare == "non_local_record":
+        # prs[42] exists but carries no local marker.
         _seed_pr_record(app, {"number": 42, "status": "reviewing"})
     elif prepare == "branchless_record":
+        # A lane record with no branch and no packet: nothing to pin to.
         _seed_pr_record(
             app, {"number": 9, "issue_number": 9, "local": True, "status": "reviewing"}
         )
@@ -96,6 +118,8 @@ def test_refusals_carry_reason_token(
             app, 7, {"record_merged": "merged", "record_escalated": "escalated"}[prepare]
         )
     elif prepare == "advance_branch":
+        # The packet head was the branch tip at packet time; a commit then
+        # lands on the branch before the verdict is recorded.
         _git(repo, "checkout", "agent/issue-7-x")
         _commit_file(repo, "b.py", "b = 1\n", "feat: more work")
         _git(repo, "checkout", "main")

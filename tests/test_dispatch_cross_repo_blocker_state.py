@@ -1,3 +1,5 @@
+"""Issue #2005: cross-repo blockers must stay repo-qualified in state, events, dead-blocker checks."""
+
 from __future__ import annotations
 
 import json
@@ -19,6 +21,7 @@ def test_blocker_refs_survive_json_round_trip_equal_to_themselves():
 
 
 def test_raw_cross_repo_blocker_would_round_trip_to_a_bare_int():
+    # Documents why blocker_ref exists: the int subclass serialises bare.
     raw = [CrossRepoBlocker(60, FOREIGN)]
     assert json.loads(json.dumps(raw)) != raw
     assert blocker_ref(raw[0]) == "senkichi/fresh-eyes#60"

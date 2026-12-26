@@ -1,3 +1,12 @@
+"""Launch error paths: missing binary, worktree/prompt/fetch
+failures, error-record teardown, and real-git retry/rework branch
+delete-preserve semantics.
+
+Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
+Track 1) -- bodies are verbatim relocations; shared helpers live in
+``tests/_claude_adapter_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -38,6 +47,10 @@ def test_launch_claude_worker_missing_binary_returns_error_record(
     assert "failed to launch claude" in record.error
     assert record.pid is None
 
+    # The worktree itself must not leak: remove_worktree was attempted (best
+    # effort — a fake worktree isn't a real git worktree, so the git command
+    # inside it fails, but that's covered separately below). The sidecar must
+    # still be written with the error regardless.
     sidecar_path = sessions_dir / "issue-99.claude.json"
     payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert payload["error"] == record.error
@@ -46,6 +59,16 @@ def test_launch_claude_worker_missing_binary_returns_error_record(
 def test_launch_claude_worker_fetch_failure_yields_error_record_not_exception(
     tmp_path: Path,
 ) -> None:
+    """End-to-end test: real fetch failure inside create_worktree must return error record.
+
+    This test forces a real git fetch failure by creating a repo with a broken origin URL,
+    then calling launch_claude_worker with base_ref that triggers a fetch. The adapter must
+    catch the RuntimeError from create_worktree and return an error record, not raise.
+
+    This is a mutation gate: if RuntimeError is removed from the except tuple in
+    launch_claude_worker, this test will fail with an uncaught exception.
+    """
+    # Create a real git repo with an origin remote
     remote_repo = tmp_path / "remote"
     remote_repo.mkdir()
     subprocess.run(
@@ -80,6 +103,7 @@ def test_launch_claude_worker_fetch_failure_yields_error_record_not_exception(
         capture_output=True,
     )
 
+    # Clone the remote repo to create a local repo with origin configured
     repo_root = tmp_path / "repo"
     subprocess.run(
         ["git", "clone", str(remote_repo), str(repo_root)],
@@ -101,6 +125,7 @@ def test_launch_claude_worker_fetch_failure_yields_error_record_not_exception(
 
     sessions_dir = tmp_path / "sessions"
 
+    # Break the origin remote to simulate a fetch failure
     subprocess.run(
         ["git", "remote", "set-url", "origin", "file:///nonexistent/path"],
         cwd=repo_root,
@@ -108,21 +133,25 @@ def test_launch_claude_worker_fetch_failure_yields_error_record_not_exception(
         capture_output=True,
     )
 
+    # Call launch_claude_worker with base_ref that triggers a fetch
+    # Empty string resolves to origin/main, which will trigger the fetch in create_worktree
     record = launch_claude_worker(
         142,
         "agent/issue-142-fetch-failure",
         "do the thing",
         repo_root=repo_root,
         sessions_dir=sessions_dir,
-        base_ref="",
+        base_ref="",  # Triggers fetch of origin/main
     )
 
+    # The adapter must catch the RuntimeError and return an error record
     assert not record.ok
     assert record.error is not None
     assert "worktree creation failed" in record.error
     assert record.worktree_path == ""
     assert record.pid is None
 
+    # Verify the sidecar was written with the error
     sidecar_path = sessions_dir / "issue-142.claude.json"
     assert sidecar_path.exists()
     payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
@@ -163,6 +192,7 @@ def test_launch_claude_worker_remove_worktree_called_on_launch_failure(
 def test_launch_claude_worker_render_error_returns_error_record_and_tears_down_worktree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Defense-in-depth: render errors past the load gate return error records, not exceptions."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -179,6 +209,7 @@ def test_launch_claude_worker_render_error_returns_error_record_and_tears_down_w
     )
     monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
+    # Template with an unknown placeholder that bypasses load validation
     record = launch_claude_worker(
         1,
         "agent/issue-1",
@@ -188,13 +219,16 @@ def test_launch_claude_worker_render_error_returns_error_record_and_tears_down_w
         command_template=("echo", "{unknown_placeholder}"),
     )
 
+    # Must return an error record, not raise
     assert not record.ok
     assert record.error is not None
     assert "command template rendering failed" in record.error
     assert record.pid is None
 
+    # Worktree must have been torn down
     assert len(worktree_removed) == 1
 
+    # Sidecar must record the error
     sidecar_path = sessions_dir / "issue-1.claude.json"
     payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert payload["error"] is not None
@@ -204,6 +238,7 @@ def test_launch_claude_worker_render_error_returns_error_record_and_tears_down_w
 def test_launch_claude_worker_prompt_write_failure_tears_down_worktree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """If writing the prompt file fails, the worktree is torn down."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -220,6 +255,7 @@ def test_launch_claude_worker_prompt_write_failure_tears_down_worktree(
     )
     monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
+    # Monkeypatch Path.write_text to raise OSError on the prompt file
     original_write_text = Path.write_text
 
     def failing_write_text(self, content, encoding=None, errors=None):
@@ -246,6 +282,9 @@ def test_launch_claude_worker_prompt_write_failure_tears_down_worktree(
 def test_launch_claude_worker_tmp_dir_creation_failure_tears_down_worktree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """If the session-scoped temp dir cannot be created, launch_claude_worker
+    must return an error record and tear down the worktree, never raise
+    (issue #1767)."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -262,6 +301,10 @@ def test_launch_claude_worker_tmp_dir_creation_failure_tears_down_worktree(
     )
     monkeypatch.setattr(launch_checkout, "remove_worktree", tracking_remove_worktree)
 
+    # Fail only the new session-tmp-dir mkdir -- this is a mutation gate: if
+    # sanitize_env's new mkdir call is ever wrapped in a swallowing
+    # try/except instead of letting it raise, this test fails because the
+    # launch would then "succeed" with no worker environment isolation.
     original_mkdir = Path.mkdir
 
     def failing_mkdir(self, mode=0o777, parents=False, exist_ok=False):
@@ -287,11 +330,18 @@ def test_launch_claude_worker_tmp_dir_creation_failure_tears_down_worktree(
     assert len(worktree_removed) == 1
 
 
+# ---------------------------------------------------------------------------
+# Real-git integration tests: branch delete/preserve semantics
+# ---------------------------------------------------------------------------
+
+
 def test_launch_failure_then_retry_succeeds(tmp_path: Path) -> None:
+    """Launch failure should clean up branch and worktree, allowing retry to succeed."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
 
+    # Initialize a real git repo for the worktree to use
     subprocess.run(
         ["git", "init", "--initial-branch=main"],
         cwd=repo_root,
@@ -326,6 +376,7 @@ def test_launch_failure_then_retry_succeeds(tmp_path: Path) -> None:
 
     branch_name = "agent/issue-42-retry"
 
+    # First launch fails (binary doesn't exist)
     record1 = launch_claude_worker(
         42,
         branch_name,
@@ -338,6 +389,7 @@ def test_launch_failure_then_retry_succeeds(tmp_path: Path) -> None:
     assert not record1.ok
     assert "failed to launch claude" in record1.error
 
+    # Verify the branch is deleted after the failure
     result = subprocess.run(
         ["git", "branch", "--list", branch_name],
         cwd=repo_root,
@@ -347,6 +399,7 @@ def test_launch_failure_then_retry_succeeds(tmp_path: Path) -> None:
     )
     assert branch_name not in result.stdout
 
+    # Second launch should succeed (using fake claude script)
     record2 = launch_claude_worker(
         42,
         branch_name,
@@ -361,10 +414,12 @@ def test_launch_failure_then_retry_succeeds(tmp_path: Path) -> None:
 
 
 def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
+    """Rework-mode launch failure should preserve the existing branch."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
 
+    # Initialize a real git repo
     subprocess.run(
         ["git", "init", "--initial-branch=main"],
         cwd=repo_root,
@@ -399,6 +454,7 @@ def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
 
     branch_name = "agent/issue-43-rework"
 
+    # Create the branch first (simulating a previous PR cycle)
     subprocess.run(
         ["git", "branch", branch_name],
         cwd=repo_root,
@@ -406,6 +462,7 @@ def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
         capture_output=True,
     )
 
+    # Verify the branch exists
     result = subprocess.run(
         ["git", "branch", "--list", branch_name],
         cwd=repo_root,
@@ -415,6 +472,7 @@ def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
     )
     assert branch_name in result.stdout
 
+    # Rework-mode launch fails (binary doesn't exist)
     record = launch_claude_worker(
         43,
         branch_name,
@@ -428,6 +486,7 @@ def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
     assert not record.ok
     assert "failed to launch claude" in record.error
 
+    # Verify the branch is preserved (not deleted)
     result = subprocess.run(
         ["git", "branch", "--list", branch_name],
         cwd=repo_root,
@@ -437,6 +496,7 @@ def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
     )
     assert branch_name in result.stdout
 
+    # Clean up
     subprocess.run(
         ["git", "branch", "-D", branch_name],
         cwd=repo_root,
@@ -448,10 +508,12 @@ def test_rework_launch_failure_preserves_branch(tmp_path: Path) -> None:
 def test_rework_prompt_write_failure_preserves_branch(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Rework-mode prompt-write failure should preserve the existing branch."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
 
+    # Initialize a real git repo
     subprocess.run(
         ["git", "init", "--initial-branch=main"],
         cwd=repo_root,
@@ -486,6 +548,7 @@ def test_rework_prompt_write_failure_preserves_branch(
 
     branch_name = "agent/issue-44-rework-prompt-fail"
 
+    # Create the branch first (simulating a previous PR cycle)
     subprocess.run(
         ["git", "branch", branch_name],
         cwd=repo_root,
@@ -493,6 +556,7 @@ def test_rework_prompt_write_failure_preserves_branch(
         capture_output=True,
     )
 
+    # Verify the branch exists
     result = subprocess.run(
         ["git", "branch", "--list", branch_name],
         cwd=repo_root,
@@ -502,6 +566,7 @@ def test_rework_prompt_write_failure_preserves_branch(
     )
     assert branch_name in result.stdout
 
+    # Monkeypatch Path.write_text to raise OSError on the prompt file
     original_write_text = Path.write_text
 
     def failing_write_text(self, content, encoding=None, errors=None):
@@ -511,6 +576,7 @@ def test_rework_prompt_write_failure_preserves_branch(
 
     monkeypatch.setattr(Path, "write_text", failing_write_text)
 
+    # Rework-mode launch fails on prompt write
     record = launch_claude_worker(
         44,
         branch_name,
@@ -524,6 +590,7 @@ def test_rework_prompt_write_failure_preserves_branch(
     assert not record.ok
     assert "failed to write prompt file" in record.error
 
+    # Verify the branch is preserved (not deleted)
     result = subprocess.run(
         ["git", "branch", "--list", branch_name],
         cwd=repo_root,
@@ -533,6 +600,7 @@ def test_rework_prompt_write_failure_preserves_branch(
     )
     assert branch_name in result.stdout
 
+    # Clean up
     subprocess.run(
         ["git", "branch", "-D", branch_name],
         cwd=repo_root,

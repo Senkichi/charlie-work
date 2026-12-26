@@ -1,3 +1,5 @@
+"""Shared fakes for the adapter launch checkout phase."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,6 +16,12 @@ def _fake_worktree(tmp_path: Path, branch: str) -> WorktreeInfo:
 
 
 def _fake_worktree_with_venv(tmp_path: Path, branch: str) -> WorktreeInfo:
+    """Create a fake worktree with a .venv directory.
+
+    This makes sanitize_env actively SET VIRTUAL_ENV (instead of POP-ing it),
+    which makes the merge order testable: if worker_env is merged first,
+    sanitize_env will clobber the override.
+    """
     worktree_path = tmp_path / "worktrees" / branch.replace("/", "-")
     worktree_path.mkdir(parents=True, exist_ok=True)
     (worktree_path / ".venv").mkdir()

@@ -1,3 +1,12 @@
+"""Fleet concurrency governor, cross-repo dispatch lock, and fleet dir.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1548, Track-1 wave 2/8):
+the fleet-governor half of the ``test_fleet_*`` seam -- fleet-wide session
+caps, the cross-repo dispatch lock, and fleet dir resolution. Sibling seam:
+``test_charlie_work_fleet_status.py`` (fleet status/queue aggregation).
+Shared fakes and helpers in ``tests/_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -27,6 +36,9 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 def test_fleet_concurrency_governor_unlimited_when_unset(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """When fleet.global_max_concurrent_sessions is 0 (default), dispatch should behave as before (unlimited)."""
+
+    # Mock count_fleet_live_sessions to return 0 fleet live sessions
     fake_host(sessions=FakeSessionCounter(fleet_workers=(0, [])))
 
     config = OrchestratorConfig(
@@ -41,6 +53,7 @@ def test_fleet_concurrency_governor_unlimited_when_unset(
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch()
 
+    # Should dispatch normally without fleet concurrency clamping
     assert result.ok is True
     assert result.data["selected_count"] == 1
     assert "fleet_concurrency_limit" not in result.data
@@ -50,6 +63,9 @@ def test_fleet_concurrency_governor_unlimited_when_unset(
 def test_fleet_concurrency_governor_clamps_when_fleet_live_at_cap(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """When fleet.global_max_concurrent_sessions is set and fleet live count meets cap, dispatch should be clamped."""
+
+    # Mock count_fleet_live_sessions to return 3 fleet live sessions (at cap)
     fake_host(sessions=FakeSessionCounter(fleet_workers=(3, [])))
 
     config = OrchestratorConfig(
@@ -66,6 +82,7 @@ def test_fleet_concurrency_governor_clamps_when_fleet_live_at_cap(
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch()
 
+    # Should clamp to 0 since fleet cap is 3 and fleet live is 3
     assert result.ok is True
     assert result.data["selected_count"] == 0
     assert result.data["fleet_concurrency_limit"] == 3
@@ -75,6 +92,10 @@ def test_fleet_concurrency_governor_clamps_when_fleet_live_at_cap(
 def test_fleet_concurrency_governor_tighter_cap_wins(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """When both per-repo and fleet caps are set, the tighter constraint wins."""
+
+    # Mock count_fleet_live_sessions to return 1 fleet live session
+    # Fake the local live-session count to return 1 local live session
     fake_host(sessions=FakeSessionCounter(fleet_workers=(1, [])))
     fake_host(sessions=FakeSessionCounter(fleet_workers=(1, []), workers=1))
 
@@ -92,17 +113,22 @@ def test_fleet_concurrency_governor_tighter_cap_wins(
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch()
 
+    # Fleet cap (1) is tighter than per-repo cap (2), so should clamp to 0
     assert result.ok is True
     assert result.data["selected_count"] == 0
-    assert result.data["concurrency_limit"] == 2
-    assert result.data["live_session_count"] == 1
-    assert result.data["fleet_concurrency_limit"] == 1
-    assert result.data["fleet_live_session_count"] == 1
+    assert result.data["concurrency_limit"] == 2  # per-repo cap
+    assert result.data["live_session_count"] == 1  # local live
+    assert result.data["fleet_concurrency_limit"] == 1  # fleet cap
+    assert result.data["fleet_live_session_count"] == 1  # fleet live
 
 
 def test_fleet_concurrency_governor_per_repo_cap_tighter(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """When per-repo cap is tighter than fleet cap, per-repo wins."""
+
+    # Mock count_fleet_live_sessions to return 1 fleet live session
+    # Fake the local live-session count to return 1 local live session
     fake_host(sessions=FakeSessionCounter(fleet_workers=(1, [])))
     fake_host(sessions=FakeSessionCounter(fleet_workers=(1, []), workers=1))
 
@@ -120,15 +146,17 @@ def test_fleet_concurrency_governor_per_repo_cap_tighter(
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch()
 
+    # Per-repo cap (1) is tighter than fleet cap (5), so should clamp to 0
     assert result.ok is True
     assert result.data["selected_count"] == 0
-    assert result.data["concurrency_limit"] == 1
-    assert result.data["live_session_count"] == 1
-    assert result.data["fleet_concurrency_limit"] == 5
-    assert result.data["fleet_live_session_count"] == 1
+    assert result.data["concurrency_limit"] == 1  # per-repo cap
+    assert result.data["live_session_count"] == 1  # local live
+    assert result.data["fleet_concurrency_limit"] == 5  # fleet cap
+    assert result.data["fleet_live_session_count"] == 1  # fleet live
 
 
 def test_fleet_concurrency_governor_result_fleet_enabled_property() -> None:
+    """ConcurrencyGovernorResult.fleet_enabled property correctly reflects fleet governor enabled state."""
     result = ConcurrencyGovernorResult(
         clamped=True,
         max_concurrent=5,
@@ -139,7 +167,7 @@ def test_fleet_concurrency_governor_result_fleet_enabled_property() -> None:
         fleet_max=3,
     )
 
-    assert result.fleet_enabled is True
+    assert result.fleet_enabled is True  # fleet_max > 0 means enabled
 
     result_unlimited = ConcurrencyGovernorResult(
         clamped=False,
@@ -151,10 +179,11 @@ def test_fleet_concurrency_governor_result_fleet_enabled_property() -> None:
         fleet_max=0,
     )
 
-    assert result_unlimited.fleet_enabled is False
+    assert result_unlimited.fleet_enabled is False  # fleet_max=0 means disabled
 
 
 def test_fleet_concurrency_governor_result_report_fields_includes_fleet() -> None:
+    """ConcurrencyGovernorResult.report_fields includes fleet fields when fleet_enabled."""
     result = ConcurrencyGovernorResult(
         clamped=True,
         max_concurrent=5,
@@ -174,6 +203,7 @@ def test_fleet_concurrency_governor_result_report_fields_includes_fleet() -> Non
         "fleet_live_session_count": 1,
     }
 
+    # When fleet disabled, fleet fields should not be present
     result_unlimited = ConcurrencyGovernorResult(
         clamped=False,
         max_concurrent=0,
@@ -195,6 +225,10 @@ def test_fleet_concurrency_governor_result_report_fields_includes_fleet() -> Non
 
 
 def test_fleet_lock_serializes_cross_repo_dispatch(tmp_path: Path, monkeypatch) -> None:
+    """Independent dispatch() calls across two repos sharing a fleet cap cannot
+    over-dispatch. Without the fleet lock, both repos could read a stale live
+    count of 0 and dispatch up to the cap each, oversubscribing the fleet.
+    """
     from charlie_work.adapters import SessionDispatchResult
     from charlie_work.devin_shell import _sidecar_path
 
@@ -202,6 +236,8 @@ def test_fleet_lock_serializes_cross_repo_dispatch(tmp_path: Path, monkeypatch) 
     fleet_dir.mkdir()
     shared_fleet_dir = str(fleet_dir)
 
+    # Fake a non-blocking devin-shell launch that writes a sidecar so the
+    # fleet-wide live count is visible to subsequent dispatchers.
     def fake_run_devin_shell(
         repo_root: Path,
         request: Any,
@@ -239,6 +275,7 @@ def test_fleet_lock_serializes_cross_repo_dispatch(tmp_path: Path, monkeypatch) 
     monkeypatch.setattr("charlie_work.adapters._run_devin_shell_adapter", fake_run_devin_shell)
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: True)
 
+    # Build two independent repos, each sharing the same fleet directory.
     apps: list[OrchestratorApp] = []
     repo_entries: dict[str, dict[str, str]] = {}
     for repo_name in ("owner/repo-a", "owner/repo-b"):
@@ -282,8 +319,10 @@ def test_fleet_lock_serializes_cross_repo_dispatch(tmp_path: Path, monkeypatch) 
         )
         apps.append(app)
 
+    # Seed the fleet registry so both repos are visible to the fleet live-session walker.
     save_state(fleet_dir / "fleet.json", {"repos": repo_entries})
 
+    # Launch both dispatch() calls concurrently from the same barrier.
     barrier = threading.Barrier(2)
     results: list[CommandResult] = []
 
@@ -298,15 +337,23 @@ def test_fleet_lock_serializes_cross_repo_dispatch(tmp_path: Path, monkeypatch) 
         t.join(timeout=30)
 
     total_dispatched = sum(r.data.get("selected_count", 0) for r in results)
+    # With a fleet cap of 2 and 3 ready issues in each repo, the combined
+    # dispatch across both repos must never exceed the fleet-wide cap.
     assert total_dispatched <= 2, (
         f"fleet-wide dispatch over-subscribed: {total_dispatched} workers launched"
     )
+    # Exactly one path should have succeeded; the other either clamped to 0 or
+    # deferred because the fleet lock was held.
     assert any(r.data.get("fleet_live_session_count") is not None for r in results), (
         "fleet live count should be reported in dispatch results"
     )
 
 
+# Fleet registry and global config tests
+
+
 def test_fleet_dir_override() -> None:
+    """Test that fleet_dir respects the override parameter."""
     from charlie_work.fleet_paths import fleet_dir
 
     result = fleet_dir(override="/custom/path")
@@ -314,6 +361,7 @@ def test_fleet_dir_override() -> None:
 
 
 def test_fleet_dir_env_var() -> None:
+    """Test that fleet_dir respects CHARLIE_WORK_FLEET_DIR env var."""
     from charlie_work.fleet_paths import fleet_dir
 
     original = os.environ.get("CHARLIE_WORK_FLEET_DIR")
@@ -329,6 +377,11 @@ def test_fleet_dir_env_var() -> None:
 
 
 def test_fleet_dir_platform_defaults(tmp_path: Path, monkeypatch) -> None:
+    """Test that fleet_dir uses platform-specific defaults.
+
+    The platform base points at a fresh temp dir: the host's real fleet dir may hold
+    MSIX-virtualized files, which reroute the result to a UNC path (issue #2806).
+    """
     from charlie_work.fleet_paths import fleet_dir
 
     monkeypatch.delenv("CHARLIE_WORK_FLEET_DIR", raising=False)

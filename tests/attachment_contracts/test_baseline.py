@@ -1,3 +1,5 @@
+"""Tests for baseline.py: round-trip, bump validation (G4), ratchet, tamper."""
+
 from __future__ import annotations
 
 import json
@@ -47,6 +49,11 @@ def _verdict(
     )
 
 
+# ---------------------------------------------------------------------------
+# generate() + round-trip (dumps/loads, load)
+# ---------------------------------------------------------------------------
+
+
 def test_generate_includes_only_saturated_points() -> None:
     verdicts = (
         _verdict("a", 10, saturated=True),
@@ -79,8 +86,10 @@ def test_dumps_is_deterministic() -> None:
     text2 = dumps(doc)
     assert text1 == text2
     assert text1.endswith("\n")
+    # indent=1, sorted keys: top-level keys alphabetical.
     parsed = json.loads(text1)
     assert list(parsed.keys()) == sorted(parsed.keys())
+    # entries sorted (kind, file, identity) regardless of input order.
     assert [e["identity"] for e in parsed["entries"]] == ["a", "z"]
 
 
@@ -143,6 +152,11 @@ def test_load_from_path(tmp_path) -> None:
     assert entries_of(reloaded)[0].identity == "a"
 
 
+# ---------------------------------------------------------------------------
+# validate_bump (G4)
+# ---------------------------------------------------------------------------
+
+
 def test_worker_bump_without_ack_rejected() -> None:
     bump = Bump(to=20, reason="spike", actor="worker", ack="")
     error = validate_bump(bump)
@@ -156,6 +170,11 @@ def test_worker_bump_with_ack_accepted() -> None:
 
 
 def test_interactive_bump_without_ack_rejected() -> None:
+    # Round-2 review finding #10: round-1 validated the worker branch only,
+    # so a worker that mislabeled itself `actor="interactive"` bypassed the
+    # ack requirement entirely (`Bump(actor="interactive", ack="")` used to
+    # pass). Both actors now require the same shape-checked ack, closing the
+    # mislabel vector: there is nothing to gain by claiming "interactive".
     bump = Bump(to=20, reason="reviewed and approved", actor="interactive", ack="")
     error = validate_bump(bump)
     assert error is not None
@@ -168,6 +187,8 @@ def test_interactive_bump_with_shaped_ack_accepted() -> None:
 
 
 def test_interactive_bump_with_junk_ack_rejected() -> None:
+    # A mislabeled worker gains nothing: a junk ack is rejected for
+    # actor="interactive" exactly as it is for actor="worker".
     bump = Bump(to=20, reason="reviewed and approved", actor="interactive", ack="x")
     error = validate_bump(bump)
     assert error is not None
@@ -175,6 +196,9 @@ def test_interactive_bump_with_junk_ack_rejected() -> None:
 
 
 def test_worker_bump_with_junk_ack_rejected() -> None:
+    # Round-2 review finding #10: ack was validated for non-emptiness only,
+    # so a junk ack like "x" passed. Now the shape must look like an
+    # external reference.
     bump = Bump(to=20, reason="spike", actor="worker", ack="x")
     error = validate_bump(bump)
     assert error is not None
@@ -206,6 +230,11 @@ def test_bump_without_reason_rejected() -> None:
     error = validate_bump(bump)
     assert error is not None
     assert "reason" in error
+
+
+# ---------------------------------------------------------------------------
+# compare(): block finding, ratchet-down, bump raises ceiling
+# ---------------------------------------------------------------------------
 
 
 def _doc_with_entries(*entries: BaselineEntry) -> dict[str, object]:
@@ -244,7 +273,7 @@ def test_compare_blocks_point_above_baseline_with_no_bump() -> None:
     assert findings[0].severity == "block"
     assert findings[0].identity == "a"
     ratcheted_entries = entries_of(ratcheted)
-    assert ratcheted_entries[0].member_count == 10
+    assert ratcheted_entries[0].member_count == 10  # unchanged, still blocked
 
 
 def test_compare_ratchets_down_when_point_shrinks() -> None:
@@ -292,6 +321,11 @@ def test_compare_bump_raises_effective_ceiling() -> None:
 
 
 def test_compare_preserves_unknown_top_level_keys() -> None:
+    # Round-2 review finding #11: `compare()` (the engine behind
+    # `baseline --ratchet`) previously rebuilt the document from a fixed key
+    # allowlist, silently dropping an operator-set "mode" key on every
+    # routine ratchet -- reverting the PreToolUse hook's enforce mode back to
+    # "advise" with no finding.
     baseline_entry = BaselineEntry(
         kind="class", identity="a", file="src/a.py", member_count=10, boundary=6.0
     )
@@ -304,6 +338,14 @@ def test_compare_preserves_unknown_top_level_keys() -> None:
 
 
 def test_compare_new_saturated_point_with_no_baseline_entry_blocks() -> None:
+    # Round-2 review finding #13: compare() is only ever called once a
+    # baseline document already exists (check_tree / `baseline --ratchet`
+    # both guard on the file being present) -- the true freeze-on-adopt
+    # case ("no baseline anywhere yet") never reaches compare() at all, it
+    # is handled entirely by generate(). So a currently-saturated point with
+    # no matching entry here is a brand-new god-object, not an adoption
+    # artifact, and must block -- silently freezing it (the old behavior)
+    # let a fresh 50-method class enter completely unchecked.
     doc = _doc_with_entries()
     current = (_verdict("new_point", 10, boundary=6.0, saturated=True),)
 
@@ -317,7 +359,14 @@ def test_compare_new_saturated_point_with_no_baseline_entry_blocks() -> None:
     assert ratcheted_entries[0].identity == "new_point"
 
 
+# ---------------------------------------------------------------------------
+# check_tamper()
+# ---------------------------------------------------------------------------
+
+
 def test_tamper_detects_hand_raised_member_count() -> None:
+    # Baseline claims 50 members with no bump justifying it; actual point
+    # currently has only 10 -- classic hand-edit-the-JSON tamper.
     baseline_entry = BaselineEntry(
         kind="class", identity="a", file="src/a.py", member_count=50, boundary=6.0
     )
@@ -332,6 +381,7 @@ def test_tamper_detects_hand_raised_member_count() -> None:
 
 
 def test_tamper_clean_when_covered_by_matching_bump() -> None:
+    # Finding #10: interactive bumps require a shaped ack too, now.
     bump = Bump(to=50, reason="reviewed spike", actor="interactive", ack="handle:senkichi")
     baseline_entry = BaselineEntry(
         kind="class", identity="a", file="src/a.py", member_count=50, boundary=6.0, bumps=(bump,)
@@ -345,7 +395,7 @@ def test_tamper_clean_when_covered_by_matching_bump() -> None:
 
 
 def test_tamper_flags_invalid_worker_bump_even_if_count_consistent() -> None:
-    bump = Bump(to=10, reason="spike", actor="worker", ack="")
+    bump = Bump(to=10, reason="spike", actor="worker", ack="")  # G4 violation
     baseline_entry = BaselineEntry(
         kind="class", identity="a", file="src/a.py", member_count=10, boundary=6.0, bumps=(bump,)
     )
@@ -371,6 +421,11 @@ def test_tamper_no_finding_when_matches_and_no_bumps() -> None:
     assert findings == []
 
 
+# ---------------------------------------------------------------------------
+# loads(): duplicate (kind, file, identity) entries are rejected (finding #7)
+# ---------------------------------------------------------------------------
+
+
 def test_loads_rejects_duplicate_identity_entries() -> None:
     doc = _doc_with_entries(
         BaselineEntry(
@@ -394,6 +449,12 @@ def test_loads_rejects_duplicate_identity_entries() -> None:
 
     with pytest.raises(TamperError):
         loads(text)
+
+
+# ---------------------------------------------------------------------------
+# loads(): malformed field extraction surfaces as TamperError, never a bare
+# KeyError/ValueError escape (finding #12)
+# ---------------------------------------------------------------------------
 
 
 def test_loads_rejects_entry_missing_required_key() -> None:
@@ -450,7 +511,7 @@ def test_loads_rejects_bump_missing_required_key() -> None:
                 "file": "src/a.py",
                 "member_count": 10,
                 "boundary": 6.0,
-                "bumps": [{"to": 20, "actor": "worker"}],
+                "bumps": [{"to": 20, "actor": "worker"}],  # missing "reason"
             }
         ],
     }
@@ -483,6 +544,11 @@ def test_loads_allows_same_identity_in_different_files() -> None:
 
     reloaded = loads(text)
     assert len(entries_of(reloaded)) == 2
+
+
+# ---------------------------------------------------------------------------
+# kind_stats: frozen per-kind Tukey fence (issue #1614)
+# ---------------------------------------------------------------------------
 
 
 def _verdict_kind(
@@ -529,6 +595,9 @@ def test_kind_stats_round_trips_through_dumps_loads() -> None:
 
 
 def test_dumps_does_not_add_kind_stats_null_for_old_baseline() -> None:
+    # A pre-#1614 baseline (no kind_stats) must not gain a ``"kind_stats": null``
+    # entry on a round-trip dump -- that would silently change every old
+    # baseline's diff and break check_tree's "absent means fall back to live".
     old = _doc_with_entries(
         BaselineEntry(kind="class", identity="a", file="src/a.py", member_count=10, boundary=6.0)
     )
@@ -539,7 +608,7 @@ def test_dumps_does_not_add_kind_stats_null_for_old_baseline() -> None:
 
 def test_loads_rejects_malformed_kind_stats_missing_field() -> None:
     doc = _doc_with_entries()
-    doc[KIND_STATS_KEY] = {"class": {"q3": 8.0, "iqr": 6.0}}
+    doc[KIND_STATS_KEY] = {"class": {"q3": 8.0, "iqr": 6.0}}  # missing boundary, population
     import pytest
 
     with pytest.raises(TamperError):
@@ -556,6 +625,7 @@ def test_loads_rejects_kind_stats_not_object() -> None:
 
 
 def test_compare_preserves_kind_stats_verbatim_on_ratchet() -> None:
+    # Issue #1614: a ratchet may not recompute or raise the frozen fence.
     baseline_entry = BaselineEntry(
         kind="class", identity="a", file="src/a.py", member_count=10, boundary=17.0
     )
@@ -563,9 +633,11 @@ def test_compare_preserves_kind_stats_verbatim_on_ratchet() -> None:
         **_doc_with_entries(baseline_entry),
         KIND_STATS_KEY: {"class": {"q3": 14.0, "iqr": 2.0, "boundary": 17.0, "population": 8}},
     }
+    # Shrink the point -> ratchet down; kind_stats must be unchanged.
     current = (_verdict_kind("a", 5, "class", boundary=17.0, saturated=True),)
     _findings, ratcheted = compare(current, doc)
     assert kind_stats_of(ratcheted)["class"].boundary == 17.0
+    # And the ratcheted document carries the same kind_stats object verbatim.
     assert ratcheted[KIND_STATS_KEY] == doc[KIND_STATS_KEY]
 
 
@@ -577,6 +649,9 @@ def test_with_kind_stats_recomputes_from_verdicts() -> None:
     verdicts = (_verdict_kind("big", 20, "class", boundary=15.5, saturated=True),)
     refrozen = with_kind_stats(doc, verdicts, generated_at="t2")
     assert kind_stats_of(refrozen)["class"].boundary == 15.5
+    # The --refreeze path IS a generation event: generated_at is re-stamped so
+    # check_ratchet_tamper can tell a sanctioned recompute from a hand-edit.
     assert refrozen["generated_at"] == "t2"
+    # Input document is not mutated.
     assert kind_stats_of(doc)["class"].boundary == 17.0
     assert doc["generated_at"] == "t"

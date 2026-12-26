@@ -1,3 +1,5 @@
+"""Start a provider cloud session and send it a message. One driver per provider."""
+
 from __future__ import annotations
 
 import json
@@ -19,11 +21,14 @@ FIRE_HEADERS = {
     "Content-Type": "application/json",
 }
 
+# (url, headers, body, timeout_seconds) -> (HTTP status or None, response text)
 PostJson = Callable[[str, Mapping[str, str], bytes, float], tuple[int | None, str]]
 
 
 @dataclass(frozen=True)
 class CloudStart:
+    """What a start call produced. ``ok`` is False when no session was created."""
+
     ok: bool
     session_id: str = ""
     url: str = ""
@@ -44,6 +49,7 @@ class CloudDriver(Protocol):
 def post_json(
     url: str, headers: Mapping[str, str], body: bytes, timeout: float
 ) -> tuple[int | None, str]:
+    """POST ``body``; return the HTTP status (None when no response came back) and the text."""
     request = urllib.request.Request(url, data=body, headers=dict(headers), method="POST")
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
@@ -55,6 +61,7 @@ def post_json(
 
 
 def _field(text: str, key: str) -> str:
+    """``key`` of the JSON object ``text``, or "" when absent or not a string."""
     try:
         data = json.loads(text)
     except ValueError:
@@ -64,6 +71,22 @@ def _field(text: str, key: str) -> str:
 
 
 class ClaudeCloudRoutine:
+    """Claude Code cloud sessions, started by firing the repo's cloud scheduled task.
+
+    The CLI creates a new cloud session only from an interactive terminal, so
+    ``start`` fires a per-repo task over HTTPS with that task's own token
+    instead. The task holds the repository, model and a fixed prompt that
+    tells the session to read the prompt branch named in the fire text; the
+    fire text is the only thing that differs between launches. The task and
+    its token belong to the operator's subscription: a fire bills the plan,
+    never an API key. ``send`` uses the CLI, which messages an existing
+    session without a terminal.
+
+    The caller reads the token out of its environment and hands the value over
+    as ``token`` (``secret_env.take_variable``), so the driver's own children
+    never inherit it: ``token_env`` only names the variable in a message.
+    """
+
     name = "claude-cloud"
 
     def __init__(
@@ -88,6 +111,11 @@ class ClaudeCloudRoutine:
     def start(
         self, description: str, *, cwd: Path, session_name: str, env: Mapping[str, str]
     ) -> CloudStart:
+        """Fire the task with ``description`` as its text.
+
+        ``session_name`` and ``env`` are not used: a fired session carries the
+        task's name, and the token is the constructor's.
+        """
         token = self._token
         if not self._trigger_id or not token:
             missing = (

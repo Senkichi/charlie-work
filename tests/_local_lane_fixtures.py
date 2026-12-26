@@ -1,3 +1,9 @@
+"""Shared local-lane test fixtures (a real git repo, no origin remote).
+
+Extracted from ``test_local_lane.py`` so other test modules can reuse them
+without a cross-test-module import (issue #2039).
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -16,8 +22,21 @@ from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, load_state_locked, save_state, state_lock
 from charlie_work.workflow import OrchestratorApp
 
+# ---------------------------------------------------------------------------
+# Fixtures -- a real local git repo, no origin remote.
+#
+# Git repos live in ``tempfile.mkdtemp`` (the real system temp dir), not
+# pytest's ``tmp_path``: ``tmp_path`` nests under this repo's own worktree
+# (``.var/worker-tmp/...``) and the paths git derives for ``worktree add``
+# (``<repo>/.git/worktrees/<name>`` and the target's ``gitdir:`` back-pointer)
+# overflow git's internal ``$GIT_DIR`` buffer at that depth -- ``fatal:
+# '$GIT_DIR' too big``. The conftest's ``_isolate_git_env`` already whitelists
+# the system temp dir via ``GIT_CEILING_DIRECTORIES``.
+# ---------------------------------------------------------------------------
+
 
 def new_repo_root() -> Path:
+    """A fresh repo root in the real system temp dir (see the note above)."""
     return Path(tempfile.mkdtemp(prefix="cw-lane-"))
 
 
@@ -32,6 +51,21 @@ def _git(repo_root: Path, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def _init_repo(repo_root: Path) -> None:
+    """A fresh git repo on ``main`` with one commit and NO origin remote.
+
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (``shutil.copytree``, no
+    subprocesses -- HS-CW-4, ``tests/_git_templates.py``) instead of
+    re-running the ``init``/``config``/``commit`` spawn sequence per test:
+    the spawn cost, amplified on the Windows CI host, is what the ledger
+    flagged (issue #3436, same fix class as #2425/#2387).
+
+    The produced repo carries a README commit rather than the old body's
+    ``--allow-empty`` one -- no consumer reads the seed tree -- and gets
+    ``core.longpaths`` through ``conftest._isolate_git_env``'s
+    ``GIT_CONFIG_*`` injection on every git child (this module's ``_git``
+    does not scrub the environment).
+    """
     _init_repo_templated(repo_root)
 
 
@@ -45,6 +79,7 @@ def _commit_file(repo_root: Path, relpath: str, content: str, message: str) -> s
 
 
 def _make_branch(repo_root: Path, branch: str, relpath: str, content: str) -> str:
+    """Branch off main with one committed file without moving the checkout."""
     message = f"feat: {relpath}\n".encode()
     content_bytes = content.encode()
     quoted_path = '"' + relpath.replace("\\", "\\\\").replace('"', '\\"') + '"'
@@ -97,8 +132,17 @@ def _write_issue(
 
 
 def _local_config(repo_root: Path, issues_dir: Path, **overrides) -> OrchestratorConfig:
+    """Config through ``build_config_from_data`` so the local re-defaults apply."""
     data: dict = {
+        # issues_dir is validated repo-root-relative -- the tests always place
+        # it at ``<repo>/docs/issues``.
         "local_issues": {"enabled": True, "issues_dir": "docs/issues"},
+        # A suite that always passes: the merge-gate tests need a suite that
+        # succeeds in a nearly-empty scratch repo (``pytest`` would exit 5 --
+        # "no tests collected" -- and defeat the gate for the wrong reason).
+        # The suite-failure test overrides this with an explicit failure.
+        # Bare "python" (not sys.executable): suite_command_argv shlex-splits
+        # the command, which eats the backslashes in a Windows path.
         "dispatch": {"test_command": 'python -c "pass"'},
     }
     for section, values in overrides.items():
@@ -125,6 +169,7 @@ def _seed_issue_state(
     branch: str | None = None,
     title: str = "Test issue",
 ) -> None:
+    """Write the issue-entry shape a parked worker leaves behind."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         issues = state.setdefault("issues", {})
@@ -143,6 +188,7 @@ def _parked_issue(
     issue_number: int,
     branch: str,
 ) -> None:
+    """Simulate ``park_unpublishable_work``: local_work_ready edge + state."""
     labels = app.config.labels
     _write_issue(issues_dir, issue_number, labels=(labels.ready, labels.in_progress))
     transition(app.gh, labels, issue_number, "local_work_ready", state_path=app.paths.state_file)
@@ -150,6 +196,9 @@ def _parked_issue(
 
 
 def rework_pending_app(repo: Path) -> OrchestratorApp:
+    """Park -> adopt -> ``request_changes``: lands issue 7 in
+    ``rework_requested`` with ``rework-prompt.md`` written -- exactly the
+    state ``_local_dispatch_rework`` selects on."""
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
     head = _make_branch(repo, "agent/issue-7-x", "a.py", "a = 1\n")
@@ -171,6 +220,7 @@ def rework_pending_app(repo: Path) -> OrchestratorApp:
 
 
 def spy_dispatch_sessions(fake_host) -> list[SessionRequest]:
+    """Install a launch-port fake recording each request; returns the log."""
     calls: list[SessionRequest] = []
 
     def _fake(_repo_root, _manifest, _results, _settings, requests):

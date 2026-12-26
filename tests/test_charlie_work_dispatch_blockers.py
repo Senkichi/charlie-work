@@ -495,12 +495,9 @@ def test_dispatch_reachability_blocker_lookups_are_batched(tmp_path: Path) -> No
         def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
             return {n for n in issue_numbers if n in {1, 2}}
 
-        def run(self, args, *, json_output=False, allow_failure=False):
-            joined = " ".join(args)
-            if "dependencies" in joined:
-                self.dependency_run_calls += 1
-                return [] if json_output else ""
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+        def issue_blocked_by(self, issue_number: int):
+            self.dependency_run_calls += 1
+            return super().issue_blocked_by(issue_number)
 
     fake_gh = FakeGitHubBatched()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=True)

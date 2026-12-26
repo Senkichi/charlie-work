@@ -1,3 +1,18 @@
+"""Issue #1993 point 2: a provider-throttle death never escalates.
+
+A ``rate_limited`` / ``quota_exhausted`` death says nothing about the work,
+yet on 2026-09-29 three lanes escalated such deaths after the #1917
+window-bounded exemption had lapsed:
+
+- the #654 timed backstop (``dead_dispatched_worker_reap``: #1976, #1993),
+- the #1153 zero-artifact loop guard (``zero_artifact_dispatch_loop``: #1983),
+- the rework death-loop cap (``worker_death_loop``: #1971).
+
+These tests pin each lane's throttle handling, both while the window is open
+and after it has expired, plus the bounded re-arm that keeps the #654 wedge
+guarantee.
+"""
+
 from __future__ import annotations
 
 import json
@@ -36,6 +51,11 @@ def _reap(
     pr_data: dict[str, Any] | None = None,
     tmp_path: Path,
 ) -> tuple[dict[str, Any], bool, list[tuple[str, dict[str, Any]]]]:
+    """Decide the #654 backstop for ``entry``; return (state view, reaped, events).
+
+    The state view is the entry after the decision: re-arm mutations from the
+    draft, plus the escalation the ``Escalate`` commit asks the shell to apply.
+    """
     from charlie_work.dead_worker_sweep.model import Escalate
 
     run = run_reap(
@@ -67,8 +87,16 @@ def _entry(kind: str | None, *, drift_minutes_ago: int, rearms: int = 0) -> dict
     return entry
 
 
+# -- #654 timed backstop -----------------------------------------------------
+
+
 @pytest.mark.parametrize("kind", ["rate_limited", "quota_exhausted"])
 def test_backstop_grace_runs_from_window_close_not_drift(tmp_path: Path, kind: str) -> None:
+    """#1976's shape: drift 05:30, window closed 06:28, reaped 06:32.
+
+    Four dispatchable minutes is not a 60-minute grace, so the backstop
+    must measure from the window close, with or without a linked PR.
+    """
     for pr_data in (None, {"number": 7}):
         entry = _entry(kind, drift_minutes_ago=120)
         state, reaped, events = _reap(
@@ -95,6 +123,7 @@ def test_backstop_open_window_still_exempt(tmp_path: Path) -> None:
 def test_backstop_rearms_instead_of_escalating_without_pr(
     tmp_path: Path, window_closed_minutes_ago: int | None
 ) -> None:
+    """No PR: the issue is back in the pool, so the clock re-arms."""
     entry = _entry("rate_limited", drift_minutes_ago=120)
     throttled_until = (
         None
@@ -117,6 +146,9 @@ def test_backstop_rearms_instead_of_escalating_without_pr(
 
 
 def test_backstop_escalates_once_rearms_exhausted(tmp_path: Path) -> None:
+    """The #654 wedge guarantee survives: a throttle-held issue that no
+    dispatch picks up across ``max_throttle_rearms`` grace windows escalates.
+    """
     entry = _entry("rate_limited", drift_minutes_ago=120, rearms=MAX_REARMS)
     state, reaped, events = _reap(
         entry, throttled_until=NOW - timedelta(minutes=90), tmp_path=tmp_path
@@ -127,6 +159,8 @@ def test_backstop_escalates_once_rearms_exhausted(tmp_path: Path) -> None:
 
 
 def test_backstop_pr_linked_throttle_escalates_after_anchored_grace(tmp_path: Path) -> None:
+    """PR-linked: the branch mutex is held, so re-arming would only postpone
+    the wedge. Past the anchored grace it escalates as before (#1917)."""
     entry = _entry("rate_limited", drift_minutes_ago=180)
     _, reaped, events = _reap(
         entry,
@@ -142,6 +176,8 @@ def test_backstop_pr_linked_throttle_escalates_after_anchored_grace(tmp_path: Pa
 def test_backstop_non_throttle_death_escalates_without_rearm(
     tmp_path: Path, kind: str | None
 ) -> None:
+    """Control: nothing changes for a death that is not a provider throttle,
+    even with a (stale) window stamped on the repo."""
     entry = _entry(kind, drift_minutes_ago=120)
     state, reaped, events = _reap(
         entry, throttled_until=NOW - timedelta(minutes=4), tmp_path=tmp_path
@@ -152,10 +188,15 @@ def test_backstop_non_throttle_death_escalates_without_rearm(
 
 
 def test_rearm_counter_dies_with_the_classification() -> None:
+    """The counter is scoped to one throttle death: the dispatch epoch and
+    an operator unescalate both drop it along with the stamp."""
     entry = {"dead_worker_failure_kind": "rate_limited", "throttle_reap_rearm_count": 2}
     clear_dead_worker_failure_kind(entry)
     assert entry == {}
     assert "throttle_reap_rearm_count" in UNESCALATE_ISSUE_RESET_FIELDS
+
+
+# -- #1153 zero-artifact loop guard ------------------------------------------
 
 
 def _write_zero_artifact_post_mortem(sessions_dir: Path, issue_number: int) -> None:
@@ -183,6 +224,9 @@ def _write_zero_artifact_post_mortem(sessions_dir: Path, issue_number: int) -> N
 def test_zero_artifact_guard_skips_throttle_death(
     tmp_path: Path, kind: str | None, expect_escalated: bool, monkeypatch
 ) -> None:
+    """#1983's shape: two zero-artifact attempts, the latest a rate-limit
+    death. The guard must relabel for redispatch, not escalate; the
+    unclassified control proves the fixture does trip the guard."""
     from _fakes_github import FakeGitHub
 
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -242,6 +286,9 @@ def test_zero_artifact_guard_skips_throttle_death(
         assert (1983, config.labels.in_progress) in fake_gh.labels_removed
 
 
+# -- rework caps (pre-dispatch safety net) -----------------------------------
+
+
 @pytest.mark.parametrize(
     ("kind", "expect_escalated"),
     [("rate_limited", False), ("provider_auth", False), (None, True)],
@@ -250,6 +297,10 @@ def test_zero_artifact_guard_skips_throttle_death(
 def test_dispatch_rework_death_loop_skips_throttle_death(
     tmp_path: Path, kind: str | None, expect_escalated: bool
 ) -> None:
+    """#1971's shape: the death-loop cap is already full when the latest
+    death is a rate limit. That death must not be the one that escalates;
+    the unclassified control proves the fixture does hit the cap.
+    """
     import subprocess
     import sys
 

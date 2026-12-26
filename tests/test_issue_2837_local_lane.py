@@ -1,3 +1,14 @@
+"""Issue #2837 on the local (no-remote) review lane.
+
+The local lane builds its own packets (``_local_build_packet``), records its
+own verdicts (``record_local_review``) and claims its own reviewers
+(``_local_dispatch_reviewers``), so each of the three #2837 seams needs a local
+pin of its own: the round's ``diff.patch`` is archived, the packet carries the
+round facts (and a never-reviewed packet carries NO prior-review section and
+NO fallback measurement), and the dispatch claim pins the incremental turn
+budget from the stamped round kind.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,6 +36,11 @@ _BRANCH = "agent/issue-7-x"
 
 
 def _local_app(monkeypatch: pytest.MonkeyPatch) -> tuple[OrchestratorApp, str, list[Any]]:
+    """A local-lane app with issue 7 parked and its round-1 packet built.
+
+    Returns ``(app, branch head, prior_review_section calls)``; the spy is
+    installed BEFORE the first packet so it sees every builder entry.
+    """
     calls: list[Any] = []
     original = OrchestratorApp._build_prior_review_section
 
@@ -70,6 +86,10 @@ def _local_packet_events(app: OrchestratorApp) -> list[dict[str, Any]]:
 def test_local_first_round_packet_has_no_prior_review_and_no_fallback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """A never-reviewed local packet is round "first": it must not enter the
+    prior-review builder (which used to render a bogus "Round 1 (decision:
+    missing)" section and emit a false ``review_interdiff_fallback``), and the
+    packet event + PR record carry the round facts."""
     app, _head, builder_calls = _local_app(monkeypatch)
 
     assert builder_calls == []
@@ -102,6 +122,10 @@ def test_local_first_round_dispatch_pins_the_flat_turn_budget(
 def test_local_rework_round_is_incremental_from_the_archived_round_diff(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Round 1 verdict archives the packet's diff.patch; the rework's new
+    commit then builds a PR-relative interdiff from it (only the new file),
+    stamps the round "incremental", and the dispatch launches the reviewer
+    with the 20-turn incremental budget."""
     app, head1, builder_calls = _local_app(monkeypatch)
     pr_dir = _pr_dir(app)
     round1_diff = (pr_dir / "diff.patch").read_text(encoding="utf-8")
@@ -116,19 +140,21 @@ def test_local_rework_round_is_incremental_from_the_archived_round_diff(
     )
     assert verdict.ok, verdict.message
 
+    # The verdict archived the diff the reviewer saw, beside the decision.
     archived = pr_dir / "rounds" / "round-1" / "diff.patch"
     assert archived.read_text(encoding="utf-8") == round1_diff
 
+    # The rework lands a new commit on the branch -> the packet is rebuilt.
     _git(app.repo_root, "checkout", _BRANCH)
     _commit_file(app.repo_root, "b.py", "b = 2\n", "feat: b")
     _git(app.repo_root, "checkout", "main")
     packets = app._local_review_packets()
     assert [p["ok"] for p in packets["packets"]] == [True], packets
 
-    assert len(builder_calls) == 1
+    assert len(builder_calls) == 1  # round 2 enters the builder; round 1 did not
     interdiff = (pr_dir / "interdiff.patch").read_text(encoding="utf-8")
     assert "b/b.py" in interdiff
-    assert "a.py" not in interdiff
+    assert "a.py" not in interdiff  # a.py's patch is unchanged since round 1
     packet = (pr_dir / "review-prompt.md").read_text(encoding="utf-8")
     assert "## Incremental review procedure" in packet
     assert "Files unchanged since round 1" in packet

@@ -1,3 +1,14 @@
+"""Notify-digest staleness dead-man's-switch tests (issue #1859).
+
+Covers ``check_notify_digest_freshness`` (once-per-fleet-pass probe that
+emits at most one ``notify_digest_stale`` warning event per staleness-bound
+interval while stale), ``report_notify_resolution`` (the once-per-startup
+``notify_resolution`` event the heartbeat consumes), their supervisor
+wiring, and the emit_digest isolation added to
+``_patch_self_deploy_for_fleet_tests`` so suite runs can no longer append
+synthetic entries to a checkout's real digest.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -30,6 +41,7 @@ from charlie_work.supervise import supervisor_runtime_paths
 
 @pytest.fixture(autouse=True)
 def _clear_stale_latch() -> Any:
+    """The episode latch is module state; keep tests independent of order."""
     notify_freshness._stale_episodes.clear()
     yield
     notify_freshness._stale_episodes.clear()
@@ -82,6 +94,8 @@ def test_stale_check_silent_when_digest_fresh(tmp_path: Path, monkeypatch: Any) 
 
 
 def test_stale_check_emits_once_per_episode(tmp_path: Path, monkeypatch: Any) -> None:
+    """A persistently-stale digest fires at most one event per staleness-bound
+    interval, not one per pass."""
     log_event = _patch_log_event(monkeypatch)
     cfg = _config(tmp_path)
     check_notify_digest_freshness(cfg, tmp_path / "state.json", now=1000.0)
@@ -90,6 +104,9 @@ def test_stale_check_emits_once_per_episode(tmp_path: Path, monkeypatch: Any) ->
 
 
 def test_stale_check_refires_after_bound(tmp_path: Path, monkeypatch: Any) -> None:
+    """The latch is per-bound-interval, not once-ever: still stale after
+    NOTIFY_DIGEST_STALE_SECONDS -> a second event, so a long-lived dead
+    writer keeps a fresh event inside the heartbeat's lookback window."""
     log_event = _patch_log_event(monkeypatch)
     cfg = _config(tmp_path)
     check_notify_digest_freshness(cfg, tmp_path / "state.json", now=1000.0)
@@ -102,6 +119,8 @@ def test_stale_check_refires_after_bound(tmp_path: Path, monkeypatch: Any) -> No
 
 
 def test_stale_check_event_carries_resolved_path(tmp_path: Path, monkeypatch: Any) -> None:
+    """The event payload publishes the absolute path the daemon resolves,
+    so the heartbeat never re-derives the location from its own checkout."""
     log_event = _patch_log_event(monkeypatch)
     check_notify_digest_freshness(_config(tmp_path), tmp_path / "state.json", now=1000.0)
     payload = log_event.call_args[0][2]
@@ -109,6 +128,7 @@ def test_stale_check_event_carries_resolved_path(tmp_path: Path, monkeypatch: An
 
 
 def test_stale_check_refires_after_recovery(tmp_path: Path, monkeypatch: Any) -> None:
+    """A fresh digest clears the episode so a *new* outage re-fires."""
     digest = tmp_path / "digest.jsonl"
     log_event = _patch_log_event(monkeypatch)
     cfg = _config(tmp_path)
@@ -133,6 +153,7 @@ def test_stale_check_noop_for_non_file_sink(tmp_path: Path, monkeypatch: Any) ->
 
 
 def test_stale_check_noop_when_file_path_unset(tmp_path: Path, monkeypatch: Any) -> None:
+    """enabled/file/empty-path is reported at supervisor startup instead."""
     log_event = _patch_log_event(monkeypatch)
     check_notify_digest_freshness(
         _config(tmp_path, file_path=""), tmp_path / "state.json", now=1000.0
@@ -140,7 +161,16 @@ def test_stale_check_noop_when_file_path_unset(tmp_path: Path, monkeypatch: Any)
     log_event.assert_not_called()
 
 
+# ---------------------------------------------------------------------------
+# resolve_fleet_notify: the fleet-level ""-sentinel resolution (issue #1899)
+# ---------------------------------------------------------------------------
+
+
 def test_resolve_fleet_notify_resolves_empty_sentinel(tmp_path: Path) -> None:
+    """The documented file_path="" default resolves to
+    ``<state_root>/notify/digest.jsonl`` -- the same substitution
+    ``paths.resolved_layout`` performs per repo -- and the frozen source
+    config is untouched."""
     cfg = NotifyConfig(enabled=True, sink="file")
     resolved = resolve_fleet_notify(cfg, tmp_path)
     assert resolved is not cfg
@@ -149,6 +179,8 @@ def test_resolve_fleet_notify_resolves_empty_sentinel(tmp_path: Path) -> None:
 
 
 def test_resolve_fleet_notify_preserves_explicit_file_path(tmp_path: Path) -> None:
+    """An operator-set file_path (relative or absolute) is the operator's own
+    choice -- the sentinel contract only covers the empty string."""
     cfg = NotifyConfig(enabled=True, sink="file", file_path="custom/digest.jsonl")
     assert resolve_fleet_notify(cfg, tmp_path) is cfg
 
@@ -156,12 +188,15 @@ def test_resolve_fleet_notify_preserves_explicit_file_path(tmp_path: Path) -> No
 def test_resolve_fleet_notify_passthrough_for_none_and_non_dataclass(
     tmp_path: Path,
 ) -> None:
+    """No notify section -> None; a non-dataclass stand-in (test double) is
+    returned as-is since dataclasses.replace cannot rebuild it."""
     assert resolve_fleet_notify(None, tmp_path) is None
     stand_in = SimpleNamespace(enabled=True, sink="file", file_path="")
     assert resolve_fleet_notify(stand_in, tmp_path) is stand_in
 
 
 def test_stale_check_swallows_probe_errors(tmp_path: Path, monkeypatch: Any) -> None:
+    """The check itself must never take down the pass it rides on."""
     monkeypatch.setattr(
         "charlie_work.notify_freshness.digest_file_status",
         MagicMock(side_effect=RuntimeError("boom")),
@@ -175,6 +210,11 @@ def test_stale_check_swallows_log_event_errors(tmp_path: Path, monkeypatch: Any)
         MagicMock(side_effect=RuntimeError("db gone")),
     )
     check_notify_digest_freshness(_config(tmp_path), tmp_path / "state.json", now=1000.0)
+
+
+# ---------------------------------------------------------------------------
+# fleet_loop wiring gate
+# ---------------------------------------------------------------------------
 
 
 def test_fleet_loop_runs_stale_check_when_notify_enabled(
@@ -221,6 +261,10 @@ def test_fleet_loop_resolves_notify_sentinel_for_stale_check(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
+    """Issue #1899: the documented file_path="" default must reach the
+    staleness probe ALREADY resolved to the supervisor-anchored digest path
+    -- the raw sentinel no-ops the probe forever (digest_file_status returns
+    None on empty file_path)."""
     _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     check = MagicMock(name="check_notify_digest_freshness")
     monkeypatch.setattr("charlie_work.fleet_dispatch.check_notify_digest_freshness", check)
@@ -244,6 +288,9 @@ def test_fleet_loop_consolidated_emit_uses_resolved_notify(
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
+    """Issue #1899: the once-per-pass consolidated digest emit gets the
+    sentinel-resolved config, so the file sink lands entries instead of
+    failing "file_path is empty" under the documented default."""
     _make_fleet_json(tmp_path, tmp_path / "fleet", {})
     emit = MagicMock(name="emit_digest", return_value=NotifyResult(ok=True))
     monkeypatch.setattr("charlie_work.fleet_dispatch.emit_digest", emit)
@@ -277,7 +324,17 @@ def test_fleet_loop_consolidated_emit_uses_resolved_notify(
     )
 
 
+# ---------------------------------------------------------------------------
+# Fixture isolation: the "test no-op" leak into the real digest (issue #1859)
+# ---------------------------------------------------------------------------
+
+
 def test_autouse_fixture_redirects_file_sink_to_tmp_path(tmp_path: Path) -> None:
+    """Regression: fleet emits under the suite land in the test's tmp dir, never
+    at the config's file_path -- the leak that wrote ``"test no-op"`` entries
+    into the development checkout's real digest for a month."""
+    # Import inside the test body so the name binds the autouse-patched
+    # wrapper, not the real emit_digest captured at collection time.
     from charlie_work.fleet_dispatch import emit_digest
 
     real_path = tmp_path / "real-checkout" / "digest.jsonl"
@@ -305,6 +362,8 @@ def test_autouse_fixture_redirects_file_sink_to_tmp_path(tmp_path: Path) -> None
 
 
 def test_autouse_fixture_noops_non_file_sinks(tmp_path: Path) -> None:
+    """Shell/desktop/webhook sinks are real side effects too; the fixture
+    suppresses them rather than redirecting."""
     from charlie_work.fleet_dispatch import emit_digest
 
     digest = AttentionDigest(
@@ -318,6 +377,8 @@ def test_autouse_fixture_noops_non_file_sinks(tmp_path: Path) -> None:
 
 
 def test_autouse_fixture_preserves_empty_file_path_error(tmp_path: Path) -> None:
+    """enabled/file/empty-path still returns the real 'file_path is empty'
+    error -- the redirect must not mask the misconfiguration."""
     from charlie_work.fleet_dispatch import emit_digest
 
     digest = AttentionDigest(
@@ -331,6 +392,11 @@ def test_autouse_fixture_preserves_empty_file_path_error(tmp_path: Path) -> None
     assert "file_path is empty" in (result.error or "")
 
 
+# ---------------------------------------------------------------------------
+# report_notify_resolution: the notify_resolution event + startup wiring
+# ---------------------------------------------------------------------------
+
+
 def _resolution_events(state_path: Path) -> list[dict[str, Any]]:
     return query_events(state_path, kind="notify_resolution")
 
@@ -338,6 +404,9 @@ def _resolution_events(state_path: Path) -> list[dict[str, Any]]:
 def test_report_notify_resolution_none_config_logs_info_and_emits(
     tmp_path: Path, caplog: Any
 ) -> None:
+    """No notify section -> INFO readout, and the event still publishes
+    enabled=False so the heartbeat learns the daemon resolved 'off'
+    instead of learning nothing."""
     state_path = tmp_path / "state.json"
     with caplog.at_level(logging.INFO, logger="charlie_work.notify_freshness"):
         report_notify_resolution(None, tmp_path / "config.yaml", state_path)
@@ -349,6 +418,7 @@ def test_report_notify_resolution_none_config_logs_info_and_emits(
 
 
 def test_report_notify_resolution_disabled_logs_info(tmp_path: Path, caplog: Any) -> None:
+    """enabled=False is a legitimate opt-out: INFO, never WARNING."""
     state_path = tmp_path / "state.json"
     with caplog.at_level(logging.INFO, logger="charlie_work.notify_freshness"):
         report_notify_resolution(NotifyConfig(enabled=False), tmp_path / "config.yaml", state_path)
@@ -362,6 +432,9 @@ def test_report_notify_resolution_disabled_logs_info(tmp_path: Path, caplog: Any
 def test_report_notify_resolution_empty_file_path_warns_and_flags(
     tmp_path: Path, caplog: Any
 ) -> None:
+    """enabled + sink=file + empty file_path -> WARNING log AND a
+    warning-level event with file_path_empty=True -- the consumed signal
+    the heartbeat anomalies on (the host's daemon resolves exactly this)."""
     state_path = tmp_path / "state.json"
     with caplog.at_level(logging.INFO, logger="charlie_work.notify_freshness"):
         report_notify_resolution(
@@ -381,6 +454,8 @@ def test_report_notify_resolution_empty_file_path_warns_and_flags(
 def test_report_notify_resolution_enabled_with_path_does_not_warn(
     tmp_path: Path, caplog: Any
 ) -> None:
+    """The coherent enabled+file+path resolution logs INFO only, and the
+    event publishes the cwd-anchored absolute path the heartbeat probes."""
     state_path = tmp_path / "state.json"
     digest = tmp_path / "notify" / "digest.jsonl"
     with caplog.at_level(logging.INFO, logger="charlie_work.notify_freshness"):

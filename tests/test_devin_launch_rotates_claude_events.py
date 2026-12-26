@@ -1,3 +1,14 @@
+"""A devin launch retires the previous claude session's events.jsonl (issue #2036).
+
+The claude-code adapter writes ``issue-N[-review|-rework].events.jsonl`` into
+the same sessions dir a devin session uses, and the verdict / miss-cause /
+session-summary / metrics readers in ``misc_review_verdicts`` read that path
+regardless of harness. Before #2036 only the claude launcher rotated it, so a
+devin reviewer that died on quota exhaustion was classified from the previous
+claude round's transcript (``turn_limit_summary_posted``) and a stale summary
+was posted to the PR.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -31,6 +42,9 @@ def test_devin_launch_rotates_previous_claude_events_file(
 
     monkeypatch.setattr(launch_checkout, "create_worktree", failing_create_worktree)
 
+    # review=True without head_sha fails before any checkout; the worker lanes
+    # fail at create_worktree. Either way the launch returns an error record,
+    # and the rotation must already have happened.
     record = launch_devin_session(
         12,
         "agent/issue-12",
@@ -50,6 +64,7 @@ def test_devin_launch_rotates_previous_claude_events_file(
 def test_devin_launch_leaves_other_lanes_events_files_alone(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Control: a review launch retires only the review lane's file."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"

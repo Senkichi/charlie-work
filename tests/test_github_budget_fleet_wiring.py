@@ -1,3 +1,12 @@
+"""``fleet_loop`` hands each lane the fleet-level state path (#2439).
+
+The lane emits ``github_budget_pass`` into whatever ``fleet_state_path`` it is
+given, so a call site that dropped the argument would silently disable the
+accounting. ``fleet_state_path`` is a required parameter of the lane (a missing
+one is a ``TypeError``); this drives the real call site end to end and checks
+the event lands in the fleet-level ``events.db``.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -6,7 +15,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from _fake_transport import FakeAdapter, make_github, ok
+from _fake_transport import FakeAdapter, make_github, ok, send_via_guard
 from _fleet_dispatch_fixtures import (
     _make_fleet_json,
     _patch_ci_fleet_dirty_for_hermetic_tests as _patch_ci_fleet_dirty_for_hermetic_tests,
@@ -19,6 +28,7 @@ from charlie_work.config import OrchestratorConfig
 from charlie_work.fleet_dispatch import fleet_loop
 from charlie_work.fleet_lanes import REAL_LANE_PORTS
 from charlie_work.fleet_paths import fleet_dir
+from charlie_work.github_transport import RestRequest
 from charlie_work.github_transport.guarded import UsedCursor
 from charlie_work.instrumentation import close_db, query_events
 
@@ -59,8 +69,9 @@ def test_fleet_loop_threads_the_fleet_state_path_into_the_lane(
     gh._transport_v2.budget._cursor = UsedCursor()
 
     def loop(*args, **kwargs) -> CommandResult:
-        gh.run(["api", "repos/{owner}/{repo}/issues"])
-        gh.run(["api", "repos/{owner}/{repo}/issues"])
+        issues = RestRequest.of("GET", "repos/{owner}/{repo}/issues")
+        send_via_guard(gh, issues)
+        send_via_guard(gh, issues)
         return CommandResult(True, "done", {})
 
     app = MagicMock()

@@ -1,3 +1,31 @@
+"""Tests for the #1001 worker-GitHub-token gate — now retired by issue #1853.
+
+Historical context (issue #1001): workers were dispatched without a
+sanctioned GitHub credential (``sanitize_env`` strips GH_TOKEN/GITHUB_TOKEN
+per issue #502, and no ``worker_env`` token was configured), so a doctor
+preflight check and a dispatch gate warned/escalated — optionally deferring
+dispatch under ``dispatch.require_worker_github_token``. Issue #1224 tracked
+provisioning scoped worker PATs.
+
+Issue #1853 retired all of it: the operator decided workers stay
+credential-free by design, and ``.worker-outcome.json`` is the single
+channel for PR changes — the authenticated orchestrator applies the edits
+(see ``src/charlie_work/rework_outcome.py``). A missing worker token is the
+intended state, not a defect.
+
+What this file now pins:
+
+1. Dispatch never emits ``worker_token_missing`` and never defers on a
+   missing worker token.
+2. The retired config key is gone outright (issue #1977): a config file
+   that still sets it fails with the normal unknown-key error.
+3. ``sanitize_env``'s stripping behaviour is UNCHANGED — the security
+   control the gate once warned about still stands on its own.
+4. The retired predicate machinery (``worker_github_token_findings`` /
+   ``WorkerTokenFinding`` / ``worker_github_token_findings_if_publishing``)
+   is gone, not dead code.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -25,11 +53,17 @@ from charlie_work.state import load_state
 from _fakes_github import FakeGitHub
 
 
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
 def _config(
     *,
     adapter: str = "devin-shell",
     devin_worker_env: dict[str, str] | None = None,
 ) -> OrchestratorConfig:
+    """Build a minimal OrchestratorConfig for the retirement tests."""
     return OrchestratorConfig(
         auto_merge=AutoMergeConfig(required_checks=(), enabled=False),
         devin=DevinConfig(
@@ -44,7 +78,18 @@ def _events_of_kind(state: dict[str, Any], kind: str) -> list[dict[str, Any]]:
     return [e for e in state.get("events", []) if e.get("kind") == kind]
 
 
+# ---------------------------------------------------------------------------
+# 1. The gate is retired: dispatch proceeds, no escalation, no deferral
+# ---------------------------------------------------------------------------
+
+
 def test_dispatch_proceeds_with_no_token_and_no_escalation(tmp_path: Path, fake_host) -> None:
+    """No worker token + default flag -> dispatch proceeds silently.
+
+    The retired gate emitted ``worker_token_missing`` once per standing
+    condition; post-#1853 it must not fire at all. ``dispatch_sessions`` is
+    stubbed so no real worker is launched.
+    """
     from charlie_work.adapters import SessionDispatchResult
     from charlie_work.workflow import OrchestratorApp
 
@@ -80,7 +125,24 @@ def test_dispatch_proceeds_with_no_token_and_no_escalation(tmp_path: Path, fake_
     assert state.get("worker_token_escalated") in (None, False)
 
 
+# ---------------------------------------------------------------------------
+# 2. The retired key is rejected outright: unknown, not deprecated (issue
+# #1977 — a stale config file can no longer even reach dispatch, so the gate
+# cannot be re-armed by config residue).
+#
+# The three leaf names in this section predate the removal and are kept
+# verbatim: the collect-only gate (issue #1538) fails a required check on
+# any leaf-name removal, rename included, absent the operator-applied
+# ``collect-gate-exempt`` label. Each docstring states what the name pins
+# now that the key is gone.
+# ---------------------------------------------------------------------------
+
+
 def test_deprecated_require_flag_no_longer_defers() -> None:
+    """Issue #1977 removed the flag outright: it can no longer defer
+    dispatch because it can no longer exist — ``DispatchConfig`` rejects
+    the field, and a config file still setting it dies at parse with the
+    unknown-key error, so config residue can never reach dispatch."""
     with pytest.raises(TypeError, match="require_worker_github_token"):
         DispatchConfig(require_worker_github_token=True)
     with pytest.raises(ConfigError, match="unknown key"):
@@ -88,6 +150,9 @@ def test_deprecated_require_flag_no_longer_defers() -> None:
 
 
 def test_config_with_retired_key_still_loads(tmp_path: Path) -> None:
+    """ "Still loads" now means the config FILE still parses — the retired
+    key reaches the validator, which rejects it with the normal unknown-key
+    error rather than silently dropping it (issue #1977)."""
     import yaml
 
     config_path = tmp_path / "orchestrator.config.yaml"
@@ -99,13 +164,24 @@ def test_config_with_retired_key_still_loads(tmp_path: Path) -> None:
 
 
 def test_config_retired_key_must_still_be_bool() -> None:
+    """The bool-type check this name describes is gone with the field —
+    post-#1977 even a correctly typed bool is rejected by the unknown-key
+    check, proving the key is unrecognized rather than merely mistyped."""
     with pytest.raises(ConfigError, match="unknown key"):
         build_config_from_data({"dispatch": {"require_worker_github_token": True}})
+
+
+# ---------------------------------------------------------------------------
+# 3. sanitize_env stripping behaviour unchanged
+# ---------------------------------------------------------------------------
 
 
 def test_sanitize_env_still_strips_all_token_vars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """sanitize_env must still strip every GH token variable — the security
+    control (issue #502) is what makes workers credential-free; only the
+    warning/gate built on top of it was retired."""
     worktree_path = tmp_path / "worktree"
     worktree_path.mkdir()
 
@@ -119,6 +195,9 @@ def test_sanitize_env_still_strips_all_token_vars(
 
 
 def test_sanitize_env_uses_shared_constant() -> None:
+    """The strip loop in sanitize_env must use STRIPPED_GH_TOKEN_VARS, not an
+    inline tuple — so the constant and the strip loop cannot drift.
+    """
     import inspect
 
     src = inspect.getsource(sanitize_env)
@@ -127,7 +206,14 @@ def test_sanitize_env_uses_shared_constant() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# 4. Retired machinery is gone, not dead code
+# ---------------------------------------------------------------------------
+
+
 def test_token_gate_predicate_is_removed() -> None:
+    """The #1001 predicate and its gated wrapper must not survive as dead
+    code (issue #1853 retirement)."""
     import charlie_work.env_sanitize as env_sanitize_mod
     import charlie_work.local_work_park as lwp_mod
 
@@ -137,6 +223,7 @@ def test_token_gate_predicate_is_removed() -> None:
 
 
 def test_dispatch_impl_has_no_token_gate() -> None:
+    """``_dispatch_impl`` must contain no token-gate remnants."""
     import inspect
 
     import charlie_work.orchestration.dispatch_state as dispatch_state_mod
@@ -147,6 +234,7 @@ def test_dispatch_impl_has_no_token_gate() -> None:
 
 
 def test_doctor_has_no_token_check() -> None:
+    """``doctor.py`` must contain no ``_check_worker_github_token`` remnant."""
     import charlie_work.doctor as doctor_mod
 
     assert not hasattr(doctor_mod, "_check_worker_github_token")

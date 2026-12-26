@@ -1,3 +1,5 @@
+"""post_sync contract: partial fast-forward, defer + back-off, failure, rollback."""
+
 from __future__ import annotations
 
 import json
@@ -95,10 +97,10 @@ def test_partial_fast_forward_then_defer_rolls_back_remainder_only(tmp_path: Pat
     result = sync_repo(_ctx(tmp_path, repos, _command(tmp_path, 75)))
 
     assert (result.outcome, result.from_sha, result.to_sha) == ("deferred", safe, tip)
-    assert repos.head() == safe
+    assert repos.head() == safe  # the commit before the first uv.lock change stands
     assert (_marker(repos)["from"], _marker(repos)["to"]) == (seed, safe)
     state = load_sync_state(tmp_path / "fleet", REPO)
-    assert (state.defer_count, state.failure_streak) == (1, 0)
+    assert (state.defer_count, state.failure_streak) == (1, 0)  # a defer is not a failure
     assert state.next_attempt_at == NOW + BACKOFF_BASE_SECONDS
     assert len(_events(tmp_path, "main_sync_deferred")) == 1
     assert len(_events(tmp_path, "main_sync_rolled_back")) == 1
@@ -145,7 +147,7 @@ def test_failure_rolls_back_counts_and_alarms_at_three_then_recovers(tmp_path: P
     assert [r.outcome for r in results] == ["failed", "failed", "failed"]
     assert [r.alarm for r in results] == [None, None, "post_sync_failing"]
     assert repos.head() == seed
-    assert _marker(repos) == {}
+    assert _marker(repos) == {}  # a rolled-back advance never writes one
     assert len(_events(tmp_path, "main_sync_failed")) == 3
 
     recovered = sync_repo(_ctx(tmp_path, repos, _command(tmp_path, 0), now=NOW + 10_000))

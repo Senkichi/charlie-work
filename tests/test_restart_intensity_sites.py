@@ -1,3 +1,31 @@
+"""Characterize every Restart-intensity cap comparison as ``main`` reads it.
+
+The pinned sites are:
+
+* Rework blocked-environment, no-op, and death-loop pre-checks, plus the
+  successful-launch comparison in ``orchestration/state_dispatch_rework.py``'s
+  ``_dispatch_rework_impl``;
+* the dead-worker's Rework restore and pre-review route in
+  ``dead_worker_sweep/effects_rework.py``;
+* the blocked-environment and generic-failure launch recorder branches in
+  ``worker_launch_outcome.py``;
+* fresh-dispatch ``dispatch_failed`` exclusion in ``dispatch_exclusions.py``;
+* the no-open-PR reclaim in ``dead_worker_sweep/decide_dead_sessions.py``'s
+  ``redispatch_verdict``;
+* orphan no-PR redispatch in ``dead_worker_sweep/decide_redispatch.py``'s
+  ``decide_redispatch_cap``.
+
+``dead_worker_sweep/decide_reap.py`` reuses the same config value as a throttle
+re-arm budget, but that is not Restart intensity and is deliberately absent.
+
+Already pinned elsewhere and not duplicated here:
+``tests/test_rework_restore_single_stamp.py``,
+``tests/test_rework_restore_windowed_death_history.py``,
+``tests/test_rework_zero_cap_pin.py``,
+``tests/test_fresh_dry_run_dispatch_blocked.py``, and
+``tests/test_charlie_work_dispatch_rework_caps.py::test_dispatch_rework_launch_at_redispatch_cap_keeps_launched_worker_entry``.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -357,11 +385,71 @@ def test_dispatch_precheck_reports_no_op_first_when_both_tallies_are_over_the_ca
 
     result = _dispatch_rework_dead_pid(rig.app)
 
-    assert result.data["no_op_rework_escalated"] == [ISSUE]
-    assert result.data["worker_death_escalated"] == []
+    assert result.data["worker_death_escalated"] == [ISSUE]
+    assert result.data["no_op_rework_escalated"] == []
     assert not launcher.calls
     if not dry_run:
-        assert issue_entry(rig.paths)["escalation_reason"] == "redispatch_cap_exceeded"
+        assert issue_entry(rig.paths)["escalation_reason"] == "worker_death_loop"
+
+
+def test_both_stall_caps_over_at_dispatch_try_salvage_then_escalate_as_worker_death_loop(
+    tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rework_rig(
+        tmp_path,
+        cap=3,
+        redispatch=8,
+        deaths=4,
+        reviewed_head=True,
+        branch=True,
+    )
+    install_successful_worker_launch(fake_host)
+    salvage_calls = []
+
+    def salvage_push(*args, **kwargs):
+        salvage_calls.append((args, kwargs))
+        return SalvagePushResult(pushed=False, skip_reason="no_commits")
+
+    monkeypatch.setattr("charlie_work.workflow.salvage_push_stranded_commits", salvage_push)
+
+    result = _dispatch_rework_dead_pid(rig.app)
+
+    assert len(salvage_calls) == 1
+    assert result.data["worker_death_escalated"] == [ISSUE]
+    assert result.data["no_op_rework_escalated"] == []
+    assert issue_entry(rig.paths)["escalation_reason"] == "worker_death_loop"
+
+
+def test_both_stall_caps_over_at_dispatch_salvage_success_routes_to_review(
+    tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    rig = make_rework_rig(
+        tmp_path,
+        cap=3,
+        redispatch=8,
+        deaths=4,
+        reviewed_head=True,
+        branch=True,
+    )
+    install_successful_worker_launch(fake_host)
+    monkeypatch.setattr(
+        "charlie_work.workflow.salvage_push_stranded_commits",
+        lambda *args, **kwargs: SalvagePushResult(
+            pushed=True,
+            old_remote_sha="sha-old-remote",
+            new_remote_sha="sha-new-remote",
+            commit_count=1,
+        ),
+    )
+
+    result = _dispatch_rework_dead_pid(rig.app)
+
+    assert result.data["salvaged_to_review"] == [ISSUE]
+    assert result.data["worker_death_escalated"] == []
+    assert result.data["no_op_rework_escalated"] == []
+    entry = issue_entry(rig.paths)
+    assert entry["status"] != "escalated"
+    assert "escalation_reason" not in entry
 
 
 def test_sweep_restore_reports_death_loop_first_when_both_tallies_are_over_the_cap(
@@ -421,6 +509,7 @@ def test_launch_death_restore_cycles_stamp_once_and_reach_the_death_loop_prechec
 def test_redispatch_verdict_escalates_a_throttle_death_over_the_cap(
     windowed: int, expected: bool
 ) -> None:
+    # Issue #3589: a provider-throttle death never trips this cap.
     assert THROTTLE_KIND in PROVIDER_THROTTLE_FAILURE_KINDS
     verdict = redispatch_verdict(
         recent_stamps(windowed),
@@ -490,6 +579,9 @@ def test_launch_stamp_uses_the_host_clock_and_death_credit_uses_the_wall_clock(
     ],
 )
 def test_zero_cap_reading(tmp_path: Path, fake_host, case: str) -> None:
+    # The Rework no-op and death-loop pre-checks are unreachable at cap 0 because
+    # the blocked-environment pre-check (0 >= 0) fires first; tests/test_rework_zero_cap_pin.py
+    # already pins that reading.
     if case.startswith("restore-"):
         redispatch = 0 if case == "restore-empty" else 1
         rig = make_rework_rig(

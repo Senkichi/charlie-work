@@ -1,3 +1,12 @@
+"""Closed-unmerged issue finalization, finalize caps, and the merged-lookup circuit breaker.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1548, Track-1 wave 2/8):
+the finalization seam of ``dispatch()`` -- closing out issues whose PRs are
+gone or merged, per-pass finalize caps, and the circuit breaker that stops
+externally-merged issue lookups after repeated failures. Shared fakes and
+helpers in ``tests/_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -18,6 +27,12 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_dispatch_finalizes_closed_issue_for_aviator_merge(tmp_path: Path) -> None:
+    """Issue #427: an Aviator-mergequeue merged PR closes its linked issue via
+    GitHub's 'Closes #N'. The issue may already be CLOSED while still carrying
+    stale automated-ready and agent:pr-open labels. dispatch() must scan
+    merged PRs regardless of the issue's open/closed state, run the merged
+    label transition, and clean up state.json.
+    """
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
@@ -32,11 +47,13 @@ def test_dispatch_finalizes_closed_issue_for_aviator_merge(tmp_path: Path) -> No
 
     fake_gh = FakeGitHubRespectingState()
 
+    # Seed state as if merge_ready handed the PR off to Aviator.
     seed = load_state(paths.state_file)
     seed["prs"]["456"] = {"status": "mergequeue", "issue_number": 123}
     seed["issues"]["123"] = {"status": "reviewing", "number": 123}
     save_state(paths.state_file, seed)
 
+    # Aviator merged the PR; GitHub auto-closed the issue.
     fake_gh.prs[0]["state"] = "MERGED"
     fake_gh.prs[0]["labels"] = [{"name": "mergequeue"}]
     fake_gh.issues[0]["state"] = "CLOSED"
@@ -65,6 +82,12 @@ def test_dispatch_finalizes_closed_issue_for_aviator_merge(tmp_path: Path) -> No
 def test_dispatch_finalizes_closed_issue_with_pr_outside_merged_pr_list_window(
     tmp_path: Path,
 ) -> None:
+    """Issue #433: a closed ready-labeled issue whose merged PR is older than the
+    most-recent-500 window of ``merged_pr_list()`` must still be finalized.
+
+    This simulates a repo with 1250+ merged PRs where the global list cannot see
+    the linked PR, but a per-issue ``gh pr list --search`` lookup finds it.
+    """
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
@@ -78,6 +101,7 @@ def test_dispatch_finalizes_closed_issue_with_pr_outside_merged_pr_list_window(
             return [i for i in issues if (i.get("state") or "OPEN").upper() == state.upper()]
 
         def merged_pr_list(self):
+            # Simulate the 500-window truncation: the real merged PR is not visible.
             return []
 
     fake_gh = FakeGitHubOutsideWindow()
@@ -113,6 +137,11 @@ def test_dispatch_finalizes_closed_issue_with_pr_outside_merged_pr_list_window(
 
 
 def test_dispatch_caps_merge_finalization_per_pass(tmp_path: Path) -> None:
+    """Issue #432: merge-finalization is capped at dispatch.finalize_limit per pass.
+
+    A backlog of bound-and-closed issues carrying a stale ready marker drains
+    oldest-first across passes; no single pass can monopolize the pass budget.
+    """
     config = OrchestratorConfig(dispatch=DispatchConfig(finalize_limit=2))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -229,6 +258,7 @@ def test_dispatch_caps_merge_finalization_per_pass(tmp_path: Path) -> None:
     assert state["issues"]["102"]["status"] == "closed"
     assert "103" not in state["issues"]
 
+    # Second pass drains the remaining bound-and-closed issue.
     result2 = app.dispatch()
     assert result2.ok is True
     assert result2.data["selected_count"] == 0
@@ -242,6 +272,9 @@ def test_dispatch_caps_merge_finalization_per_pass(tmp_path: Path) -> None:
 def test_dispatch_caps_externally_merged_issue_lookups_at_finalize_limit(
     tmp_path: Path,
 ) -> None:
+    """Issue #433 review: per-issue merged-PR lookups are capped at
+    ``dispatch.finalize_limit`` and processed oldest-first.
+    """
     config = OrchestratorConfig(dispatch=DispatchConfig(finalize_limit=2))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -252,6 +285,7 @@ def test_dispatch_caps_externally_merged_issue_lookups_at_finalize_limit(
             self.merged_prs_for_issue_calls: list[int] = []
 
         def merged_pr_list(self):
+            # Outside the 500-window: the cheap list cannot see any merged PRs.
             return []
 
         def merged_prs_for_issue(self, issue_number: int, branch_prefix: str):
@@ -359,12 +393,14 @@ def test_dispatch_caps_externally_merged_issue_lookups_at_finalize_limit(
 
     assert result1.ok is True
     assert result1.data["selected_count"] == 0
+    # Oldest issues first: 102 (Jan 1), 103 (Jan 2); 101 (Jan 3) is deferred.
     assert result1.data["merged_pr_closed_issue_numbers"] == [102, 103]
     assert fake_gh.merged_prs_for_issue_calls == [102, 103]
     assert 101 not in fake_gh.closed_issues
     assert 102 in fake_gh.closed_issues
     assert 103 in fake_gh.closed_issues
 
+    # Second pass drains the remaining issue.
     result2 = app.dispatch()
     assert result2.ok is True
     assert result2.data["selected_count"] == 0
@@ -376,6 +412,9 @@ def test_dispatch_caps_externally_merged_issue_lookups_at_finalize_limit(
 def test_dispatch_circuit_breaker_stops_externally_merged_issue_lookups(
     tmp_path: Path,
 ) -> None:
+    """Issue #433 review: 3 consecutive merged_prs_for_issue failures stop the
+    pass; the next pass resumes from the remaining issues.
+    """
     config = OrchestratorConfig(dispatch=DispatchConfig(finalize_limit=10))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -457,16 +496,24 @@ def test_dispatch_circuit_breaker_stops_externally_merged_issue_lookups(
 
     assert result.ok is True
     assert result.data["selected_count"] == 0
+    # 101-103 all fail; the circuit breaker opens before 104 is searched.
     assert fake_gh.merged_prs_for_issue_calls == [101, 102, 103]
     assert result.data["merged_pr_closed_issue_numbers"] == []
     assert 104 not in fake_gh.closed_issues
 
+    # Next pass resumes from the beginning; if failures continue it stops again.
     result2 = app.dispatch()
     assert fake_gh.merged_prs_for_issue_calls == [101, 102, 103, 101, 102, 103]
     assert result2.data["merged_pr_closed_issue_numbers"] == []
 
 
 def test_dispatch_circuit_breaker_resets_on_interleaved_success(tmp_path: Path) -> None:
+    """Issue #446: the consecutive-failure circuit breaker resets on success.
+
+    Sequence fail, fail, success, fail, fail, fail must not trip at the third
+    candidate (the success resets the counter) and must trip after the final
+    three consecutive failures, leaving the next candidate untouched.
+    """
     config = OrchestratorConfig(dispatch=DispatchConfig(finalize_limit=10))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -556,6 +603,11 @@ def test_dispatch_circuit_breaker_resets_on_interleaved_success(tmp_path: Path) 
 
 
 def test_dispatch_strips_ready_from_closed_unmerged_issue(tmp_path: Path) -> None:
+    """Issue #429: a closed ready issue with no merged PR binding it is stripped.
+
+    Uses fully self-contained fixtures so the test is hermetic and does not
+    depend on sibling tests or module-level FakeGitHub defaults.
+    """
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -599,6 +651,7 @@ def test_dispatch_strips_ready_from_closed_unmerged_issue(tmp_path: Path) -> Non
 def test_dispatch_closed_unmerged_skips_candidate_on_lookup_failure(
     tmp_path: Path,
 ) -> None:
+    """If merged_prs_for_issue fails for a closed-unmerged candidate, skip it."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -643,6 +696,9 @@ def test_dispatch_closed_unmerged_skips_candidate_on_lookup_failure(
 def test_dispatch_closed_unmerged_capped_at_finalize_limit(
     tmp_path: Path,
 ) -> None:
+    """Issue #432/#433: closed-unmerged stripping is capped at dispatch.finalize_limit
+    and processed oldest-first.
+    """
     config = OrchestratorConfig(dispatch=DispatchConfig(finalize_limit=2))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     ready = config.labels.ready
@@ -696,6 +752,7 @@ def test_dispatch_closed_unmerged_capped_at_finalize_limit(
 
     assert result.ok is True
     assert result.data["selected_count"] == 0
+    # Oldest issues first: 102 (Jan 1), 103 (Jan 2); 101 (Jan 3) is deferred.
     assert fake_gh.merged_prs_for_issue_calls == [102, 103]
     state = load_state(paths.state_file)
     stripped_events = [

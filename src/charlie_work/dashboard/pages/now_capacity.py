@@ -1,3 +1,10 @@
+"""The Capacity panel: three meters (workers, reviewers, CI runners), the full ones in focus.
+
+The headline is the takeaway ("Workers at capacity"). Each meter is a button that opens a
+per-repo drawer. A cap that was not reported is an open, dashed track with the words "cap
+not reported", never a made-up scale; an over-cap value is stated in words, not colour.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -11,8 +18,8 @@ from .now_fmt import esc, fmt_float
 class Meter:
     key: str
     name: str
-    live: int | None
-    cap: int | None
+    live: int | None  # None: not measured
+    cap: int | None  # None / 0: no cap reported
 
     @property
     def full(self) -> bool:

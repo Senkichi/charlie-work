@@ -1,3 +1,11 @@
+"""Emit-site kind-scanner unit tests for ``charlie_work.instrumentation``.
+
+Split out of ``tests/test_instrumentation.py`` (issue #1569, Track-1):
+the fail-closed coverage of the AST scanner's unresolvable-form handling
+(#995/#1029), exercised against synthetic sources through the machinery
+in ``tests/_instrumentation_kind_scanner.py``.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -15,6 +23,13 @@ from _instrumentation_kind_scanner import (
 
 
 def test_emit_kind_text_prefilter_finds_every_emit_spelling(tmp_path: Path) -> None:
+    """#2751: one file per recognised emit shape survives the text filter.
+
+    A pure token-coverage assertion cannot catch a filter wired to the wrong
+    name or a call spelled only through an attribute; this drives each shape
+    through the real ``_scan_event_kinds`` entry point and asserts every kind
+    still reaches ``used``.
+    """
     sources = {
         "log.py": "def emit(state):\n    log_event(state, 'k_log', {})\n",
         "append.py": "def emit(data):\n    append_event(data, 'k_append', {})\n",
@@ -44,6 +59,12 @@ def test_emit_kind_text_prefilter_finds_every_emit_spelling(tmp_path: Path) -> N
 def test_emit_kind_text_prefilter_reads_each_file_once(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """#3221: the emit-name prefilter asks the cache for each file's text once.
+
+    ``any(name in source_text(path) ...)`` fetched the same text once per emit
+    name -- five ``_key`` resolutions and five lookups for the common no-emit
+    file. Pin the filter to one read per file.
+    """
     import _instrumentation_kind_scanner as scanner
 
     (tmp_path / "plain.py").write_text("x = 1\n", encoding="utf-8")
@@ -68,6 +89,15 @@ def test_emit_kind_text_prefilter_reads_each_file_once(
 def test_sweep_append_kind_scan_flags_unresolvable_element_not_silently_dropped(
     tmp_path: Path,
 ) -> None:
+    """#1029 (sweep-kind direction): an unresolvable ``sweep_events.append((kind,
+    payload))`` element must surface as unresolved, not vanish from ``found``
+    via ``found |= _resolve_literal(...)`` unioning in an empty result.
+
+    Asserts on the observable consequence -- the site is flagged -- rather
+    than on ``found`` being empty, since an empty ``found`` is also what a
+    correctly-behaving scan produces when nothing resolves; only the
+    unresolved list distinguishes "silently dropped" from "surfaced".
+    """
     (tmp_path / "fixture.py").write_text(
         "def _append(kind_choice):\n    sweep_events.append((kind_choice(), {'x': 1}))\n",
         encoding="utf-8",
@@ -79,6 +109,23 @@ def test_sweep_append_kind_scan_flags_unresolvable_element_not_silently_dropped(
 
 
 def test_scanner_module_constant_with_unresolvable_value_not_silently_dropped() -> None:
+    """#1029 (module-constant direction): a module-level name reassigned on
+    two branches -- one a string literal, one unresolvable (a function call)
+    -- must not be treated as resolved to just the literal branch.
+
+    A single-assignment unresolvable constant doesn't discriminate this bug:
+    an empty accumulator unioned with one unresolvable ``None``/empty result
+    stays empty either way. The bug only shows up with a *mix*, exactly like
+    ``level="warning" if cond else None`` -- the old code's
+    ``resolved |= _resolve_literal(...) or set()`` would union in the
+    resolvable branch (``{"kind_a"}``) and silently drop the unresolvable one,
+    ending up "resolved" to ``{"kind_a"}`` when the true value could be
+    anything ``_compute_kind()`` returns. Asserts the emit site is flagged
+    *unresolved* -- not merely that ``"kind_a"`` is absent from ``used``,
+    since that alone doesn't distinguish "silently dropped" (buggy: `used` is
+    `{"kind_a"}`, non-empty) from "correctly surfaced" (fixed: `used` is
+    empty because `unresolved` is used instead).
+    """
     source = (
         "if _flag():\n"
         "    KIND = 'kind_a'\n"
@@ -120,6 +167,27 @@ def test_scanner_module_constant_with_unresolvable_value_not_silently_dropped() 
     ],
 )
 def test_scanner_flags_unresolved_nonliteral_kind_forms(source: str) -> None:
+    """#995 regression control: each non-literal form must be surfaced as
+    *unresolved*, never silently dropped.
+
+    This reproduces the exact #995 bug shape: the pre-fix scanner recognised
+    only a bare string constant and a ternary between two literals, and
+    treated every other shape -- a bare variable, an f-string, a ternary
+    between two non-literal branches -- as contributing no kinds, which is
+    indistinguishable from a legitimately kind-less call. A test that only
+    exercises the literal case cannot detect a regression back to that
+    behavior; this asserts the *unresolved* branch is reached instead.
+
+    The keyword-passed-kind case guards the scanner's own `_emit_kind_arg`
+    fallback: a call site that passes ``kind=`` by keyword must be located
+    the same as a positional one, not silently skipped because
+    ``len(node.args) < 2``. The reassigned-on-one-branch case guards
+    ``local_params``: a function parameter that gets a literal value on only
+    one conditional path must still be treated as unresolved overall, since
+    the parameter's own (unknown) value can reach the call site on the path
+    that never executes the reassignment. Without the `local_params` check
+    this would incorrectly resolve to ``{"kind_a"}``.
+    """
     tree = ast.parse(source)
     used, unresolved = _scan_tree(tree, "fixture.py")
     assert not used, f"expected no resolvable kinds for a non-literal form, got {used}"
@@ -166,6 +234,12 @@ def test_scanner_flags_unresolved_nonliteral_kind_forms(source: str) -> None:
 def test_scanner_resolves_provably_finite_nonliteral_kind_forms(
     source: str, expected: set[str]
 ) -> None:
+    """Contrast case for the regression control above: forms that ARE
+    statically provable to a finite literal set must still resolve, not be
+    over-eagerly flagged. Covers the generalised local-variable (including
+    multi-branch if/elif), module-constant, and f-string tracing this fix
+    adds -- each was a real emit site in this package before this fix.
+    """
     tree = ast.parse(source)
     used, unresolved = _scan_tree(tree, "fixture.py")
     assert used == expected
@@ -173,6 +247,9 @@ def test_scanner_resolves_provably_finite_nonliteral_kind_forms(
 
 
 def test_scanner_accepts_explicit_level_without_requiring_kind_resolution() -> None:
+    """A call site with a literal ``level=`` is self-classifying (mirrors
+    ``log_event``'s runtime behavior) and does not need its kind registered
+    or allow-listed, even if the kind itself is unresolvable."""
     source = (
         "def emit(dynamic_kind):\n    log_event(state_path, dynamic_kind, {}, level='warning')\n"
     )
@@ -216,6 +293,22 @@ def test_scanner_accepts_explicit_level_without_requiring_kind_resolution() -> N
 def test_has_explicit_level_fails_closed_on_none_admitting_expressions(
     source: str, expected: bool
 ) -> None:
+    """#1029: a ``level=`` expression that can be ``None`` on some branch must
+    not exempt the site from kind-registry verification.
+
+    ``None`` is the documented "fall back to ``_LEVEL_BY_KIND``" signal (see
+    ``instrumentation.log_event``), so a site whose level is conditionally
+    ``None`` -- e.g. ``level="warning" if cond else None`` -- is still
+    registry-dependent on the ``None`` path. Before this fix, ``_resolve_literal``
+    unioned away the ``None`` branch (it only collects string constants) and
+    ``_has_explicit_level`` saw only ``{"warning"}``, wrongly exempting the site.
+
+    ``literal-str-only`` is the positive control: it must stay ``True`` so this
+    test cannot pass merely because the helper started returning ``False``
+    unconditionally. ``call-node`` and ``name-variable`` guard the same
+    fail-closed behavior for expression shapes the resolver cannot statically
+    reduce at all.
+    """
     call, local_assigns, local_params = _call_node_for(source)
     assert _has_explicit_level(call, local_assigns, {}, local_params) is expected
 
@@ -246,6 +339,16 @@ def test_has_explicit_level_fails_closed_on_none_admitting_expressions(
     ],
 )
 def test_scanner_resolves_write_gate_log_event_kind(source: str) -> None:
+    """#2481: ``WriteGate.log_event(kind, payload)`` binds ``kind`` at slot 0.
+
+    The scanner used to read slot 1 for every emit call -- the
+    ``log_event(state_path, kind, ...)`` shape -- so a positional gate call
+    had its payload dict quoted back as the unresolved "kind" and failed CI
+    on a bug that did not exist (PR #2458). The slot is now derived from the
+    callee's own signature: ``WriteGate.log_event`` auto-binds ``state_path``,
+    so its kind leads the bound argument list. The keyword path (the
+    workaround callers used while the bug stood) must keep resolving too.
+    """
     tree = ast.parse(source)
     used, unresolved = _scan_tree(tree, "fixture.py")
     assert used == {"lit_kind"}
@@ -253,6 +356,13 @@ def test_scanner_resolves_write_gate_log_event_kind(source: str) -> None:
 
 
 def test_scanner_still_flags_dynamic_write_gate_log_event_kind() -> None:
+    """#2481: the fix must not loosen the unresolved path for dynamic kinds.
+
+    An f-string interpolation is not statically provable, so the site is
+    still surfaced -- and the recorded source is now the actual ``kind``
+    expression, not the neighbouring payload argument the fixed slot used to
+    quote.
+    """
     source = (
         "def emit(write_gate, suffix):\n    write_gate.log_event(f'kind_{suffix}', {'x': 1})\n"
     )
@@ -310,6 +420,15 @@ def test_scanner_still_flags_dynamic_write_gate_log_event_kind() -> None:
 def test_scanner_derives_kind_slot_from_each_callee_signature(
     source: str, expected: set[str]
 ) -> None:
+    """#2481 contrast case: every other emit-callee shape keeps its own slot.
+
+    ``instrumentation.log_event`` (and module re-exports of it, whatever the
+    receiver's local name), ``state.append_event``, the ``_record_event``
+    delegate, the ``WriteGate`` wrappers that still take a state/data
+    argument first, and the ``_route_to_rework`` wrapper whose kind
+    parameter is named ``event_kind`` -- each resolves through the derived
+    index for *its* signature, not a shared fixed slot.
+    """
     tree = ast.parse(source)
     used, unresolved = _scan_tree(tree, "fixture.py")
     assert used == expected
@@ -317,6 +436,12 @@ def test_scanner_derives_kind_slot_from_each_callee_signature(
 
 
 def test_scanner_exempts_wrapper_call_with_explicit_level() -> None:
+    """A wrapper call declaring a valid literal ``level=`` is self-classifying.
+
+    Direct emit calls and wrapper calls share the explicit-level exemption:
+    the scanner neither requires the dynamic kind to resolve nor records an
+    unresolved site for it.
+    """
     source = (
         "class C:\n"
         "    def emit(self, dynamic_kind):\n"

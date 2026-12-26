@@ -1,3 +1,5 @@
+"""The claude-family launch honours the profile's Terminal-record declaration."""
+
 from __future__ import annotations
 
 import json

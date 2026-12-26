@@ -1,3 +1,13 @@
+"""Miscellaneous shared test helpers and constants.
+
+Hoisted out of ``test_charlie_work.py`` (issue #1284): a real-git-repo
+fixture builder, a cross-family review app builder, a second
+mergequeue-candidate PR seeder, and a handful of read-only module
+constants (the examples directory, a stale-CI check fixture triad, and a
+minimal valid cross-family report body), all imported by other test
+modules that need the same shapes.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -12,6 +22,10 @@ EXAMPLES_DIR = Path(__file__).resolve().parents[1] / "examples"
 
 _STALE_CI_REQUIRED = ("Tests passed", "Pre-commit")
 
+# NOTE: the three lists below are shared, mutable fixture objects. Do not
+# mutate them in place (e.g. ``.append``/item assignment) -- they are
+# imported and reused across many tests. Nothing mutates them today; keep
+# it that way and copy before mutating if a future test needs a variant.
 _STALE_CI_GREEN_CHECKS = [
     {"name": "Tests passed", "state": "SUCCESS"},
     {"name": "Pre-commit", "state": "SUCCESS"},
@@ -28,6 +42,16 @@ _STALE_CI_CONTAMINATED_REQUIRED_CHANGES = [
 
 
 def _init_git_repo(repo_root: Path) -> None:
+    """Create a real non-bare git repo with one commit on ``main``.
+
+    Delegates to ``_worktree_fixtures._init_repo`` so the repo materializes
+    from the per-process ``plain`` git template (HS-CW-4,
+    ``tests/_git_templates.py``) instead of re-running the five-process init
+    sequence per call — the spawn cost is what the test ledger flagged at
+    ~2.9x baseline on Windows CI (issue #2387). A test that builds two
+    repos that must not share a commit SHA needs a ``fresh=True`` builder,
+    which this helper deliberately does not expose.
+    """
     _init_repo(repo_root)
 
 
@@ -41,6 +65,8 @@ VALID_CROSS_FAMILY_REPORT = "**MAJOR**\nissue\n\nVerdict: safe"
 
 
 def _second_mergequeue_pr(fake_gh) -> None:
+    """Add a second approved-candidate issue/PR pair (124/789) to a FakeGitHub
+    fixture, reviewed after the default 123/456 pair."""
     fake_gh.issues.append(
         {
             "number": 124,

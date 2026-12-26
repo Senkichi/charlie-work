@@ -1,3 +1,9 @@
+"""Review test-adequacy gate: hard fails, label edges, rework-cap escalation.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1549, Track-1 wave 3/8):
+the review-time test-adequacy gate seam (issue #179) -- hard-fail recording, label edges, escalation at the rework cap, and no-op paths. Shared fakes and helpers in ``tests/_review_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -8,7 +14,11 @@ from charlie_work.state import load_state, save_state
 from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # noqa: F401
 
 
+# --- Test-adequacy gate (issue #179) ------------------------------------------
+
+
 def test_review_test_adequacy_disabled_is_noop(tmp_path: Path, monkeypatch) -> None:
+    """When test_adequacy.enabled=False (default), check_test_adequacy is never called."""
     app = _test_adequacy_app(tmp_path, enabled=False)
     calls = {"n": 0}
 
@@ -28,6 +38,7 @@ def test_review_test_adequacy_disabled_is_noop(tmp_path: Path, monkeypatch) -> N
 def test_review_test_adequacy_hard_fail_records_request_changes(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """When test_adequacy hard-fails, review() calls record_review with request_changes."""
     from charlie_work.janitor import TestAdequacyFacts, TestAdequacyVerdict
     from charlie_work.command_result import CommandResult
 
@@ -88,6 +99,7 @@ def test_review_test_adequacy_hard_fail_records_request_changes(
 
 
 def test_review_test_adequacy_hard_fail_label_set(tmp_path: Path, monkeypatch) -> None:
+    """After hard-fail, label transitions compose to {in_progress, pr_open, needs_rework}."""
     from charlie_work.janitor import TestAdequacyFacts, TestAdequacyVerdict
     from charlie_work.labels import TransitionResult, TransitionOutcome
     from charlie_work.command_result import CommandResult
@@ -114,6 +126,7 @@ def test_review_test_adequacy_hard_fail_label_set(tmp_path: Path, monkeypatch) -
         return hard_fail_verdict
 
     def _fake_record_review(pr_number, decision, **kwargs):
+        # Simulate the rework_requested transition that record_review would call
         transition_calls.append("rework_requested")
         return CommandResult(True, "record_review called", {})
 
@@ -143,6 +156,7 @@ def test_review_test_adequacy_hard_fail_label_set(tmp_path: Path, monkeypatch) -
 
 
 def test_review_test_adequacy_unchanged_head_not_rerecorded(tmp_path: Path, monkeypatch) -> None:
+    """A second review() on the same unchanged head is blocked by janitor gate (no-op rework check)."""
     from charlie_work.janitor import TestAdequacyFacts, TestAdequacyVerdict
     from charlie_work.command_result import CommandResult
 
@@ -184,11 +198,15 @@ def test_review_test_adequacy_unchanged_head_not_rerecorded(tmp_path: Path, monk
     monkeypatch.setattr("charlie_work.workflow.transition", _fake_transition)
     monkeypatch.setattr(app, "record_review", _fake_record_review)
 
+    # First review: hard-fail records request_changes
     app.gh.pr_head_shas[456] = "abc123abcdefabcdefabcdefabcdefabcdefabcd"
     result1 = app.review(456)
     assert check_calls["n"] == 1
     assert result1.ok is True
 
+    # Simulate state after first review: decision=request_changes,
+    # and the rework_requested issue status the real record_review sets (the janitor gate's
+    # pending-rework guard reads it).
     state = load_state(app.paths.state_file)
     if "456" not in state["prs"]:
         state["prs"]["456"] = {}
@@ -201,6 +219,9 @@ def test_review_test_adequacy_unchanged_head_not_rerecorded(tmp_path: Path, monk
     }
     save_state(app.paths.state_file, state)
 
+    # Issue #1362 Stage 1: _check_no_op_rework now reads the last verdict
+    # from the file-first review_decision reader, not pr_state["decision"],
+    # so the live request_changes decision must exist on disk too.
     pr_decision_dir = app.paths.prs / "pr-456"
     pr_decision_dir.mkdir(parents=True, exist_ok=True)
     (pr_decision_dir / "review-decision.json").write_text(
@@ -213,14 +234,17 @@ def test_review_test_adequacy_unchanged_head_not_rerecorded(tmp_path: Path, monk
         encoding="utf-8",
     )
 
+    # Second review on same head: janitor gate blocks (no-op rework check)
+    # check_test_adequacy should NOT be called again
     result2 = app.review(456)
-    assert check_calls["n"] == 1
+    assert check_calls["n"] == 1  # Still 1, not 2
     assert result2.ok is False
     assert "janitor gate blocked" in result2.message
     assert "unchanged since request_changes" in result2.message
 
 
 def test_review_test_adequacy_escalates_at_max_rework_cycles(tmp_path: Path, monkeypatch) -> None:
+    """After max_rework_cycles hard-fails, escalate to agent:human-needed."""
     from charlie_work.janitor import TestAdequacyFacts, TestAdequacyVerdict
     from charlie_work.command_result import CommandResult
 
@@ -250,8 +274,10 @@ def test_review_test_adequacy_escalates_at_max_rework_cycles(tmp_path: Path, mon
         state = load_state(app.paths.state_file)
         pr_state = state["prs"].get(str(pr_number), {})
         request_changes_count = int(pr_state.get("request_changes_count", 0))
+        # Simulate the increment that record_review would do
         if decision == "request_changes":
-            escalated = request_changes_count >= 2
+            escalated = request_changes_count >= 2  # Check before increment
+            # Simulate head_advanced check (issue #208)
             reviewed_head_sha = app.gh.pr_head_shas.get(pr_number)
             head_advanced = reviewed_head_sha != pr_state.get("reviewed_head_sha")
             if not escalated and head_advanced:
@@ -276,20 +302,24 @@ def test_review_test_adequacy_escalates_at_max_rework_cycles(tmp_path: Path, mon
     monkeypatch.setattr("charlie_work.workflow.transition", _fake_transition)
     monkeypatch.setattr(app, "record_review", _fake_record_review)
 
+    # Cycle 1: request_changes_count = 0 -> 1
     app.gh.pr_head_shas[456] = "sha-1"
     result1 = app.review(456)
     assert result1.data["escalated"] is False
 
+    # Cycle 2: request_changes_count = 1 -> 2
     app.gh.pr_head_shas[456] = "sha-2"
     result2 = app.review(456)
     assert result2.data["escalated"] is False
 
+    # Cycle 3: request_changes_count = 2 -> escalate
     app.gh.pr_head_shas[456] = "sha-3"
     result3 = app.review(456)
     assert result3.data["escalated"] is True
 
 
 def test_review_test_adequacy_pass_proceeds_to_packet(tmp_path: Path, monkeypatch) -> None:
+    """When test_adequacy passes, review() proceeds to normal packet path."""
     from charlie_work.janitor import TestAdequacyFacts, TestAdequacyVerdict
 
     app = _test_adequacy_app(tmp_path, enabled=True)
@@ -322,6 +352,8 @@ def test_review_test_adequacy_pass_proceeds_to_packet(tmp_path: Path, monkeypatc
     assert result.ok is True
 
 
+# --- Commit-trailer exemption wiring (issue #2220) -----------------------------
+
 _NO_TEST_PRODUCT_DIFF = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -335,11 +367,16 @@ index 123..456 100644
 
 
 def test_review_test_adequacy_commit_trailer_exempts(tmp_path: Path, monkeypatch) -> None:
+    """review() feeds REST pr_commits messages to the real gate; a Test-exempt
+    trailer on a commit exempts a no-test diff the body cannot (workers have no
+    GitHub token to edit the body)."""
     from charlie_work.janitor import check_test_adequacy as real_check
 
     app = _test_adequacy_app(tmp_path, enabled=True, min_product_lines=1)
     app.gh.diffs[456] = _NO_TEST_PRODUCT_DIFF
     trailer_message = "fix: regenerate schema fixture\n\nTest-exempt: generated fixture"
+    # A malformed item (``"commit": None``) must degrade to "" rather than raise
+    # outside check_test_adequacy's never-raises guard.
     app.gh.pr_commits_by_number[456] = [
         {"sha": "bad0", "commit": None},
         {"sha": "abc1", "commit": {"message": trailer_message}},
@@ -365,6 +402,8 @@ def test_review_test_adequacy_commit_trailer_exempts(tmp_path: Path, monkeypatch
 def test_review_test_adequacy_pr_commits_none_falls_back_to_body(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """When pr_commits fails (None), review() passes no commit messages and the
+    gate judges the body alone -- a no-test diff with no body marker hard-fails."""
     from charlie_work.janitor import check_test_adequacy as real_check
     from charlie_work.command_result import CommandResult
 

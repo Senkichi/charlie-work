@@ -1,3 +1,12 @@
+"""The supervise loop's periodic ``charlie scheme`` spawn (issue #3122).
+
+``_maybe_start_foreman_pass`` is the loop's only foreman edge — it owns the
+argv, never imports the package (ADR-0010), polls the previous child rather
+than waiting, and reports spawn failures to the fleet events.db. The unit
+cases drive it directly; one integration case drives ``run_fleet_supervise``
+to prove the loop wiring calls it on the interval.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -102,6 +111,7 @@ def test_spawn_waits_for_the_interval(tmp_path: Path, fake_host) -> None:
     fake_host(foreman_pass_launch=launcher)
 
     child, anchor = _spawn(launcher, fleet_dir, now=100.0)
+    # anchor arg is 0.0 -> 100s elapsed < 300s interval: no spawn.
     assert child is None and anchor == 0.0
     assert launcher.calls == []
 
@@ -114,13 +124,13 @@ def test_spawn_skipped_when_disabled_keeps_anchor(tmp_path: Path, fake_host) -> 
     child, anchor = _spawn(launcher, fleet_dir, enabled=False)
 
     assert child is None
-    assert anchor == 0.0
+    assert anchor == 0.0  # overdue stays overdue — fires when re-enabled
     assert launcher.calls == []
 
 
 def test_spawn_skipped_with_no_foremen(tmp_path: Path, fake_host) -> None:
     fleet_dir = tmp_path / "fleet"
-    (fleet_dir / "foremen" / "_shared").mkdir(parents=True)
+    (fleet_dir / "foremen" / "_shared").mkdir(parents=True)  # _shared is not a foreman
     launcher = FakeForemanPassLauncher()
     fake_host(foreman_pass_launch=launcher)
 
@@ -150,7 +160,7 @@ def test_spawn_failure_events_and_moves_anchor(tmp_path: Path, fake_host) -> Non
     child, anchor = _spawn(launcher, fleet_dir)
 
     assert child is None
-    assert anchor == 1000.0
+    assert anchor == 1000.0  # retry waits a full interval, not next poll tick
     rows = query_events(layout.state_file_path(fleet_dir), kind="foreman_pass_start_failed")
     assert len(rows) == 1
     assert rows[0]["payload"]["error"] == "spawn blew up"
@@ -169,7 +179,7 @@ def test_run_fleet_supervise_spawns_foreman_pass_on_interval(
 ) -> None:
     """The loop spawns `charlie scheme` immediately, then every interval."""
     fleet_dir = _fleet_dir(tmp_path)
-    launcher = FakeForemanPassLauncher([0])
+    launcher = FakeForemanPassLauncher([0])  # each child "exits" instantly
     fake_host(foreman_pass_launch=launcher)
     mock_load_config.return_value = OrchestratorConfig(
         supervisor=SupervisorConfig(
@@ -188,6 +198,7 @@ def test_run_fleet_supervise_spawns_foreman_pass_on_interval(
         fleet_dir_override=str(fleet_dir),
     )
 
+    # Immediate first spawn, then a respawn each time 60s of FakeClock elapsed.
     assert len(launcher.calls) >= 2
     argv, _cwd = launcher.calls[0]
     assert argv[-1] == "scheme"

@@ -1,3 +1,9 @@
+"""``charlie fleet retire`` / ``unretire`` command tests (issue #2754).
+
+Split out of ``test_fleet_repo_retirement.py`` when the render-verification
+tests pushed that module past the 800-line file-size cap (issue #1442).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,6 +14,7 @@ from charlie_work.repo_retirement import repo_retirement_state
 
 
 def test_fleet_retire_preserves_comments_and_unrelated_content(tmp_path: Path) -> None:
+    """The command edits only the ``fleet.retired`` line, never a YAML dump."""
     import yaml
 
     repo = tmp_path / "repo"
@@ -89,6 +96,7 @@ def _git_repo(tmp_path: Path) -> Path:
 def test_fleet_retire_rewrites_a_single_line_flow_mapping_keeping_siblings(
     tmp_path: Path,
 ) -> None:
+    """Issue #2754 rework: flow style must not drop the sibling keys."""
     import yaml
 
     repo = _git_repo(tmp_path)
@@ -111,6 +119,7 @@ def test_fleet_retire_rewrites_a_single_line_flow_mapping_keeping_siblings(
 
 
 def test_fleet_retire_rewrites_a_multiline_flow_mapping(tmp_path: Path) -> None:
+    """Issue #2754 rework: a multi-line flow mapping must stay parseable."""
     import yaml
 
     repo = _git_repo(tmp_path)
@@ -135,6 +144,12 @@ def test_fleet_retire_rewrites_a_multiline_flow_mapping(tmp_path: Path) -> None:
 
 
 def test_fleet_retire_handles_a_column_zero_comment_before_the_key(tmp_path: Path) -> None:
+    """A comment at column 0 inside the fleet block must not split it.
+
+    Before the rework the edit inserted a second ``retired:`` above the
+    comment; YAML accepted the duplicate and the last value won, so the
+    command reported success while ``fleet.retired`` stayed false.
+    """
     repo = _git_repo(tmp_path)
     config = repo / "orchestrator.config.yaml"
     config.write_text(
@@ -237,12 +252,15 @@ def test_fleet_retire_rejects_an_unreadable_config_file(tmp_path: Path) -> None:
 
 
 def test_fleet_retire_refuses_a_render_that_would_not_round_trip(tmp_path: Path) -> None:
+    """The post-render verification is a write gate, not a decoration."""
     import yaml
 
     repo = _git_repo(tmp_path)
     config = repo / "orchestrator.config.yaml"
     before = b"fleet:\n  retired: false\n  retired: false\n"
     config.write_bytes(before)
+    # PyYAML accepts the duplicate and keeps the last value, so editing only
+    # the first line would leave the effective value false.
     assert yaml.safe_load(before.decode())["fleet"]["retired"] is False
 
     result = _retire_repo(repo)

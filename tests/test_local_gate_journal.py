@@ -1,3 +1,5 @@
+"""Smoke tests for the local merge gate's write journal."""
+
 from __future__ import annotations
 
 import tempfile
@@ -22,6 +24,7 @@ from _local_gate_journal import SimulatedCrash, install_gate_journal
 
 @pytest.fixture
 def lane_repo() -> Path:
+    """Real git repo under the system temp dir (same shape as the attach-failure lane)."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-journal-"))
 
 

@@ -1,3 +1,9 @@
+"""A failed ancestry probe with both tips present is a probe failure, not "diverged".
+
+When origin's tip is not in the local object store the guard keeps refusing as
+local commits, with a reason that says what is actually known.
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -48,6 +54,7 @@ def _fault_ancestry(
 
 
 def _pushed_branch_ahead_of_main(tmp_path: Path, branch: str) -> tuple[Path, Path, str]:
+    """Clone whose ``branch`` is one commit ahead of main and pushed to origin."""
     remote, repo = _clone_with_pushed_branch(tmp_path, branch)
     _git(repo, "branch", "-D", branch)
     local_tip = _seed_diverged_branch(repo, branch)
@@ -56,6 +63,7 @@ def _pushed_branch_ahead_of_main(tmp_path: Path, branch: str) -> tuple[Path, Pat
 
 
 def _local_behind_origin(tmp_path: Path, branch: str) -> tuple[Path, str]:
+    """Origin one commit beyond the local tip, with both commits in the local store."""
     _remote, repo, local_tip = _pushed_branch_ahead_of_main(tmp_path, branch)
     tree = _git(repo, "rev-parse", f"{local_tip}^{{tree}}").stdout.strip()
     origin_tip = _git(
@@ -71,6 +79,7 @@ def test_ancestry_error_with_both_tips_present_raises_probe_failure(
 ) -> None:
     branch = "agent/issue-5-guard-ancestry"
     repo, origin_tip = _local_behind_origin(tmp_path, branch)
+    # Control: local is behind origin and both objects are local, so the reset is safe.
     assert _worktree_refuse_to_reset_reason(repo, branch, "main") is None
 
     hits = _fault_ancestry(monkeypatch, origin_tip, faulted)
@@ -85,6 +94,7 @@ def test_remote_tip_missing_from_local_store_refuses_with_what_is_known(
 ) -> None:
     branch = "agent/issue-6-guard-unfetched"
     remote, repo, local_tip = _pushed_branch_ahead_of_main(tmp_path, branch)
+    # Someone else advances origin; this clone never fetches it.
     origin_tip = _push_sibling_commit(remote, tmp_path, branch, "sibling.txt")
     probe = subprocess.run(["git", "cat-file", "-e", origin_tip], cwd=repo, capture_output=True)
     assert probe.returncode != 0, "fixture error: origin tip is already in the local store"
@@ -102,6 +112,7 @@ def test_remote_tip_missing_from_local_store_refuses_with_what_is_known(
 def test_confirmed_divergence_keeps_the_diverged_refusal(tmp_path: Path) -> None:
     branch = "agent/issue-7-guard-diverged"
     _remote, repo, local_tip = _pushed_branch_ahead_of_main(tmp_path, branch)
+    # Origin moves to a sibling of the local tip, fetched, so ancestry answers "no".
     tree = _git(repo, "rev-parse", f"{local_tip}^{{tree}}").stdout.strip()
     sibling = _git(repo, "commit-tree", tree, "-p", "main", "-m", "sibling").stdout.strip()
     _git(repo, "push", "-f", "origin", f"{sibling}:refs/heads/{branch}")

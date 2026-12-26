@@ -1,13 +1,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from typing import Any
+from typing import Any, Literal
 
 from charlie_work.github_capabilities._base import GitHubRunResult
-from charlie_work.github_capabilities.workflow_runs import (
-    RunCommand,
-    WORKFLOW_RUN_ROW_FIELDS,
+from charlie_work.github_capabilities._field_probes import field_list_probes
+from charlie_work.github_capabilities.diagnostics import FieldListCheck
+from charlie_work.github_capabilities.listings import (
+    _normalize_reconcile_issue,
+    _normalize_reconcile_pr,
 )
+from charlie_work.github_capabilities.transport import RECONCILE_ISSUE_FIELDS, RECONCILE_PR_FIELDS
+from charlie_work.github_capabilities.workflow_runs import RunCommand
 
 
 class OpScript:
@@ -61,43 +65,92 @@ class NamedOpsFake:
     def ci_fleet_client(self) -> ScriptedCiFleetClient:
         return ScriptedCiFleetClient(self.ops)
 
-    def _legacy_run(self) -> Callable[..., Any] | None:
-        for cls in type(self).__mro__:
-            if "run" not in cls.__dict__:
-                continue
-            if cls.__dict__.get("_named_ops_base_run") is True:
-                return None
-            return cls.__dict__["run"].__get__(self, type(self))
-        return None
+    def auth_status(self) -> GitHubRunResult:
+        return self.ops.resolve("auth_status", (), {}, default=lambda: op_ok(""))
 
-    def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
+    def field_list_report(self) -> tuple[FieldListCheck, ...]:
+        def default() -> tuple[FieldListCheck, ...]:
+            probes = field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS)
+            return tuple(
+                FieldListCheck(constant, len(fields.split(",")))
+                for constant, fields, _probe in probes
+            )
+
+        return self.ops.resolve("field_list_report", (), {}, default=default)
+
+    def issue_blocked_by(self, issue_number: int) -> GitHubRunResult:
         def default() -> GitHubRunResult:
-            legacy_run = self._legacy_run()
-            if legacy_run is None:
-                return op_ok("")
-            if command == "rerun":
-                argv = ["run", "rerun", str(run_id)]
-                verb = "rerun"
-            elif command == "rerun_failed":
-                argv = ["run", "rerun", str(run_id), "--failed"]
-                verb = "rerun"
-            elif command == "cancel":
-                argv = ["run", "cancel", str(run_id)]
-                verb = "cancel"
-            else:
-                raise ValueError(f"unknown workflow run command: {command!r}")
-            answer = legacy_run(argv, allow_failure=True)
+            answer = getattr(self, "dependencies_response", [])
             if isinstance(answer, GitHubRunResult):
                 return answer
-            if isinstance(answer, str):
-                return op_ok(answer)
-            return op_failed(f"unexpected result from gh run {verb} {run_id}: {answer!r}")
+            if answer is None:
+                return op_failed("no dependencies response")
+            return op_ok(answer)
 
+        return self.ops.resolve("issue_blocked_by", (issue_number,), {}, default=default)
+
+    def pr_numbers_for_head(self, branch: str) -> GitHubRunResult:
+        return self.ops.resolve(
+            "pr_numbers_for_head", (branch,), {}, default=lambda: op_failed("unknown")
+        )
+
+    def pr_merge_state(self, pr_number: int) -> GitHubRunResult:
+        return self.ops.resolve(
+            "pr_merge_state", (pr_number,), {}, default=lambda: op_failed("unknown")
+        )
+
+    def issue_state(self, issue_number: int) -> GitHubRunResult:
+        return self.ops.resolve(
+            "issue_state", (issue_number,), {}, default=lambda: op_failed("unknown")
+        )
+
+    def all_pull_requests(
+        self, *, state: Literal["all", "open"] = "all", max_pages: int | None = None
+    ) -> list[dict[str, Any]]:
+        def default() -> list[dict[str, Any]]:
+            if state != "all":
+                return []
+            return [_normalize_reconcile_pr(row) for row in getattr(self, "prs", [])]
+
+        return self.ops.resolve(
+            "all_pull_requests",
+            (),
+            {"state": state, "max_pages": max_pages},
+            default=default,
+        )
+
+    def all_issues(self) -> list[dict[str, Any]]:
+        def default() -> list[dict[str, Any]]:
+            return [
+                _normalize_reconcile_issue(issue)
+                for issue in getattr(self, "issues", [])
+                if isinstance(issue, dict) and not issue.get("pull_request")
+            ]
+
+        return self.ops.resolve("all_issues", (), {}, default=default)
+
+    def pr_discussion(
+        self,
+        pr_number: int,
+        surface: Literal["issue_comments", "reviews", "review_comments"] = "issue_comments",
+    ) -> list[dict[str, Any]] | None:
+        def default() -> list[dict[str, Any]] | None:
+            if surface == "issue_comments":
+                return getattr(self, "pr_external_issue_comments", {}).get(pr_number, [])
+            if surface == "reviews":
+                return getattr(self, "pr_external_reviews", {}).get(pr_number, [])
+            return getattr(self, "pr_external_review_comments", {}).get(pr_number, [])
+
+        return self.ops.resolve(
+            "pr_discussion", (pr_number,), {"surface": surface}, default=default
+        )
+
+    def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         return self.ops.resolve(
             "workflow_run_command",
             (run_id, command),
             {},
-            default=default,
+            default=lambda: op_ok(""),
         )
 
     def workflow_runs_on_branch(
@@ -110,20 +163,7 @@ class NamedOpsFake:
         limit: int = 100,
     ) -> GitHubRunResult:
         def default() -> GitHubRunResult:
-            answer: Any = None
-            legacy_run = self._legacy_run()
-            if legacy_run is not None:
-                argv = ["run", "list", "--workflow", workflow, "--branch", branch]
-                if status is not None:
-                    argv.extend(["--status", status])
-                if event is not None:
-                    argv.extend(["--event", event])
-                argv.extend(["--limit", str(limit), "--json", WORKFLOW_RUN_ROW_FIELDS])
-                answer = legacy_run(argv, json_output=True, allow_failure=True)
-                if isinstance(answer, list) and not answer and hasattr(self, "runs_response"):
-                    answer = getattr(self, "runs_response")
-            else:
-                answer = getattr(self, "runs_response", [])
+            answer = getattr(self, "runs_response", [])
             if isinstance(answer, GitHubRunResult):
                 return answer
             if isinstance(answer, list):
@@ -138,37 +178,15 @@ class NamedOpsFake:
         )
 
     def workflow_run(self, run_id: int) -> dict[str, Any] | None:
-        def default() -> dict[str, Any] | None:
-            answer: Any = None
-            legacy_run = self._legacy_run()
-            if legacy_run is not None:
-                answer = legacy_run(
-                    ["api", f"repos/{{owner}}/{{repo}}/actions/runs/{run_id}"],
-                    json_output=True,
-                    allow_failure=True,
-                )
-            if isinstance(answer, GitHubRunResult):
-                return answer.value if answer.ok and isinstance(answer.value, dict) else None
-            return answer if isinstance(answer, dict) else None
-
-        return self.ops.resolve("workflow_run", (run_id,), {}, default=default)
+        return self.ops.resolve("workflow_run", (run_id,), {}, default=lambda: None)
 
     def actions_job_log(self, job_id: int) -> str | None:
-        def default() -> str | None:
-            answer: Any = None
-            legacy_run = self._legacy_run()
-            if legacy_run is not None:
-                answer = legacy_run(
-                    ["api", f"repos/{{owner}}/{{repo}}/actions/jobs/{job_id}/logs"],
-                    allow_failure=True,
-                )
-            else:
-                return getattr(self, "job_logs", {}).get(job_id)
-            if isinstance(answer, GitHubRunResult):
-                return answer.value if answer.ok and isinstance(answer.value, str) else None
-            return answer if isinstance(answer, str) else None
-
-        return self.ops.resolve("actions_job_log", (job_id,), {}, default=default)
+        return self.ops.resolve(
+            "actions_job_log",
+            (job_id,),
+            {},
+            default=lambda: getattr(self, "job_logs", {}).get(job_id),
+        )
 
     @property
     def ops(self) -> OpScript:

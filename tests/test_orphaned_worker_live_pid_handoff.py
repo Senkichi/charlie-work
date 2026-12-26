@@ -1,3 +1,17 @@
+"""PID-independent worker-handoff finalize (issue #1867).
+
+Regression coverage for the incident where a worker pushed its branch and
+wrote a complete ``.worker-outcome.json`` (``push_succeeded: true`` /
+``pr_created: false``) but its process stayed alive ~2h: the dead-PID
+recovery lanes could not see the completed handoff, so the PR was never
+opened until the stall watchdog eventually reaped the process.
+
+These tests exercise ``_detect_and_handle_orphaned_workers``'s live-PID
+finalize lane: when the outcome file is older than
+``watchdog.worker_outcome_finalize_minutes`` the orchestrator opens the PR
+from the worker's drafted title/body without waiting for the PID to exit.
+"""
+
 from __future__ import annotations
 
 import os
@@ -18,6 +32,7 @@ def _git(args: list[str], cwd: Path) -> None:
 
 
 def _make_repo_with_pushed_branch(tmp_path: Path, branch: str) -> Path:
+    """Create a real repo + bare origin with ``branch`` pushed (one commit ahead)."""
     remote_repo = tmp_path / "remote"
     remote_repo.mkdir(parents=True, exist_ok=True)
     _git(["git", "init", "--bare", str(remote_repo)], cwd=tmp_path)
@@ -43,6 +58,7 @@ def _make_repo_with_pushed_branch(tmp_path: Path, branch: str) -> Path:
 
 
 def _write_outcome(worktree_path: Path, outcome: dict, *, age_seconds: float) -> Path:
+    """Write ``.worker-outcome.json`` into ``worktree_path`` with a backdated mtime."""
     import json
 
     worktree_path.mkdir(parents=True, exist_ok=True)
@@ -111,6 +127,11 @@ def _config(*, finalize_minutes: int = 15):
 def test_live_pid_stale_outcome_opens_pr_without_waiting_for_exit(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #1867 (swole #163): a worker that pushed its branch and wrote a
+    complete ``.worker-outcome.json`` has finished the handoff contract --
+    the orchestrator must open the PR from the drafted title/body even while
+    the recorded worker PID is still alive.
+    """
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import PASSIVE_OPEN_STATUS, load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -134,7 +155,7 @@ def test_live_pid_stale_outcome_opens_pr_without_waiting_for_exit(
             "pr_title": "fix: finalize stale worker outcome without waiting for PID exit",
             "pr_body": drafted_body,
         },
-        age_seconds=3600,
+        age_seconds=3600,  # ~1h old -- well past the 15-minute finalize threshold
     )
 
     fake_gh = _fake_gh(
@@ -146,6 +167,8 @@ def test_live_pid_stale_outcome_opens_pr_without_waiting_for_exit(
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
+    # The incident's whole point: the PID is still alive, so the dead-PID
+    # lanes must never see this issue -- yet the PR still gets opened.
     with host_probe(monkeypatch, alive=True):
         _detect_and_handle_orphaned_workers(
             sessions_dir, paths.state_file, config, fake_gh, write_gate=_wg(paths.state_file)
@@ -168,18 +191,27 @@ def test_live_pid_stale_outcome_opens_pr_without_waiting_for_exit(
     handoff_events = [e for e in events if e.get("kind") == "worker_handoff_pr_opened"]
     assert len(handoff_events) == 1
     payload = handoff_events[0]["payload"]
+    # The "log line noting the PID was still running" the issue asks for.
     assert payload["worker_pid_still_running"] is True
     assert payload["worker_pid"] == 99999
     assert payload["pr_number"] == 9001
     assert payload["branch_name"] == branch
     assert [e for e in events if e.get("kind") == "orphaned_worker_opened_pr"] == []
 
+    # A completed handoff is not a worker death: none of the dead-PID
+    # bookkeeping may be touched for a still-running process.
     assert "worker_death_at" not in entry
     assert "orphan_redispatch_at" not in entry
     assert "orphan_drift_at" not in entry
 
 
 def test_live_pid_fresh_outcome_does_not_finalize(tmp_path: Path, monkeypatch) -> None:
+    """FLIP 1: was outcome-age-vs-``worker_outcome_finalize_minutes``
+    (younger than 15 minutes = "may still be finishing", so wait); now
+    freshness is judged against ``dispatched_at`` (rule 1), not elapsed
+    wall-clock time. An outcome file written BEFORE the current dispatch is
+    a leftover from a prior run of this branch and is rejected regardless
+    of how few minutes old it is -- the scenario this test now pins."""
     from datetime import UTC, datetime, timedelta
 
     from charlie_work.paths import resolved_layout, runtime_paths
@@ -205,7 +237,7 @@ def test_live_pid_fresh_outcome_does_not_finalize(tmp_path: Path, monkeypatch) -
             "pr_title": "fix: fresh outcome",
             "pr_body": "Closes #1867",
         },
-        age_seconds=3600,
+        age_seconds=3600,  # written an hour ago -- before the 5-minute-old dispatch
     )
 
     fake_gh = _fake_gh(
@@ -233,6 +265,8 @@ def test_live_pid_fresh_outcome_does_not_finalize(tmp_path: Path, monkeypatch) -
 
 
 def test_live_pid_stale_outcome_disabled_by_config(tmp_path: Path, monkeypatch) -> None:
+    """``worker_outcome_finalize_minutes: 0`` disables the PID-independent
+    finalize (the config kill switch), reverting to wait-for-PID-exit."""
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -273,6 +307,9 @@ def test_live_pid_stale_outcome_disabled_by_config(tmp_path: Path, monkeypatch) 
 
 
 def test_live_pid_stale_non_handoff_outcome_does_not_finalize(tmp_path: Path, monkeypatch) -> None:
+    """An outcome file that does not confirm ``push_succeeded``/
+    ``pr_created: false`` -- e.g. the ``blocked`` shape -- is not a completed
+    handoff and must never trigger PR creation."""
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -282,6 +319,14 @@ def test_live_pid_stale_non_handoff_outcome_does_not_finalize(tmp_path: Path, mo
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
     branch = "agent/issue-1867-stale-outcome-live-pid"
+    # A ``blocked`` outcome is rejected inside the filesystem-only
+    # live-handoff pre-check (``collect_stale_live_handoff_pids``) -- the sweep
+    # never asks git or gh anything on this path, and a worker that declared
+    # ``blocked`` never pushed in the first place, so the pushed-branch
+    # scaffold the handoff tests share was ~13 git spawns of fixture noise in
+    # the measured call phase (issue #2616). A bare directory is enough:
+    # ``worktree_path_for_branch``'s registered-worktree probe fails closed
+    # to the managed path.
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     _seed_dispatched_issue(paths, issue_number=1867, branch=branch)
@@ -319,6 +364,8 @@ def test_live_pid_stale_non_handoff_outcome_does_not_finalize(tmp_path: Path, mo
 def test_live_pid_stale_outcome_skipped_when_pr_already_exists(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Idempotency: if a PR already exists for the issue, the finalize lane
+    must not open a duplicate."""
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -373,6 +420,12 @@ def test_live_pid_stale_outcome_skipped_when_pr_already_exists(
 def test_live_pid_stale_outcome_pr_create_failed_emits_stranded_drift_once(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """A failed ``gh pr create`` on the live-PID finalize lane surfaces as
+    the fingerprinted ``pr_create_failed_branch_stranded`` drift -- emitted
+    once per unchanged finding; status stays ``dispatched``. Since N4
+    (wf-r2-s6) the outcome is stamped routed, so this lane does not re-attempt
+    the create on the next pass -- the dead-PID lane (#935) does, once the PID
+    exits."""
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -397,7 +450,7 @@ def test_live_pid_stale_outcome_pr_create_failed_emits_stranded_drift_once(
         repo_root,
         issue_number=1867,
         in_progress=config.labels.in_progress,
-        pr_create_return=None,
+        pr_create_return=None,  # PR create fails
     )
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
@@ -424,6 +477,9 @@ def test_live_pid_stale_outcome_pr_create_failed_emits_stranded_drift_once(
 
 
 def test_live_pid_without_outcome_file_does_not_finalize(tmp_path: Path, monkeypatch) -> None:
+    """A live worker with no outcome file is still legitimately working --
+    the lane must leave it entirely alone (the stall watchdog owns
+    liveness)."""
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -436,6 +492,7 @@ def test_live_pid_without_outcome_file_does_not_finalize(tmp_path: Path, monkeyp
     repo_root = _make_repo_with_pushed_branch(tmp_path, branch)
     _seed_dispatched_issue(paths, issue_number=1867, branch=branch)
 
+    # Worktree exists (worker is running in it) but no outcome file.
     worktrees_dir = resolved_layout(config, repo_root).worktrees
     worktree_path_for_branch(repo_root, branch, worktrees_dir).mkdir(parents=True)
 
@@ -462,6 +519,13 @@ def test_live_pid_without_outcome_file_does_not_finalize(tmp_path: Path, monkeyp
 
 
 def test_live_pid_no_stale_outcome_never_calls_pr_list(tmp_path: Path, monkeypatch) -> None:
+    """Round-2 review: the common case for an active fleet -- every
+    dispatched worker's PID alive, none with a stale/handoff-confirmed
+    outcome file -- must not pay for ``gh.pr_list()`` (network) or the
+    ``state_lock`` below it. Relaxing the early return to cover "any live
+    PID" instead of "an actual finalize candidate" would make both fire on
+    nearly every pass of an active fleet.
+    """
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.state import load_state
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
@@ -474,6 +538,8 @@ def test_live_pid_no_stale_outcome_never_calls_pr_list(tmp_path: Path, monkeypat
     repo_root = _make_repo_with_pushed_branch(tmp_path, branch)
     _seed_dispatched_issue(paths, issue_number=1867, branch=branch)
 
+    # Worktree exists (worker is running in it) but no outcome file at all --
+    # the overwhelmingly common case: a live worker still mid-task.
     worktrees_dir = resolved_layout(config, repo_root).worktrees
     worktree_path_for_branch(repo_root, branch, worktrees_dir).mkdir(parents=True)
 
@@ -507,6 +573,11 @@ def test_live_pid_no_stale_outcome_never_calls_pr_list(tmp_path: Path, monkeypat
 def test_live_pid_finalize_honors_workflow_patch_of_open_pr_helper(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #1867 round 3: the live-handoff lane reaches
+    ``_open_pr_for_orphaned_branch`` through the ``charlie_work.workflow``
+    module object, so patching the name there (as every orphan test does)
+    intercepts this lane too instead of silently running the real helper.
+    """
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
     from charlie_work.worktree import worktree_path_for_branch
@@ -544,12 +615,19 @@ def test_live_pid_finalize_honors_workflow_patch_of_open_pr_helper(
     assert fake_gh.prs_created == []
 
 
+# ---------------------------------------------------------------------------
+# wf-r2-s6 / N4: once the live-PID lane has routed an outcome it must not
+# re-collect it, so the pre-lock early return fires again instead of paying
+# ``gh.pr_list()`` and a state lock on every pass until the PID exits.
+# ---------------------------------------------------------------------------
+
 _ROUTED_KEY = "live_handoff_routed_outcome_at"
 _ISSUE = 1867
 _BRANCH = "agent/issue-1867-stale-outcome-live-pid"
 
 
 def _live_handoff_bed(tmp_path: Path, *, pr_create_return, existing_pr: bool):
+    """Repo + seeded dispatched issue + a stale declared-push outcome + fake gh."""
     from charlie_work.paths import resolved_layout, runtime_paths
     from charlie_work.worktree import worktree_path_for_branch
 
@@ -587,6 +665,8 @@ def _live_handoff_bed(tmp_path: Path, *, pr_create_return, existing_pr: bool):
 
 
 def _live_sweep(config, paths, fake_gh, sessions_dir, monkeypatch) -> int:
+    """One orphan-sweep pass with the PID alive; returns how many times
+    ``gh.pr_list()`` was called during it."""
     from charlie_work.workflow import _detect_and_handle_orphaned_workers
 
     with (
@@ -602,6 +682,12 @@ def _live_sweep(config, paths, fake_gh, sessions_dir, monkeypatch) -> int:
 def test_routed_live_handoff_is_not_recollected_and_early_return_fires(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """N4 (wf-review-opus.md): a live PID whose fresh declared-push outcome has
+    already been routed -- PR already open, or PR create failed -- must not be
+    a candidate on the next pass, so the second pass never calls ``pr_list``.
+    Before the routed-outcome marker both scenarios re-collected on every pass
+    until the PID exited.
+    """
     for scenario, pr_create_return, existing_pr in (
         ("pr_already_open", 9001, True),
         ("pr_create_failed", None, False),
@@ -620,12 +706,15 @@ def test_routed_live_handoff_is_not_recollected_and_early_return_fires(
 
 
 def test_new_outcome_write_rearms_live_handoff(tmp_path: Path, monkeypatch) -> None:
+    """A newer ``.worker-outcome.json`` write is a new fact: the marker (the
+    routed outcome's mtime) no longer matches, so the lane runs again."""
     from charlie_work.state import load_state
 
     config, paths, fake_gh, sessions_dir, outcome_path = _live_handoff_bed(
         tmp_path, pr_create_return=None, existing_pr=False
     )
 
+    # A failed create re-lists PRs while retrying, so "ran" is ``>= 1`` calls.
     assert _live_sweep(config, paths, fake_gh, sessions_dir, monkeypatch=monkeypatch) >= 1
     assert _live_sweep(config, paths, fake_gh, sessions_dir, monkeypatch=monkeypatch) == 0
     marker_before = load_state(paths.state_file)["issues"][str(_ISSUE)][_ROUTED_KEY]
@@ -640,6 +729,8 @@ def test_new_outcome_write_rearms_live_handoff(tmp_path: Path, monkeypatch) -> N
 
 
 def test_pr_already_open_candidate_is_stamped_routed(tmp_path: Path, monkeypatch) -> None:
+    """A candidate dropped because a PR already exists is stamped with the
+    outcome file's mtime -- the marker is what stops the re-collection."""
     from datetime import UTC, datetime
 
     from charlie_work.state import load_state
@@ -662,6 +753,9 @@ def test_pr_already_open_candidate_is_stamped_routed(tmp_path: Path, monkeypatch
 def test_live_handoff_stale_outcome_emits_worker_evidence_stale(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """B6 (wf-r2-s6): the live-handoff lane resolves a fate per live PID too, and
+    a leftover outcome older than this dispatch must surface as a
+    ``worker_evidence_stale`` warning -- once, deduped by the entry's marker."""
     import json
     from datetime import UTC, datetime, timedelta
 
@@ -671,6 +765,7 @@ def test_live_handoff_stale_outcome_emits_worker_evidence_stale(
     config, paths, fake_gh, sessions_dir, _outcome = _live_handoff_bed(
         tmp_path, pr_create_return=9001, existing_pr=False
     )
+    # Re-dispatched 5 minutes ago; the seeded outcome is an hour old.
     dispatched_at = (datetime.now(UTC) - timedelta(minutes=5)).isoformat().replace("+00:00", "Z")
     _seed_dispatched_issue(paths, issue_number=_ISSUE, branch=_BRANCH, dispatched_at=dispatched_at)
 

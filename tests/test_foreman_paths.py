@@ -1,3 +1,5 @@
+"""The foreman path layer: name validation, containment, discovery (issue #3117)."""
+
 from __future__ import annotations
 
 import subprocess
@@ -30,6 +32,7 @@ def test_foreman_dir_rejects_bad_names(tmp_path: Path) -> None:
 
 
 def test_foreman_dir_rejects_junction_escape(tmp_path: Path) -> None:
+    """A ``foremen/<name>`` that is a reparse point escaping the root is refused."""
     root = paths.foremen_root(tmp_path)
     root.mkdir(parents=True)
     outside = tmp_path / "outside"
@@ -48,6 +51,7 @@ def test_foreman_dir_rejects_junction_escape(tmp_path: Path) -> None:
         pytest.skip("reparse points unavailable")
     with pytest.raises(ValueError, match="escapes"):
         paths.foreman_dir(tmp_path, "g-escape")
+    # And discovery never surfaces it as a foreman.
     assert paths.list_foreman_dirs(tmp_path) == []
 
 

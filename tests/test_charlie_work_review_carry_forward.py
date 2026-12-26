@@ -1,3 +1,9 @@
+"""Review-queue carry-forward: identical-patch-id verdict carry-forward.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1549, Track-1 wave 3/8):
+the patch-id carry-forward half of the ``test_review_queue_*`` seam -- identical-patch-id verdict carry-forward and the tier-2 line-content comparisons. Shared fakes and helpers in ``tests/_review_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -9,6 +15,8 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_review_queue_carries_forward_approved_on_identical_patch_id(tmp_path: Path) -> None:
+    """Issue #411: an approved verdict whose cumulative patch-id is unchanged
+    should be carried forward to the new head and not reported as stale."""
     from charlie_work.janitor import _calculate_patch_id
 
     diff_text = (
@@ -69,6 +77,8 @@ def test_review_queue_carries_forward_approved_on_identical_patch_id(tmp_path: P
     )
     assert decision["reviewed_head_sha"] == new_head
     assert decision["reviewed_patch_id"] == patch_id
+    # Issue #414 (d): the tier-1 fast path is unchanged and tags its own
+    # carry-forwards distinctly from tier 2.
     assert decision["carry_forward_tier"] == "patch-id"
     assert old_head in decision["carried_forward_from"]
 
@@ -80,6 +90,7 @@ def test_review_queue_carries_forward_approved_on_identical_patch_id(tmp_path: P
 def test_review_queue_carries_forward_request_changes_on_identical_patch_id(
     tmp_path: Path,
 ) -> None:
+    """Issue #411: a request_changes verdict is also valid when the patch is identical."""
     from charlie_work.janitor import _calculate_patch_id
 
     diff_text = (
@@ -126,6 +137,11 @@ def test_review_queue_carries_forward_request_changes_on_identical_patch_id(
             "reviewed_head_sha": old_head,
             "reviewed_patch_id": patch_id,
             "carried_forward_from": [],
+            # Real (non-placeholder) summary: this test exercises identical-
+            # patch-id carry-forward (issue #411), not issue #784's
+            # content-free "vacuous" detection -- a content-free verdict
+            # would be ineligible for carry-forward entirely, which is
+            # covered by its own dedicated tests.
             "summary": "some prior finding that needs a rework brief",
         },
     )
@@ -143,6 +159,8 @@ def test_review_queue_carries_forward_request_changes_on_identical_patch_id(
 
 
 def test_review_queue_carries_forward_blocked_on_identical_patch_id(tmp_path: Path) -> None:
+    """Issue #413: a blocked verdict whose cumulative patch-id is unchanged
+    should be carried forward to the new head and not reported as stale."""
     from charlie_work.janitor import _calculate_patch_id
 
     diff_text = (
@@ -209,6 +227,7 @@ def test_review_queue_carries_forward_blocked_on_identical_patch_id(tmp_path: Pa
 
 
 def test_review_queue_reports_stale_on_different_patch_id(tmp_path: Path) -> None:
+    """Issue #411: a head move that changes the cumulative diff is still stale."""
     from charlie_work.janitor import _calculate_patch_id
 
     old_diff = (
@@ -291,6 +310,7 @@ def test_review_queue_reports_stale_on_different_patch_id(tmp_path: Path) -> Non
 def test_review_queue_git_failure_falls_back_to_stale(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Issue #411: if git patch-id computation fails, treat the verdict as stale."""
     from charlie_work import workflow as workflow_module
 
     old_head = "sha-old-head"
@@ -359,6 +379,8 @@ def test_review_queue_git_failure_falls_back_to_stale(
 def test_review_queue_dry_run_skips_carry_forward_write_but_not_stale_check(
     tmp_path: Path,
 ) -> None:
+    """Issue #411: dry-run review-queue must not write but still hide stale verdicts
+    when the cumulative patch-id is unchanged."""
     from charlie_work.janitor import _calculate_patch_id
 
     diff_text = (
@@ -426,8 +448,13 @@ def test_review_queue_dry_run_skips_carry_forward_write_but_not_stale_check(
 def test_review_queue_carries_forward_on_tier2_line_content_after_main_advance(
     tmp_path: Path,
 ) -> None:
+    """Issue #414: patch-id is unstable across every main advance because the
+    merge-base moves, which can shift a hunk's CONTEXT lines even when the
+    PR's own +/- content is untouched. Tier 2 recognizes this via the
+    ordered +/- line stream and changed-file set, ignoring context drift."""
     from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 
+    # Reviewed diff: the PR added "+gamma" between unchanged "beta"/"delta".
     reviewed_diff = (
         "diff --git a/file b/file\n"
         "--- a/file\n"
@@ -438,6 +465,11 @@ def test_review_queue_carries_forward_on_tier2_line_content_after_main_advance(
         "+gamma\n"
         " delta\n"
     )
+    # Live diff: main advanced and changed the *context* line "beta" ->
+    # "beta-updated" between the old and new merge-base. The PR's own
+    # "+gamma" contribution is byte-identical and in the same position, but
+    # git patch-id --stable hashes context text too, so the cumulative
+    # patch-id differs even though nothing the PR authored changed.
     live_diff = (
         "diff --git a/file b/file\n"
         "--- a/file\n"
@@ -514,6 +546,8 @@ def test_review_queue_carries_forward_on_tier2_line_content_after_main_advance(
 
 
 def test_review_queue_reports_stale_on_reordered_changed_lines(tmp_path: Path) -> None:
+    """Issue #414: the same +/- lines in a different ORDER is a real semantic
+    change and must not carry forward via tier 2 (ordered, not sorted)."""
     from charlie_work.janitor import _calculate_patch_id
 
     reviewed_diff = (

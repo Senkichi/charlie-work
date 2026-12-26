@@ -1,3 +1,9 @@
+"""Merge-ready decision/verdict verification.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1550, Track-1
+wave 4/8).
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -27,6 +33,9 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 def test_merge_ready_carries_forward_approved_verdict_on_tier2_line_content(
     tmp_path: Path,
 ) -> None:
+    """Issue #414: the ship-it merge gate also carries forward via tier 2
+    when patch-ids differ due to main-advance context drift but the ordered
+    +/- lines and changed-file set are identical."""
     from charlie_work.janitor import _calculate_patch_id, _diff_content_signature
 
     config = _required_checks_config()
@@ -80,6 +89,9 @@ def test_merge_ready_carries_forward_approved_verdict_on_tier2_line_content(
         encoding="utf-8",
     )
 
+    # Simulate a rebase-style head move (not a 2-parent web-flow merge commit,
+    # so _verify_synced_head would reject it) with genuine patch-id drift
+    # from an intervening main advance, but content-identical +/- lines.
     fake_gh.pr_head_shas[456] = new_head
     fake_gh.diffs[456] = live_diff
     fake_gh.compare_overrides[("main", new_head)] = {
@@ -125,12 +137,17 @@ def test_merge_ready_carries_forward_approved_verdict_on_tier2_line_content(
     assert payload["carry_forward_tier"] == "line-content"
     assert payload["carried_forward_from"] == [old_head]
 
+    # No review_started transition should fire for a tier-2 carry-forward.
     assert (123, "agent:reviewing") not in fake_gh.labels_added
 
 
 def test_merge_ready_post_update_branch_records_verified_sync_event(
     tmp_path: Path,
 ) -> None:
+    """Issue #638: the post-``pr_update_branch`` + ``_verify_synced_head``
+    carry-forward inside ``merge_ready`` (a previously-silent
+    ``verified-sync`` call site) must record a
+    ``verdict_carried_forward_verified_sync`` event."""
     from charlie_work.config import AutoMergeConfig
 
     config = OrchestratorConfig(
@@ -163,6 +180,7 @@ def test_merge_ready_post_update_branch_records_verified_sync_event(
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
     app.record_review(pr_number, "approved", summary="lgtm", verdict_provenance="fresh_llm_review")
 
+    # Advance the base tip so the PR is stale and triggers pr_update_branch.
     post_merge_base = "main-merged-sha"
     fake_gh.base_head_sha = post_merge_base
     fake_gh.commits[post_merge_base] = {"parents": [{"sha": "base-sha"}, {"sha": old_head}]}
@@ -185,9 +203,24 @@ def test_merge_ready_post_update_branch_records_verified_sync_event(
 def test_merge_ready_head_sync_verification_none_sets_sync_failed(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A degraded post-sync ``pr.get("headRefOid")`` (resolving to ``None``)
+    must be treated as a FAILED sync verification, not silently as
+    "already up-to-date". ``_verify_synced_head`` always returns ``None``
+    when passed ``old_head_sha=None`` (its sentinel for "verification
+    failed"), but the buggy call site in ``merge_ready`` checked
+    ``new_head == live_head_sha`` before checking ``new_head is None``, so
+    ``None == None`` took the up-to-date no-op branch and ``sync_failed``
+    stayed False despite a real, unverified ``pr_update_branch`` mutation
+    having just happened on GitHub."""
     from charlie_work.config import AutoMergeConfig
 
     class FakeGitHubDegradedSecondFetch(FakeGitHub):
+        """Returns the real PR on the first two ``pr_view`` calls (consumed
+        by ``record_review`` and ``merge_ready``'s initial fetch), then a
+        degraded ``headRefOid: None`` on every call after that -- modeling a
+        GitHub API response missing the field on the re-fetch that follows
+        a carry-forward."""
+
         def __init__(self) -> None:
             super().__init__()
             self._pr_view_calls = 0
@@ -242,13 +275,30 @@ def test_merge_ready_head_sync_verification_none_sets_sync_failed(
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
     app.record_review(pr_number, "approved", summary="lgtm", verdict_provenance="fresh_llm_review")
 
+    # Simulate the branch moving (e.g. a rebase) with unchanged cumulative
+    # content, so the patch-id carry-forward tier fires naturally and the
+    # head_moved gate does not short-circuit before reaching the
+    # pr_update_branch sync path under test.
     fake_gh.prs[0]["headRefOid"] = new_head
 
+    # The compare API reports the branch as stale, so merge_ready attempts a
+    # sync regardless of what the (degraded) post-carry-forward pr_view call
+    # reports for headRefOid -- isolating this test to the
+    # _verify_synced_head call-site bug rather than the unrelated
+    # base-freshness signal.
     monkeypatch.setattr(app, "_is_base_current", lambda pr: False)
 
     result = app.merge_ready(pr_number, merge=True)
 
     assert result.ok is True
+    # All required checks are green and the verdict is approved -- the ONLY
+    # thing that can make can_merge False here is sync_failed having been
+    # set from the None-verification result. This also rules out the
+    # merge-base-freshness deferral gate as a false-positive explanation for
+    # can_merge being False: that gate returns before ever fetching real
+    # checks (an empty/synthetic "checks" summary), so seeing the real,
+    # all-passed checks proves execution reached the sync_failed-gated
+    # can_merge computation instead.
     assert result.data["checks"]["passed"] == (
         "Tests passed",
         "Lint & Format",
@@ -265,6 +315,17 @@ def test_merge_ready_head_sync_verification_none_sets_sync_failed(
 def test_merge_ready_event_persists_gate_inputs_distinguishing_false_causes(
     tmp_path: Path,
 ) -> None:
+    """Issue #1060: the ``merge_ready`` event must persist the three gate
+    inputs (``summary_ready``, ``approved``, ``require_approved_review``,
+    ``sync_failed``) alongside ``can_merge``, plus ``mergequeue_label_applied``,
+    so a ``can_merge=False`` can be diagnosed from events.db alone.
+
+    The three distinct false-causes -- CI not green, no recorded approval, base
+    sync failed -- must produce three *different* payloads, not three identical
+    ones. Mutating any single input must change the recorded event; if it does
+    not, the record is not load-bearing.
+    """
+
     def _last_merge_ready_payload(state_file: Path) -> dict[str, Any]:
         state = load_state(state_file)
         events = [e for e in state["events"] if e["kind"] == "merge_ready"]
@@ -273,6 +334,10 @@ def test_merge_ready_event_persists_gate_inputs_distinguishing_false_causes(
 
     gate_keys = {"summary_ready", "approved", "require_approved_review", "sync_failed"}
 
+    # --- Scenario 1: CI not green (summary_ready=False) -------------------
+    # require_current_base=False keeps the base-freshness deferral gate off so
+    # the pass reaches the merge_ready event instead of short-circuiting on a
+    # stale-base deferral (which records a different event kind).
     config_ci = OrchestratorConfig(
         auto_merge=AutoMergeConfig(
             required_checks=("Tests passed",),
@@ -287,6 +352,7 @@ def test_merge_ready_event_persists_gate_inputs_distinguishing_false_causes(
     app_ci.merge_ready(456, merge=False)
     payload_ci = _last_merge_ready_payload(paths_ci.state_file)
 
+    # --- Scenario 2: no recorded approval (approved=False) ----------------
     config_noappr = OrchestratorConfig(
         auto_merge=AutoMergeConfig(
             required_checks=(),
@@ -297,9 +363,13 @@ def test_merge_ready_event_persists_gate_inputs_distinguishing_false_causes(
     paths_noappr = runtime_paths(tmp_path / "noappr", config_noappr.runtime.state_dir)
     fake_gh_noappr = FakeGitHub()
     app_noappr = OrchestratorApp(tmp_path / "noappr", paths_noappr, config_noappr, fake_gh_noappr)
+    # Deliberately do NOT record a review -> approved=False.
     app_noappr.merge_ready(456, merge=False)
     payload_noappr = _last_merge_ready_payload(paths_noappr.state_file)
 
+    # --- Scenario 3: base sync failed (sync_failed=True) ------------------
+    # A genuine merge conflict (mergeable=CONFLICTING) sets sync_failed=True
+    # before the gate, while the default passing checks keep summary_ready=True.
     config_sync = OrchestratorConfig(
         auto_merge=AutoMergeConfig(
             required_checks=("Tests passed", "Lint & Format", "Pre-commit"),
@@ -328,26 +398,34 @@ def test_merge_ready_event_persists_gate_inputs_distinguishing_false_causes(
     app_sync.merge_ready(456, merge=False)
     payload_sync = _last_merge_ready_payload(paths_sync.state_file)
 
+    # All three are can_merge=False but for three distinct reasons, and every
+    # payload carries the gate inputs plus the persisted handoff outcome.
     for payload in (payload_ci, payload_noappr, payload_sync):
         assert payload["can_merge"] is False
         assert gate_keys <= set(payload)
         assert "mergequeue_label_applied" in payload
 
+    # Scenario 1: CI not green.
     assert payload_ci["summary_ready"] is False
     assert payload_ci["approved"] is True
     assert payload_ci["require_approved_review"] is True
     assert payload_ci["sync_failed"] is False
 
+    # Scenario 2: no recorded approval.
     assert payload_noappr["summary_ready"] is True
     assert payload_noappr["approved"] is False
     assert payload_noappr["require_approved_review"] is True
     assert payload_noappr["sync_failed"] is False
 
+    # Scenario 3: base sync failed (merge conflict).
     assert payload_sync["summary_ready"] is True
     assert payload_sync["approved"] is True
     assert payload_sync["require_approved_review"] is True
     assert payload_sync["sync_failed"] is True
 
+    # The three payloads are distinguishable on the gate-input sub-dict: no two
+    # share the same (summary_ready, approved, sync_failed) triple. Mutating any
+    # single input changes the recorded event -- the record is load-bearing.
     triples = {
         (p["summary_ready"], p["approved"], p["sync_failed"])
         for p in (payload_ci, payload_noappr, payload_sync)
@@ -356,24 +434,30 @@ def test_merge_ready_event_persists_gate_inputs_distinguishing_false_causes(
 
 
 def test_merge_ready_head_moved_transition_failure_recorded(tmp_path: Path) -> None:
+    """Issue #135: PARTIAL_FAILURE during merge_ready head-moved transition must be recorded."""
     from charlie_work.labels import TransitionOutcome
 
     config = OrchestratorConfig(review_dispatch=ReviewDispatchConfig(enabled=True))
 
     class LabelFailGitHub(FakeGitHub):
         def add_issue_label(self, number: int, label: str) -> bool:
+            # Return False to simulate add failure (error-as-value)
             return False
 
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = LabelFailGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
+    # First approve the PR to set reviewed_head_sha
     app.record_review(456, "approved", summary="lgtm", verdict_provenance="fresh_llm_review")
 
+    # Then simulate head moved by updating the PR head SHA
     fake_gh.pr_head_shas[456] = "sha-different"
 
+    # Now merge_ready should trigger head-moved re-review path
     result = app.merge_ready(456)
 
+    # Head-moved returns ok=False (cannot merge), but label_error is still recorded
     assert result.ok is False
     assert result.data["head_moved"] is True
     label_error = result.data["label_error"]
@@ -384,6 +468,8 @@ def test_merge_ready_head_moved_transition_failure_recorded(tmp_path: Path) -> N
 
 
 def test_merge_ready_carries_forward_approved_verdict_on_clean_rebase(tmp_path: Path) -> None:
+    """Issue #375: a clean rebase with unchanged cumulative patch-id carries the
+    approved verdict forward and lets the PR merge once CI/base checks pass."""
     from charlie_work.janitor import _calculate_patch_id
 
     config = _required_checks_config()
@@ -420,6 +506,9 @@ def test_merge_ready_carries_forward_approved_verdict_on_clean_rebase(tmp_path: 
         encoding="utf-8",
     )
 
+    # Simulate a rebase-style head move: the new head is not a 2-parent web-flow
+    # merge commit, so _verify_synced_head would reject it. The cumulative diff
+    # is unchanged, so patch-id carry-forward should keep the approval valid.
     fake_gh.pr_head_shas[456] = new_head
     fake_gh.diffs[456] = original_diff
     fake_gh.compare_overrides[("main", new_head)] = {
@@ -443,6 +532,8 @@ def test_merge_ready_carries_forward_approved_verdict_on_clean_rebase(tmp_path: 
     decision = json.loads((decision_dir / "review-decision.json").read_text(encoding="utf-8"))
     assert decision["reviewed_head_sha"] == new_head
     assert decision["reviewed_patch_id"] == patch_id
+    # Issue #414 (d): the tier-1 fast path is unchanged and tags its own
+    # carry-forwards distinctly from tier 2.
     assert decision["carry_forward_tier"] == "patch-id"
     assert decision["carried_forward_from"] == [old_head]
 
@@ -451,6 +542,8 @@ def test_merge_ready_carries_forward_approved_verdict_on_clean_rebase(tmp_path: 
     assert pr_state["reviewed_head_sha"] == new_head
     assert pr_state["carry_forward_tier"] == "patch-id"
     assert pr_state["carried_forward_from"] == [old_head]
+    # The approval was carried forward (not reset to "reviewing") and the PR
+    # proceeded to merge on the same poll.
     assert pr_state["status"] != "reviewing"
 
     carry_events = [
@@ -465,10 +558,12 @@ def test_merge_ready_carries_forward_approved_verdict_on_clean_rebase(tmp_path: 
     assert payload["patch_id"] == patch_id
     assert payload["carried_forward_from"] == [old_head]
 
+    # No review_started transition should fire for a clean rebase.
     assert (123, "agent:reviewing") not in fake_gh.labels_added
 
 
 def test_merge_ready_changed_patch_id_resets_to_pending(tmp_path: Path) -> None:
+    """Issue #375: if the cumulative diff changes, the approval is voided."""
     from charlie_work.janitor import _calculate_patch_id
 
     config = dataclasses.replace(
@@ -520,6 +615,8 @@ def test_merge_ready_changed_patch_id_resets_to_pending(tmp_path: Path) -> None:
 
 
 def test_merge_ready_missing_patch_id_falls_back_to_pending(tmp_path: Path) -> None:
+    """Issue #375: an old approved decision without reviewed_patch_id falls back to
+    the legacy head-SHA reset."""
     config = _required_checks_config()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -581,7 +678,16 @@ def test_merge_ready_refuses_when_head_moved_after_approval(tmp_path: Path) -> N
 def test_merge_ready_head_moved_does_not_stamp_reviewing_when_dispatch_disabled(
     tmp_path: Path,
 ) -> None:
-    config = OrchestratorConfig(auto_merge=_approved_automerge())
+    """Issue #868: merge_ready()'s head-moved re-review branch is a second,
+    independent call site that stamps ``reviewing``/``agent:reviewing`` --
+    separate from review()'s own packet-generation path. It must be gated
+    the same way: byte-identical scenario to
+    test_merge_ready_refuses_when_head_moved_after_approval above, minus the
+    enabled flag. The head_moved bookkeeping (state field + event) must
+    still happen -- only the reviewing state/label stamp is gated, since
+    nothing else keys off head_moved together with status=="reviewing".
+    """
+    config = OrchestratorConfig(auto_merge=_approved_automerge())  # review_dispatch defaults False
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
@@ -616,6 +722,7 @@ def test_merge_ready_merges_when_head_unchanged_after_approval(tmp_path: Path) -
     assert result.ok is True
     assert result.data["merged"] is True
     assert fake_gh.merged == [(456, "squash")]
+    # Default config: no --admin
     assert fake_gh.merged_admin_flags == [False]
     assert fake_gh.merged_merge_flags == [()]
 

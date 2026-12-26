@@ -1,3 +1,10 @@
+"""The fleet-wide GraphQL budget governor (issue #2442).
+
+Covers the four parts: tiered lane deferral, the shared per-token budget file,
+no retries at a primary rate limit, and the one event per window. Driven at the
+``Adapter`` seam with scripted fakes and an injected clock.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -45,9 +52,28 @@ from _fleet_dispatch_fixtures import registered_repo
 from _src_ast import parsed, source_files, source_text
 
 SRC = Path(__file__).resolve().parents[1] / "src" / "charlie_work"
+# The derivation in ``_lane_names_in_source`` only matches AST shapes whose
+# source text carries one of three fixed textual forms (`X.phase(`, a `lane=`
+# call keyword, or a `budget_deferral(` call), so ``_carries_gate_call`` prunes
+# every file it cannot reach instead of scanning the whole tree. This test is
+# often the first src-scanner a small selected run or a fresh xdist worker
+# reaches, and a full-tree regex pass costs ~0.3 s here while the predicate
+# costs ~0.02 s (issues #2861, #2865): nine of ~490 package files carry every
+# gate call.
 
 
 def _carries_gate_call(text: str) -> bool:
+    """Does this source text carry a gate-call shape the AST pass can match?
+
+    Each of the three shapes has one fixed textual form: ``<expr>.phase(...)``
+    contains ``.phase``, a ``lane=`` call keyword contains ``lane`` followed by
+    whitespace and ``=``, and ``budget_deferral(...)`` contains
+    ``budget_deferral``. The predicate checks exactly those forms with
+    ``str.find`` scans, so it cannot miss a file the derivation would match;
+    it may reach a file whose text merely mentions a lane, which then parses
+    and contributes nothing. The whitespace run is ``str.isspace()`` so a
+    keyword wrapped across lines inside a call's parentheses is still reached.
+    """
     if ".phase" in text or "budget_deferral" in text:
         return True
     i = text.find("lane")
@@ -114,6 +140,9 @@ def _guard(
     return guard, http
 
 
+# -- tiers ---------------------------------------------------------------------
+
+
 def _deferring(remaining: int | None) -> set[str]:
     window = None if remaining is None else _window(remaining)
     return {lane for lane in LANE_TIERS if decide(lane, RESERVES, window).defer}
@@ -146,7 +175,7 @@ def test_tier_800_dispatch_scans_and_probes_defer_next() -> None:
 def test_tier_300_everything_but_merge_label_writes_and_the_tripwire_defers() -> None:
     assert _deferring(300) == RESERVE_LANES | SCAN_LANES
     assert _deferring(299) == RESERVE_LANES | SCAN_LANES | FLOOR_LANES
-    assert _deferring(0) == RESERVE_LANES | SCAN_LANES | FLOOR_LANES
+    assert _deferring(0) == RESERVE_LANES | SCAN_LANES | FLOOR_LANES  # essential still go
 
 
 def test_an_unmapped_lane_gives_way_last_of_the_optional_work() -> None:
@@ -165,7 +194,7 @@ def test_reserves_are_monotone_so_a_misordered_config_cannot_invert_the_tiers() 
     )
     assert BudgetReserves.from_runtime(rt) == BudgetReserves(500, 500, 500)
     off = SimpleNamespace(graphql_rate_limit_threshold=0)
-    assert BudgetReserves.from_runtime(off) == BudgetReserves(0, 0, 0)
+    assert BudgetReserves.from_runtime(off) == BudgetReserves(0, 0, 0)  # 0 disables the guard
 
 
 def test_a_disabled_governor_never_defers() -> None:
@@ -174,6 +203,13 @@ def test_a_disabled_governor_never_defers() -> None:
 
 
 def _lane_names_in_source() -> set[str]:
+    """Every lane name a source file hands the gate, derived from the AST.
+
+    The walk starts from the ``_carries_gate_call`` source-text match, not
+    from the whole tree: every call shape the AST pass below matches is
+    written in one of the predicate's textual forms, so parsing a file the
+    predicate cannot reach cannot add a lane name.
+    """
     names: set[str] = set()
     for path in source_files(SRC):
         if not _carries_gate_call(source_text(path)):
@@ -202,6 +238,8 @@ def _lane_names_in_source() -> set[str]:
 def test_every_gated_lane_in_the_source_is_mapped_and_none_is_essential(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Count every `parsed()` call the derivation makes (issue #2861): the scan
+    # must parse only the files the candidate regex reaches, not the whole tree.
     visited: list[Path] = []
     tree_parsed = parsed
 
@@ -219,6 +257,9 @@ def test_every_gated_lane_in_the_source_is_mapped_and_none_is_essential(
     assert {"intake", "dispatch", "review_reap", "quota_probe", "ci_reclaim"} <= gated
     assert gated <= set(LANE_TIERS), gated - set(LANE_TIERS)
     assert not {n for n in gated if tier_of(n) is Tier.ESSENTIAL}
+    # Every AST shape the derivation matches must be reachable by the candidate
+    # predicate (spaced, multi-spaced and wrapped forms alike), so pruning
+    # cannot miss a gate.
     for shape in (
         "deadline.phase('merge', lambda: None)",
         "deadline.phase ('merge', lambda: None)",
@@ -237,6 +278,9 @@ def test_every_gated_lane_in_the_source_is_mapped_and_none_is_essential(
 def test_the_loop_body_arms_the_gate_on_its_pass_deadline() -> None:
     source = (SRC / "orchestration" / "reap_loop.py").read_text(encoding="utf-8")
     assert "budget_gate=budget_gate_for(self)" in source
+
+
+# -- the app-side seam -----------------------------------------------------------
 
 
 class _Gate:
@@ -327,7 +371,7 @@ def test_pass_deadline_phases_defer_in_tier_order_and_merge_proceeds_below_300(
     assert set(run(1400)) == everything - {"ci_reclaim"}
     assert set(run(790)) == everything - {"ci_reclaim", "intake", "dispatch", "dispatch_reviews"}
     survivors = {"merge", "label_write", "unauthorized_merge_tripwire", "local_lane"}
-    assert set(run(250)) == survivors
+    assert set(run(250)) == survivors  # the local lane spends no budget
     assert set(run(0)) == survivors
 
 
@@ -346,7 +390,7 @@ def test_review_reaps_defer_below_1500_and_run_above(tmp_path: Path) -> None:
     assert summary["stalled"] == [] and summary["verdict_result"] == {"recorded": [], "missed": []}
     assert [p["phase"] for _, p in low.write_gate.events] == ["review_reap"]
     ok_app = _app(tmp_path, 1500)
-    ok_app._layout = None
+    ok_app._layout = None  # the sweep proceeds and touches it: proof it did not defer
     with pytest.raises(AttributeError):
         _run_review_reap_sweeps(ok_app, None)
 
@@ -357,8 +401,9 @@ def test_the_local_lane_spends_no_budget_and_proceeds_at_zero_remaining() -> Non
 
 
 def test_a_local_repo_app_never_defers_any_lane_at_zero_remaining(tmp_path: Path) -> None:
+    """Derived exemption: a client that publishes no PRs spends no GitHub budget."""
     app = _app(tmp_path, 0)
-    assert budget_deferral(app, "dispatch") is not None
+    assert budget_deferral(app, "dispatch") is not None  # a remote app at 0 does defer
     app.write_gate.events.clear()
     assert LocalFileGitHub.publishes_pull_requests is False
     app.gh = SimpleNamespace(_transport_v2=app.gh._transport_v2, publishes_pull_requests=False)
@@ -367,12 +412,15 @@ def test_a_local_repo_app_never_defers_any_lane_at_zero_remaining(tmp_path: Path
     assert app.write_gate.events == []
 
 
+# -- the shared budget file ------------------------------------------------------
+
+
 def test_two_client_instances_share_one_observed_budget_through_the_file(tmp_path: Path) -> None:
     path = tmp_path / "fleet" / "github-budget.json"
     first, _ = _guard(
         ok({}, headers=_h(900)), shared=SharedBudgetFile(path, now=lambda: NOW, publish_interval=0)
     )
-    second, _ = _guard(shared=SharedBudgetFile(path, now=lambda: NOW, read_ttl=0))
+    second, _ = _guard(shared=SharedBudgetFile(path, now=lambda: NOW, read_ttl=0))  # never sends
     assert second.rate_window("graphql") is None
     first.send(GET_PR)
     window = second.rate_window("graphql")
@@ -411,7 +459,7 @@ def test_a_snapshot_from_a_past_window_is_ignored_and_pruned(tmp_path: Path) -> 
     key = token_fingerprint("tok-1")
     shared.publish(key, GitHubRateBudget((_window(10),)))
     assert shared.read(key).windows[0].remaining == 10
-    clock["t"] = RESET + 1
+    clock["t"] = RESET + 1  # the window has reset
     assert shared.read(key).windows == ()
     shared.publish(key, GitHubRateBudget((_window(4000, reset=RESET + 3600),)))
     on_disk = json.loads(path.read_text(encoding="utf-8"))
@@ -421,7 +469,7 @@ def test_a_snapshot_from_a_past_window_is_ignored_and_pruned(tmp_path: Path) -> 
 def test_publishing_never_moves_a_window_backwards(tmp_path: Path) -> None:
     shared = SharedBudgetFile(tmp_path / "b.json", now=lambda: NOW, read_ttl=0, publish_interval=0)
     shared.publish("k", GitHubRateBudget((_window(500),)))
-    shared.publish("k", GitHubRateBudget((_window(900),)))
+    shared.publish("k", GitHubRateBudget((_window(900),)))  # an older, out-of-order observation
     assert shared.read("k").windows[0].remaining == 500
     shared.publish("k", GitHubRateBudget((_window(4900, reset=RESET + 3600),)))
     assert shared.read("k").windows[0].reset_epoch == RESET + 3600
@@ -433,7 +481,7 @@ def test_a_corrupt_or_foreign_file_degrades_to_no_shared_knowledge(tmp_path: Pat
     for text in ("{not json", '{"version": 99, "tokens": {}}', "[]", '{"version":1,"tokens":5}'):
         path.write_text(text, encoding="utf-8")
         assert shared.read("k").windows == ()
-    assert shared.publish("k", GitHubRateBudget((_window(7),)))
+    assert shared.publish("k", GitHubRateBudget((_window(7),)))  # and it heals
     assert shared.read("k").windows[0].remaining == 7
 
 
@@ -445,9 +493,11 @@ def test_publish_is_throttled_but_a_new_window_or_exhaustion_always_goes_out(
         tmp_path / "b.json", now=lambda: clock["t"], read_ttl=0, publish_interval=5.0
     )
     assert shared.publish("k", GitHubRateBudget((_window(900),)))
-    assert not shared.publish("k", GitHubRateBudget((_window(899),)))
-    assert shared.publish("k", GitHubRateBudget((_window(0),)))
-    assert shared.publish("k", GitHubRateBudget((_window(4000, reset=RESET + 3600),)))
+    assert not shared.publish("k", GitHubRateBudget((_window(899),)))  # same window, too soon
+    assert shared.publish("k", GitHubRateBudget((_window(0),)))  # exhausted: always
+    assert shared.publish(
+        "k", GitHubRateBudget((_window(4000, reset=RESET + 3600),))
+    )  # new window
     clock["t"] += 6
     assert shared.publish("k", GitHubRateBudget((_window(3990, reset=RESET + 3600),)))
 
@@ -475,6 +525,9 @@ def test_the_kill_switch_runs_without_a_shared_file(tmp_path: Path) -> None:
     assert build_guarded_transport(gh).budget.shared_enabled is True  # type: ignore[arg-type]
 
 
+# -- primary rate limit: no retries ---------------------------------------------------
+
+
 def _limited(*, reset: int = RESET, resource: str = "graphql") -> Response:
     return ok(
         {"message": "API rate limit exceeded"},
@@ -485,7 +538,7 @@ def _limited(*, reset: int = RESET, resource: str = "graphql") -> Response:
 
 def test_at_zero_remaining_no_retries_are_sent(tmp_path: Path) -> None:
     sleeps = Sleeps()
-    guard, http = _guard(_limited(), sleeps=sleeps)
+    guard, http = _guard(_limited(), sleeps=sleeps)  # reset is 3600s away: defer
     out = guard.send(QUERY)
     assert isinstance(out, Response) and out.status == 403
     assert len(http.api_requests) == 1
@@ -498,6 +551,7 @@ def test_a_nearby_reset_waits_for_it_then_retries_once(tmp_path: Path) -> None:
         _limited(reset=int(NOW) + 10), _limited(reset=int(NOW) + 10), ok({}), sleeps=sleeps
     )
     out = guard.send(QUERY)
+    # One wait until the reset (+1s margin); a second limited reply is returned, not re-waited.
     assert sleeps.delays == [11.0]
     assert len(http.api_requests) == 2
     assert isinstance(out, Response) and out.status == 403
@@ -545,19 +599,25 @@ def test_a_limit_without_a_reset_time_keeps_the_backoff() -> None:
     assert sleeps.delays == [1.0]
 
 
+# -- one event per window ----------------------------------------------------------------
+
+
 def test_exactly_one_rate_limited_event_per_window_across_clients(tmp_path: Path) -> None:
     state = tmp_path / "state.json"
     cursor = UsedCursor()
     try:
-        for _ in range(3):
+        for _ in range(3):  # three fresh clients, one exhausted window
             guard, _ = _guard(_limited(), state_path=state, cursor=cursor)
             guard.send(QUERY)
         assert len(query_events(state, kind="github_rate_limited")) == 1
         guard, _ = _guard(_limited(reset=RESET + 3600), state_path=state, cursor=cursor)
-        guard.send(QUERY)
+        guard.send(QUERY)  # the next window re-arms
         assert len(query_events(state, kind="github_rate_limited")) == 2
     finally:
         close_db(state)
+
+
+# -- the work-only lane path --------------------------------------------------------------
 
 
 def test_the_work_only_lane_defers_dispatch_below_800(tmp_path: Path) -> None:

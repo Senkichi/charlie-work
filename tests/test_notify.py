@@ -24,6 +24,14 @@ from charlie_work.workflow import _build_attention_digest
 
 
 def test_notify_config_defaults_disabled():
+    """NotifyConfig() has enabled=False by default.
+
+    ``file_path`` defaults to ``""`` -- the sentinel meaning "derive from
+    ``runtime.state_dir``" via ``paths.resolved_layout`` -- rather than a
+    hardcoded literal. See
+    test_paths.py::test_resolved_layout_default_config_matches_historical_literals
+    for proof the resolved value still matches the historical path.
+    """
     config = NotifyConfig()
     assert config.enabled is False
     assert config.sink == "file"
@@ -33,6 +41,7 @@ def test_notify_config_defaults_disabled():
 
 
 def test_notify_config_unknown_key_raises_config_error(tmp_path):
+    """A notify: section with a typo'd key raises ConfigError."""
     config_file = tmp_path / "config.yaml"
     config_file.write_text(
         """
@@ -46,10 +55,11 @@ notify:
         load_config(config_file)
     assert "notify" in str(exc_info.value)
     assert "invalid_key" in str(exc_info.value)
-    assert "enabled" in str(exc_info.value)
+    assert "enabled" in str(exc_info.value)  # valid key should be mentioned
 
 
 def test_emit_digest_webhook_success_and_failure():
+    """Mock urllib.request.urlopen to return 200 (ok=True) and raise URLError (ok=False)."""
     config = NotifyConfig(enabled=True, sink="webhook", webhook_url="http://example.com/webhook")
     digest = AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
@@ -66,6 +76,7 @@ def test_emit_digest_webhook_success_and_failure():
         ),
     )
 
+    # Test success
     with patch("charlie_work.notify.urllib.request.urlopen") as mock_urlopen:
         mock_response = MagicMock()
         mock_response.status = 200
@@ -77,6 +88,7 @@ def test_emit_digest_webhook_success_and_failure():
         assert result.ok is True
         assert result.error is None
 
+    # Test failure (URLError)
     with patch("charlie_work.notify.urllib.request.urlopen") as mock_urlopen:
         from urllib.error import URLError
 
@@ -88,6 +100,7 @@ def test_emit_digest_webhook_success_and_failure():
 
 
 def test_emit_digest_shell_sink_nonzero_exit_is_not_ok():
+    """Fake subprocess.run returning a non-zero code yields ok=False without raising."""
     config = NotifyConfig(enabled=True, sink="shell", shell_command=("echo",))
     digest = AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
@@ -116,6 +129,7 @@ def test_emit_digest_shell_sink_nonzero_exit_is_not_ok():
 
 
 def test_emit_digest_file_sink_appends_valid_jsonl(tmp_path):
+    """Call twice, assert two independently-parseable JSON lines, first line unmodified after second write."""
     config = NotifyConfig(
         enabled=True,
         sink="file",
@@ -150,12 +164,15 @@ def test_emit_digest_file_sink_appends_valid_jsonl(tmp_path):
         ),
     )
 
+    # First write
     result1 = _file_sink(config, digest1)
     assert result1.ok is True
 
+    # Second write
     result2 = _file_sink(config, digest2)
     assert result2.ok is True
 
+    # Verify both lines are valid JSON and independently parseable
     file_path = tmp_path / "digest.jsonl"
     lines = file_path.read_text(encoding="utf-8").strip().split("\n")
     assert len(lines) == 2
@@ -174,6 +191,7 @@ def test_emit_digest_file_sink_appends_valid_jsonl(tmp_path):
 
 
 def test_emit_digest_never_raises_on_any_sink_exception():
+    """Parametrize all four sinks with an injected exception, assert NotifyResult(ok=False) returned in every case."""
     digest = AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
         repo="test-repo",
@@ -189,12 +207,16 @@ def test_emit_digest_never_raises_on_any_sink_exception():
         ),
     )
 
+    # Test file sink with exception (simulate write failure)
     config = NotifyConfig(
         enabled=True, sink="file", file_path="C:\\nonexistent\\path\\digest.jsonl"
     )
     result = _file_sink(config, digest)
+    # On Windows, this might succeed if the parent directory can be created, so we just check it doesn't raise
+    # The key invariant is that it never raises
     assert isinstance(result, NotifyResult)
 
+    # Test shell sink with exception
     config_shell = NotifyConfig(enabled=True, sink="shell", shell_command=("nonexistent",))
     with patch("charlie_work.notify.subprocess.run") as mock_run:
         mock_run.side_effect = OSError("command not found")
@@ -202,6 +224,7 @@ def test_emit_digest_never_raises_on_any_sink_exception():
         assert result.ok is False
         assert result.error is not None
 
+    # Test webhook sink with exception
     config_webhook = NotifyConfig(enabled=True, sink="webhook", webhook_url="http://example.com")
     with patch("charlie_work.notify.urllib.request.urlopen") as mock_urlopen:
         mock_urlopen.side_effect = Exception("unexpected error")
@@ -209,6 +232,7 @@ def test_emit_digest_never_raises_on_any_sink_exception():
         assert result.ok is False
         assert result.error is not None
 
+    # Test desktop sink with exception
     config_desktop = NotifyConfig(enabled=True, sink="desktop")
     with patch("charlie_work.notify.subprocess.run") as mock_run:
         mock_run.side_effect = OSError("notify-send not found")
@@ -218,6 +242,7 @@ def test_emit_digest_never_raises_on_any_sink_exception():
 
 
 def test_emit_digest_disabled_returns_ok():
+    """emit_digest with enabled=False returns ok=True with 'notify disabled' error."""
     config = NotifyConfig(enabled=False, sink="file")
     digest = AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
@@ -231,6 +256,7 @@ def test_emit_digest_disabled_returns_ok():
 
 
 def test_emit_digest_unknown_sink_returns_error():
+    """emit_digest with unknown sink returns ok=False with error."""
     config = NotifyConfig(enabled=True, sink="unknown")
     digest = AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
@@ -244,16 +270,21 @@ def test_emit_digest_unknown_sink_returns_error():
 
 
 def test_attention_digest_transition_uses_dedicated_issue_field_not_event_log(tmp_path):
+    """Assert the previous-health comparison reads/writes a field on state["issues"][str(issue_number)]
+    and is unaffected by the events list being trimmed to its 200-entry cap."""
     from charlie_work.state import append_event, empty_state, load_state, save_state
 
     state_file = tmp_path / "state.json"
 
+    # Initialize state with 250 unrelated events (exceeds a 200-entry cap)
     state = empty_state()
     for i in range(250):
         state = append_event(state, "unrelated_event", {"index": i}, max_size=200)
 
+    # Save the state with the bloated events log
     save_state(state_file, state)
 
+    # Build a digest with a health transition
     health_transitions = {
         1: {
             "adapter_kind": "claude-code",
@@ -269,17 +300,21 @@ def test_attention_digest_transition_uses_dedicated_issue_field_not_event_log(tm
         repo="test-repo",
     )
 
+    # Assert digest was created (health changed from None to STALLED)
     assert digest is not None
     assert len(digest.transitions) == 1
     assert digest.transitions[0].issue_number == 1
     assert digest.transitions[0].health == "STALLED"
     assert digest.transitions[0].previous_health is None
 
+    # Load state and verify the health field was persisted
     state = load_state(state_file)
     assert state["issues"]["1"]["health"] == "STALLED"
 
+    # Verify events log was trimmed to 200 entries
     assert len(state["events"]) == 200
 
+    # Build another digest with the same health (no transition expected)
     health_transitions_same = {
         1: {
             "adapter_kind": "claude-code",
@@ -295,8 +330,10 @@ def test_attention_digest_transition_uses_dedicated_issue_field_not_event_log(tm
         repo="test-repo",
     )
 
+    # Assert no digest was created (health didn't change)
     assert digest_same is None
 
+    # Build another digest with a different health (transition expected)
     health_transitions_new = {
         1: {
             "adapter_kind": "claude-code",
@@ -312,16 +349,19 @@ def test_attention_digest_transition_uses_dedicated_issue_field_not_event_log(tm
         repo="test-repo",
     )
 
+    # Assert digest was created (health changed from STALLED to DEAD)
     assert digest_new is not None
     assert len(digest_new.transitions) == 1
     assert digest_new.transitions[0].health == "DEAD"
     assert digest_new.transitions[0].previous_health == "STALLED"
 
+    # Verify the health field was updated
     state = load_state(state_file)
     assert state["issues"]["1"]["health"] == "DEAD"
 
 
 def test_attention_digest_state_field_tracks_separate_alert_dimension(tmp_path):
+    """Issue #254: _build_attention_digest can track a non-health field like merge_alert."""
     from charlie_work.state import load_state
 
     state_file = tmp_path / "state.json"
@@ -353,6 +393,7 @@ def test_attention_digest_state_field_tracks_separate_alert_dimension(tmp_path):
     state = load_state(state_file)
     assert state["issues"]["123"]["merge_alert"] == "MERGE_BLOCKED"
 
+    # Repeating the same transition with the same state field is a no-op.
     digest_same = _build_attention_digest(
         state_file,
         transitions,
@@ -361,10 +402,19 @@ def test_attention_digest_state_field_tracks_separate_alert_dimension(tmp_path):
     )
     assert digest_same is None
 
+    # Health field is independent and untouched.
     assert state["issues"]["123"].get("health") is None
 
 
 def test_attention_digest_threads_terminal_tool_and_reason_through_file_sink(tmp_path):
+    """Issue #261 F6: terminal_tool/terminal_reason (recovered from a dead
+    worker's post-mortem) must survive the full plumbing —
+    health_transitions dict -> _build_attention_digest -> AttentionEntry ->
+    emit_digest -> sink serialization. Gating this through one sink (file,
+    the simplest to assert against) is sufficient: all four sinks share the
+    identical entry.terminal_tool/entry.terminal_reason mapping, just with
+    different transport, so a break in the shared AttentionEntry plumbing
+    itself would fail here regardless of which sink eventually ships it."""
     state_file = tmp_path / "state.json"
 
     health_transitions = {
@@ -401,6 +451,15 @@ def test_attention_digest_threads_terminal_tool_and_reason_through_file_sink(tmp
 
 
 def test_loop_completes_when_notify_sink_fails():
+    """Integration-style: stub a failing sink into a loop() call with a synthetic stalled session,
+    assert the CommandResult still reflects the dispatch/review/merge outcome (notify failure isolated)."""
+    # This is a minimal integration test - we'll mock the notify emit to fail
+    # and verify loop still completes. Full integration would require setting up
+    # a full repo with issues, PRs, etc., which is beyond the scope of this test.
+    # The key invariant is that notify failures never fail the pass.
+
+    # For now, we'll test the emit_digest failure handling directly
+    # Use a shell sink with a command that will fail
     config = NotifyConfig(enabled=True, sink="shell", shell_command=("echo",))
     digest = AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
@@ -417,22 +476,26 @@ def test_loop_completes_when_notify_sink_fails():
         ),
     )
 
+    # Mock subprocess.run to fail
     with patch("charlie_work.notify.subprocess.run") as mock_run:
         mock_result = MagicMock()
         mock_result.returncode = 1
         mock_result.stderr = "command failed"
         mock_run.return_value = mock_result
 
+        # Shell sink should fail but not raise
         result = _shell_sink(config, digest)
         assert result.ok is False
         assert result.error is not None
 
+        # The key invariant: emit_digest never raises, even when sink fails
         result = emit_digest(config, digest)
-        assert result.ok is False
-        assert result.error is not None
+        assert result.ok is False  # sink failed
+        assert result.error is not None  # error returned as value
 
 
 def _ps_command_from_mock(mock_run: MagicMock) -> str:
+    """Return the PowerShell script passed to subprocess.run for the desktop sink."""
     assert mock_run.call_count == 1
     args = mock_run.call_args[0][0]
     assert args[0] == "powershell"
@@ -441,6 +504,7 @@ def _ps_command_from_mock(mock_run: MagicMock) -> str:
 
 
 def _make_desktop_digest(*transitions: AttentionEntry) -> AttentionDigest:
+    """Build an AttentionDigest for desktop-sink tests."""
     return AttentionDigest(
         generated_at="2026-07-07T00:00:00Z",
         repo="test-repo",
@@ -449,6 +513,9 @@ def _make_desktop_digest(*transitions: AttentionEntry) -> AttentionDigest:
 
 
 def test_desktop_sink_filters_benign_skipped_events():
+    """SKIPPED flow-control transitions are dropped from the desktop toast;
+    genuine attention transitions still notify.
+    """
     config = NotifyConfig(enabled=True, sink="desktop")
     digest = _make_desktop_digest(
         AttentionEntry(
@@ -483,6 +550,7 @@ def test_desktop_sink_filters_benign_skipped_events():
 
 
 def test_desktop_sink_renders_repo_context_for_pass_level_event():
+    """When no real issue number is present, the toast shows repo/pass context."""
     config = NotifyConfig(enabled=True, sink="desktop")
     digest = _make_desktop_digest(
         AttentionEntry(
@@ -508,6 +576,7 @@ def test_desktop_sink_renders_repo_context_for_pass_level_event():
 
 
 def test_desktop_sink_truncates_last_log_line():
+    """Long last_log_line values are truncated to fit a toast."""
     config = NotifyConfig(enabled=True, sink="desktop")
     long_reason = "A" * 120
     digest = _make_desktop_digest(
@@ -535,6 +604,7 @@ def test_desktop_sink_truncates_last_log_line():
 
 
 def test_desktop_sink_omits_was_clause_when_previous_health_is_none():
+    """The '(was ...)' clause is omitted when there is no previous health."""
     config = NotifyConfig(enabled=True, sink="desktop")
     digest_none = _make_desktop_digest(
         AttentionEntry(
@@ -578,6 +648,9 @@ def test_desktop_sink_omits_was_clause_when_previous_health_is_none():
 
 
 def test_desktop_sink_powershell_uses_winrt_projection():
+    """The generated PowerShell script uses the 5.1-compatible WinRT projection
+    and the correct ToastNotificationManager class, not the broken Add-Type / ToastTemplateManager.
+    """
     config = NotifyConfig(enabled=True, sink="desktop")
     digest = _make_desktop_digest(
         AttentionEntry(
@@ -605,6 +678,7 @@ def test_desktop_sink_powershell_uses_winrt_projection():
 
 
 def test_desktop_sink_all_benign_events_returns_ok_without_subprocess():
+    """A digest with only SKIPPED transitions short-circuits without spawning any process."""
     config = NotifyConfig(enabled=True, sink="desktop")
     digest = _make_desktop_digest(
         AttentionEntry(
@@ -626,11 +700,21 @@ def test_desktop_sink_all_benign_events_returns_ok_without_subprocess():
     mock_run.assert_not_called()
 
 
+# Issue #3075 coverage dedupe: the report scored this "equal" to the kept
+# bash-launcher test because both skip in the nightly env (this leaf
+# needs an interactive Windows desktop; the kept test needs POSIX) --
+# each records the identical collection/setup footprint every skipped
+# test records (verified against the newest cached map), and equal
+# recorded coverage is not equal assertions. What this asserts that the
+# kept test does not: a REAL ``_desktop_sink`` subprocess exits 0 -- the
+# only unmocked end-to-end run of the PowerShell toast path; every
+# sibling above patches subprocess.run.
 @pytest.mark.skipif(
     sys.platform != "win32" or bool(os.environ.get("CI")),
     reason="Requires an interactive Windows desktop session",
 )
 def test_desktop_sink_powershell_toast_succeeds_on_windows():
+    """Real Windows smoke test: the rewritten PowerShell toast script exits 0."""
     config = NotifyConfig(enabled=True, sink="desktop")
     digest = _make_desktop_digest(
         AttentionEntry(
@@ -647,7 +731,13 @@ def test_desktop_sink_powershell_toast_succeeds_on_windows():
     assert result.ok is True
 
 
+# ---------------------------------------------------------------------------
+# digest_file_status (issue #1859)
+# ---------------------------------------------------------------------------
+
+
 def test_digest_file_status_none_for_non_file_sink(tmp_path):
+    """Non-file sinks have no digest file to probe -- None, not a stale verdict."""
     config = NotifyConfig(enabled=True, sink="shell", shell_command=("true",))
     assert digest_file_status(config) is None
 
@@ -656,6 +746,8 @@ def test_digest_file_status_none_for_non_file_sink(tmp_path):
 
 
 def test_digest_file_status_none_when_file_path_unset():
+    """enabled/file-sink/empty-path is the incoherent combination the supervisor
+    startup report flags; the probe declines to invent a path for it."""
     config = NotifyConfig(enabled=True, sink="file")
     assert digest_file_status(config) is None
 
@@ -679,6 +771,8 @@ def test_digest_file_status_reports_mtime_age(tmp_path):
 
 
 def test_digest_file_status_is_read_only(tmp_path):
+    """The probe must not create the file or its parent -- a probe that writes
+    would itself mask the writer-dead condition it exists to detect."""
     path = tmp_path / "notify" / "digest.jsonl"
     config = NotifyConfig(enabled=True, sink="file", file_path=str(path))
     digest_file_status(config)

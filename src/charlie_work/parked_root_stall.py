@@ -1,3 +1,13 @@
+"""Long-parked sink-root stall detection and cadence markers (issue #3838).
+
+A dependency root parked in the human/operator sink can leave every ready
+issue behind it undispatchable while the repo still has worker capacity. The
+dispatch-staleness and operator-queue-impact signals already measure pieces
+of that shape; this module turns the measured shape into one operator-facing
+attention-digest entry without making notification failure part of the pass
+result.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -18,6 +28,8 @@ _AGE_BUCKET_SENTINEL = "parked_root_stall"
 
 @dataclass(frozen=True)
 class ParkedRootStall:
+    """One qualifying long-parked root and the impact it is responsible for."""
+
     issue_number: int
     pr_number: int | None
     parked_days: float
@@ -29,6 +41,8 @@ class ParkedRootStall:
 
 @dataclass(frozen=True)
 class ParkedRootStallPlan:
+    """The notification decision for one observed pass."""
+
     stalls: tuple[ParkedRootStall, ...]
     signature: dict[str, Any] | None
     fire: bool
@@ -43,6 +57,7 @@ def _section(data: dict[str, Any]) -> dict[str, Any]:
 
 
 def parked_root_stall_baseline(data: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the durable cadence signature for the parked-root-stall alert."""
     baseline = _section(data).get(_MARKER_KEY)
     return dict(baseline) if isinstance(baseline, dict) else None
 
@@ -53,12 +68,14 @@ def record_parked_root_stall_signature(
     *,
     alerted_at: str,
 ) -> dict[str, Any]:
+    """Persist the alert signature after its digest reaches the sink."""
     section = _section(data)
     section[_MARKER_KEY] = {**signature, "alerted_at": alerted_at}
     return {**data, "deescalation_pass": section}
 
 
 def clear_parked_root_stall_baseline(data: dict[str, Any]) -> dict[str, Any]:
+    """Drop the cadence marker once no qualifying root remains."""
     section = _section(data)
     if _MARKER_KEY not in section:
         return data
@@ -124,6 +141,12 @@ def qualifying_parked_root_stalls(
     now: datetime,
     threshold_hours: float,
 ) -> tuple[ParkedRootStall, ...]:
+    """Select sink roots old enough and blocking at least one ready issue.
+
+    Unknown ``terminal_since`` is non-qualifying rather than zero-aged: the
+    acceptance condition is that the root is *known* to have been parked past
+    the threshold.
+    """
     if threshold_hours <= 0 or not impact.observed:
         return ()
     impacts_by_root = {
@@ -170,6 +193,12 @@ def qualifying_parked_root_stalls(
 def parked_root_stall_signature(
     stalls: tuple[ParkedRootStall, ...],
 ) -> dict[str, Any]:
+    """Build the root-set signature in the operator-impact edge-detection shape.
+
+    ``over_threshold`` and ``age_bucket`` are constant sentinels here so the
+    shared edge detector reduces to the two dimensions this alert owns: root
+    membership and the time since the last successful notification.
+    """
     return operator_queue_impact_signature(
         root_issue_numbers=[stall.issue_number for stall in stalls],
         over_threshold=True,
@@ -184,6 +213,11 @@ def should_fire_parked_root_stall(
     now: datetime,
     reminder_hours: float,
 ) -> bool:
+    """Reuse the operator-impact edge detector for this alert's cadence.
+
+    ``reminder_hours == 0`` disables unchanged-set reminders while preserving
+    first-observation and changed-root edges.
+    """
     effective_reminder = reminder_hours if reminder_hours > 0 else float("inf")
     return should_fire_operator_queue_impact(
         baseline,
@@ -195,6 +229,7 @@ def should_fire_parked_root_stall(
 
 
 def pass_observed_zero_dispatchable(pass_data: dict[str, Any] | None) -> bool:
+    """Whether this pass's dispatch lane observed zero dispatchable issues."""
     if not isinstance(pass_data, dict):
         return False
     dispatch = pass_data.get("dispatch")
@@ -219,6 +254,13 @@ def pass_has_free_worker_slot(
     config: OrchestratorConfig,
     pass_data: dict[str, Any] | None,
 ) -> bool:
+    """Whether the pass's concurrency reading leaves at least one worker slot.
+
+    Missing readings are treated as not-free rather than as capacity: the
+    alert's premise is a pass that positively observed both sides of the
+    stall. With all concurrency caps at their zero/unlimited defaults, no
+    reading is needed because capacity is unbounded by construction.
+    """
     if not isinstance(pass_data, dict):
         return False
 
@@ -269,6 +311,7 @@ def plan_parked_root_stall(
     *,
     now: datetime,
 ) -> ParkedRootStallPlan:
+    """Decide whether this pass should emit the parked-root-stall digest."""
     threshold_hours = config.deescalation.parked_root_stall_threshold_hours
     stalls = qualifying_parked_root_stalls(
         state,
@@ -306,6 +349,7 @@ def parked_root_stall_event_payload(
     zero_dispatchable: bool,
     worker_slot_free: bool,
 ) -> dict[str, Any]:
+    """Audit payload for one emitted parked-root-stall alert."""
     return {
         "root_issue_numbers": [stall.issue_number for stall in stalls],
         "zero_dispatchable": zero_dispatchable,
@@ -326,6 +370,7 @@ def parked_root_stall_event_payload(
 
 
 def parked_root_stall_log_line(stalls: tuple[ParkedRootStall, ...]) -> str:
+    """Human-readable digest content naming every qualifying root."""
     parts: list[str] = []
     for stall in stalls:
         pr_text = f"pr=#{stall.pr_number}" if stall.pr_number is not None else "pr=none"

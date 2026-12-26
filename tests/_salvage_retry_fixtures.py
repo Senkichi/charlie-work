@@ -1,3 +1,5 @@
+"""Module-scoped git-template warm-up for the salvage-retry suite."""
+
 from __future__ import annotations
 
 import pytest
@@ -10,6 +12,15 @@ from _worktree_fixtures import _init_bare_remote_and_clone
 def _warm_ebc_git_template(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> _git_templates.EnvKey | None:
+    """Build the bare-remote/clone template at module setup, not in a test row.
+
+    Every real-git arrangement here materializes the ``ebc`` shape. The first
+    materialization in an xdist worker otherwise runs the multi-spawn template
+    build inside whichever row runs first. Module fixtures run before the
+    function-scoped git isolation fixture, so apply its ``GIT_CONFIG_*`` values
+    here; otherwise the template is keyed under an environment the call phase
+    never looks up.
+    """
     if not _git_templates.reuse_enabled():
         return None
     with pytest.MonkeyPatch.context() as mp:

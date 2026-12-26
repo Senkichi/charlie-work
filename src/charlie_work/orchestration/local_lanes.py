@@ -1,3 +1,36 @@
+"""Local (no-remote) review/merge lane delegates for ``OrchestratorApp`` (issue #1844).
+
+A repo whose issue backend is ``LocalFileGitHub`` has no GitHub: ``pr_view``
+returns ``{}``, ``pr_list`` returns ``[]``, and ``merge_pr`` raises. The
+remote lane is therefore a dead end -- every finished worker parked at
+``agent:review-ready`` waiting for a human to merge by hand.
+
+This module implements the local equivalent of the remote lane:
+
+  worker finishes -> ``park_unpublishable_work`` labels the issue
+    ``agent:review-ready`` -> ``_local_review_packets`` adopts the branch into
+    a ``state["prs"]`` record marked ``"local": True`` (keyed by issue number)
+    and writes the same review packet artifacts the remote lane writes
+    (``prs/pr-<n>/pr.json``, ``diff.patch``, ``review-prompt.md``,
+    ``review-decision.json``) -> ``_local_dispatch_reviewers`` claims and
+    launches a reviewer in the same detached read-only checkout shape ->
+    ``record_local_review`` ingests the verdict (same decision file, same
+    labels, same rework routing) -> ``_local_merge_approved`` sync-merges the
+    base into the branch worktree, launches the full suite there as a
+    detached runner, and advances the base branch on a later pass once the
+    suite's result file lands (issue #1974 -- the gate lives in
+    ``orchestration/local_merge_gate.py`` and never blocks the pass) ->
+    ``_local_dispatch_rework`` re-dispatches a worker on the same branch for
+    ``request_changes``/suite-failure/conflict outcomes (suspended when the
+    pass carries an explicit dispatch budget of 0 -- the ``fleet stop
+    --drain`` signal, issue #1716).
+
+Every top-level ``def`` here is installed on ``OrchestratorApp`` by
+``workflow_delegation._install_delegates``; pure git/suite mechanics live in
+``charlie_work.local_lane`` (never in this module -- a top-level helper here
+would silently become a public app method).
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -62,8 +95,18 @@ from charlie_work.review_series_context import (
 from charlie_work.worker import iter_workers
 from charlie_work.worktree import list_worktrees
 
+# Local review-record statuses. These deliberately reuse the remote lane's
+# vocabulary wherever the remote state machine already understands it
+# ("reviewing", "rework_requested", "approved", "blocked", "escalated",
+# "merged", "closed"); LOCAL_PENDING_STATUS -- the one new value, imported
+# from charlie_work.local_lane -- is the adopted record between creation
+# and its first packet commit.
+
+# Issue statuses meaning a worker process may still be writing to the branch:
+# never rebuild a review packet (or merge) underneath one.
 _LIVE_DISPATCH_STATUSES = frozenset({"dispatched", "dispatch_pending", "manifest_written"})
 
+# How the Local path differs from the PR path when it records a Verdict (issue #3102).
 _LOCAL_DIFFERENCES = verdict_recording.VerdictDifferences(
     wording=verdict_recording.VerdictWording(
         invalid_decision="invalid decision: {decision}",
@@ -76,8 +119,36 @@ _LOCAL_DIFFERENCES = verdict_recording.VerdictDifferences(
     local_decision_fields=True,
 )
 
+# The merge gate itself lives in ``orchestration/local_merge_gate.py``
+# (issue #1974 turned it asynchronous; this module stays under its
+# file-size-ratchet mark): ``_local_merge_approved`` plus the gate helpers
+# and ``_local_merge_error_escalate``. Issue #1972's per-failure-kind rework
+# budgets and the below-cap routing / cap-th-escalation delegates live in
+# ``orchestration/local_merge_rework.py`` -- the same
+# net-new-member-in-its-own-submodule pattern as
+# ``local_lane_stall_alarm.py`` (#1968).
+
 
 def _local_lane(self, *, now: Any = None, limit: int | None = None) -> CommandResult:
+    """One pass of the local review/merge/rework lane.
+
+    Runs inside ``loop()`` after ``dispatch_reviews``. Read-only no-op on a
+    remote backend or in dry-run; each sub-phase carries its own
+    ``*_enabled`` kill switch (``review_dispatch.enabled``,
+    ``auto_merge.enabled``), matching the remote lane's gating so a config
+    flip cannot strand in-flight claims.
+
+    ``limit`` is the caller's explicit dispatch budget, threaded unchanged
+    (pre-governor) from ``_loop_body``: an explicit 0 -- what
+    ``fleet stop --drain`` forces through ``app.loop(0)`` -- suspends the
+    rework launch below (issue #1716). ``_local_dispatch_rework`` is the
+    lane's only ``dispatch_sessions`` caller with no ``*_enabled`` flag of
+    its own, so the forced 0 is its only drain signal; every other launcher
+    (``_local_dispatch_reviewers``) is already suppressed by
+    ``apply_fleet_drain_config`` flipping ``review_dispatch.enabled``.
+    ``None`` and positive limits leave rework dispatch unbudgeted, matching
+    pre-drain behavior -- it only claims verdict-driven candidates.
+    """
     if publishes_pull_requests(self.gh):
         return CommandResult(
             True,
@@ -117,6 +188,12 @@ def _local_lane(self, *, now: Any = None, limit: int | None = None) -> CommandRe
 
 
 def _local_branch_for_issue(self, issue_number: int, issue_entry: dict[str, Any]) -> str | None:
+    """Resolve the worker branch for an adopted/parked local issue.
+
+    Order: the recorded ``branch_name`` on the issue state entry (written at
+    dispatch), then a worktree scan for the conventional
+    ``<branch_prefix>-<n>-*`` name (covers records pre-dating the field).
+    """
     recorded = issue_entry.get("branch_name")
     if isinstance(recorded, str) and recorded:
         return recorded
@@ -130,6 +207,26 @@ def _local_branch_for_issue(self, issue_number: int, issue_entry: dict[str, Any]
 
 
 def _local_review_packets(self) -> dict[str, Any]:
+    """Adopt parked local work into review records and (re)build packets.
+
+    Two inputs:
+
+    * ``agent:review-ready`` issues with no lane record yet -- a worker (fresh
+      or rework) just died finished and parked its branch. A local record is
+      minted keyed by the issue number.
+    * Existing local records whose branch head moved past the packet head
+      (rework landed new commits) or whose record never got a packet
+      (``local_pending``), as long as no live dispatch may still be writing
+      to the branch.
+
+    Packet contents mirror the remote ``review()`` packet: ``pr.json`` (a
+    synthesized PR-shaped dict), ``checks.json`` (empty -- no CI exists),
+    ``diff.patch`` (``git diff <base>...<branch>``), ``review-prompt.md``
+    rendered from ``review_local.md``, and a pending ``review-decision.json``
+    stub stamped with the packet head (a prior terminal verdict pinned to a
+    superseded head is archived then voided first, exactly as the remote lane
+    does).
+    """
     results: dict[str, Any] = {"adopted": [], "packets": [], "skipped": []}
     labels = self.config.labels
 
@@ -137,11 +234,15 @@ def _local_review_packets(self) -> dict[str, Any]:
     state = _wf.load_state_locked(self.paths.state_file)
     base_branch = local_base_branch(self.repo_root)
 
-    adopt: list[tuple[int, str, str]] = []
+    # --- adoption: mint a lane record for parked issues not yet tracked ---
+    adopt: list[tuple[int, str, str]] = []  # (issue_number, branch, head)
     for issue in parked:
         issue_number = int(issue["number"])
         existing = (state.get("prs") or {}).get(str(issue_number))
         if existing is not None:
+            # A record exists. Local records continue below; a non-local
+            # record under the issue number is a collision on a no-remote
+            # backend -- never overwrite it silently.
             if not is_local_pr_record(existing):
                 results["skipped"].append(
                     {"issue": issue_number, "reason": "non_local_record_exists"}
@@ -176,7 +277,7 @@ def _local_review_packets(self) -> dict[str, Any]:
                 pr_key = str(issue_number)
                 prior = (state.get("prs") or {}).get(pr_key) or {}
                 if prior and not is_local_pr_record(prior):
-                    continue
+                    continue  # a concurrent non-local writer owns the key
                 state["prs"][pr_key] = {
                     **prior,
                     "number": issue_number,
@@ -201,13 +302,25 @@ def _local_review_packets(self) -> dict[str, Any]:
                 )
             self.write_gate.save_state(state)
 
+    # --- packet build/refresh for lane records ---
     state = _wf.load_state_locked(self.paths.state_file)
+    # Liveness by sidecar, not by issue status: a parked issue's status is
+    # whatever its lane last wrote (``dispatched`` before issue #1923's park
+    # flip, ``open_passive`` after), so keying liveness off the status
+    # string alone would defer packet builds forever. ``dispatch_pending``
+    # is live by definition -- the worker launch is mid-flight and has no
+    # sidecar yet.
     live_sidecar_issues = {
         w.issue_number for w in iter_workers(self._layout.sessions_dir) if w.is_alive()
     }
     for pr_key, record in sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0])):
         pr_number = int(pr_key)
         status = record.get("status")
+        # Terminal/judgment states are skipped; everything else ("reviewing",
+        # "request_changes", "approved", "rework_requested", "local_pending")
+        # gets a rebuild check -- a moved head on an approved or
+        # request_changes record means rework landed and the packet (and
+        # verdict pinning) must be regenerated for the new head.
         if status in ("merged", "closed", "escalated", "blocked"):
             continue
         issue_number = int(record.get("issue_number") or pr_number)
@@ -220,12 +333,24 @@ def _local_review_packets(self) -> dict[str, Any]:
                 and self.config.auto_merge.enabled
                 and all(record.get(field) for field in PASSED_KEYS)
             ):
+                # The merge gate owns approved records: a post-merge crash can
+                # leave exactly this shape (branch deleted, green pairing still
+                # recorded), and only the gate can distinguish that landed state
+                # from a genuinely missing branch.
                 results["skipped"].append(
                     {"issue": issue_number, "reason": "local_merge_gate_branch_missing"}
                 )
                 continue
+            # The branch the record points at is gone (operator deleted it, or
+            # adoption recorded a bogus name). Fail closed toward a human:
+            # without the branch there is nothing to review or merge.
             with _wf.state_lock(self.paths.state_file):
                 locked = _wf.load_state(self.paths.state_file)
+                # Local-bound (not an inline "escalated" literal): the #750
+                # guard requires the constant to reach a status write
+                # indirectly in functions that escalate via the helper --
+                # the issue half of this escalation is ``_escalate_issue``
+                # just below; this is the PR-record half.
                 status = "escalated"
                 locked["prs"][pr_key] = {
                     **(locked["prs"].get(pr_key) or {}),
@@ -272,6 +397,11 @@ def _local_review_packets(self) -> dict[str, Any]:
             issue_status in _LIVE_DISPATCH_STATUSES and issue_number in live_sidecar_issues
         )
         base_ref = str(record.get("baseRefName") or base_branch or "HEAD")
+        # Issue #2739: the already-landed / closed-issue terminal decisions
+        # live in ``orchestration/local_landed_finalize.py`` -- an empty
+        # three-dot diff retires the record through the gate's terminal
+        # bookkeeping instead of rebuilding a packet and re-entering the
+        # review cycle.
         skipped = self._local_landed_or_closed_skip(
             pr_key=pr_key,
             record=record,
@@ -297,6 +427,15 @@ def _local_review_packets(self) -> dict[str, Any]:
             and packet_head is not None
             and packet_head != head
         ):
+            # The merge gate's own base-sync merge moves the branch head
+            # without changing the reviewed delta (``git diff base...branch``
+            # is identical before and after). A deferred merge (dirty base
+            # checkout) leaves exactly that shape, and rebuilding here would
+            # void the approval and burn a full re-review cycle per deferral
+            # pass. Patch-id equivalence -- the same ``reviewed_patch_id``
+            # invariant the remote lane records on every verdict -- keeps the
+            # approval valid across the sync merge while still re-reviewing
+            # any genuinely new content (different patch-id -> rebuild).
             if approval_survives_head_move(
                 self.repo_root,
                 str(record.get("baseRefName") or base_branch or "HEAD"),
@@ -331,6 +470,7 @@ def _local_build_packet(
     head: str,
     base_branch: str | None,
 ) -> dict[str, Any] | None:
+    """Write one local review packet; returns a per-packet result dict."""
     base_ref = str(record.get("baseRefName") or base_branch or "HEAD")
     diff = branch_diff(self.repo_root, base_ref, branch)
     if diff is None:
@@ -361,6 +501,9 @@ def _local_build_packet(
     template_sha = prompt_template_digest("review_local.md", self.prompt_dirs)
     diff_path.write_text(diff, encoding="utf-8")
 
+    # Tier-1 test-adequacy hard gate (issue #179) -- identical rule to the
+    # remote lane: a diff that adds behavior without test changes is rejected
+    # deterministically before any reviewer is dispatched.
     test_adequacy_section = ""
     if self.config.test_adequacy.enabled:
         test_adequacy_verdict = check_test_adequacy(
@@ -406,6 +549,8 @@ def _local_build_packet(
         )
     attachment_budget_section = self._build_attachment_budget_section(diff, pr_number)
     existing_decision = self._review_decision(pr_number)
+    # Same round-2 gate as the remote builder (workflow.py ``review()``): a
+    # never-reviewed packet has no prior review to render or measure.
     prior_review_section = (
         self._build_prior_review_section(pr_dir, existing_decision, head)
         if _review_interdiff.is_round2_review(existing_decision)
@@ -446,6 +591,9 @@ def _local_build_packet(
     )
     prompt_path.write_text(prompt, encoding="utf-8")
 
+    # Compare-and-swap: the branch may have advanced while the packet was
+    # being written. A moved head voids this packet -- the next pass
+    # rebuilds. (Issue #1036's remote-lane invariant, same shape.)
     live_head = branch_head_sha(self.repo_root, branch)
     if live_head != head:
         with _wf.state_lock(self.paths.state_file):
@@ -485,6 +633,9 @@ def _local_build_packet(
         "review_turn_cap_max_touched_lines": _wf._max_touched_file_line_count(
             diff, self.repo_root
         ),
+        # Issue #3182: same stamp the remote ``review()`` packet carries --
+        # the same-head packet skip compares it against the PR record's
+        # verdict-voiding unescalation time.
         "packet_built_at": _wf.utc_now(),
     }
     self._write_json(pr_json_path, pr_json)
@@ -494,6 +645,10 @@ def _local_build_packet(
         state = _wf.load_state(self.paths.state_file)
         _existing = state["prs"].get(str(pr_number), {})
 
+        # Stale-verdict void: identical rule to the remote packet builder --
+        # a terminal decision pinned to a superseded head is archived into
+        # the rounds history and the flat file resets to a head-stamped
+        # "pending" stub so state and file never disagree.
         live_decision = self._review_decision(pr_number)
         live_decision_value = live_decision.get("decision")
         live_reviewed_head_sha = live_decision.get("reviewed_head_sha")
@@ -546,9 +701,11 @@ def _local_build_packet(
             "janitor_failures": [],
             "janitor_warnings": list(merged_warnings),
             "consecutive_failed_merge_attempts": 0,
+            # Issues #1351/#1439: review_claim.step owns the same-head preservation rule.
             **step(_existing, PacketBuilt(head)).fields,
             "no_op_rework_attempts": 0,
             "no_op_rework_attempts_last_head": None,
+            # Issue #2837: round kind + interdiff size stamp (remote mirror).
             **round_facts.stamp,
             "conflict_rework_attempts": 0,
             "conflict_rework_attempts_last_head": None,
@@ -572,17 +729,37 @@ def _local_build_packet(
                     "review_turn_cap_structure_multiplier"
                 ],
                 "review_turn_cap_max_touched_lines": pr_json["review_turn_cap_max_touched_lines"],
+                # Issue #2837: per-packet audit mirror (as the remote lane's event).
                 **round_facts.stamp,
             },
         )
         self.write_gate.save_state(state)
 
+    # Label side effect is best-effort and outside the lock, matching the
+    # remote lane: the durable packet above is the authority.
     self.write_gate.transition(self.gh, self.config.labels, issue_number, "review_started")
     return {"issue": issue_number, "ok": True, "head": head, "branch": branch}
 
 
 @fleet_review_lock(lambda data: CommandResult(True, "local review dispatch pass", data))
 def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None) -> dict[str, Any]:
+    """Dispatch Reviewers for Local-path records whose packetized head awaits review.
+
+    The pass scans records in ``reviewing`` status, skipping one whose Review
+    claim is live or not yet reclaimable, whose Verdict is already recorded,
+    or whose prompt is missing; a record whose Review claim cap is reached
+    escalates instead. Survivors are selected through the shared
+    ``_select_review_dispatch_candidates``. ``launch_lock`` (issue #2084) is
+    supplied by ``@fleet_review_lock``, realized after that lock-free scan, and
+    the selection is clamped to the fleet budget.
+
+    Claim, launch, and settle are handed to ``run_reviewer_dispatch`` with the
+    Local ``DispatchDifferences``: resolution of the recorded branch and
+    packet head, no issue-number stamp, ``QuotaConsequence.LEDGER_ONLY``, and
+    the Local Event shape. Once the Review claim fields are set, the shared
+    Verdict reap, stale-claim sweep, and checkout reapers recover the record
+    through the same machinery as a PR record.
+    """
     result: dict[str, Any] = {
         "claimed": [],
         "launched": [],
@@ -592,10 +769,14 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
     }
     cfg = self.config.review_dispatch
     policy = ClaimPolicy.from_config(cfg)
+    # Caps are evaluated after the Verdict and prompt checks below; lifting them
+    # here keeps an at-cap failed claim on the path to that Escalation block.
     stage_policy = dataclasses.replace(policy, max_attempts=sys.maxsize, max_turn_limit_misses=0)
     state = _wf.load_state_locked(self.paths.state_file)
     candidates: list[dict[str, int]] = []
     escalated: list[int] = []
+    # Claims are per-record reclaimability gates here; capacity is counted by
+    # the shared selection below from live Reviewers, not from claim fields.
     for pr_key, record in sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0])):
         if record.get("status") != "reviewing":
             continue
@@ -613,7 +794,7 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
                 continue
         decision = self._review_decision(int(pr_key))
         if decision.get("decision") in ("approved", "request_changes", "blocked"):
-            continue
+            continue  # verdict already recorded; no reviewer needed
         prompt_path = self.paths.prs / f"pr-{pr_key}" / "review-prompt.md"
         if not prompt_path.exists():
             continue
@@ -645,6 +826,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         issue_number = int(record.get("issue_number") or pr_number)
         with _wf.state_lock(self.paths.state_file):
             locked = _wf.load_state(self.paths.state_file)
+            # Local-bound "escalated" (issue #750 guard): the issue half of
+            # this escalation runs through ``_escalate_issue`` just below;
+            # this is the PR-record half.
             status = "escalated"
             locked["prs"][str(pr_number)] = {
                 **(locked["prs"].get(str(pr_number)) or {}),
@@ -678,8 +862,12 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
 
     if not selected:
         return result
+    # Issue #2086: the reviewer role chain, resolved against the fleet ledger.
     role_sel = role_selection.select_for_config(self.config.reviewer.chain, self.config)
     if role_sel.exhausted:
+        # ``result["skipped"]`` is a list of PR numbers; the chain's
+        # SkippedEntry payloads go under ``chain_skipped`` so neither clobbers
+        # the other, and the unlaunched PRs are folded in like the lock deferral.
         chain_fields = role_sel.report_fields()
         chain_fields["chain_skipped"] = chain_fields.pop("skipped")
         return {
@@ -690,6 +878,9 @@ def _local_dispatch_reviewers(self, *, now: Any = None, launch_lock: Any = None)
         }
     role_cfg = role_selection.reviewer_config_for(self.config, role_sel)
 
+    # Issue #2084: realize the fleet lock now -- after the lock-free scan,
+    # before the fleet reviewer count is read -- and hold it through
+    # claim -> launch (the wrapper releases it). Clamp to the fleet budget.
     lock_deferral = fleet_review_lock_deferral(self, launch_lock)
     if lock_deferral is not None:
         return {**result, **lock_deferral, "skipped": [*result["skipped"], *selected]}
@@ -754,6 +945,22 @@ def record_local_review(
     allow_stale_head: bool = False,
     verdict_source: str | None = None,
 ) -> CommandResult:
+    """Record a review verdict for a Local-path record (no ``pr_view``).
+
+    The caller on the Local path: it builds the review subject (the record in
+    ``state["prs"]``, the branch head resolved with git, the verdict comment posted on the
+    issue) and hands the recording mechanics to ``verdict_recording`` and the decision rules
+    (rework counter, Rework cap, escalation, status transitions, label edge, Events) to
+    ``verdict_rules``, the same code ``record_review`` runs on the PR path: the same
+    decision file (``prs/pr-<n>/review-decision.json`` plus the rounds archive via
+    ``record_decision``) and the same packet-versus-live head pinning rules.
+
+    What differs is passed to those functions as explicit inputs: the Rescue tier is
+    ``off`` (at the Rework cap a Local record escalates directly; the PR path passes the
+    configured value), there is no external-findings intake (no PR comments exist to
+    ingest) and no ``before`` timestamp (``_commit_timestamp`` needs ``gh``), and the
+    verdict comment posts to the issue via ``issue_comment`` instead of ``pr_comment``.
+    """
     verdict = verdict_recording.derive_verdict(
         decision,
         verdict_provenance=verdict_provenance,
@@ -779,6 +986,7 @@ def record_local_review(
     findings_channel = verdict.findings_channel
     reclassified_human_call = verdict.reclassified_human_call
 
+    # Created before the guards below, as it always was: a refused call still leaves the dir.
     pr_dir = self.paths.prs / f"pr-{pr_number}"
     pr_dir.mkdir(parents=True, exist_ok=True)
 
@@ -792,9 +1000,11 @@ def record_local_review(
         )
     issue_number = pr_state.get("issue_number")
     issue_number = int(issue_number) if issue_number is not None else pr_number
+    # The "live" head is the branch tip resolved locally, not a fetched headRefOid.
     branch = str(pr_state.get("branch") or pr_state.get("headRefName") or "")
 
     def _post_issue_comment(body: str) -> str | None:
+        # No PR exists to comment on; the issue is the operator-facing channel.
         try:
             body_path = pr_dir / "verdict-comment.md"
             body_path.write_text(body, encoding="utf-8")
@@ -849,6 +1059,13 @@ def record_local_review(
     reviewed_head_source = pinned.source
     live_head_sha = pinned.live_head_sha
 
+    # The patch-id must describe the head the verdict is pinned to (issue
+    # #2151). The packet's diff.patch is that head's diff only when the
+    # verdict is pinned to the packet; an operator ``charlie verdict
+    # --reviewed-head <live>`` over a stale packet would otherwise record the
+    # PACKET head's patch-id against a different head, and the gate's own
+    # base-sync merge later fails the patch-id carry-forward and voids the
+    # approval. Everything else derives the diff from ``reviewed_head_sha``.
     diff = self._read_packet_diff(pr_number) if reviewed_head_source == "packet" else None
     if diff is None:
         diff = branch_diff(
@@ -867,6 +1084,8 @@ def record_local_review(
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
         pr_state = (state.get("prs") or {}).get(str(pr_number), {})
+        # The Rescue tier is off on the Local path: at the cap a Local record escalates
+        # directly (``rescue_enabled=False``), the documented fallback.
         outcome = verdict_rules.decide_rework(
             decision=decision,
             reviewed_head_sha=reviewed_head_sha,
@@ -945,6 +1164,7 @@ def record_local_review(
         )
         self.write_gate.save_state(state)
 
+    # Label side effects are best-effort and outside the lock.
     label_error: dict[str, Any] | None = None
     label_edge = verdict_rules.choose_label_edge(
         self.gh, issue_number, decision=decision, escalated=escalated
@@ -1023,6 +1243,15 @@ def record_local_review(
 
 
 def _local_dispatch_rework(self) -> dict[str, Any]:
+    """Dispatch rework workers for local records in ``rework_requested``.
+
+    Remote ``dispatch_rework`` selects candidates from ``gh.pr_list()``,
+    which is empty on a no-remote backend -- so the rework queue is read
+    straight from the lane records instead. The launch itself reuses
+    ``dispatch_sessions`` + ``SessionRequest(rework=True)``: worktree
+    attachment, the base sync-merge, and the conflict notice are all
+    origin-tolerant already.
+    """
     result: dict[str, Any] = {
         "dispatched": [],
         "failed": [],
@@ -1030,11 +1259,20 @@ def _local_dispatch_rework(self) -> dict[str, Any]:
         "operator_claimed_skipped": [],
     }
     state = _wf.load_state_locked(self.paths.state_file)
+    # Issue #400, as the remote lane applies it: ``charlie claim N`` hands the
+    # branch to the operator, so a rework worker must not launch onto it.
     operator_claimed = _wf.operator_claimed_issues(state)
     candidates: list[int] = []
     for pr_key, record in sorted(local_pr_records(state).items(), key=lambda kv: int(kv[0])):
         issue_number = int(record.get("issue_number") or pr_key)
         issue_entry = (state.get("issues") or {}).get(str(issue_number), {})
+        # Remote dispatch_rework selects on the ISSUE status (the PR record
+        # keeps the verdict value "request_changes"); the merge-gate rework
+        # route (_route_to_rework) sets both, so keying the issue covers both
+        # rework producers.
+        # A rework worker already in flight carries a live-dispatch issue
+        # status ("dispatched"/"dispatch_pending"), so this filter alone
+        # excludes it; a stale claim is recovered by the dead-worker reap.
         if issue_entry.get("status") != "rework_requested":
             continue
         if issue_number in operator_claimed:
@@ -1049,12 +1287,21 @@ def _local_dispatch_rework(self) -> dict[str, Any]:
     if not candidates:
         return result
 
+    # Issue #2039 / #2041: the shared worker-launch gate the remote lanes use
+    # (fleet lock -> concurrency governor -> provider throttle). Without it a
+    # no-remote repo's rework launched through a provider-throttle /
+    # operator-hold cooldown and uncounted against the fleet-wide Devin cap.
+    # The permit acquires (and on exit releases) the fleet lock itself, held
+    # across governor -> claim -> launch. A deferred candidate stays
+    # ``rework_requested``.
     decision = issue_worker_launch_permit(self, len(candidates), acquire=try_acquire_fleet_lock)
     if isinstance(decision, WorkerLaunchDeferral):
         return _defer_local_rework(
             self, result, candidates, decision.reason, **decision.report_fields()
         )
     with decision as permit:
+        # Issue #1993: fleet-wide window + staggered resume for the selected
+        # worker adapter, same gate the remote dispatch/rework lanes apply.
         resume = fleet_provider_throttle.decide_for_app(self, selection=permit.role_selection)
         if resume.deferred:
             return _defer_local_rework(
@@ -1082,6 +1329,7 @@ def _local_dispatch_rework(self) -> dict[str, Any]:
 def _defer_local_rework(
     self, result: dict[str, Any], candidates: list[int], reason: str, **fields: Any
 ) -> dict[str, Any]:
+    """Record a gated local rework deferral (issue #2039) -- never silent (#2016)."""
     for pr_number in candidates:
         result["skipped"].append({"issue": pr_number, "reason": reason})
     with _wf.state_lock(self.paths.state_file):
@@ -1109,12 +1357,16 @@ def _launch_local_rework(
     permit: WorkerLaunchPermit,
     resume: fleet_provider_throttle.ResumeDecision,
 ) -> dict[str, Any]:
+    """Claim and launch the gated local rework candidates."""
     requests: list[SessionRequest] = []
     request_issues: dict[int, int] = {}
     for pr_number in candidates:
         record = (state.get("prs") or {}).get(str(pr_number), {})
         issue_number = int(record.get("issue_number") or pr_number)
         issue_entry = (state.get("issues") or {}).get(str(issue_number), {})
+        # TIS-CW-6: carry the issue's labels so a ``model:<tier>`` issue reworks
+        # on its tier, as the remote lane does. Live labels first (the local
+        # backend reads a file); the intake snapshot in state is the fallback.
         try:
             live_issue = self.gh.issue_view(issue_number)
         except (GitHubError, ValueError):
@@ -1134,6 +1386,8 @@ def _launch_local_rework(
         )
         request_issues[pr_number] = issue_number
 
+    # Claim before launch (dispatch_pending) so a crash between claim and
+    # launch leaves a stale-claim-recoverable record, not a silent wedge.
     claim_stamp = _wf.utc_now()
     with _wf.state_lock(self.paths.state_file):
         state = _wf.load_state(self.paths.state_file)
@@ -1146,10 +1400,19 @@ def _launch_local_rework(
                 "status": "dispatch_pending",
                 "dispatch_pending_at": claim_stamp,
             }
+            # Issue #1917: a new dispatch epoch supersedes the previous
+            # death's classification, so a stale provider-throttle kind
+            # cannot exempt a later, genuinely different death.
             _wf.clear_dead_worker_failure_kind(entry)
             state["issues"][str(issue_number)] = entry
         self.write_gate.save_state(state)
 
+    # Issue #1494: the same superseded-worker reap the remote
+    # ``_dispatch_rework_impl`` performs at its launch trigger, via the
+    # shared helper — a prior worker still running on the branch's
+    # worktree must be reaped before the replacement launches. A pid that
+    # survives blocks the launch and is recorded as a failed dispatch
+    # below so the claim releases back to ``rework_requested``.
     launch_requests, superseded_failures = (
         superseded_worker_reap._reap_superseded_workers_for_launch(
             requests,

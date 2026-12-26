@@ -1,3 +1,12 @@
+"""Shared helpers for the fleet-registry test modules.
+
+Hoisted verbatim out of ``tests/test_fleet_dir_flag_registry.py`` (issue
+#3344) when ``tests/test_fleet_registry_non_mapping_repos.py`` needed to
+drive the same registry-reading ``fleet`` subcommands -- the
+``tests/_*.py`` hoisted-fixture convention is the sanctioned import target
+for shared test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
+"""
+
 from __future__ import annotations
 
 from contextlib import ExitStack
@@ -10,6 +19,9 @@ from charlie_work.config import OrchestratorConfig
 
 
 def _run(fleet_command: str, fleet_dir_override: str | None):
+    """Run one ``fleet`` subcommand through the real parser and runner,
+    stubbing each per-repo status to a fixed result.
+    """
     if fleet_command == "status":
         module, name = "charlie_work.fleet_status", "run_fleet_status"
     elif fleet_command == "review-queue":

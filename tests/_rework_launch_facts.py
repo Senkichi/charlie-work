@@ -1,3 +1,5 @@
+"""Seed builders and fakes for rework-launch characterization tests."""
+
 from __future__ import annotations
 
 import json
@@ -58,6 +60,8 @@ class ReworkBranchSite:
 
 
 class ReworkLaunchFactsGitHub(_TwoReworkIssuesGitHub):
+    """``_TwoReworkIssuesGitHub`` with lazy-read counters and label-time state snapshots."""
+
     def __init__(self, state_file: Path, *, include_second: bool = False) -> None:
         super().__init__()
         if not include_second:
@@ -93,6 +97,7 @@ class ReworkLaunchFactsGitHub(_TwoReworkIssuesGitHub):
 
 
 def rework_launch_config() -> OrchestratorConfig:
+    """The rework characterization config: cap 3, command workers, governor terms off."""
     return OrchestratorConfig(
         worker=WorkerRoleConfig(harness="command"),
         watchdog=WatchdogConfig(max_auto_redispatch=3, redispatch_window_minutes=240),
@@ -150,6 +155,7 @@ def seed_rework_branch(
     issue_number: int = ISSUE_NUMBER,
     pr_number: int = PR_NUMBER,
 ) -> None:
+    """Write one rework issue entry, one PR entry, and that PR's rework prompt."""
     issue_extra, pr_extra = _branch_entries(row)
     paths.root.mkdir(parents=True, exist_ok=True)
     with state_lock(paths.state_file):
@@ -176,6 +182,7 @@ def seed_rework_branch(
 def configure_branch_github(
     gh: ReworkLaunchFactsGitHub, row: str, config: OrchestratorConfig
 ) -> None:
+    """Shape the fake GitHub rows for one named branch seed."""
     for issue in gh.issues:
         issue["labels"] = [{"name": config.labels.needs_rework}]
     pr = gh.prs[0]
@@ -241,6 +248,7 @@ def build_branch_site(root: Path, row: str, *, dry_run: bool = False) -> ReworkB
 
 
 def build_two_branch_site(root: Path) -> ReworkBranchSite:
+    """Two live candidates: issue 123 over the no-op cap, issue 124 launchable."""
     config = rework_launch_config()
     paths = runtime_paths(root, config.runtime.state_dir)
     seed_rework_branch(paths, NO_OP_CAP)
@@ -258,6 +266,8 @@ def build_two_branch_site(root: Path) -> ReworkBranchSite:
 
 
 def install_successful_worker_launcher(fake_host: Any) -> FakeWorkerLauncher:
+    """Install a launcher whose successful pid is dead to the fake process probe."""
+
     def launched(_repo_root, _manifest, _results, settings, requests):
         return [
             SessionDispatchResult(

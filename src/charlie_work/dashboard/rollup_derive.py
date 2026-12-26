@@ -1,18 +1,44 @@
+"""Pure event -> fact-row derivation for the dashboard rollup (events recon section 3).
+
+``derive_event`` maps one ``events`` row to ``(table, columns)`` pairs; it does no I/O.
+Kinds without a handler yield nothing, so the handler registry doubles as the
+allow-list the rollup selects from. A kind with a level file in the Event level
+registry is ignored by default; ``KNOWN_IGNORED`` is the residual list of
+un-interpreted kinds without one, each with a one-line reason. Any other kind is
+*unclassified* and counted per source so it surfaces instead of silently dropping
+(issues #2269, #3093).
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
 from typing import Any
 
+# The kind is spelled via the constant, never a literal: the #2262 salvage-seam
+# AST guard (tests/test_dead_worker_salvage_seam.py) counts any bare
+# "session_failed_relabeled" constant as a dead-worker requeue locus, which this
+# read-side classification is not.
 from ..dead_worker_sweep.decide_common import SESSION_FAILED_RELABELED
 from ..instrumentation import has_level_entry
 from .rollup_common import Row, _dict, _flag, _int, _ints, _milestone, _refs, reason_group
 from .rollup_flow_handlers import FLOW_HANDLERS, escalation
 from .rollup_schema import JOB_TABLE
 
+# Residual list: kinds the rollup deliberately does not interpret that have NO entry in
+# the Event level registry (``event_levels/<kind>.level``), each with its one-line
+# reason. A kind with a level file and no handler is ignored by default, so it needs no
+# entry here (issue #3093); this list holds only kinds without a level file
+# (``test_known_ignored_holds_only_kinds_without_a_level_file``). A kind in an events DB
+# that is handled, level-registered, listed here, or the ``_sweep`` form of an ignored
+# kind is *classified*; any other is *unclassified*: the rollup counts it per source
+# (``SourceResult.unclassified``) and warns when the set changes (issue #2269). An emitted
+# kind that is none of these fails ``test_every_emitted_kind_is_rollup_classified``.
 KNOWN_IGNORED: dict[str, str] = {
+    # -- Batch (<kind>_sweep) kinds with their own name but no level file.
     "orphaned_worker_drift_sweep": "batch form of orphaned_worker_drift",
     "review_dispatch_stalled_sweep": "batch form of review_dispatch_stalled",
     "review_dispatch_lifecycle_reaped_sweep": "batch form of review_dispatch_lifecycle_reaped",
+    # -- Retired, legacy, and bookkeeping kinds with no level file.
     "cross_family_regen_not_reached": "retired cross-family auto-gate surface (deleted in role-config phase 2); kept for older events DBs",
     "cross_family_report_regen_exhausted": "retired cross-family auto-gate surface (deleted in role-config phase 2); kept for older events DBs",
     "cross_family_report_regen_forced": "retired cross-family auto-gate surface (deleted in role-config phase 2); kept for older events DBs",
@@ -34,6 +60,7 @@ KNOWN_IGNORED: dict[str, str] = {
     "unauthorized_merge_ack_revoked": "unauthorized-merge bookkeeping",
     "worker_token_missing": "retired worker-token gate (#1877); kept for older events DBs",
 }
+# Written to the global DB and (also) to per-repo DBs: the global DB is authoritative.
 GLOBAL_ONLY_KINDS = frozenset({"fleet_canary", "runner_allocation", "fleet_job_observations"})
 
 _VERDICTS = {
@@ -73,15 +100,25 @@ def _dispatch(ev: dict) -> list[Row]:
 
 
 def _dispatch_rework(ev: dict) -> list[Row]:
+    """One row per reworked issue. A batch event carries ONE ``pr_number``: the first
+    *selected* issue's PR (state_dispatch_rework), which need not be the first listed one,
+    so no batch member can be told it is theirs -- only a lone issue gets the PR. Tagging
+    every member with it merged another issue's PR into their timelines (W3-02)."""
     issues = _ints(ev["payload"].get("issue_numbers")) or [ev["issue_number"]]
     pr = ev["payload"].get("pr_number", ev["pr_number"]) if len(issues) == 1 else None
     return [_milestone(ev, "rework_dispatched", i, pr) for i in issues]
 
 
+# Spelled through an alias of the constant: the #2262 salvage-seam AST guard
+# counts the constant (or a bare literal) passed as a call argument as a
+# dead-worker requeue locus, which this read-side milestone is not.
 _RELABELED_MILESTONE = SESSION_FAILED_RELABELED
 
 
 def _session_failed_relabeled(ev: dict) -> list[Row]:
+    """A dead worker's issue was handed back to dispatch: the approx
+    ``in_progress`` stage ends here (issue #2473). The sweep-batch summary
+    expands to the same per-issue milestone."""
     issue, pr = _refs(ev)
     return [_milestone(ev, _RELABELED_MILESTONE, issue, pr)]
 
@@ -154,6 +191,9 @@ def _verdict_missed(ev: dict) -> list[Row]:
     group = reason_group(reason)
     detail = p.get("detail") if isinstance(p.get("detail"), str) else None
     if detail is None and reason is not None and reason != group:
+        # Pre-#2476 events kept the free-text message in ``reason``; keep it
+        # reachable as ``detail`` so the token-vs-message split holds for every
+        # row regardless of when it was written.
         detail = reason
     row = {
         "issue": _int(issue),
@@ -248,6 +288,7 @@ def _capped(
     def handler(ev: dict) -> list[Row]:
         p = ev["payload"]
         why = p.get(reason) if reason else None
+        # The global DB records a starved repo's event; the payload names who starved.
         named = p.get("repo") if starved_repo and isinstance(p.get("repo"), str) else None
         row = {
             **({"repo": named} if named else {}),
@@ -261,10 +302,14 @@ def _capped(
     return handler
 
 
+# Handlers whose rows depend only on the event's issue/PR refs, never on other payload
+# fields: exactly the ones a ``<kind>_sweep`` summary (numbers only) can be expanded into.
 REF_ONLY: dict[str, Callable[[dict], list[Row]]] = {
     "worker_handoff_pr_opened": _pr_opened("pr_opened_by_worker", False),
     "orphaned_worker_opened_pr": _pr_opened("pr_opened_by_salvage", True),
     "salvage_pushed_stranded_commits": _pr_opened("pr_opened_by_salvage", False),
+    # The worker died after opening its PR; the sweep moved the issue to PR open. The PR
+    # predates this event, so the stage boundary is approximate.
     "orphaned_worker_advanced_to_pr_open": _pr_opened("pr_open_after_dead_worker", True),
     SESSION_FAILED_RELABELED: _session_failed_relabeled,
 }
@@ -273,6 +318,13 @@ SWEEP_SUFFIX = "_sweep"
 
 
 def _sweep(handler: Callable[[dict], list[Row]]) -> Callable[[dict], list[Row]]:
+    """Expand a ``<kind>_sweep`` summary into the per-issue rows of ``<kind>``.
+
+    The reaper folds several same-kind events of one pass into a single summary that keeps
+    only ``issue_numbers`` (or ``pr_numbers``) plus a count (stalled_review_reap), so the
+    per-event rows would otherwise be lost for every issue in the batch.
+    """
+
     def expand(ev: dict) -> list[Row]:
         payload = ev["payload"]
         out: list[Row] = []
@@ -312,20 +364,42 @@ HANDLERS: dict[str, Callable[[dict], list[Row]]] = {
     "runner_capacity_starved": _capped("demand", "capacity", None, starved_repo=True),
 }
 HANDLERS.update(FLOW_HANDLERS)
-assert not KNOWN_IGNORED.keys() & HANDLERS.keys()
+assert (
+    not KNOWN_IGNORED.keys() & HANDLERS.keys()
+)  # a kind is either interpreted or ignored, never both
 
 
 def _is_ignored(kind: str) -> bool:
+    """True when ``kind`` is not handled but is level-registered or in the residual list."""
     return kind not in HANDLERS and (has_level_entry(kind) or kind in KNOWN_IGNORED)
 
 
 def is_classified(kind: str) -> bool:
+    """True when the rollup handles ``kind`` or deliberately ignores it (issues #2269, #3093).
+
+    A kind is ignored by default when it has an entry in the Event level registry
+    (``has_level_entry``) and no handler, so a new kind with a level file needs no
+    dashboard edit; ``KNOWN_IGNORED`` holds only the kinds without a level file. If the
+    level registry failed to load it is empty and those kinds surface as unclassified
+    (noisy, not silent).
+
+    A ``<kind>_sweep`` batch summary (minted by the reaper from ``sweep_events.append``)
+    inherits an *ignored* sibling's classification: it is the same record folded into one
+    event, so it needs no entry of its own (issue #2459). A handled kind's ``_sweep`` does
+    not inherit: handled sweeps are explicit in ``HANDLERS`` because their per-issue
+    expansion is handler-specific.
+    """
     if kind in HANDLERS or _is_ignored(kind):
         return True
     return kind.endswith(SWEEP_SUFFIX) and _is_ignored(kind[: -len(SWEEP_SUFFIX)])
 
 
 def derive_event(source: str, ev: dict) -> list[Row]:
+    """Map one decoded event row to fact rows, stamped with the shared key columns.
+
+    ``seq`` numbers each table's rows within the event. ``source`` (the DB the row came
+    from) is the repo; the event's own ``repo`` column is never consulted.
+    """
     handler = HANDLERS.get(ev["kind"])
     if handler is None:
         return []

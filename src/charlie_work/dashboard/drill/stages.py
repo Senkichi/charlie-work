@@ -1,3 +1,12 @@
+"""Per-item stage and lead time from one issue's milestones (spec: accumulated across visits).
+
+Same stage definitions and scan as the History metrics (``metrics_flow.APPROX_STAGES`` and
+``metrics_flow.scan_intervals``), with one addition the metric cannot make: a still-open visit is
+counted up to ``now`` and flagged, because the drill-down is about one item that may be in a
+stage right now. An item is exact only when it has ``lifecycle_transition`` rows
+(issue #2226); until then every time here is reconstructed and flagged ``approx``.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -7,7 +16,7 @@ from ..metrics_flow import APPROX_STAGES, STAGES, lead_span, scan_intervals
 from ..timeutil import parse_ts
 from .types import StageSpan, StageTime
 
-Milestone = tuple[str, str, bool]
+Milestone = tuple[str, str, bool]  # (ts, name, exact)
 
 
 def _secs(a: str, b: str) -> float:
@@ -15,11 +24,20 @@ def _secs(a: str, b: str) -> float:
 
 
 def stage_spans(milestones: Sequence[Milestone], now: datetime) -> tuple[StageSpan, ...]:
+    """Every visit to every stage (``STAGES`` order, visits in time order); open ends at ``now``.
+
+    The lane chart draws these and ``stage_times`` sums them, so the bands and the totals
+    beside them cannot disagree.
+    """
     exact = any(e for _, _, e in milestones)
     evs = [(ts, name) for ts, name, e in milestones if e == exact]
     names = {name for _, name in evs} - {"ready_observed"}
     out: list[StageSpan] = []
     for stage in STAGES:
+        # A visit ends on any milestone that is not a start of the stage -- the
+        # approx and exact paths differ only in where the starts come from. The
+        # approx path restarts on a repeated start (a re-dispatch); the exact path
+        # keeps the pre-#2473 first-start rule for lifecycle_transition rows.
         starts = (stage,) if exact else APPROX_STAGES[stage]
         spans, opened = scan_intervals(evs, starts, tuple(names - set(starts)), restart=not exact)
         out += [StageSpan(stage, a, b, _secs(a, b), False) for a, b in spans]
@@ -32,6 +50,7 @@ def stage_spans(milestones: Sequence[Milestone], now: datetime) -> tuple[StageSp
 def stage_times(
     milestones: Sequence[Milestone], now: datetime
 ) -> tuple[tuple[StageTime, ...], float | None, bool]:
+    """``(stage times, lead seconds, approx)`` for one item's time-ordered milestones."""
     exact = any(e for _, _, e in milestones)
     evs = [(ts, name) for ts, name, e in milestones if e == exact]
     spans = stage_spans(milestones, now)

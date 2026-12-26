@@ -1,3 +1,5 @@
+"""Decision table for ``decide_branch`` (merge-path stage 2), via its public interface."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -75,10 +77,15 @@ def test_unapproved_short_circuits_with_no_reads() -> None:
 def test_conflict_cap_stop_predicate_2900(
     persisted: PersistedPr, live_head: str | None, stop: bool
 ) -> None:
+    """Issue #2900: escalated for the conflict lane's cap and the live head
+    equals the escalation-time anchor (stamped, or the pre-#2900 routing
+    baseline) -- everything else evaluates as before."""
     assert conflict_cap_stop(persisted, live_head) is stop
 
 
 def test_conflict_cap_stop_ends_the_pass_before_every_other_gate() -> None:
+    """The armed stop wins over the conflict-in-flight gate and the train
+    head; no base-currency fact is demanded."""
     f = mf.branch_facts(
         merge_conflict=True,
         issue_status="dispatched",
@@ -96,6 +103,8 @@ def test_conflict_cap_stop_ends_the_pass_before_every_other_gate() -> None:
 
 
 def test_unarmed_conflict_cap_stop_keeps_the_776_route() -> None:
+    """Issue #776 stands below the cap: an escalated PR without the armed
+    stop still routes through the conflict stage."""
     gate = decide_branch(mf.branch_facts(merge_conflict=True, issue_status="escalated"))
     assert gate.stop is None
     assert gate.sync_failed is True
@@ -334,6 +343,8 @@ def test_new_head_with_a_stale_reread_still_defers() -> None:
 
 
 def test_non_sync_strategy_reads_the_gate_directly_without_a_sync_request() -> None:
+    # Only reachable with a hand-built config (validation admits front_of_train,
+    # broadcast, off): the gate is applied for any strategy that is not "off".
     f = mf.branch_facts(
         config=mf.cfg(update_branch_strategy="custom"),
         base_currency_gated=True,

@@ -1,3 +1,5 @@
+"""``create_review_checkout`` / ``remove_review_checkout`` and their input validation."""
+
 from __future__ import annotations
 
 import subprocess
@@ -10,10 +12,15 @@ from charlie_work.worktree import create_review_checkout, create_worktree, remov
 
 
 def test_create_review_checkout_isolated_from_worker_worktree(tmp_path: Path) -> None:
+    """Issue #370/#397: a reviewer checkout must never alias the worker's
+    worktree for the same branch — different path, different key scheme
+    (PR number vs branch slug), detached HEAD instead of a branch checkout.
+    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     branch = "agent/issue-1-fix"
 
+    # Simulate a live worker worktree for this branch/PR.
     worker_info = create_worktree(repo_root, branch, base_ref="HEAD")
     assert worker_info.path.exists()
     worker_marker = worker_info.path / "worker-only.txt"
@@ -24,20 +31,23 @@ def test_create_review_checkout_isolated_from_worker_worktree(tmp_path: Path) ->
 
     review_info = create_review_checkout(repo_root, 1, head_sha, reviews_dir=reviews_dir)
 
+    # Distinct path — never the worker's worktree directory.
     assert review_info.path != worker_info.path
     assert review_info.path == reviews_dir / "pr-1"
     assert review_info.path.exists()
 
+    # Detached HEAD at the exact head_sha — no branch checked out.
     symbolic_ref = subprocess.run(
         ["git", "symbolic-ref", "-q", "HEAD"],
         cwd=review_info.path,
         capture_output=True,
         text=True,
     )
-    assert symbolic_ref.returncode != 0
+    assert symbolic_ref.returncode != 0  # symbolic-ref fails in detached HEAD
     review_head = _git(review_info.path, "rev-parse", "HEAD").stdout.strip()
     assert review_head == head_sha
 
+    # The worker's worktree and its in-progress file are completely untouched.
     assert worker_info.path.exists()
     assert worker_marker.exists()
     assert worker_marker.read_text(encoding="utf-8") == "worker work in progress\n"
@@ -54,6 +64,9 @@ def test_create_review_checkout_requires_head_sha(tmp_path: Path) -> None:
 
 
 def test_create_review_checkout_replaces_stale_checkout(tmp_path: Path) -> None:
+    """A second review round for the same PR at a new head_sha tears down and
+    recreates the checkout rather than reusing/fast-forwarding it in place.
+    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     reviews_dir = tmp_path / "reviews"
@@ -77,11 +90,17 @@ def test_create_review_checkout_replaces_stale_checkout(tmp_path: Path) -> None:
 
 
 def test_create_review_checkout_skips_fetch_when_commit_already_local(tmp_path: Path) -> None:
+    """When head_sha is already present in the local object store, the fetch
+    is skipped entirely — a commit unpushed to origin (or an origin whose
+    object store doesn't advertise it) must not block the checkout."""
     remote_repo = tmp_path / "remote"
     _init_repo(remote_repo, bare=True)
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
+    # Local-only commit: present in repo_root's object store but never
+    # pushed, so origin's bare object store does not advertise it. If the
+    # fetch were attempted (not skipped), it would fail against this origin.
     (repo_root / "local_only.txt").write_text("local work\n", encoding="utf-8")
     _git(repo_root, "add", "local_only.txt")
     _git(repo_root, "commit", "-m", "local only commit")
@@ -95,11 +114,24 @@ def test_create_review_checkout_skips_fetch_when_commit_already_local(tmp_path: 
 
 
 def test_create_review_checkout_falls_back_to_refs_pull_head(tmp_path: Path) -> None:
+    """When head_sha isn't local and a direct-by-SHA fetch is refused (GitHub,
+    and most local git configs, disable uploadpack.allowReachableSHA1InWant),
+    create_review_checkout falls back to fetching refs/pull/<pr>/head and
+    proceeds once the sha becomes locally reachable.
+
+    On this machine's git, local (file://-style path) transport may itself
+    take a shortcut that lets the direct SHA fetch succeed anyway — the
+    assertions below only require functional success and the correct sha
+    checked out, not which internal fetch path ran.
+    """
     remote_repo = tmp_path / "remote"
     _init_repo(remote_repo, bare=True)
     repo_root = tmp_path / "repo"
     _clone_repo(remote_repo, repo_root)
 
+    # A third clone pushes a commit under refs/pull/7/head only — never as a
+    # branch — mirroring how GitHub exposes PR heads that were never merged
+    # into a tracked branch on origin.
     third_clone = tmp_path / "third"
     _clone_repo(remote_repo, third_clone)
     (third_clone / "pr_only.txt").write_text("pr head content\n", encoding="utf-8")
@@ -108,6 +140,7 @@ def test_create_review_checkout_falls_back_to_refs_pull_head(tmp_path: Path) -> 
     head_sha = _git(third_clone, "rev-parse", "HEAD").stdout.strip()
     _git(third_clone, "push", "origin", "HEAD:refs/pull/7/head")
 
+    # repo_root never fetched refs/pull/*, so the object is absent locally.
     cat_file = subprocess.run(
         ["git", "cat-file", "-e", f"{head_sha}^{{commit}}"],
         cwd=repo_root,
@@ -137,14 +170,18 @@ def test_remove_review_checkout_idempotent(tmp_path: Path) -> None:
     assert removed_first is True
     assert not info.path.exists()
 
+    # Idempotent: calling again on an already-absent checkout is still True,
+    # never raises.
     removed_second = remove_review_checkout(repo_root, 99, reviews_dir=reviews_dir)
     assert removed_second is True
 
+    # Never dispatched at all: also True, never raises.
     removed_never_created = remove_review_checkout(repo_root, 12345, reviews_dir=reviews_dir)
     assert removed_never_created is True
 
 
 def test_create_review_checkout_rejects_flag_like_head_sha(tmp_path: Path) -> None:
+    """A flag-like head_sha must raise before reaching ``git fetch``/``worktree add``."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -153,6 +190,7 @@ def test_create_review_checkout_rejects_flag_like_head_sha(tmp_path: Path) -> No
 
 
 def test_create_review_checkout_rejects_non_hex_head_sha(tmp_path: Path) -> None:
+    """A non-hex head_sha must raise (format check, not just flags)."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
 
@@ -161,6 +199,9 @@ def test_create_review_checkout_rejects_non_hex_head_sha(tmp_path: Path) -> None
 
 
 def test_create_review_checkout_uses_the_relocated_root(tmp_path: Path) -> None:
+    """Issue #3224: ``review_checkouts`` (the host I/O volume root) hosts the
+    ``pr-<N>`` checkout while ``reviews_dir`` keeps only the bookkeeping.
+    """
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     reviews_dir = tmp_path / "reviews"
@@ -177,6 +218,8 @@ def test_create_review_checkout_uses_the_relocated_root(tmp_path: Path) -> None:
 
 
 def test_remove_review_checkout_covers_the_legacy_root(tmp_path: Path) -> None:
+    """A checkout created before the root moved (under ``reviews_dir``) is
+    still found and removed once the active root relocated."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     reviews_dir = tmp_path / "reviews"
@@ -198,6 +241,9 @@ def test_remove_review_checkout_covers_the_legacy_root(tmp_path: Path) -> None:
 
 
 def test_create_review_checkout_replaces_a_pre_switch_checkout(tmp_path: Path) -> None:
+    """Creating on the relocated root tears down the ``pr-<N>`` checkout left
+    under ``reviews_dir`` by a pre-switch dispatch -- the legacy root cannot
+    linger once the move happened."""
     repo_root = tmp_path / "repo"
     _init_repo(repo_root)
     reviews_dir = tmp_path / "reviews"

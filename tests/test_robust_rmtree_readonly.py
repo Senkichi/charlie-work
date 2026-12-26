@@ -1,3 +1,11 @@
+"""``_robust_rmtree`` removes trees holding read-only files.
+
+Every reclaim pass on 2026-10-06 reported "7 orphan removal(s) failed": the
+orphan directories held git clones (read-only object files) and copied
+``.venv`` trees, and a plain ``shutil.rmtree`` raises ``PermissionError`` on a
+read-only entry on Windows.
+"""
+
 from __future__ import annotations
 
 import os

@@ -1,3 +1,11 @@
+"""``check_test_adequacy`` tests for the janitor.
+
+Split out of ``tests/test_janitor.py`` (issue #1558, Track 1): the
+test-adequacy gate — feature-with-tests pass, pure-skip / zero-assertion
+handling, docs / examples / workflow / rename exemptions, binary and
+malformed diffs, exemption markers, and product-line thresholds.
+"""
+
 from __future__ import annotations
 
 from _janitor_fixtures import (
@@ -9,6 +17,7 @@ from charlie_work.janitor import check_test_adequacy
 
 
 def test_check_test_adequacy_feature_with_tests_passes() -> None:
+    """Feature diff + test file with real recognized assertions → ok=True, no warnings."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -43,6 +52,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_pure_skip_hard_fails() -> None:
+    """Feature diff, zero test files changed (pure skip), added_product_loc >= min_product_lines → ok=False."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -74,6 +84,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_zero_assertions_warns_by_default() -> None:
+    """Feature diff + test file present but zero recognized assertion markers → default config: ok=True with warning."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -112,6 +123,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_zero_assertions_hard_fails_when_required() -> None:
+    """Feature diff + test file present but zero recognized assertion markers → require_assertions=True: ok=False."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -148,6 +160,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_docs_only_passes() -> None:
+    """Docs-only / config-only diff (all files match exempt_path_globs) → ok=True, facts.added_product_loc == 0."""
     diff = """diff --git a/README.md b/README.md
 index 123..456 100644
 --- a/README.md
@@ -178,6 +191,13 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_examples_only_passes() -> None:
+    """Examples-only diff (files under examples/** match exempt_path_globs) → ok=True, facts.added_product_loc == 0.
+
+    The examples/ directory holds portable templates and config samples (XML,
+    YAML, cron), not executable product code — same category as docs/**. This
+    guards against the false positive that flagged
+    examples/schedule/charlie-fleet-task.xml as untested product code (PR #690).
+    """
     diff = """diff --git a/examples/schedule/charlie-fleet-task.xml b/examples/schedule/charlie-fleet-task.xml
 index 123..456 100644
 --- a/examples/schedule/charlie-fleet-task.xml
@@ -212,6 +232,14 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_workflow_files_exempt() -> None:
+    """GitHub Actions workflow YAML files (.github/workflows/**) are CI
+    infrastructure, not product code — exempt from the test-adequacy gate.
+
+    Guards against the false positive that flagged .github/workflows/ci.yml
+    as untested product code (PR #1127 / issue #1115). Workflow files are
+    validated by CI itself: a broken workflow cannot start, so a workflow-only
+    PR is self-validating in the same way a docs-only PR is.
+    """
     diff = """diff --git a/.github/workflows/ci.yml b/.github/workflows/ci.yml
 index 123..456 100644
 --- a/.github/workflows/ci.yml
@@ -240,6 +268,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_rename_only_passes() -> None:
+    """Rename-only diff (100% similarity, no hunk body) → ok=True, facts.added_product_loc == 0."""
     diff = """diff --git a/old_name.py b/new_name.py
 similarity index 100%
 rename from old_name.py
@@ -257,6 +286,7 @@ rename to new_name.py
 
 
 def test_check_test_adequacy_rename_with_modify_counts_added_lines() -> None:
+    """Rename+modify diff (small number of added lines on the renamed file) → counts added lines."""
     diff = """diff --git a/old_name.py b/new_name.py
 similarity index 95%
 rename from old_name.py
@@ -281,6 +311,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_binary_diff_warns() -> None:
+    """Binary-file diff → ok=True with a warning, never raises."""
     diff = """Binary files a/image.png and b/image.png differ
 """
     pr = _test_pr()
@@ -295,6 +326,7 @@ def test_check_test_adequacy_binary_diff_warns() -> None:
 
 
 def test_check_test_adequacy_malformed_diff_warns() -> None:
+    """Malformed/garbage diff string → ok=True, never raises."""
     diff = """this is not a valid diff
 at all
 just random text
@@ -311,6 +343,7 @@ just random text
 
 
 def test_check_test_adequacy_valid_exemption_passes() -> None:
+    """Valid Test-exempt: <reason> in PR body → ok=True, facts.exempt is True, facts.exempt_reason == "<reason>"."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -334,6 +367,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_exemption_without_reason_not_exempt() -> None:
+    """Test-exempt: with no trailing reason text → NOT exempt (regex requires non-empty reason)."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -361,6 +395,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_custom_exempt_marker_honored() -> None:
+    """Custom exempt_marker config override is honored; the default Test-exempt: does NOT match when overridden."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -382,6 +417,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_below_min_product_lines_passes() -> None:
+    """Product diff below min_product_lines → ok=True regardless of test presence."""
     diff = """diff --git a/src/feature.py b/src/feature.py
 index 123..456 100644
 --- a/src/feature.py
@@ -403,6 +439,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_test_only_diff_passes() -> None:
+    """Test-only diff (no product files changed) → ok=True."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -427,6 +464,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_bugfix_test_only_passes() -> None:
+    """Bugfix diff that only modifies existing test files (with assertions present) and touches no product files → ok=True."""
     diff = """diff --git a/tests/test_feature.py b/tests/test_feature.py
 index 123..456 100644
 --- a/tests/test_feature.py
@@ -450,6 +488,7 @@ index 123..456 100644
 
 
 def test_check_test_adequacy_conftest_limitation_accepted() -> None:
+    """conftest.py carrying non-trivial added logic, classified as test via default glob → those added lines do NOT count toward added_product_loc (locks in the documented accepted evasion)."""
     diff = """diff --git a/conftest.py b/conftest.py
 index 123..456 100644
 --- a/conftest.py
@@ -472,6 +511,9 @@ index 123..456 100644
     assert verdict.ok is True
     assert verdict.failures == ()
     assert verdict.warnings == ()
+    # conftest.py is classified as test (matches default test_path_globs)
+    # so its added lines count toward added_test_loc, not added_product_loc
+    # Note: blank lines (like the one with just "-") are not counted as added lines
     assert verdict.facts.added_product_loc == 0
     assert verdict.facts.added_test_loc == 5
     assert verdict.facts.test_files_changed == 1
@@ -490,6 +532,7 @@ index 123..456 100644
 
 
 def test_commit_trailer_exempts_when_body_has_no_marker() -> None:
+    """Issue #2220: a ``Test-exempt:`` commit trailer exempts and carries its reason."""
     config = _test_adequacy_config(min_product_lines=1)
     messages = ["docs: touch docstrings\n\nTest-exempt: docstring-only"]
 
@@ -501,6 +544,7 @@ def test_commit_trailer_exempts_when_body_has_no_marker() -> None:
 
 
 def test_commit_trailer_marker_in_body_prose_does_not_exempt() -> None:
+    """A marker quoted mid-body (not in the last paragraph) or in the subject is not a trailer."""
     config = _test_adequacy_config(min_product_lines=1)
     messages = [
         "fix: x\n\nTest-exempt: quoted in prose\n\nSigned-off-by: someone",
@@ -526,6 +570,7 @@ def test_body_marker_still_wins_over_commit_trailer() -> None:
 
 
 def test_failure_text_and_summary_name_trailer_route_with_configured_marker() -> None:
+    """Prompt text and reader share one ``exempt_marker`` config value."""
     from charlie_work.workflow import render_test_adequacy_summary
 
     config = _test_adequacy_config(min_product_lines=1, exempt_marker="Skip-tests:")
@@ -536,6 +581,7 @@ def test_failure_text_and_summary_name_trailer_route_with_configured_marker() ->
     assert "'Skip-tests: <reason>' trailer" in summary
     assert "Test-exempt:" not in summary
 
+    # The reader honours the same configured marker.
     ok = check_test_adequacy(
         _EXEMPT_DIFF, _test_pr(body="Closes #1."), config, ["x\n\nSkip-tests: why"]
     )

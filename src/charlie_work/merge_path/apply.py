@@ -1,3 +1,16 @@
+"""Live driver of the **Merge path**: gather -> decide -> apply, stage by stage.
+
+``run_merge_ready`` is ``OrchestratorApp.merge_ready`` minus the dry-run gate
+(which stays in the facade, above any lock). It runs the same five stages the
+dry-run preview runs, but applies each stage's effects before the next gather:
+
+    admission -> branch -> readiness -> merge plan -> accounting
+
+Two stages are decided twice because their own effect changes a fact: admission
+after the approval head is carried forward, the branch gate after the branch is
+synced. Every state write goes through the ``WriteGate`` (Convention B).
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -60,6 +73,7 @@ def run_merge_ready(
     write_gate: WriteGate,
     ports: MergePathPorts | None = None,
 ) -> Any:
+    """Evaluate one PR and act on the verdict (merge, hand off, route rework, or hold)."""
     write_gate = require_write_gate(write_gate)
     ports = ports or ports_from_workflow()
     cfg = config_slice(app.config)
@@ -108,6 +122,11 @@ def run_merge_ready(
 
 
 def _approval_refused(ports: MergePathPorts, opening: Opening) -> Any:
+    """``_update_approval_head`` refused a stale approval (issue #2205): end the pass, no merge.
+
+    A newer verdict landed after the opening read ``approved``; nothing is
+    re-stamped and the next pass re-reads the verdict from disk.
+    """
     facts = opening.facts
     return render_live_head_moved(
         ports,
@@ -124,6 +143,7 @@ def _approval_refused(ports: MergePathPorts, opening: Opening) -> Any:
 def _converge_merged_issue(
     write_gate: WriteGate, state: dict[str, Any], entry: dict[str, Any]
 ) -> None:
+    """A PR already recorded as merged: make its issue entry reach the finalized shape."""
     issue_number = entry.get("issue_number")
     if issue_number is None:
         return
@@ -143,6 +163,7 @@ def _branch_result(
     read: BranchRead,
     gate: BranchGate,
 ) -> Any | None:
+    """The terminal result for a branch-gate stop, or ``None`` to keep going."""
     if gate.stop is None:
         return None
     pr_number = opening.facts.pr_number
@@ -150,6 +171,8 @@ def _branch_result(
     decision = opening.decision
     failed_attempts = opening.facts.persisted.failed_attempts
     if gate.stop is BranchStop.CONFLICT_CAP_EXCEEDED:
+        # Issue #2900: past the conflict lane's rework cap on an unchanged
+        # head -- idempotent hold, no per-pass merge_ready row.
         return render_live_conflict_cap_stop(
             ports, pr_number, issue_number, decision, failed_attempts
         )
@@ -186,6 +209,7 @@ def _readiness_and_merge(
     *,
     merge: bool | None,
 ) -> Any:
+    """Stages 3-5: readiness effects, merge plan and its effects, accounting, final result."""
     state_file = app.paths.state_file
     pr_number = opening.facts.pr_number
     issue_number = opening.issue_number
@@ -198,6 +222,9 @@ def _readiness_and_merge(
             return None, None
         return issue.get("status"), issue.get("reason_class")
 
+    # Legacy read/write order: the revert route is persisted BEFORE ``pr_checks``,
+    # and the human-merge label read comes only after the stall and infra exits,
+    # so a refused or failing read in between cannot lose or add a side effect.
     revert = gather_revert(app, ports, opening, gate)
     revert_args = {
         "approved": opening.admission.approved,

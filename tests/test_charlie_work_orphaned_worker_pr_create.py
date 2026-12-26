@@ -1,3 +1,9 @@
+"""Orphaned-worker PR creation: pushed-branch PR open and the distinct pr_create_failed stranded-drift signals (emission and dedup).
+
+Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
+wave 5/8).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -9,6 +15,9 @@ from charlie_work.config import WorkerRoleConfig
 
 
 def test_orphaned_worker_pushed_branch_opens_pr(tmp_path: Path, monkeypatch) -> None:
+    """Issue #935: a dead worker that pushed a branch but could not open a PR
+    should have its PR opened by the orchestrator instead of being re-dispatched.
+    """
     import subprocess
 
     from charlie_work.config import DevinConfig, OrchestratorConfig, WatchdogConfig
@@ -23,6 +32,7 @@ def test_orphaned_worker_pushed_branch_opens_pr(tmp_path: Path, monkeypatch) -> 
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Set up a real git repo with an origin and a pushed worker branch.
     remote_repo = tmp_path / "remote"
     remote_repo.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -146,6 +156,9 @@ def test_orphaned_worker_pushed_branch_opens_pr(tmp_path: Path, monkeypatch) -> 
     assert open_pr_events[0]["payload"]["reason"] == "dead_worker_branch_pushed_no_pr"
     assert open_pr_events[0]["payload"]["pr_number"] == 9001
     assert open_pr_events[0]["payload"]["branch_name"] == branch
+    # cw#1771 steps 4-6: no outcome file exists here -- the branch is only
+    # inferred pushed via ahead_count -- so this stays the anomaly-path kind,
+    # never the additive honest-handoff kind.
     assert open_pr_events[0]["payload"]["worker_reported"] is False
     assert [e for e in events if e.get("kind") == "worker_handoff_pr_opened"] == []
 
@@ -158,6 +171,20 @@ def test_orphaned_worker_pushed_branch_opens_pr(tmp_path: Path, monkeypatch) -> 
 def test_orphaned_worker_pushed_branch_uses_worker_drafted_pr_content(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """cw#1771: when the dead worker's own outcome carries drafted ``pr_title``/
+    ``pr_body``, the orchestrator opens the PR with that text verbatim (routed
+    through closing-reference validation) instead of its own "Salvaged work
+    for #N" synthesis -- proving the end-to-end wiring from
+    ``_detect_and_handle_orphaned_workers``'s pre-computed ``worker_outcomes``
+    through to ``_open_pr_for_orphaned_branch`` -> ``_open_salvage_pr``.
+
+    cw#1771 steps 4-6 (honest naming): this scenario -- ``push_succeeded=True``,
+    a valid outcome file -- is the successful-handoff case, so it must emit the
+    additive ``worker_handoff_pr_opened`` info kind, NOT the anomaly-path
+    ``orphaned_worker_opened_pr`` kind that
+    ``test_orphaned_worker_pushed_branch_opens_pr`` (no outcome file, pushed
+    branch inferred only from ``ahead_count``) still emits unchanged.
+    """
     import subprocess
 
     from charlie_work.config import DevinConfig, OrchestratorConfig, WatchdogConfig
@@ -323,6 +350,9 @@ def test_orphaned_worker_pushed_branch_uses_worker_drafted_pr_content(
     assert (935, in_progress) in fake_gh.labels_removed
     assert (935, pr_open) in fake_gh.labels_added
 
+    # cw#1771 steps 4-6: confirmed handoff (worker declared push_succeeded via
+    # a valid outcome file) gets the honestly-named additive kind, not the
+    # anomaly-path "orphaned_worker_opened_pr".
     events = state.get("events", [])
     handoff_events = [e for e in events if e.get("kind") == "worker_handoff_pr_opened"]
     assert len(handoff_events) == 1
@@ -332,6 +362,9 @@ def test_orphaned_worker_pushed_branch_uses_worker_drafted_pr_content(
     assert payload["pr_number"] == 9001
     assert [e for e in events if e.get("kind") == "orphaned_worker_opened_pr"] == []
 
+    # cw#1771 steps 4-6: a clean handoff must not be counted as a worker
+    # death, nor consume any redispatch-cap bookkeeping -- both belong to
+    # code paths this success branch `continue`s past entirely.
     assert "worker_death_at" not in entry
     assert "orphan_redispatch_at" not in entry
     assert "orphan_redispatch_head_sha" not in entry
@@ -341,6 +374,20 @@ def test_orphaned_worker_pushed_branch_uses_worker_drafted_pr_content(
 def test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #935: a worker-reported push with a PR-create failure must not be
+    treated as a no-open-PR orphan; it emits a distinct drift and stays
+    dispatched so a human sees the real error.
+
+    worker-fate rule 9 (design doc Sec 9): admission into the pushed-branch
+    salvage lane requires git-confirmed evidence, never the worker's bare
+    self-report -- so this scenario needs a REAL pushed branch (matching
+    ``test_orphaned_worker_pushed_branch_uses_worker_drafted_pr_content``'s
+    setup) to reach the PR-create attempt at all. The fixture used to point
+    ``repo_root`` at a nonexistent directory, which was sufficient under the
+    pre-flip code (admission was the worker's self-report alone) but leaves
+    ``resolve_fate`` with zero evidence and no way to prove the push, so it
+    never reaches the PR-create attempt this test means to exercise.
+    """
     import subprocess
 
     from charlie_work.config import DevinConfig, OrchestratorConfig, WatchdogConfig
@@ -440,6 +487,7 @@ def test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift(
     }
     save_state(paths.state_file, state)
 
+    # The worker wrote a terminal outcome claiming push succeeded but PR failed.
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     terminal_path = worker_terminal_status_path(sessions_dir, 935, "claude")
@@ -473,7 +521,7 @@ def test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift(
                 }
             ]
             self.prs = []
-            self.pr_create_return = None
+            self.pr_create_return = None  # PR create fails
 
         def pr_list(self):
             return []
@@ -491,6 +539,10 @@ def test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift(
     assert "pr_number" not in entry
 
     events = state.get("events", [])
+    # cw#1273: this specific reason now emits its own kind
+    # (pr_create_failed_branch_stranded) instead of the generic
+    # orphaned_worker_drift, after the bounded outer retry (3 attempts)
+    # exhausted -- see workflow.py's orphan-reap sweep.
     drift_events = [e for e in events if e.get("kind") == "pr_create_failed_branch_stranded"]
     assert len(drift_events) == 1
     assert drift_events[0]["payload"]["reason"] == "dead_worker_branch_pushed_pr_create_failed"
@@ -498,6 +550,7 @@ def test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift(
     assert drift_events[0]["payload"]["worker_reported"] is True
     assert drift_events[0]["payload"]["branch_name"] == branch
 
+    # Must NOT emit the generic no-open-PR drift, which would cause re-dispatch.
     no_pr_events = [
         e
         for e in events
@@ -510,6 +563,20 @@ def test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift(
 def test_orphaned_worker_pr_create_failed_stranded_drift_dedups_on_repeat_sweep(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """cw#1273 AC4: a repeated ``pr_create_failed_branch_stranded`` terminal
+    for the same branch/error within one ``orphan_drift_fingerprint`` window
+    must emit only once -- proven by running the orphan-reap sweep twice
+    against state that still has no PR number and the same failing
+    ``gh pr create``, and asserting the event count stays at 1. This rides
+    the pre-existing ``_drift_fingerprint``/``orphan_drift_fingerprint``
+    dedup mechanism unchanged (see workflow.py's orphan-reap sweep) rather
+    than inventing a second dedup layer for the new event kind.
+
+    worker-fate rule 9 (design doc Sec 9): see the sibling
+    ``test_orphaned_worker_reported_push_pr_create_failed_emits_distinct_drift``
+    -- admission into the pushed-branch salvage lane now requires a
+    git-confirmed push, so this fixture needs a real pushed branch too.
+    """
     import subprocess
 
     from charlie_work.config import DevinConfig, OrchestratorConfig, WatchdogConfig
@@ -642,7 +709,7 @@ def test_orphaned_worker_pr_create_failed_stranded_drift_dedups_on_repeat_sweep(
                 }
             ]
             self.prs = []
-            self.pr_create_return = None
+            self.pr_create_return = None  # PR create fails, every attempt, forever.
 
         def pr_list(self):
             return []
@@ -671,6 +738,15 @@ def test_orphaned_worker_pr_create_failed_stranded_drift_dedups_on_repeat_sweep(
     assert drift_events[0]["payload"]["reason"] == "dead_worker_branch_pushed_pr_create_failed"
     assert drift_events[0]["payload"]["branch_name"] == branch
 
+    # Positive control: the assertion above is only meaningful if pass 2
+    # actually reached the emit site and was suppressed BY THE FINGERPRINT --
+    # not because some earlier state mutation from pass 1 (status, sidecar
+    # consumption, an unrelated early `continue`) made pass 2 exit before
+    # ever getting there. Clear `orphan_drift_fingerprint` -- the same
+    # "force re-observation" pattern this file already uses elsewhere (e.g.
+    # `test_orphaned_worker_drift_fingerprint_cleared_on_redispatch`) -- and
+    # sweep again: if the mechanism under test is real, this MUST produce a
+    # second event, since nothing else changed.
     state = load_state(paths.state_file)
     state["issues"]["935"].pop("orphan_drift_fingerprint", None)
     save_state(paths.state_file, state)

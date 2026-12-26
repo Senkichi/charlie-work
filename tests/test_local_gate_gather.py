@@ -1,3 +1,5 @@
+"""Read-order tests for the claimed-record merge-gate gather step."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

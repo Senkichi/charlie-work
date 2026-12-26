@@ -1,3 +1,16 @@
+"""A rework worker's ``pr_body``/``pr_comment`` is applied on EVERY dead-worker-with-PR route (#2826).
+
+The rework brief promises "the orchestrator applies them to the PR for you", but the
+sweep queued the apply only inside ``_completed_outcome`` -- reached solely from the
+same-head branches. The head-changed route, the unreviewed route and the drift
+fallback never read the outcome, so the edit was dropped without an event and the
+reviewer read the stale body (the sibling-repo incident that motivated #2826).
+
+Beds are the shared ``_dead_worker_rework_bed`` family; the helper below only adds the
+head-changed / unreviewed / drift variants the existing characterization module keeps
+private. Dates are derived from ``datetime.now`` -- never literals.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -30,7 +43,7 @@ from charlie_work.host.fakes import FakeClock
 from charlie_work.instrumentation import query_events
 from charlie_work.state import PASSIVE_OPEN_STATUS, load_state, save_state
 
-OLD_HEAD = "abc123"
+OLD_HEAD = "abc123"  # the head the bed's verdict was recorded at
 NEW_HEAD = "def456"
 BODY = "Closes #207\n\nCorrected PR body per review."
 COMMENT = "Reviewer: the body now documents the verification."
@@ -61,6 +74,8 @@ def _payload(head: str, **fields: Any) -> dict[str, Any]:
 
 @dataclass
 class ReviewSpy:
+    """A ``review_callback`` that records what the PR looked like when it was called."""
+
     gh: Any
     paths: Any
     ok: bool = True
@@ -95,6 +110,7 @@ def _unreviewed(tmp_path: Path, config: OrchestratorConfig, *, decision: str = "
 
 
 def _bed(tmp_path: Path, route: str, *, every_route: bool = True):
+    """``(config, paths, gh, live_head)`` for one terminal branch of ``with_pr_flow``."""
     config = _config(every_route=every_route)
     if route == "head_changed":
         config, paths, gh, _ = _dead_worker_rework_bed(tmp_path, config=config)
@@ -110,6 +126,8 @@ def _bed(tmp_path: Path, route: str, *, every_route: bool = True):
         return config, paths, gh, OLD_HEAD
     config, paths, gh = _unreviewed(tmp_path, config)
     if route == "drift":
+        # The label edge is refused, so the unreviewed advance falls back to the
+        # ``dead_worker_unsafe_to_auto_reset`` drift -- the flow's last branch.
         gh.remove_issue_label = lambda number, label: False  # type: ignore[method-assign]
     return config, paths, gh, OLD_HEAD
 
@@ -152,6 +170,11 @@ def _assert_applied_once(paths: Any, gh: Any, head: str) -> None:
     assert load_state(paths.state_file)["rework_outcome_applied_heads"]["207"] == head
 
 
+# ---------------------------------------------------------------------------
+# Criterion 1: head-changed route applies BEFORE review()
+# ---------------------------------------------------------------------------
+
+
 def test_head_changed_route_applies_once_before_review(tmp_path: Path, monkeypatch) -> None:
     config, paths, gh, head = _bed(tmp_path, "head_changed")
     _write_outcome(paths, tmp_path, _payload(head))
@@ -161,10 +184,16 @@ def test_head_changed_route_applies_once_before_review(tmp_path: Path, monkeypat
 
     _assert_applied_once(paths, gh, head)
     assert spy.calls == [100]
+    # Call order: the body edit, the comment and the head record all precede review().
     assert spy.seen == [{"pr_edits": 1, "pr_comments": 1, "applied_head": head}]
     assert issue_entry(paths, 207)["status"] == "reviewing"
     (routed,) = events_of(paths, "orphaned_worker_routed_to_review")
     assert routed["payload"]["reason"] == "dead_worker_with_head_change"
+
+
+# ---------------------------------------------------------------------------
+# Criterion 2: unreviewed route applies; advance-to-pr-open is unchanged
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("decision", ["absent", "pending"])
@@ -187,6 +216,11 @@ def test_unreviewed_route_applies_and_still_advances_to_pr_open(
     assert (207, config.labels.pr_open) in gh.labels_added
 
 
+# ---------------------------------------------------------------------------
+# Criterion 3: same-head regression -- one apply, not two
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.parametrize("route", ["same_head_request_changes", "same_head_approved"])
 def test_same_head_route_still_applies_exactly_once(
     tmp_path: Path, monkeypatch, route: str
@@ -203,10 +237,17 @@ def test_same_head_route_still_applies_exactly_once(
     assert routed["payload"]["reason"] == "dead_worker_completed_outcome"
 
 
+# ---------------------------------------------------------------------------
+# Criterion 4: a second pass over the same state neither re-edits nor re-posts
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.parametrize("route", ["head_changed", "drift"])
 def test_second_pass_does_not_reapply(tmp_path: Path, monkeypatch, route: str) -> None:
     config, paths, gh, head = _bed(tmp_path, route)
     _write_outcome(paths, tmp_path, _payload(head))
+    # A refused review (head-changed) / refused label edge (drift) leaves the issue
+    # ``dispatched`` so the second sweep pass really sees the same state again.
     spy = ReviewSpy(gh, paths, ok=False)
 
     for _ in range(2):
@@ -214,6 +255,11 @@ def test_second_pass_does_not_reapply(tmp_path: Path, monkeypatch, route: str) -
 
     assert issue_entry(paths, 207)["status"] == "dispatched"
     _assert_applied_once(paths, gh, head)
+
+
+# ---------------------------------------------------------------------------
+# Criterion 5: guards are unchanged on the newly covered routes
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("route", ["head_changed", "unreviewed"])
@@ -266,6 +312,7 @@ def test_outcome_written_before_the_dispatch_is_never_applied(
     tmp_path: Path, monkeypatch, route: str
 ) -> None:
     config, paths, gh, head = _bed(tmp_path, route)
+    # The bed dispatched an hour ago; a file from three hours ago is a prior round's.
     _write_outcome(paths, tmp_path, _payload(head), mtime=datetime.now(UTC) - timedelta(hours=3))
 
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head)
@@ -296,6 +343,11 @@ def test_outcome_with_neither_field_mutates_nothing_but_records_the_head(
     assert load_state(paths.state_file)["rework_outcome_applied_heads"]["207"] == head
 
 
+# ---------------------------------------------------------------------------
+# Criterion 6: a transient gh failure holds the head-changed review route
+# ---------------------------------------------------------------------------
+
+
 def test_transient_edit_failure_holds_the_review_route_until_the_apply_lands(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -320,7 +372,7 @@ def test_transient_edit_failure_holds_the_review_route_until_the_apply_lands(
     assert "502" in failed["payload"]["error"]
     (failed_row,) = query_events(paths.state_file, kind="rework_outcome_apply_failed")
     assert failed_row["level"] == "warning"
-    assert spy.calls == []
+    assert spy.calls == []  # held: the reviewer must not see the stale body
     assert issue_entry(paths, 207)["status"] == "dispatched"
     assert _applied_events(paths) == []
     assert gh.pr_edits == []
@@ -340,9 +392,21 @@ def _fail_every_pr_edit(gh: Any) -> None:
     gh.pr_edit = failing_edit  # type: ignore[method-assign]
 
 
+# ---------------------------------------------------------------------------
+# Criterion 6b: a held head-changed route is bounded by the #654 backstop
+# ---------------------------------------------------------------------------
+
+
 def test_held_head_changed_route_anchors_the_dead_dispatched_backstop(
     tmp_path: Path, monkeypatch, fake_host
 ) -> None:
+    """An apply that can never land ends in the reap; it does not hold the issue forever.
+
+    A held route writes no drift of its own, so ``_head_changed`` anchors
+    ``orphan_drift_at`` itself. Time moves only through the clock port: the anchor is
+    written by the sweep (never seeded here), is not re-armed by a later pass, and the
+    reap fires once ``dead_dispatched_reap_minutes`` have passed since it.
+    """
     clock = FakeClock(datetime.now(UTC))
     fake_host(clock=clock)
     anchored_at = format_utc(clock.now())
@@ -353,7 +417,7 @@ def test_held_head_changed_route_anchors_the_dead_dispatched_backstop(
 
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head, review=spy)
 
-    assert spy.calls == []
+    assert spy.calls == []  # held: the apply failed, the reviewer must not see the stale body
     entry = issue_entry(paths, 207)
     assert entry["status"] == "dispatched"
     assert entry["orphan_drift_at"] == anchored_at
@@ -362,9 +426,9 @@ def test_held_head_changed_route_anchors_the_dead_dispatched_backstop(
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head, review=spy)
 
     assert spy.calls == []
-    assert len(events_of(paths, "rework_outcome_apply_failed")) == 2
-    assert issue_entry(paths, 207)["orphan_drift_at"] == anchored_at
-    assert events_of(paths, "dead_dispatched_worker_reaped") == []
+    assert len(events_of(paths, "rework_outcome_apply_failed")) == 2  # still held, retried
+    assert issue_entry(paths, 207)["orphan_drift_at"] == anchored_at  # not re-stamped
+    assert events_of(paths, "dead_dispatched_worker_reaped") == []  # inside the window
 
     clock.advance(config.watchdog.dead_dispatched_reap_minutes * 60)
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head, review=spy)
@@ -375,13 +439,14 @@ def test_held_head_changed_route_anchors_the_dead_dispatched_backstop(
     entry = issue_entry(paths, 207)
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "dead_dispatched_worker_reap"
-    assert spy.calls == []
+    assert spy.calls == []  # never reviewed the stale body
 
 
 @pytest.mark.parametrize("control", ["kill_switch_off", "no_outcome"])
 def test_head_changed_route_that_is_not_held_stamps_no_anchor(
     tmp_path: Path, monkeypatch, control: str
 ) -> None:
+    """The anchor belongs to a HELD route only: a review that proceeds writes no drift."""
     config, paths, gh, head = _bed(
         tmp_path, "head_changed", every_route=control != "kill_switch_off"
     )
@@ -391,11 +456,16 @@ def test_head_changed_route_that_is_not_held_stamps_no_anchor(
 
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head, review=spy)
 
-    assert spy.calls == [100]
+    assert spy.calls == [100]  # not held
     entry = issue_entry(paths, 207)
     assert entry["status"] == "reviewing"
     assert entry.get("orphan_drift_at") is None
     assert gh.pr_edits == []
+
+
+# ---------------------------------------------------------------------------
+# Criterion 8: branch-coverage guard -- every terminal branch carries an apply
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("route", ROUTES)
@@ -408,6 +478,11 @@ def test_every_terminal_branch_of_with_pr_flow_applies_the_outcome(
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head, review=ReviewSpy(gh, paths))
 
     _assert_applied_once(paths, gh, head)
+
+
+# ---------------------------------------------------------------------------
+# Criterion 9: kill switch -- False reproduces the pre-#2826 routing exactly
+# ---------------------------------------------------------------------------
 
 
 def test_default_applies_the_outcome_on_every_route() -> None:
@@ -424,7 +499,7 @@ def test_kill_switch_off_head_changed_route_reviews_without_applying(
 
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=head, review=spy)
 
-    assert spy.calls == [100]
+    assert spy.calls == [100]  # not held: today's behaviour
     assert gh.pr_edits == []
     assert gh.pr_comments_posted == []
     assert _applied_events(paths) == []
@@ -459,9 +534,15 @@ def test_kill_switch_off_same_head_route_still_applies_once(
     assert spy.seen == [{"pr_edits": 1, "pr_comments": 1, "applied_head": head}]
 
 
+# ---------------------------------------------------------------------------
+# Criterion 12: replay of the #2826 incident shapes on one issue, in order
+# ---------------------------------------------------------------------------
+
+
 def test_replay_incident_three_rounds_apply_once_per_distinct_head(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Round 1 head-changed, rounds 2 and 3 unreviewed: three applies, one per head."""
     config, paths, gh, _ = _dead_worker_rework_bed(tmp_path, config=_config())
     gh.issues[-1]["labels"] = [{"name": config.labels.in_progress}]
     gh.prs[0].update({"mergeStateStatus": "CLEAN", "state": "OPEN"})
@@ -469,12 +550,15 @@ def test_replay_incident_three_rounds_apply_once_per_distinct_head(
 
     heads = ("c0ffee1", "c0ffee2", "c0ffee3")
 
+    # Round 1: the verdict is at abc123, the worker pushed c0ffee1 -> head-changed route.
     gh.prs[0]["headRefOid"] = heads[0]
     _write_outcome(paths, tmp_path, _payload(heads[0], pr_body=f"{BODY}\n\nround 1"))
     _sweep(tmp_path, paths, config, gh, monkeypatch, remote_head=heads[0], review=spy)
     assert issue_entry(paths, 207)["status"] == "reviewing"
     assert spy.seen == [{"pr_edits": 1, "pr_comments": 1, "applied_head": heads[0]}]
 
+    # Rounds 2 and 3: no verdict on the new head (the review packet was voided), so the
+    # next dead worker lands on the unreviewed route.
     for round_no, head in ((2, heads[1]), (3, heads[2])):
         state = load_state(paths.state_file)
         state["prs"]["100"] = {"reviewed_head_sha": None}

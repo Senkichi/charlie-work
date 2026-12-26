@@ -1,3 +1,16 @@
+"""Tests for the ``git_identity`` preflight check (issue #1950).
+
+A repo-local ``user.email``/``user.name`` that differs from the global
+identity poisons every commit in every worktree of the checkout -- the live
+``.git/config`` gained ``user.email = t@t`` and two days of worker commits
+carried it. The check refuses the pass until the override is unset (fatal
+by default) so no misattributed commit is minted.
+
+Split out of ``test_preflight.py`` to keep that module under the 800-line
+file-size cap; ``_paths``/``_disk_usage_free`` are duplicated deliberately
+so both files stay self-contained.
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -39,6 +52,7 @@ def _disk_usage_free(free_bytes: int):
 
 
 def _fixed_probe(probe: GitIdentityProbe):
+    """Return a ``git_identity_probe`` callable yielding *probe*."""
     return lambda _root: probe
 
 
@@ -57,6 +71,10 @@ def _git_identity_check(paths: PreflightPaths, probe: GitIdentityProbe, cfg: Pre
 def test_run_preflight_appends_git_identity_after_original_checks(
     tmp_path: Path,
 ) -> None:
+    """``git_identity`` runs fifth, appended after the original four checks
+    -- the prefix order itself is covered by ``test_preflight.py``'s
+    ordering test (its leaf name predates this check and is load-bearing
+    for the collect-only gate)."""
     paths = _paths(tmp_path)
     result, _ = _git_identity_check(paths, GitIdentityProbe(), PreflightConfig())
     assert [c.name for c in result.checks] == [
@@ -81,6 +99,7 @@ def test_git_identity_ok_when_no_repo_local_override(tmp_path: Path) -> None:
 
 
 def test_git_identity_fails_on_divergent_repo_local_email(tmp_path: Path) -> None:
+    """The incident shape: a local `user.email` shadowing the global identity."""
     paths = _paths(tmp_path)
     result, check = _git_identity_check(
         paths,
@@ -95,6 +114,7 @@ def test_git_identity_fails_on_divergent_repo_local_email(tmp_path: Path) -> Non
     assert check.fatal is True
     assert result.ok is False
     assert result.fatal_failures == (check,)
+    # Detail must name the key and both values (operator-actionable).
     assert "user.email" in check.detail
     assert "t@t" in check.detail
     assert "op@users.noreply.github.com" in check.detail
@@ -118,6 +138,8 @@ def test_git_identity_fails_on_divergent_repo_local_name(tmp_path: Path) -> None
 
 
 def test_git_identity_fails_when_local_set_but_global_unset(tmp_path: Path) -> None:
+    """A repo-local identity with no global to fall back to is the same
+    drift: commits carry the local pin, not the operator's identity."""
     paths = _paths(tmp_path)
     result, check = _git_identity_check(
         paths,
@@ -131,6 +153,8 @@ def test_git_identity_fails_when_local_set_but_global_unset(tmp_path: Path) -> N
 
 
 def test_git_identity_ok_when_local_override_matches_global(tmp_path: Path) -> None:
+    """A redundant-but-equal local restatement is not the drift: commits
+    carry the same identity either way."""
     paths = _paths(tmp_path)
     result, check = _git_identity_check(
         paths,
@@ -147,6 +171,9 @@ def test_git_identity_ok_when_local_override_matches_global(tmp_path: Path) -> N
 
 
 def test_git_identity_probe_error_is_inert(tmp_path: Path) -> None:
+    """A probe failure (not a git repo, missing git binary) must not refuse
+    the pass -- the drift this check catches is durable and will still be
+    there on the next measurable pass."""
     paths = _paths(tmp_path)
     result, check = _git_identity_check(
         paths,
@@ -159,6 +186,8 @@ def test_git_identity_probe_error_is_inert(tmp_path: Path) -> None:
 
 
 def test_git_identity_respects_config_fatal_override(tmp_path: Path) -> None:
+    """`runtime.preflight.git_identity_fatal: false` downgrades the refusal
+    to a tripwire event while the pass proceeds."""
     paths = _paths(tmp_path)
     result, check = _git_identity_check(
         paths,
@@ -172,6 +201,8 @@ def test_git_identity_respects_config_fatal_override(tmp_path: Path) -> None:
 
 
 def test_git_identity_refusal_emits_loop_refused_preflight_event(tmp_path: Path) -> None:
+    """The triage's "emits an event" arm: a fatal git_identity failure goes
+    through emit_preflight_refusal -> the `loop_refused_preflight` event."""
     state_path = tmp_path / "state.json"
     state_path.write_text("{}", encoding="utf-8")
     check = PreflightCheck(
@@ -190,7 +221,11 @@ def test_git_identity_refusal_emits_loop_refused_preflight_event(tmp_path: Path)
     assert events[0]["level"] == "error"
 
 
+# --- real-git acceptance shape (issue #1950 triage AC) ---------------------
+
+
 def _git(repo: Path, *args: str) -> None:
+    """Run a git command in *repo*, raising on failure."""
     subprocess.run(
         ["git", *args],
         cwd=str(repo),
@@ -210,6 +245,8 @@ def _init_git_repo(tmp_path: Path) -> Path:
 
 
 def _pin_global_identity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Point the probe's ``--global`` reads at a fixture file so the
+    comparison never depends on the host's real ~/.gitconfig."""
     global_config = tmp_path / "global.gitconfig"
     global_config.write_text(
         "[user]\n\tname = Test Operator\n\temail = operator@example.test\n",
@@ -228,9 +265,10 @@ def _git_repo_paths(repo: Path) -> PreflightPaths:
 def test_git_identity_fails_on_real_repo_with_local_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Acceptance: a tmp repo carrying `git config user.email t@t` fails."""
     _pin_global_identity(tmp_path, monkeypatch)
     repo = _init_git_repo(tmp_path)
-    _git(repo, "config", "user.email", "t@t")
+    _git(repo, "config", "user.email", "t@t")  # writes the --local scope
     paths = _git_repo_paths(repo)
 
     result = run_preflight(
@@ -252,6 +290,7 @@ def test_git_identity_fails_on_real_repo_with_local_override(
 def test_git_identity_passes_on_real_repo_without_local_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Acceptance: a tmp repo with no repo-local override passes."""
     _pin_global_identity(tmp_path, monkeypatch)
     repo = _init_git_repo(tmp_path)
     paths = _git_repo_paths(repo)
@@ -270,7 +309,10 @@ def test_git_identity_passes_on_real_repo_without_local_override(
 
 
 def test_git_identity_ok_on_non_git_directory(tmp_path: Path) -> None:
-    paths = _paths(tmp_path)
+    """The default probe fails inert when repo_root is not a git checkout
+    (git exits non-1 nonzero) -- no false refusal from a guard that cannot
+    measure."""
+    paths = _paths(tmp_path)  # repo_root is a plain dir, no .git
     result = run_preflight(
         paths,
         PreflightConfig(),

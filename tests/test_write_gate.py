@@ -1,3 +1,19 @@
+"""Tests for ``charlie_work.write_gate`` (issue #1264, W6 PR1; kill_process
+added W6 PR3, R6a).
+
+Covers the design doc's §8 test plan items 1-5: frozen/immutability,
+construction/equality, dry_run=True zero-call/nothing-happened behavior for
+each of the 6 gated methods (5 from PR1 plus ``kill_process`` from PR3),
+dry_run=False exact passthrough (including auto-bound ``state_path``/
+``repo``), ``require_write_gate``'s raise-on-missing-gate contract, and that
+``OrchestratorApp.__init__`` constructs ``self.write_gate`` with fields
+matching its own ``dry_run``/``paths``/``repo_root``.
+
+All external effects (state.py/instrumentation.py/labels.py primitives) are
+monkeypatched at the module level ``write_gate.py`` looks them up at --
+no real GitHub, no real subprocess, no real file writes.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -21,11 +37,22 @@ def _gate(*, dry_run: bool) -> WriteGate:
     return WriteGate(dry_run=dry_run, state_path=STATE_PATH, repo=REPO)
 
 
+# ---------------------------------------------------------------------------
+# 1. Frozen/immutability -- repo idiom per tests/test_cli.py's CommandContext
+#    test (pytest.raises(FrozenInstanceError)).
+# ---------------------------------------------------------------------------
+
+
 def test_write_gate_is_frozen() -> None:
     gate = _gate(dry_run=False)
     assert dataclasses.is_dataclass(gate)
     with pytest.raises(dataclasses.FrozenInstanceError):
         gate.dry_run = True  # type: ignore[misc]
+
+
+# ---------------------------------------------------------------------------
+# 2. Construction/equality -- default frozen-dataclass behavior.
+# ---------------------------------------------------------------------------
 
 
 def test_write_gate_construction_and_equality() -> None:
@@ -37,6 +64,13 @@ def test_write_gate_construction_and_equality() -> None:
     assert a.dry_run is True
     assert a.state_path == STATE_PATH
     assert a.repo == REPO
+
+
+# ---------------------------------------------------------------------------
+# 3. dry_run=True -- for each of the 5 methods, the underlying primitive is
+#    NEVER called (genuinely zero calls, not called-then-discarded), and the
+#    return value is the natural "nothing happened" value.
+# ---------------------------------------------------------------------------
 
 
 def test_save_state_dry_run_true_never_calls_primitive(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -94,6 +128,12 @@ def test_kill_process_dry_run_true_never_calls_primitive(monkeypatch: pytest.Mon
     result = gate.kill_process(99999)
     assert calls == []
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# 4. dry_run=False -- pure passthrough, exact args/kwargs, including the
+#    auto-bound state_path/repo the real _record_event applies today.
+# ---------------------------------------------------------------------------
 
 
 def test_save_state_dry_run_false_passes_through(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -243,13 +283,19 @@ def test_kill_process_dry_run_false_passes_through(monkeypatch: pytest.MonkeyPat
 
     def fake_kill_orphan_pid(pid):
         calls.append(pid)
-        return None
+        return None  # the real primitive is best-effort and always returns None
 
     monkeypatch.setattr(write_gate, "kill_orphan_pid", fake_kill_orphan_pid)
     gate = _gate(dry_run=False)
     result = gate.kill_process(99999)
     assert calls == [99999]
     assert result is None
+
+
+# ---------------------------------------------------------------------------
+# 5. require_write_gate -- raises on None and on wrong type, returns a real
+#    gate unchanged.
+# ---------------------------------------------------------------------------
 
 
 def test_require_write_gate_raises_on_none() -> None:
@@ -259,12 +305,20 @@ def test_require_write_gate_raises_on_none() -> None:
 
 def test_require_write_gate_raises_on_wrong_type() -> None:
     with pytest.raises(TypeError, match="write_gate is required"):
-        require_write_gate(False)
+        require_write_gate(False)  # e.g. a caller accidentally passes dry_run itself
 
 
 def test_require_write_gate_returns_real_gate_unchanged() -> None:
     gate = _gate(dry_run=True)
     assert require_write_gate(gate) is gate
+
+
+# ---------------------------------------------------------------------------
+# OrchestratorApp.__init__ wiring -- reuses the lightweight construction
+# pattern from tests/_helpers.py's _cross_family_app (a real git repo is
+# not required: OrchestratorApp only touches git when self.gh is the real
+# GitHub class, and FakeGitHub is not that).
+# ---------------------------------------------------------------------------
 
 
 def test_orchestrator_app_constructs_write_gate(tmp_path: Path) -> None:
@@ -285,7 +339,21 @@ def test_orchestrator_app_write_gate_dry_run_false(tmp_path: Path) -> None:
     assert app.write_gate.dry_run == app.dry_run
 
 
+# ---------------------------------------------------------------------------
+# Issue #1324: _record_event centralized onto WriteGate. The forwarding
+# wrapper's body now calls self.write_gate.record_event(...) instead of a
+# bare append_event, so every one of its ~70 call sites is dry-run-gated by
+# construction. These tests verify the centralized gate directly: under
+# dry_run=True, _record_event must perform zero writes to events.db and
+# zero mutation of the in-memory event ring; under dry_run=False it must
+# dual-write as before (events.db row + state.json ring entry).
+# ---------------------------------------------------------------------------
+
+
 def test_record_event_dry_run_true_writes_nothing(tmp_path: Path) -> None:
+    """Issue #1324: _record_event under dry_run=True must not write to
+    events.db or append to the state.json event ring -- the WriteGate
+    invariant ('no event at all under dry-run')."""
     from charlie_work.instrumentation import event_counts_by_kind
     from charlie_work.state import empty_state, save_state
 
@@ -310,6 +378,9 @@ def test_record_event_dry_run_true_writes_nothing(tmp_path: Path) -> None:
 
 
 def test_record_event_dry_run_false_writes_as_before(tmp_path: Path) -> None:
+    """Issue #1324: _record_event under dry_run=False must still dual-write
+    (events.db row + state.json ring entry) -- the gate is a pure
+    passthrough when dry_run is False."""
     from charlie_work.instrumentation import event_counts_by_kind
     from charlie_work.state import empty_state, save_state
 

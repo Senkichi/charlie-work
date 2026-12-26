@@ -1,3 +1,10 @@
+"""Builders and a driver for the dead-worker sweep decision-table tests.
+
+``decide`` is pure, so a scenario is: build :class:`SweepFacts`, answer each
+request the plan asks for from a mapping, and read the trace. Hoisted here (the
+``tests/_*.py`` convention) so test modules never import each other.
+"""
+
 from __future__ import annotations
 
 import copy
@@ -52,6 +59,7 @@ def make_facts(
     stamp: str = STAMP,
     now: datetime = NOW,
 ) -> SweepFacts:
+    """Facts for ``phase``; ``locked`` is a deepcopy of ``state`` for lock/post."""
     pid_alive = (
         dict(alive)
         if alive is not None
@@ -79,7 +87,7 @@ def for_phase(facts: SweepFacts, phase: str) -> SweepFacts:
     return replace(facts, phase=phase, locked=locked)  # type: ignore[arg-type]
 
 
-Answer = Any
+Answer = Any  # a result value, or a callable(request) -> result
 
 
 @dataclass(frozen=True)
@@ -117,6 +125,12 @@ def drive(
     max_rounds: int = 200,
     on_round: Callable[[SweepPlan], None] | None = None,
 ) -> Trace:
+    """Run ``decide`` to a fixed point, answering each request from ``answers``.
+
+    ``answers`` maps an exact request or a request type to a result value (or a
+    callable taking the request). ``observed`` is shared across phases by the
+    caller, as the shell does.
+    """
     seen: list[Any] = []
     observed = {} if observed is None else observed
     plan = decide(facts, observed)
@@ -136,6 +150,7 @@ def drive(
 def drive_all_phases(
     pre_facts: SweepFacts, answers: Mapping[Any, Answer]
 ) -> tuple[Trace, Trace | None, Trace | None]:
+    """Pre, then lock, then post, sharing one ``observed`` map like the shell."""
     from charlie_work.dead_worker_sweep.model import FetchOpenPrs
 
     observed: dict[Any, Any] = {}
@@ -149,10 +164,12 @@ def drive_all_phases(
 
 @dataclass(frozen=True)
 class ReapRun:
+    """Result of one timed-backstop (#654) decision for a single dead entry."""
+
     reaped: bool
     events: tuple[tuple[str, Mapping[str, Any]], ...]
     commits: tuple[Any, ...]
-    entry: Mapping[str, Any]
+    entry: Mapping[str, Any]  # the draft after the flow: re-arm mutations land here
 
 
 def run_reap(
@@ -168,6 +185,12 @@ def run_reap(
     exit_code: int | None = None,
     issue_details: Mapping[int, Mapping[str, Any]] | None = None,
 ) -> ReapRun:
+    """Drive ``reap_flow`` (the dead-dispatched backstop) for one dispatched entry.
+
+    Replaces direct calls to the old ``maybe_reap_dead_dispatched_worker``: the
+    decision is pure, so the row is "given this entry, PR, throttle window and
+    clock, the backstop escalates / re-arms / defers / stays quiet".
+    """
     from charlie_work.dead_worker_sweep.decide_common import Draft, LockAcc, run_flow
     from charlie_work.dead_worker_sweep.decide_reap import reap_flow
     from charlie_work.dead_worker_sweep.model import (

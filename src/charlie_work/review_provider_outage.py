@@ -1,3 +1,16 @@
+"""Provider-outage handling for a dead reviewer session (issue #1808).
+
+A reviewer whose terminal ``result`` event is a provider-side ``api_error``
+(429/500/502/503/529) died because the provider was unavailable, not because
+the PR's review failed. Counting it toward ``max_review_dispatch_attempts``
+walked six PRs across five repos to escalation inside one 35-minute outage.
+
+Split out of ``stalled_review_reap`` (whose line count is pinned by a band
+test) so the stalled-review sweep only classifies and delegates. The sweep's
+fleet-backoff writer is injected as ``arm_backoff`` -- it lives in that module,
+which imports this one.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -11,6 +24,8 @@ from .verdict_parsing import _extract_terminating_cause
 from .worker import WorkerView
 from .write_gate import WriteGate
 
+# ``arm_backoff(state) -> (new_state, quota_record)``: arms the fleet-wide
+# exponential reviewer probe backoff.
 ArmBackoff = Callable[[dict[str, Any]], tuple[dict[str, Any], dict[str, Any]]]
 
 
@@ -20,10 +35,21 @@ class ProviderApiErrorOutcome(NamedTuple):
     backoff_armed: bool
 
 
+# Provider-side ``api_error`` statuses that mean "the provider was unavailable
+# or rate-limiting", never "this PR's review failed". 429 is a rate/quota
+# signal (the 2026-09-24 overnight storm); 500/502/503/529 are the 2026-09-22
+# outage. 400/401 etc. are NOT here: those point at the request or credentials
+# and keep counting toward the per-PR attempt cap.
 PROVIDER_API_ERROR_STATUSES: frozenset[int] = frozenset({429, 500, 502, 503, 529})
 
 
 def provider_api_error_status(cause: dict[str, Any]) -> int | None:
+    """The provider-outage HTTP status in a terminating ``cause``, else ``None``.
+
+    Reads the ``result`` event fields ``_extract_terminating_cause`` captured:
+    ``terminal_reason == "api_error"`` with ``api_error_status`` in
+    ``PROVIDER_API_ERROR_STATUSES``.
+    """
     if cause.get("terminal_reason") != "api_error":
         return None
     status = cause.get("api_error_status")
@@ -33,10 +59,17 @@ def provider_api_error_status(cause: dict[str, Any]) -> int | None:
 
 
 def session_api_error_status(log_path: Path) -> int | None:
+    """The provider-outage status that ended THIS session, else ``None``.
+
+    Reads only the session's own tee'd stream-json log: the per-PR events
+    sidecar may belong to an earlier round.
+    """
     return provider_api_error_status(_extract_terminating_cause(log_path, log_path))
 
 
 def _probe_cleared_since_death(state: dict[str, Any], log_mtime_dt: datetime | None) -> bool:
+    """True when a probe cleared the quota gate after the session's last log
+    write -- the provider has since recovered, so re-arming would re-poison it."""
     cleared = reviewer_quota_last_probe_cleared_at(state)
     if not cleared or log_mtime_dt is None:
         return False
@@ -61,6 +94,15 @@ def apply_provider_api_error(
     arm_backoff: ArmBackoff,
     backoff_armed: bool,
 ) -> ProviderApiErrorOutcome:
+    """Disposition a dead reviewer that ended on a provider ``api_error``.
+
+    Within ``max_consecutive_review_api_errors`` consecutive deaths on the PR:
+    roll the claim back and give the attempt back, and (once per sweep, unless
+    a probe already cleared since the death) arm the fleet-wide backoff and
+    emit one ``review_provider_outage`` warning. Past the bound the death is a
+    counted failure so a persistent per-PR poison still converges on the
+    attempt cap. ``backoff_armed`` is the sweep's once-per-sweep latch.
+    """
     pr_state = state["prs"].get(pr_key, {})
     change = step(
         pr_state,

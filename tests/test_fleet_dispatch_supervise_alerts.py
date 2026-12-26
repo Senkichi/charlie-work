@@ -1,3 +1,10 @@
+"""Supervisor health-alert tests: zero-pass streak and repair digests.
+
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1) --
+bodies are verbatim relocations; shared helpers and the autouse hermeticity
+fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -158,11 +165,19 @@ def test_run_fleet_supervise_zero_pass_streak_never_fires_with_empty_registry(
     from charlie_work.fleet_dispatch import WatchdogProbe
 
     mock_lock.return_value = MagicMock()
+    # Issue #604: every cycle exits via the self-deploy HEAD-moved break,
+    # which now probes the watchdog scheduled task. Mock it to ``armed=None``
+    # (unknown) so every cycle stays hermetic -- no real ``schtasks``
+    # subprocess call, no coupling to the live state of the
+    # ``charlie-fleet-pass`` task -- and the alert path (which fires only on
+    # a confirmed ``armed=False``) is not exercised here. The dedicated
+    # watchdog-alert tests cover that path.
     mock_probe.return_value = WatchdogProbe(armed=None, detail="not probed (mocked)")
 
     fleet_dir = tmp_path / "fleet"
     isolated_root = tmp_path / "orchestrator-root"
     isolated_root.mkdir()
+    # Deliberately no _make_fleet_json call: the registry is empty.
 
     monkeypatch.setattr("charlie_work.fleet_dispatch.orchestrator_root", lambda: isolated_root)
     monkeypatch.setattr(
@@ -172,6 +187,10 @@ def test_run_fleet_supervise_zero_pass_streak_never_fires_with_empty_registry(
             pulled=True,
             changed=True,
             synced=False,
+            # run_fleet_supervise's restart gate reads head_changed, NOT
+            # from_sha != to_sha (#853). Without this the simulated HEAD move
+            # is a no-op, the supervisor never exits for a watchdog restart,
+            # and this test stops exercising the #851 shape it is named for.
             head_changed=True,
             from_sha="a" * 12,
             to_sha="b" * 12,
@@ -218,10 +237,28 @@ def test_run_fleet_supervise_zero_pass_streak_replays_851_outage_shape(
     monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
-    """Issue #855 acceptance criterion 7: replay the #851 outage shape."""
+    """Issue #855 acceptance criterion 7: replay the #851 outage shape.
+
+    N consecutive supervisor *process* restarts -- each modeled as a
+    separate ``run_fleet_supervise()`` call, exactly like the Task Scheduler
+    watchdog relaunching the process every cycle -- every one exiting via
+    the self-deploy HEAD-moved break before ``fleet_loop`` ever runs: exit
+    code 0 every cycle, ``repo_passes == 0`` every cycle (the log line the
+    issue's evidence quotes: "1 pass(es) ... 0 repo pass(es)"), despite a
+    repo being registered in the fleet. Exactly one
+    ``supervisor_zero_pass_alarm`` must fire, at the cycle the persisted
+    streak reaches the configured threshold (3) -- not one per restart.
+    """
     from charlie_work.fleet_dispatch import WatchdogProbe
 
     mock_lock.return_value = MagicMock()
+    # Issue #604: every cycle exits via the self-deploy HEAD-moved break,
+    # which now probes the watchdog scheduled task. Mock it to ``armed=None``
+    # (unknown) so every cycle stays hermetic -- no real ``schtasks``
+    # subprocess call, no coupling to the live state of the
+    # ``charlie-fleet-pass`` task -- and the alert path (which fires only on
+    # a confirmed ``armed=False``) is not exercised here. The dedicated
+    # watchdog-alert tests cover that path.
     mock_probe.return_value = WatchdogProbe(armed=None, detail="not probed (mocked)")
 
     fleet_dir = tmp_path / "fleet"
@@ -231,6 +268,9 @@ def test_run_fleet_supervise_zero_pass_streak_replays_851_outage_shape(
     repo_root.mkdir()
     _make_fleet_json(tmp_path, fleet_dir, {"owner/repo": {"repo_root": str(repo_root)}})
 
+    # Isolate orchestrator_root() so the streak counter and alarm event
+    # land under an ephemeral tmp_path state dir, never the real checkout
+    # this test suite runs from.
     monkeypatch.setattr("charlie_work.fleet_dispatch.orchestrator_root", lambda: isolated_root)
 
     cfg = OrchestratorConfig(
@@ -243,6 +283,9 @@ def test_run_fleet_supervise_zero_pass_streak_replays_851_outage_shape(
     )
     mock_load_config.return_value = cfg
 
+    # Every self_deploy call reports a HEAD move -> run_fleet_supervise
+    # exits (break) right after pass 1, before ever reaching fleet_loop this
+    # process's lifetime.
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.self_deploy",
         lambda _repo_root, **_kwargs: SelfDeployResult(
@@ -250,6 +293,10 @@ def test_run_fleet_supervise_zero_pass_streak_replays_851_outage_shape(
             pulled=True,
             changed=True,
             synced=False,
+            # run_fleet_supervise's restart gate reads head_changed, NOT
+            # from_sha != to_sha (#853). Without this the simulated HEAD move
+            # is a no-op, the supervisor never exits for a watchdog restart,
+            # and this test stops exercising the #851 shape it is named for.
             head_changed=True,
             from_sha="a" * 12,
             to_sha="b" * 12,
@@ -270,6 +317,7 @@ def test_run_fleet_supervise_zero_pass_streak_replays_851_outage_shape(
         assert result.ok is True
         assert result.data["passes"] == 1
         assert result.data["total_repo_passes"] == 0
+        # fleet_loop must never run -- every cycle exits before reaching it.
         assert mock_fleet_loop.call_count == 0
 
         alarms = query_events(state_path, kind="supervisor_zero_pass_alarm")
@@ -299,6 +347,13 @@ def test_run_fleet_supervise_zero_pass_streak_resets_after_repo_work(
     from charlie_work.fleet_dispatch import WatchdogProbe
 
     mock_lock.return_value = MagicMock()
+    # Issue #604: the zero-repo-pass cycles exit via the self-deploy
+    # HEAD-moved break, which now probes the watchdog scheduled task. Mock
+    # it to ``armed=None`` (unknown) so every cycle stays hermetic -- no
+    # real ``schtasks`` subprocess call, no coupling to the live state of
+    # the ``charlie-fleet-pass`` task -- and the alert path (which fires
+    # only on a confirmed ``armed=False``) is not exercised here. The
+    # dedicated watchdog-alert tests cover that path.
     mock_probe.return_value = WatchdogProbe(armed=None, detail="not probed (mocked)")
 
     fleet_dir = tmp_path / "fleet"
@@ -326,6 +381,10 @@ def test_run_fleet_supervise_zero_pass_streak_resets_after_repo_work(
         pulled=True,
         changed=True,
         synced=False,
+        # run_fleet_supervise's restart gate reads head_changed, NOT
+        # from_sha != to_sha (#853). Without this the simulated HEAD move
+        # is a no-op, the supervisor never exits for a watchdog restart,
+        # and this test stops exercising the #851 shape it is named for.
         head_changed=True,
         from_sha="a" * 12,
         to_sha="b" * 12,
@@ -335,6 +394,7 @@ def test_run_fleet_supervise_zero_pass_streak_resets_after_repo_work(
         ok=True, pulled=True, changed=False, synced=False, message="already up to date"
     )
 
+    # Two zero-repo-pass cycles (streak -> 2, below threshold 3).
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.self_deploy", lambda _repo_root, **_kwargs: head_moved
     )
@@ -345,6 +405,8 @@ def test_run_fleet_supervise_zero_pass_streak_resets_after_repo_work(
         )
     assert query_events(state_path, kind="supervisor_zero_pass_alarm") == []
 
+    # A cycle that actually performs repo work: self_deploy is a no-op, so
+    # the loop proceeds to fleet_loop, which reports one repo processed.
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.self_deploy", lambda _repo_root, **_kwargs: no_op
     )
@@ -355,6 +417,9 @@ def test_run_fleet_supervise_zero_pass_streak_resets_after_repo_work(
     )
     assert result.data["total_repo_passes"] == 1
 
+    # Two more zero-repo-pass cycles: if the streak had not reset, this
+    # would already be 4 (past threshold 3) and would have alarmed already;
+    # since it reset to 0, two more cycles land at 2 -- still below 3.
     monkeypatch.setattr(
         "charlie_work.fleet_dispatch.self_deploy", lambda _repo_root, **_kwargs: head_moved
     )

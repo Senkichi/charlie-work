@@ -1,3 +1,28 @@
+"""`gh` CLI adapter (ADR-0006): the kill-switch transport and the per-call
+fallback when the HTTP adapter cannot serve a request.
+
+Every API request is rendered as exactly one ``gh api`` invocation -- never a
+porcelain subcommand -- so this module is the single place that speaks gh's
+command language. ``{owner}``/``{repo}`` arrive already filled in by the
+guard, so the adapter never relies on gh's placeholder expansion. There is no
+``--paginate``: pagination happens above the adapters (``pagination.py``), and
+``--include`` combined with ``--paginate`` is ambiguous.
+
+Bodies travel on stdin (``--input -``), never as ``-f``/``-F`` fields, which
+sidesteps gh's type coercion of ``-F``, ``@file`` substitution and quoting
+traps. ``--include`` makes gh print the HTTP status line and headers before
+the body, so a non-2xx answer (gh exits 1) is still a ``Response`` and the
+rate-limit headers reach the budget observer.
+
+If gh printed no status line it failed before or without an HTTP exchange, and
+its stderr is classified into a ``TransportFailure`` using the shared marker
+sets (``failure_markers``). That text classification lives only here:
+translation at the seam.
+
+``_spawn`` is the sole ``subprocess.run`` in the GitHub layer. It keeps
+``no_console_window_kwargs()``, ``encoding="utf-8"`` and ``errors="replace"``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -27,6 +52,7 @@ Spawn = Callable[[list[str], str | None, Path, float], "subprocess.CompletedProc
 def _spawn(
     argv: list[str], stdin: str | None, cwd: Path, timeout: float
 ) -> "subprocess.CompletedProcess[str]":
+    """The one subprocess call for GitHub (moved from `_run_via_gh_subprocess`)."""
     extra: dict[str, object] = {} if stdin is None else {"input": stdin}
     return subprocess.run(
         argv,
@@ -43,6 +69,7 @@ def _spawn(
 
 
 def render_argv(request: Request) -> tuple[list[str], str | None]:
+    """The ``gh`` argv and stdin text for *request*."""
     if isinstance(request, CliRequest):
         return ["gh", *request.command.value], None
     if isinstance(request, GraphQLRequest):
@@ -67,6 +94,11 @@ def render_argv(request: Request) -> tuple[list[str], str | None]:
 
 
 def parse_include_output(stdout: str) -> tuple[int, tuple[tuple[str, str], ...], str] | None:
+    """Split ``gh api --include`` output into (status, headers, body).
+
+    ``None`` when no HTTP status line was printed. If gh followed a redirect
+    it prints each hop's header block; the last block before the body wins.
+    """
     text = stdout.lstrip("\r\n")
     status: int | None = None
     headers: list[tuple[str, str]] = []
@@ -90,6 +122,8 @@ def parse_include_output(stdout: str) -> tuple[int, tuple[tuple[str, str], ...],
 
 
 class GhAdapter:
+    """``Adapter`` implementation that shells out to ``gh api``."""
+
     name = "gh"
 
     def __init__(self, cwd: Path, *, spawn: Spawn | None = None) -> None:
@@ -97,7 +131,7 @@ class GhAdapter:
         self._spawn = spawn
 
     def send(self, request: Request, *, token: str | None, timeout: float) -> Outcome:
-        del token
+        del token  # gh resolves its own credentials
         try:
             argv, stdin = render_argv(request)
         except (TypeError, ValueError) as exc:

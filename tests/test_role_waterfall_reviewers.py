@@ -1,3 +1,13 @@
+"""Issue #2086: reviewer role chain, app level, through ``dispatch_reviews``.
+
+The reviewer launchers are replaced (``_REVIEW_LAUNCHERS``) by a recorder that
+writes the sidecar a real launch would, so each test asserts which harness,
+model, effort and config a launch was actually handed. The per-repo
+``reviewer_quota`` gate keeps its meaning for a length-1 chain (existing
+behavior, including the single-probe recovery); for a chained role a quota
+window the fleet ledger explains is covered and the fallback launches.
+"""
+
 from __future__ import annotations
 
 import json
@@ -23,9 +33,11 @@ from charlie_work.write_gate import WriteGate
 PRIMARY = RoleEntry("devin-shell", "swe-2")
 FALLBACK = RoleEntry("claude-code", "claude-sonnet-5-5", "high")
 CHAINED = ReviewerRoleConfig(harness=PRIMARY.harness, model=PRIMARY.model, fallbacks=(FALLBACK,))
-PRIMARY_ADAPTER = "devin"
+PRIMARY_ADAPTER = "devin"  # WorkerView.adapter_kind of the devin-shell harness
 SINGLE = ReviewerRoleConfig(harness=PRIMARY.harness, model=PRIMARY.model)
 
+
+# --- stalled-reviewer seeding (inlined: tests/ forbids cross-test imports) ---
 
 _SESSION_LIMIT_NOTICE = "You've hit your session limit · resets 4:40pm (America/Los_Angeles)"
 
@@ -39,6 +51,7 @@ def _hour_ago() -> str:
 
 
 def _seed_stalled(tmp_path: Path, pr_number: int):
+    """One dispatched reviewer whose recorded pid is dead."""
     repo_root = tmp_path / "repo"
     _init_git_repo(repo_root)
     reviews_dir = tmp_path / "reviews"
@@ -62,6 +75,7 @@ def _seed_stalled(tmp_path: Path, pr_number: int):
 
 
 def _write_session_limit_reviewer(reviews_dir: Path, pr_number: int, tmp_path: Path) -> Path:
+    """A dead claude-code reviewer whose log shows the session-limit notice."""
     log_path = reviews_dir / f"issue-{pr_number}-review.claude.log"
     log_path.write_text(_SESSION_LIMIT_NOTICE + "\n", encoding="utf-8")
     sidecar = {
@@ -253,6 +267,8 @@ def test_expired_restriction_returns_to_primary(
 def test_length_one_chain_ignores_the_ledger_and_keeps_probe_recovery(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Existing behavior: no fallbacks -> the ledger is never consulted, a quota
+    window defers until the probe window, and a ready probe launches one."""
     calls = _recorder(monkeypatch)
     _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=2))
     app = _app(tmp_path / "b", reviewer=SINGLE, n_prs=2)
@@ -298,6 +314,8 @@ def test_launch_time_quota_hit_restricts_the_entry_it_launched_on(
 
 
 def test_dead_fallback_reviewer_restricts_its_own_recorded_entry(tmp_path: Path) -> None:
+    """The stalled-review sweep classifies a dead reviewer by its sidecar and
+    restricts the (harness, model) stamped on it -- the fallback, not config."""
     repo_root, reviews_dir, config, state_file = _seed_stalled(tmp_path, 100)
     sidecar = _write_session_limit_reviewer(reviews_dir, 100, tmp_path)
     stamp = role_quota_ledger.session_stamp("reviewer", FALLBACK.harness, FALLBACK.model, 1)
@@ -311,6 +329,7 @@ def test_dead_fallback_reviewer_restricts_its_own_recorded_entry(tmp_path: Path)
     restrictions = role_quota_ledger.load_restrictions()
     assert set(restrictions) == {FALLBACK.key}
     assert _z(restrictions[FALLBACK.key]) == quota_until
+    # Issue #2279: the quota record carries the dead session's role entry.
     quota = load_state(state_file)["reviewer_quota"]
     assert (quota["harness"], quota["model"]) == FALLBACK.key
 
@@ -339,6 +358,9 @@ def _seed_quota_window(app: OrchestratorApp, until: datetime, **provenance: str 
 def test_reviewer_window_shorter_than_a_skipped_restriction_but_unexplained_still_defers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, provenance: dict[str, str | None]
 ) -> None:
+    """The primary's ledger restriction outlasts the per-repo window, which the
+    old timestamp-only check waved through; without quota provenance attributable
+    to the skipped primary it must still defer exactly as before #2086."""
     calls = _recorder(monkeypatch)
     _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b", n_prs=2)
@@ -354,6 +376,8 @@ def test_reviewer_window_shorter_than_a_skipped_restriction_but_unexplained_stil
 def test_reviewer_window_is_not_explained_by_a_later_unselected_entry(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Primary free, only the fallback restricted: nothing was skipped, so even a
+    stamped quota window on the primary's adapter keeps deferring."""
     calls = _recorder(monkeypatch)
     _restrict(FALLBACK, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b")
@@ -373,6 +397,9 @@ def test_reviewer_window_is_not_explained_by_a_later_unselected_entry(
 def test_reviewer_window_stamped_with_the_dead_fallbacks_entry_is_covered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Issue #2279, reviewer lane: B's quota window carries B's stamped
+    ``(harness, model)``, so once the primary's restriction lapsed the
+    window is covered by B's own ledger entry and A launches."""
     calls = _recorder(monkeypatch)
     _restrict(FALLBACK, datetime.now(UTC) + timedelta(hours=3))
     app = _app(tmp_path / "b")
@@ -394,7 +421,7 @@ def test_reviewer_window_stamped_with_the_dead_fallbacks_entry_is_covered(
 def test_launch_time_quota_hit_stamps_the_window_with_the_launched_adapter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=2))
+    _restrict(PRIMARY, datetime.now(UTC) + timedelta(hours=2))  # fallback (claude-code) launches
     _recorder(monkeypatch, error="Error: daily usage quota has been exhausted.")
     app = _app(tmp_path / "b")
 
@@ -417,4 +444,5 @@ def test_dead_reviewer_sweep_stamps_the_window_with_the_dead_sessions_adapter(
 
     quota = load_state(state_file)["reviewer_quota"]
     assert (quota["reason"], quota["adapter_kind"]) == ("quota_exhausted", "claude-code")
+    # No role_entry stamp on this sidecar: the window stays untagged (#2279).
     assert (quota["harness"], quota["model"]) == (None, None)

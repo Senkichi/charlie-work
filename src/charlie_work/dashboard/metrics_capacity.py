@@ -1,3 +1,5 @@
+"""Capacity metrics: workers/reviewers/runners against caps, CI queue wait, capped demand."""
+
 from __future__ import annotations
 
 import sqlite3
@@ -7,10 +9,13 @@ from .metrics_base import MetricQuery, Sample, Series, SeriesSpec, gauge_samples
 from .metrics_coverage import _NON_REPO_SOURCES
 from .metrics_flow import pass_gauge
 
+# Per-repo gauges exclude both non-repo sources (fleet DB and the supervisor's
+# own checkout DB, issue #2475): neither is a registered repository.
 _WINDOW = "ts >= ? AND ts < ? AND source NOT IN (?, ?)"
 
 
 def workers_cap(db: sqlite3.Connection, q: MetricQuery) -> Series:
+    """Worker cap: per repo its own limit, all-repos the fleet-wide limit."""
     spec = SeriesSpec(
         "workers_cap", "Worker cap", "workers", "gauge", ("dispatch",), check_instrumented=True
     )
@@ -20,6 +25,7 @@ def workers_cap(db: sqlite3.Connection, q: MetricQuery) -> Series:
 def _review_gauge(
     db: sqlite3.Connection, q: MetricQuery, name: str, label: str, col: str
 ) -> Series:
+    """Mean of a ``review_samples`` column (already fleet-wide, so one line serves both views)."""
     rows = db.execute(
         f"SELECT ts, source, {col} FROM review_samples WHERE {_WINDOW}",
         (q.start_iso, q.end_iso, *_NON_REPO_SOURCES),
@@ -42,6 +48,7 @@ def reviewers_cap(db: sqlite3.Connection, q: MetricQuery) -> Series:
 def _runner_gauge(
     db: sqlite3.Connection, q: MetricQuery, name: str, label: str, col: str
 ) -> Series:
+    """Per allocation sample: all-repos = sum over targets, per repo = that target."""
     rows = db.execute(
         f"SELECT ts, target_repo, {col}, src_id FROM runner_samples WHERE ts >= ? AND ts < ?",
         (q.start_iso, q.end_iso),
@@ -68,6 +75,7 @@ def runners_capacity(db: sqlite3.Connection, q: MetricQuery) -> Series:
 
 
 def ci_queue_wait(db: sqlite3.Connection, q: MetricQuery) -> Series:
+    """Median CI queue wait of jobs completing per bucket (jobs carry no repo)."""
     rows = db.execute(
         "SELECT ts, 'ci', queue_wait_seconds FROM job_observations"
         " WHERE ts >= ? AND ts < ? AND queue_wait_seconds IS NOT NULL",
@@ -83,6 +91,13 @@ def ci_queue_wait(db: sqlite3.Connection, q: MetricQuery) -> Series:
 
 
 def capped_demand(db: sqlite3.Connection, q: MetricQuery) -> Series:
+    """Capped-demand moments per bucket.
+
+    Counts dispatch passes where Dispatchable issues outnumbered the dispatch limit
+    (``backlog_reachability.dispatchable > concurrency_governor.dispatch_limit``) plus the
+    explicit ``dispatch_backpressure`` / ``dispatch_deferred`` / ``dispatch_starved`` /
+    ``runner_capacity_starved`` events.
+    """
     passes = db.execute(
         "SELECT ts, source FROM pass_samples WHERE ts >= ? AND ts < ?"
         " AND dispatchable > dispatch_limit",

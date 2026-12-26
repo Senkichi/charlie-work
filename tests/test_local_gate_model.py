@@ -1,3 +1,5 @@
+"""The local merge gate's typed claim codec."""
+
 from __future__ import annotations
 
 import dataclasses

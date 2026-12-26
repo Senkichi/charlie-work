@@ -1,3 +1,12 @@
+"""A recovery launch over an undecodable Sidecar seeds a zero counter, never raises.
+
+Both launch functions seed the recovery dict's Signal-1 counter
+(``inconclusive_probe_deferred_count``, issue 426) from the issue's existing
+Sidecar before the checkout is created. A Sidecar whose bytes are not UTF-8
+must read as "no counter" (0), exactly like a missing or non-JSON one: the
+launch functions return errors as values and must not raise.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path

@@ -1,3 +1,10 @@
+"""Test doubles for host ports.
+
+They live in src next to the Protocols so every test package can import them.
+They hold mutable state on purpose, so they are not frozen (the frozen
+invariant covers config and value objects; ``HostPorts`` itself is frozen).
+"""
+
 from __future__ import annotations
 
 import json
@@ -8,6 +15,15 @@ from typing import Any
 
 
 class FakeClock:
+    """Deterministic clock; ``advance`` moves both ``now`` and ``monotonic``.
+
+    ``start`` defaults to the Unix epoch for tests that only exercise the
+    monotonic side. ``sleep`` doubles the injectable ``sleep`` callable of the
+    supervisor loops: it appends the requested duration to ``sleep_calls`` and
+    advances the clock by ``auto_advance`` per call when that is nonzero, else
+    by the slept seconds.
+    """
+
     def __init__(
         self,
         start: datetime | None = None,
@@ -39,6 +55,13 @@ class FakeClock:
 
 
 class FakeProcessProbe:
+    """Scripted liveness: ``alive`` maps pid -> recorded start time (or None).
+
+    Mirrors ``is_pid_alive``: unknown pid or ``pid`` None/<=0 is dead; an
+    indeterminate start time on either side is alive (fail-open); a mismatch
+    is dead. Windows ACCESS_DENIED fail-closed is not modelled.
+    """
+
     def __init__(self, alive: Mapping[int, float | None] | None = None) -> None:
         self._alive = dict(alive or {})
         self.calls: list[tuple[int | None, float | None]] = []
@@ -57,6 +80,8 @@ class FakeProcessProbe:
 
 
 class FakeSessionCounter:
+    """Scripted session counts with a call log of ``(method, args)``."""
+
     def __init__(
         self,
         workers: int = 0,
@@ -67,6 +92,10 @@ class FakeSessionCounter:
         session_pids: dict[str, int] | None = None,
         fleet_workers_with_adapter_kinds: tuple[int, dict[str, int], list[str]] | None = None,
     ) -> None:
+        # One-registry-walk default (issue #2764): total from ``fleet_workers``,
+        # no per-kind breakdown, the same skipped list. An explicit combined
+        # tuple takes precedence, so constructions that script per-kind counts
+        # (only the governor reads them) keep working.
         if fleet_workers_with_adapter_kinds is None:
             fleet_workers_with_adapter_kinds = (fleet_workers[0], {}, list(fleet_workers[1]))
         self.fleet_workers_with_adapter_kinds = fleet_workers_with_adapter_kinds
@@ -108,6 +137,14 @@ class FakeSessionCounter:
 
 
 class FakeReviewLauncher:
+    """Scripted reviewer launches; never spawns a process or sleeps.
+
+    ``outcomes`` is consumed one per ``launch`` call (the last repeats). Each is
+    a record (returned as-is), a ``str`` (a failure record with that ``.error``),
+    or a callable ``(harness, kwargs) -> record``. With no outcomes every launch
+    succeeds with ``pid=1``. ``requests`` logs ``(harness, kwargs)``.
+    """
+
     def __init__(self, outcomes: Sequence[Any] = ()) -> None:
         self._outcomes = list(outcomes)
         self.requests: list[tuple[str, dict[str, Any]]] = []
@@ -136,6 +173,20 @@ def _replace_record(record: Any, **changes: Any) -> Any:
 
 
 class FakeWorkerLauncher:
+    """Scripted worker launches; never spawns a process or sleeps.
+
+    ``outcomes`` is consumed one per ``launch`` call (the last repeats). Each is
+    a ``list`` of ``SessionDispatchResult`` (returned as-is), a ``str`` (every
+    request comes back failed with that ``.error`` and one ``launch_failed``
+    event apiece, via ``worker_error_results``), or a callable taking the
+    ``dispatch_sessions`` signature -- ``(repo_root, manifest_path,
+    results_path, settings, requests)`` -- so an existing dispatch fake drops
+    in unchanged. A callable that raises propagates: the gate's
+    errors-as-values boundary is what's under test there. With no outcomes
+    every request succeeds with ``pid=1``. ``calls`` logs
+    ``(repo_root, manifest_path, results_path, settings, requests)`` per call.
+    """
+
     def __init__(self, outcomes: Sequence[Any] = ()) -> None:
         self._outcomes = list(outcomes)
         self.calls: list[tuple[Any, ...]] = []
@@ -176,6 +227,17 @@ class FakeWorkerLauncher:
 
 
 class FakeDecideLauncher:
+    """Scripted foreman-Decide launches; never spawns a process (issue #3120).
+
+    ``outcomes`` is consumed one per ``launch`` call (the last repeats). Each
+    is a ``RunResult`` (returned as-is), a ``str`` (a failed ``RunResult``
+    with that stderr and returncode 1), or a callable taking the port's
+    ``(argv, *, cwd, env, timeout_seconds, stdin)`` signature. With no
+    outcomes every launch returns a canned successful ``claude`` result
+    envelope whose ``structured_output`` is an empty object. ``calls`` logs
+    ``(argv, cwd, env, timeout_seconds, stdin)`` per call.
+    """
+
     def __init__(self, outcomes: Sequence[Any] = ()) -> None:
         self._outcomes = list(outcomes)
         self.calls: list[tuple[Any, ...]] = []
@@ -211,6 +273,12 @@ class FakeDecideLauncher:
 
 
 class FakeForemanPassChild:
+    """A fake spawned ``charlie scheme`` child (issue #3122).
+
+    ``poll()`` returns ``exit_code`` — ``None`` while the child is "alive", an
+    int once it has "exited". Nothing here ever runs a process.
+    """
+
     def __init__(self, exit_code: int | None = None, pid: int = 4242) -> None:
         self.exit_code = exit_code
         self.pid = pid
@@ -220,6 +288,16 @@ class FakeForemanPassChild:
 
 
 class FakeForemanPassLauncher:
+    """Scripted ``charlie scheme`` spawns; never spawns a process (issue #3122).
+
+    ``outcomes`` is consumed one per ``launch`` call (the last repeats). Each
+    is a ``ForemanPassStart`` (returned as-is), a ``str`` (a failed start with
+    that error), an ``int`` or ``None`` (a child whose ``poll()`` returns
+    it), or a callable taking the port's ``(argv, *, cwd)`` signature. With
+    no outcomes every launch succeeds with a live child. ``calls`` logs
+    ``(argv, cwd)`` per call.
+    """
+
     def __init__(self, outcomes: Sequence[Any] = ()) -> None:
         self._outcomes = list(outcomes)
         self.calls: list[tuple[Any, ...]] = []

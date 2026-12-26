@@ -1,3 +1,10 @@
+"""Host/fleet-level pure alarm evaluators (companion to ``heartbeat_alarms``).
+
+Loop/log freshness, supervisor heartbeat, wedge-kill loop and notify digest:
+same contract as ``heartbeat_alarms`` -- rows/values already read by the caller,
+``now`` injected, ``Finding`` out, stdlib only.
+"""
+
 from __future__ import annotations
 
 import json
@@ -9,6 +16,9 @@ from typing import Any
 try:
     from charlie_work.heartbeat_alarms import Finding, anomaly_finding, ok_finding, parse_iso
 except ImportError:  # pragma: no cover - exercised by the file-path-load subprocess test
+    # Loaded by file path (scripts/heartbeat_*.py with ``charlie_work`` not
+    # importable): resolve the sibling leaf the same way, sharing the module
+    # object the loader already registered so ``Finding`` has one identity.
     import importlib.util as _ilu
     import sys as _sys
 
@@ -28,8 +38,12 @@ except ImportError:  # pragma: no cover - exercised by the file-path-load subpro
         _mod.parse_iso,
     )
 
+# Healthy worst-case gap between loop passes measured 53.9m; see
+# heartbeat_check.py's history for the data behind the 90m coarse backstop.
 LOOP_PASS_STALE_MINUTES = 90
 LOG_FRESHNESS_STALE_MINUTES = 30
+# Stale supervisor heartbeat = this multiple of the pass timeout the heartbeat
+# itself records (max_pass_runtime_seconds, else full_pass_interval_seconds).
 SUPERVISOR_HEARTBEAT_STALE_MULTIPLIER = 2
 SUPERVISOR_HEARTBEAT_DEFAULT_PASS_TIMEOUT_SECONDS = 1800
 SUPERVISOR_WEDGE_LOOP_LOOKBACK_HOURS = 24
@@ -44,6 +58,7 @@ def eval_loop_pass_freshness(
     *,
     marker_hint: str = "",
 ) -> Finding:
+    """``newest_ts`` = ``MAX(ts)`` of ``loop_started`` (None = no rows yet)."""
     check = f"loop-pass-freshness {slug}"
     if newest_ts is None:
         return ok_finding(check, slug, "no loop_started rows recorded yet")
@@ -75,6 +90,7 @@ def eval_log_freshness(
     now: datetime,
     stale_min: int = LOG_FRESHNESS_STALE_MINUTES,
 ) -> Finding:
+    """Freshest of the state dir's log/state/checkpoint files (None = none exist)."""
     check = f"log-freshness {slug}"
     if newest_mtime_epoch is None:
         return anomaly_finding(check, slug, "no log/state/checkpoint files found under state dir")
@@ -109,6 +125,7 @@ def _pass_timeout_seconds(data: dict[str, Any]) -> int:
 
 
 def eval_supervisor_heartbeat(data: Any, now: datetime) -> Finding:
+    """``data`` = parsed ``supervisor-heartbeat.json`` (None = file absent)."""
     check = "supervisor-heartbeat"
     fname = "supervisor-heartbeat.json"
     if data is None:
@@ -153,6 +170,7 @@ def eval_wedge_kill_loop(
     now: datetime,
     lookback_h: int = SUPERVISOR_WEDGE_LOOP_LOOKBACK_HOURS,
 ) -> Finding:
+    """``ts_list`` = every fleet-level ``supervisor_wedge_loop`` ts."""
     check = "supervisor-wedge-kill-loop"
     cutoff = now - timedelta(hours=lookback_h)
     recent = [ts for ts in ts_list if ((dt := parse_iso(ts)) is None or dt >= cutoff)]
@@ -177,6 +195,14 @@ def eval_notify_digest(
     stale_hours: int,
     probe_digest: Callable[[Path], Any],
 ) -> Finding:
+    """Verdict on the digest writer from fleet events.
+
+    ``resolution_row`` = latest ``notify_resolution`` ``(ts, payload)`` (None =
+    none yet); ``stale_ts_list`` = ``notify_digest_stale`` ts values.
+    ``probe_digest`` is the caller's read-only file probe returning an object
+    with ``exists``/``age_hours``/``age_source``/``error`` (``DigestProbe``);
+    injected so this stays I/O-free. Cannot-tell outcomes are WARN.
+    """
     check = "notify-digest"
     cutoff = now - timedelta(hours=stale_hours)
     recent_stale = [ts for ts in stale_ts_list if ((dt := parse_iso(ts)) is None or dt >= cutoff)]

@@ -1,3 +1,5 @@
+"""Hand-computed expectations for archetype detection (scan_source, scan_tree)."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -145,6 +147,12 @@ def test_plain_class_includes_dunders_and_async_methods() -> None:
     assert point.is_structurally_trivial is False
 
 
+# ---------------------------------------------------------------------------
+# Structurally-trivial classes (round-2 review finding #9): still scanned and
+# reported as `class` APs, but flagged so outliers.py excludes them from the
+# saturation population.
+# ---------------------------------------------------------------------------
+
 PROTOCOL_SRC = """
 from typing import Protocol
 
@@ -230,6 +238,8 @@ def test_empty_dataclass_flagged_structurally_trivial() -> None:
 
 
 def test_dataclass_with_real_method_not_flagged() -> None:
+    # A dataclass with a non-dunder method is a real behavioral unit, not a
+    # trivial data shell -- only ALL-dunder-member dataclasses are trivial.
     point = scan_source(DATACLASS_WITH_REAL_METHOD_SRC, "src/pkg/vector.py")[0]
     assert point.kind == "class"
     assert point.is_structurally_trivial is False
@@ -264,6 +274,12 @@ class CachingFakeGitHub:
 
 
 def test_infix_named_fixture_under_tests_dir_flagged_structurally_trivial() -> None:
+    # Round-3 review finding #14: `_TEST_DOUBLE_NAME_RE` is prefix-only and
+    # misses infix/compound double names (`CachingFakeGitHub`,
+    # `_SalvageTestGitHub`, `_NoOpGitHub`, `_RecordingFakeRun`, ...). A
+    # multi-method fixture class living under `tests/` must be excluded from
+    # the `class` saturation population regardless of its name -- the
+    # tree-layout rule, not the name regex, is what has to catch this.
     point = scan_source(INFIX_NAMED_FIXTURE_SRC, "tests/_fixtures.py")[0]
     assert point.identity == "CachingFakeGitHub"
     assert point.kind == "class"
@@ -272,6 +288,10 @@ def test_infix_named_fixture_under_tests_dir_flagged_structurally_trivial() -> N
 
 
 def test_same_infix_named_class_under_src_dir_not_flagged_by_name_alone() -> None:
+    # Companion to the above: the exclusion is derived from the `tests/`
+    # tree-layout split, not from the class name -- an identically-named,
+    # identically-shaped class under `src/` is real production code and
+    # must remain eligible for the saturation population.
     point = scan_source(INFIX_NAMED_FIXTURE_SRC, "src/pkg/caching_fake_github.py")[0]
     assert point.identity == "CachingFakeGitHub"
     assert point.kind == "class"
@@ -347,6 +367,8 @@ class Migrator:
 
 
 def test_migration_runner_intruder_loses_ledger_exemption() -> None:
+    # 3/5 matching members = 60% dominance < 80% -> falls back to plain "class",
+    # not exempt from the ratchet.
     points = scan_source(MIGRATION_INTRUDER_SRC, "src/pkg/migrator_intruder.py")
     assert len(points) == 1
     point = points[0]
@@ -404,6 +426,10 @@ def helper():
 
 
 def test_test_module_counts_functions_and_test_class_methods_individually() -> None:
+    # Issue #1540: a top-level Test* class contributes each of its
+    # test-prefixed direct methods as one member (lexical, no MRO walk),
+    # consistent with the `class` archetype's own semantics -- not just
+    # the class name as a single member.
     points = scan_source(TEST_MODULE_SRC, "tests/test_sample.py")
     by_kind = {p.kind: p for p in points}
     assert set(by_kind) == {"class", "test_module"}
@@ -417,6 +443,9 @@ def test_test_module_counts_functions_and_test_class_methods_individually() -> N
     assert module_point.members == ("test_one", "test_two", "test_a", "test_b")
 
 
+# Issue #1540: the test_module archetype must count each test-prefixed direct
+# method of a top-level Test* class as one member, not the class name. This
+# is the positive-control regression test for the counting-rule change.
 TEST_MODULE_CLASS_METHODS_SRC = """
 import pytest
 
@@ -446,11 +475,17 @@ class NotTestClass:         # does not start with "Test" -- not a Test* class
 def test_test_module_counts_test_prefixed_methods_inside_test_classes() -> None:
     points = scan_source(TEST_MODULE_CLASS_METHODS_SRC, "tests/test_classes.py")
     module_point = next(p for p in points if p.kind == "test_module")
+    # test_top_level + TestAlpha's test_a/test_b/test_c (async counted) +
+    # TestBeta's test_d. NotTestClass's test_e is NOT counted (not a Test*
+    # class), and TestAlpha's helper is NOT counted (not test-prefixed).
     assert module_point.members == ("test_top_level", "test_a", "test_b", "test_c", "test_d")
     assert module_point.member_count == 5
 
 
 def test_test_module_empty_test_class_contributes_zero_members() -> None:
+    # A Test* class with no test-prefixed methods contributes nothing under
+    # the new rule (the old rule would have contributed the class name as
+    # one member).
     src = """
 class TestEmpty:
     def setUp(self):
@@ -520,6 +555,7 @@ def test_scan_tree_routes_parse_failures_and_still_scans_valid_files(tmp_path: P
     tests_dir.mkdir()
     (tests_dir / "test_sample.py").write_text(TEST_MODULE_SRC, encoding="utf-8")
 
+    # Excluded directory: must never contribute points or parse_failures.
     cache_dir = src_dir / "__pycache__"
     cache_dir.mkdir()
     (cache_dir / "stale.py").write_text(BROKEN_SRC, encoding="utf-8")
@@ -532,6 +568,7 @@ def test_scan_tree_routes_parse_failures_and_still_scans_valid_files(tmp_path: P
     files_seen = {p.file for p in result.points}
     assert files_seen == {"src/pkg/widget.py", "tests/test_sample.py"}
 
+    # Deterministic ordering: sorted by (file, identity).
     ordering = [(p.file, p.identity) for p in result.points]
     assert ordering == sorted(ordering)
 
@@ -557,6 +594,11 @@ def test_scan_tree_missing_src_and_tests_dirs_returns_empty(tmp_path: Path) -> N
     assert result.points == ()
     assert result.parse_failures == ()
 
+
+# ---------------------------------------------------------------------------
+# finding #7's root cause: same-named nested local classes get disambiguated
+# identities so they never collide in baseline.py's (kind, file, identity) key
+# ---------------------------------------------------------------------------
 
 _DUPLICATE_NESTED_CLASS_SRC = """
 def test_one():
@@ -584,16 +626,29 @@ def test_top_level_class_identity_stays_bare_for_baseline_stability() -> None:
     assert points[0].identity == "Widget"
 
 
+# ---------------------------------------------------------------------------
+# finding #2: a decode/OS failure on the read must not crash the tree scan
+# ---------------------------------------------------------------------------
+
+
 def test_scan_tree_routes_undecodable_file_to_parse_failures(tmp_path: Path) -> None:
     src_dir = tmp_path / "src" / "pkg"
     src_dir.mkdir(parents=True)
     (src_dir / "good.py").write_text(CLASS_WITH_ASYNC_SRC, encoding="utf-8")
+    # Invalid UTF-8 byte sequence -- read_text(encoding="utf-8") raises
+    # UnicodeDecodeError, previously uncaught (outside the SyntaxError-only
+    # try/except), crashing the whole scan.
     (src_dir / "bad_encoding.py").write_bytes(b"\xff\xfe garbage not utf-8")
 
     result = scan_tree(tmp_path, Excludes())
 
     assert "src/pkg/bad_encoding.py" in result.parse_failures
     assert any(p.file == "src/pkg/good.py" for p in result.points)
+
+
+# ---------------------------------------------------------------------------
+# iter_source_files: the full scanned-file universe (finding #3b's dependency)
+# ---------------------------------------------------------------------------
 
 
 def test_iter_source_files_includes_files_with_no_archetype_match(tmp_path: Path) -> None:
@@ -604,6 +659,8 @@ def test_iter_source_files_includes_files_with_no_archetype_match(tmp_path: Path
     files = iter_source_files(tmp_path, Excludes())
 
     assert files == ("src/pkg/bare.py",)
+    # bare.py has no class/typer/blueprint archetype -- confirms scan_tree's
+    # points would NOT have seen this file at all without iter_source_files.
     scanned = scan_tree(tmp_path, Excludes())
     assert scanned.points == ()
 

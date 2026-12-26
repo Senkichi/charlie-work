@@ -1,3 +1,5 @@
+"""A failed ancestry probe during salvage push is transient, not 'diverged'."""
+
 from __future__ import annotations
 
 from pathlib import Path

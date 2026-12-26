@@ -125,16 +125,58 @@ from .supervise import (
     supervisor_runtime_paths,
 )
 
+# Not part of the charlie_work_adapter migration surface (issue #909's
+# reporter is a new consumer, not one of the four already-migrated ones), so
+# NOTE: ci_fleet's shadow/rollback cluster (diff_journal, shadow_gate) is
+# deliberately NOT imported here. Those modules exist only to serve
+# `charlie runners shadow-status`, and ci_fleet is retiring them as the
+# legacy-planner rollback path closes. A third member, shadow_pass, has
+# already been deleted upstream -- the retirement is in progress, not
+# hypothetical. Imported at module scope, the deletion
+# of any one of them takes down the entire CLI -- including
+# `charlie runners allocate` and `fleet supervise`, whose entry points import
+# this module. That is not hypothetical: it happened on main (issue #929),
+# and CI cannot see it, because ci_fleet is an editable path dependency whose
+# working tree is live here while CI resolves the committed tree.
+#
+# They are imported inside run_runners_shadow_status instead, which since
+# issue #3248 lives in runners_shadow_status_command.py -- this module still
+# may not import the cluster at module scope, because cli.py imports that
+# module to wire the parser, and the same blast radius applies one hop away.
+# The confinement comment above the adapter import in
+# runners_shadow_status_command.py carries this rationale; it is kept here
+# too because the failure it names lands on this module's importers.
+# There is no rule against a direct ci_fleet import (only against ci_fleet
+# importing back out through the adapter -- see that module's docstring on
+# the one-way boundary); the confinement here is about blast radius, not
+# layering.
 from .worktree import clean_worktrees, merge_clean_results
 from .command_result import CommandResult
 from .workflow import OrchestratorApp
 
 
 def _add_dry_run(parser: argparse.ArgumentParser, *, help: str | None = None) -> None:
+    """Add a subcommand-level ``--dry-run`` that does not clobber the global one.
+
+    ``--dry-run`` also exists on the top-level parser, so an operator may write it
+    either before or after the subcommand. Both must work, and the plain idiom does
+    not: without ``SUPPRESS`` the subparser applies its own ``False`` default *after*
+    the top-level flag was parsed, silently overwriting it. ``charlie --dry-run
+    runners allocate`` therefore ran for real — and for ``allocate`` "for real"
+    means starting and terminating live CI listeners during what the operator
+    believes is a simulation. Observed on the live host: a global-flag dry run
+    launched a listener and reported its PID.
+
+    ``SUPPRESS`` makes the subparser set the attribute only when the flag is
+    actually present, so the global value stands when it is not. The top-level flag
+    keeps its ``False`` default, so ``args.dry_run`` always exists. Route every new
+    subcommand-level flag through here rather than repeating the idiom.
+    """
     parser.add_argument("--dry-run", action="store_true", default=argparse.SUPPRESS, help=help)
 
 
 def _add_no_cache_arg(parser: argparse.ArgumentParser) -> None:
+    """Add ``--no-cache`` (issue #1463) to ``fleet status`` and ``roll-call``."""
     parser.add_argument(
         "--no-cache",
         action="store_true",
@@ -228,7 +270,7 @@ def build_parser() -> argparse.ArgumentParser:
     _add_dry_run(reap_reviews)
 
     dispatch = subparsers.add_parser("work")
-    mark_pass_running(dispatch)
+    mark_pass_running(dispatch)  # #2660: refused while the fleet is paused
     dispatch.add_argument("--limit", type=int, default=None)
     dispatch.add_argument(
         "--issues",
@@ -359,7 +401,7 @@ def build_parser() -> argparse.ArgumentParser:
     merge_ready.set_defaults(merge=None)
 
     loop = subparsers.add_parser("bash-rats")
-    mark_pass_running(loop)
+    mark_pass_running(loop)  # #2660: refused while the fleet is paused
     loop.add_argument("--limit", type=int, default=None)
     loop.add_argument(
         "--once",
@@ -408,7 +450,7 @@ def build_parser() -> argparse.ArgumentParser:
     fleet_sub.add_parser("operator-queue")
 
     fleet_work = fleet_sub.add_parser("work")
-    mark_pass_running(fleet_work)
+    mark_pass_running(fleet_work)  # #2660: refused while the fleet is paused
     fleet_work.add_argument("--limit", type=int, default=None)
     fleet_work.add_argument(
         "--repos",
@@ -421,7 +463,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     fleet_bash_rats = fleet_sub.add_parser("bash-rats")
-    mark_pass_running(fleet_bash_rats)
+    mark_pass_running(fleet_bash_rats)  # #2660: refused while the fleet is paused
     fleet_bash_rats.add_argument("--limit", type=int, default=None)
     fleet_bash_rats.add_argument(
         "--repos",
@@ -495,14 +537,29 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
 
+    # Issue #1716: parser wiring lives in fleet_stop.py (cli.py is at its
+    # file-size ratchet mark) — same register_*_subparser convention as the
+    # *_command modules below.
     register_fleet_stop_subparser(fleet_sub)
-    register_fleet_pause_subparsers(fleet_sub)
+    register_fleet_pause_subparsers(fleet_sub)  # issue #1776
 
     runners = subparsers.add_parser("runners")
     runners_sub = runners.add_subparsers(dest="runners_command", required=True)
+    # Issue #3252: registration lives in runners_pool_command.py — same
+    # register_*_subparser convention as the *_command modules above. The
+    # split at shadow-status keeps --help ordering unchanged: status, then
+    # shadow-status, then ensure-started/scale-down/autoscale.
     register_runners_status_subparser(runners_sub)
+    # Issue #3248: registration lives in runners_shadow_status_command.py —
+    # same register_*_subparser convention as the *_command modules above,
+    # called at the position the inline registration occupied so --help
+    # ordering is unchanged.
     register_runners_shadow_status_subparser(runners_sub)
     register_runners_pool_subparsers(runners_sub)
+    # Issue #3254: registration lives in runners_provision_allocate_command.py —
+    # same register_*_subparser convention as the *_command modules above,
+    # called at the position the inline registration occupied so --help
+    # ordering is unchanged.
     register_runners_provision_allocate_subparsers(runners_sub)
 
     worktree_clean_parser = subparsers.add_parser("worktree-clean")
@@ -542,6 +599,12 @@ def build_parser() -> argparse.ArgumentParser:
         "migrate-state-dir",
         help="Plan (and optionally apply) a move of a legacy state dir to its new root",
     )
+    # --src/--dst are optional overrides. Their defaults are derived, never a
+    # repeated literal: src is wherever this repo's config currently points
+    # runtime.state_dir at (the "legacy" location for the duration of the
+    # migration window), dst is the package-wide default state root from
+    # layout.py. Overrides exist so an operator can rehearse against a copied
+    # tree instead of the live one.
     migrate_parser.add_argument(
         "--src",
         default=None,
@@ -626,6 +689,28 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def _assert_config_repo_matches(config_arg: Path | None, repo_root: Path) -> None:
+    """Refuse to apply one repo's ``--config`` to another repo's state (issue #895).
+
+    ``--config`` selects the *config*; it never selected the *state*. ``repo_root``
+    comes from ``--repo`` (defaulting to cwd), and ``runtime_paths`` resolves a
+    **relative** ``state_dir`` against it. Every managed repo uses a relative
+    ``state_dir``, so ``charlie --config <sibling-repo> tripwire ack 1392`` run from
+    a charlie-work cwd loaded the sibling repo's settings and wrote its ack into
+    *charlie-work's* state file — exit 0, no warning, and the sibling repo's finding
+    still pinned ``ok=False``.
+
+    That silence is the danger, not the misroute: a misdirected write into a keyed
+    map is indistinguishable from a legitimate one afterwards. charlie-work's ack
+    map ended up holding entries for PR #1392/#1408 while its own numbering was in
+    the 800s and climbing — a security control pre-disarmed for two PRs that did
+    not exist yet.
+
+    Fails closed with the corrective invocation rather than inferring ``repo_root``
+    from the config's location: a shared or layered config may legitimately live
+    outside the repo it configures, and silently re-rooting would trade this bug
+    for a subtler one. Only fires when the config provably belongs to a *different
+    git work tree* — a config outside any repo is left alone for exactly that reason.
+    """
     if config_arg is None:
         return
     config_dir = config_arg.expanduser().resolve().parent
@@ -641,10 +726,54 @@ def _assert_config_repo_matches(config_arg: Path | None, repo_root: Path) -> Non
     )
 
 
+#: Commands that mutate orchestrator state and are rare, operator-driven, and
+#: high-cost-of-misroute.  ``_assert_not_sibling_clone`` is called for these
+#: only (issue #1376): a wrong-cwd invocation silently writes a valid record
+#: into a sibling clone's phantom ``.var`` tree, invisible to the canonical
+#: repo — and if the target is a transient dispatch/agent worktree, the reap
+#: lanes later delete the whole checkout, destroying the record permanently.
+#: Read-only commands are deliberately exempt: their cwd-defaulted resolution
+#: is harmless and changing it would break operator workflows that routinely
+#: run ``charlie status`` from worktree cwds.
 _STATE_AFFECTING_COMMANDS = frozenset({"verdict", "merge-authorize", "unescalate", "reap-reviews"})
 
 
 def _assert_not_sibling_clone(ctx: CommandContext, args: argparse.Namespace) -> None:
+    """Refuse to write state from a sibling clone of the canonical fleet repo.
+
+    The DEFAULT-case sibling of the documented ``--config`` trap
+    (``_assert_config_repo_matches``, issue #895): there, an explicit flag
+    misleads; here, no flag at all plus an unexpected cwd silently selects a
+    different state root.  ``find_repo_root`` already resolves linked
+    worktrees to the shared main checkout (issue #648), so a verdict run from
+    a ``.claude/worktrees/*`` or agent worktree correctly targets the
+    canonical ``.var/charlie-work``.  The remaining hazard is a **sibling
+    clone** — a separate git repo (e.g. ``repos/cw-*``) that shares the same
+    GitHub remote but has its own ``.git`` and therefore its own phantom
+    ``.var/charlie-work``.  ``find_repo_root`` returns the clone's own root
+    (it is the main worktree of its own repo), and state silently lands there.
+
+    Detection uses the fleet registry: the canonical repo is registered under
+    its ``nameWithOwner`` with a ``repo_root`` pointing at the main checkout.
+    If the current ``repo_root`` differs from the registered one (after
+    normalizing both through ``find_repo_root`` so an old entry pointing at a
+    linked worktree resolves to the same shared root), the current cwd is a
+    sibling clone and the command is refused.
+
+    Fails open (allows the command) when:
+    - ``nameWithOwner`` cannot be resolved from ``git remote get-url origin``
+      (non-GitHub repo, no origin remote) — the guard is for GitHub-fleet
+      repos, not arbitrary git checkouts.
+    - The repo is not yet in the fleet registry (fresh install) — there is no
+      canonical root to compare against.
+    - The registered ``repo_root`` no longer exists or is not a git worktree
+      — a stale entry is not evidence of a sibling clone.
+
+    Explicit ``--repo`` skips this guard entirely (acceptance criterion #4):
+    the operator named the repo, so the resolution is intentional.
+    """
+    # Resolve the repo's GitHub identity from the local git remote — no
+    # network round-trip, works under --dry-run and in tests with real repos.
     try:
         owner, name = ctx.gh._repo_owner_name()
     except GitHubError:
@@ -659,6 +788,10 @@ def _assert_not_sibling_clone(ctx: CommandContext, args: argparse.Namespace) -> 
     if not registered_root.exists():
         return
 
+    # Normalize the registered root through find_repo_root so an old entry
+    # pointing at a linked worktree resolves to the shared main checkout —
+    # the same normalization find_repo_root applies to cwd.  Without this,
+    # a pre-#692 registry entry would false-positive as a sibling clone.
     try:
         normalized_registered = find_repo_root(registered_root, explicit=True)
     except RepoNotFoundError:
@@ -681,6 +814,15 @@ def _assert_not_sibling_clone(ctx: CommandContext, args: argparse.Namespace) -> 
 
 @dataclass(frozen=True)
 class CommandContext:
+    """The four bootstrap artifacts every command handler needs (issue #705).
+
+    Centralizes the ``find_repo_root`` -> ``load_layered_config`` ->
+    ``runtime_paths`` -> ``GitHub(...)`` sequence so a new command handler
+    cannot get the bootstrap order or arguments wrong — there is only one
+    way to call it. Frozen to match the project invariant that config/value
+    objects are immutable.
+    """
+
     repo_root: Path
     config: OrchestratorConfig
     paths: RuntimePaths
@@ -692,6 +834,28 @@ def bootstrap_command(
     *,
     redirect_to_main_worktree: bool = True,
 ) -> CommandContext:
+    """Run the four-call CLI bootstrap once, returning a frozen context.
+
+    This is the single shared entry point for the
+    ``find_repo_root`` -> ``_assert_config_repo_matches`` ->
+    ``load_layered_config`` -> ``runtime_paths`` -> ``GitHub(...)`` sequence
+    that every command handler needs (issue #705).  Previously each handler
+    reproduced the calls independently, with no compiler or test enforcing
+    the order — a new handler that forgot one call silently bootstrapped
+    against the wrong repo root / config layer / runtime paths.
+
+    ``_assert_config_repo_matches`` (issue #895) is included here so every
+    command inherits the config-vs-state misroute guard, not only
+    ``build_app``.  ``run_runners_allocate`` is the one exception: it uses
+    ``require_global=True`` with custom error handling and cannot use this
+    helper.
+
+    When *redirect_to_main_worktree* is False the linked-worktree redirect in
+    :func:`find_repo_root` is skipped, so a read-only diagnostic invoked from
+    a linked worktree bootstraps against that worktree's own root (issue
+    #1600).  State-mutating commands must keep the default ``True`` so their
+    state resolves to the shared ``.var/charlie-work/`` directory (issue #648).
+    """
     repo_root = find_repo_root(
         args.repo,
         explicit=args.repo is not None,
@@ -706,6 +870,18 @@ def bootstrap_command(
 
 def build_app(args: argparse.Namespace) -> OrchestratorApp:
     ctx = bootstrap_command(args)
+    # Issue #1376: for state-affecting commands, refuse before touch_repo
+    # mutates the fleet registry — a sibling-clone cwd would otherwise
+    # overwrite the canonical entry and the guard would never fire.  Explicit
+    # --repo skips the guard (the operator named the repo intentionally).
+    # `args.repo is None` is checked first, and `command` is read defensively
+    # via getattr: build_app is also called directly (outside the full
+    # argparse pipeline) by tests and other callers that hand-build a
+    # Namespace without a `command` attribute. Ordering the cheap, always-
+    # present `repo` check first avoids an AttributeError on `args.command`
+    # for those callers when --repo is explicit (AC#4 already skips the
+    # guard in that case), and getattr keeps the check inert rather than
+    # crashing if `command` is absent entirely.
     if args.repo is None and getattr(args, "command", None) in _STATE_AFFECTING_COMMANDS:
         _assert_not_sibling_clone(ctx, args)
     touch_repo(args.fleet_dir, ctx.repo_root, ctx.paths, ctx.gh, dry_run=args.dry_run)
@@ -721,9 +897,19 @@ def build_app(args: argparse.Namespace) -> OrchestratorApp:
 
 
 def run_doctor_command(args: argparse.Namespace) -> CommandResult:
+    # #6-G: doctor exists to diagnose a broken repo, so it must not itself
+    # crash on the exact condition it is meant to diagnose (e.g. the
+    # unknown-config-key ConfigError that silently killed the cw fleet lane
+    # three times on 2026-07-29). Render the parse failure as a structured
+    # finding instead of letting it propagate to main()'s generic
+    # `except (ConfigError, ValueError)` handler, which prints to stderr and
+    # exits 2 with no machine-readable finding at all.
     try:
         ctx = bootstrap_command(args)
     except ConfigError as exc:
+        # bootstrap_command calls find_repo_root before the failing call, so
+        # re-running it here for the error-message path is safe and
+        # deterministic.  Doctor is not performance-sensitive.
         repo_root = find_repo_root(args.repo, explicit=args.repo is not None)
         config_path = find_config_path(repo_root, args.config)
         check = DoctorCheck(
@@ -777,6 +963,36 @@ def run_worktree_clean_command(args: argparse.Namespace) -> CommandResult:
 
 
 def run_mojibake_check_command(args: argparse.Namespace) -> CommandResult:
+    """CI gate (issue #1057): fail if the diff introduces mojibake.
+
+    Runs ``git diff <base>..HEAD`` in the repo root and scans every added
+    line for cp1252/UTF-8 mojibake via :func:`find_mojibake_in_diff`.  The
+    detection is derived from the encoding process (reverse the corruption
+    and check whether the result differs) rather than a hardcoded list of
+    bad byte sequences, so it catches any UTF-8/cp1252 round trip -- not
+    just the specific em-dash sequence documented in the issue.
+
+    Uses a two-dot diff (``base..HEAD``) rather than three-dot
+    (``base...HEAD``) because CI runs against a shallow clone
+    (``actions/checkout@v5`` with ``fetch-depth: 1``).  Three-dot needs the
+    merge-base of *base* and HEAD, which requires traversing the ancestry
+    chain between them -- impossible when the shallow boundary cuts it.
+    Two-dot compares the two trees directly (no merge-base computation) and
+    works once both commits are present.  The CI workflow fetches the base
+    SHA with ``git fetch --depth 1`` before invoking this command; see the
+    "Mojibake gate" step in ``ci.yml``.
+
+    Like the closing-keyword gate, this is deliberately a step of the
+    existing "Lint" job (added in ci.yml), not a new job: GitHub reports
+    check-run status per job, so riding the already-required "Lint" context
+    makes this a de facto blocking gate the moment a PR branch includes the
+    workflow change -- no branch-protection edit, no orchestrator.config.yaml
+    change, no separate promotion step.
+
+    Errors as values (per CLAUDE.md): a git failure comes back as
+    ``CommandResult(ok=False)`` -- never raised -- so the CI step exits
+    non-zero without a Python traceback.
+    """
     ctx = bootstrap_command(args)
 
     base = getattr(args, "base", "origin/main")
@@ -828,6 +1044,7 @@ def run_mojibake_check_command(args: argparse.Namespace) -> CommandResult:
 
 
 def _resolve_migration_root(raw: str, repo_root: Path) -> Path:
+    """Resolve a ``--src``/``--dst`` argument against *repo_root* when relative."""
     candidate = Path(raw)
     if not candidate.is_absolute():
         candidate = repo_root / candidate
@@ -835,10 +1052,23 @@ def _resolve_migration_root(raw: str, repo_root: Path) -> Path:
 
 
 def _migration_path_key(path: Path) -> str:
+    """Fold case/separator so a resolved src/dst pair compares equal correctly.
+
+    Mirrors the normalization discipline ``state_migration._normalize_path_key``
+    applies for the same hazard (git-porcelain forward slashes vs. disk
+    backslashes, drive-letter case) without importing a private name across
+    that module's boundary.
+    """
     return os.path.normcase(os.path.normpath(str(path)))
 
 
 def _render_migration_plan(plan) -> str:
+    """Human-readable rendering of a plan: counts, then every blocked child.
+
+    Blocked children are printed with their reasons *and* remediation, because the
+    operator's next action is always "clear the blockers, re-plan" -- a bare count
+    would send them back to the filesystem to work out why.
+    """
     lines = [
         f"src: {plan.src_root}",
         f"dst: {plan.dst_root}",
@@ -862,6 +1092,35 @@ def run_migrate_state_dir_command(
     quiescence_checker=check_quiescence,
     dirty_tree_checker=check_working_tree_clean,
 ) -> CommandResult:
+    """Plan, and with ``--apply``, actuate a legacy state-dir move.
+
+    Plan-only is the default; ``--apply`` is the explicit opt-in. A global or
+    subcommand ``--dry-run`` *overrides* ``--apply`` rather than the other way
+    round, so the two flags together can only ever be safe: the failure mode of
+    the opposite precedence is an operator who wrote ``--dry-run`` watching a
+    real migration run.
+
+    ``--src``/``--dst`` default to the repo's *currently configured*
+    ``runtime.state_dir`` and the package's default state root respectively --
+    never a literal re-spelled here -- so the common case needs no flags at
+    all. If they resolve to the same place there is nothing to migrate.
+
+    Quiescence (proof the fleet is stopped) gates ``--apply`` only. A dry run
+    must keep working against a live fleet -- that is how an operator inspects
+    a plan before committing -- so it only *reports* quiesce status. Patterns
+    are supplied by the caller via ``--quiesce-pattern`` (repeatable); there is
+    no built-in default list (CLAUDE.md rule 9: no embedded manual lists), so
+    ``--apply`` with none given is refused rather than silently skipping the
+    check.
+
+    Clean-tree gate (issue #729): ``--apply`` also refuses when the tracked
+    working tree differs from ``HEAD``, because the command executes the
+    working tree while CI only reviewed the committed tree -- a guard neutered
+    only in the working tree is invisible to every review and test run that
+    validated the commit. ``--allow-dirty`` overrides this for deliberate
+    local testing. Plan-only and dry-run paths never reach this gate, since
+    iterating on a plan against a dirty tree is the normal development loop.
+    """
     ctx = bootstrap_command(args)
 
     src_root = (
@@ -872,6 +1131,14 @@ def run_migrate_state_dir_command(
     dst_root = (
         _resolve_migration_root(args.dst, ctx.repo_root)
         if args.dst is not None
+        # ``.resolve()`` here (not just in ``layout.default_state_root``) matters:
+        # ``runtime_paths`` above resolves symlinks/junctions in the *whole* src
+        # path, not just ``repo_root``. Without a matching resolve on this side,
+        # a repo whose ``.var`` is itself a symlink/junction would make the two
+        # roots compare unequal even when they name the same on-disk location,
+        # producing a same-place migration plan instead of the intended
+        # already-migrated short-circuit. Safe on a not-yet-created dst: Path
+        # .resolve() does not require the path to exist.
         else layout.default_state_root(ctx.repo_root).resolve()
     )
 
@@ -933,6 +1200,12 @@ def run_migrate_state_dir_command(
             data,
         )
 
+    # Issue #729: the command executes the working tree, but CI only reviewed
+    # the committed tree. Refuse to actuate when the tracked working tree
+    # differs from HEAD, naming the divergent paths so the operator sees *what*
+    # changed rather than just being blocked. ``--allow-dirty`` overrides this
+    # for deliberate local testing. A probe that cannot determine cleanliness
+    # (git failed) is also refused -- fail-closed, never silently proceed.
     if not args.allow_dirty:
         dirty = dirty_tree_checker(repo_root=ctx.repo_root)
         if not dirty.ok:
@@ -975,8 +1248,23 @@ def run_migrate_state_dir_command(
 
 
 def run_fleet_work(args: argparse.Namespace) -> CommandResult:
+    """Run fleet work (dispatch-only) across all or selected registered repos.
+
+    This is the fleet-wide version of the single-repo 'work' command:
+    - Runs dispatch only (no review/merge stage)
+    - Respects global concurrency budget via per-repo governor
+    - Aggregates results into one consolidated attention digest
+    """
+    # Parse --repos into tuple if provided
     repos = tuple(args.repos.split(",")) if args.repos else None
 
+    # Load global config for notifier integration (optional, may be None).
+    # A failure here turns off every config-gated fleet behavior (notify and the
+    # runner prologues), so it is reported rather than swallowed.
+    # The global layer is required, but the per-repo config is still valid and
+    # must not be discarded with it (#623); only a failing per-repo load too
+    # falls back to None. A host-wide ConstructionError is the one error that
+    # never degrades -- see load_fleet_global_config.
     global_config = load_fleet_global_config(
         load_layered_config,
         Path.cwd(),
@@ -992,7 +1280,7 @@ def run_fleet_work(args: argparse.Namespace) -> CommandResult:
         global_config=global_config,
         repos=repos,
         limit=args.limit,
-        merge=None,
+        merge=None,  # work-only doesn't use merge
         dry_run=args.dry_run,
         work_only=True,
         ignore_pause=ignore_pause_requested(args),
@@ -1000,8 +1288,23 @@ def run_fleet_work(args: argparse.Namespace) -> CommandResult:
 
 
 def run_fleet_bash_rats(args: argparse.Namespace) -> CommandResult:
+    """Run fleet bash-rats (full loop) across all or selected registered repos.
+
+    This is the fleet-wide version of the single-repo 'bash-rats' command:
+    - Runs full loop (intake -> dispatch -> review -> merge)
+    - Respects global concurrency budget via per-repo governor
+    - Aggregates results into one consolidated attention digest
+    """
+    # Parse --repos into tuple if provided
     repos = tuple(args.repos.split(",")) if args.repos else None
 
+    # Load global config for notifier integration (optional, may be None).
+    # A failure here turns off every config-gated fleet behavior (notify and the
+    # runner prologues), so it is reported rather than swallowed.
+    # The global layer is required, but the per-repo config is still valid and
+    # must not be discarded with it (#623); only a failing per-repo load too
+    # falls back to None. A host-wide ConstructionError is the one error that
+    # never degrades -- see load_fleet_global_config.
     global_config = load_fleet_global_config(
         load_layered_config,
         Path.cwd(),
@@ -1012,10 +1315,19 @@ def run_fleet_bash_rats(args: argparse.Namespace) -> CommandResult:
         ),
     )
 
+    # Self-deploy before running the pass: FF-pull origin/main and sync
+    # dependencies when pyproject.toml/uv.lock changed. Non-fatal on a
+    # diverged or dirty tree.
     state_dir = (
         global_config.runtime.state_dir if global_config is not None else layout.DEFAULT_STATE_DIR
     )
+    # The supervisor's own bookkeeping root is resolved via the dedicated
+    # helper, which binds the phantom-state-dir opt-out (issue #1754).
     state_root = supervisor_runtime_paths(state_dir).root
+    # Issue #1899: resolve the notify.file_path "" sentinel against the same
+    # bookkeeping root the supervisor uses, so the self-deploy digests below
+    # land at the path the supervisor's notify_resolution event publishes
+    # rather than failing "file_path is empty" under the documented default.
     notify_config = resolve_fleet_notify(
         getattr(global_config, "notify", None) if global_config else None,
         state_root,
@@ -1081,6 +1393,9 @@ def run_fleet_bash_rats(args: argparse.Namespace) -> CommandResult:
             )
             emit_digest(notify_config, attention_digest)
     elif deploy.starved:
+        # Issue #1855: a pending dependency sync starved past its bound —
+        # this pass launches nothing new so live workers can drain to zero
+        # and the sync can land (same posture as `fleet stop --drain`).
         print(
             f"self-deploy: {deploy.message} -- starvation bound reached; "
             "dispatch suppressed this pass",
@@ -1101,6 +1416,14 @@ def run_fleet_bash_rats(args: argparse.Namespace) -> CommandResult:
 
 
 def run_fleet_supervise_command(args: argparse.Namespace) -> CommandResult:
+    """Run the continuous fleet supervisor.
+
+    This is the fleet-wide equivalent of the single-repo 'bash-rats' supervisor:
+    repeated fleet passes separated by configurable sleep, honoring the
+    supervisor section of the config (poll_interval_seconds, active_cooldown_seconds,
+    max_runtime_minutes).
+    """
+    # Parse --repos into tuple if provided
     repos = tuple(args.repos.split(",")) if args.repos else None
 
     return run_fleet_supervise(
@@ -1115,10 +1438,12 @@ def run_fleet_supervise_command(args: argparse.Namespace) -> CommandResult:
 
 
 def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
+    """Aggregate read-only review queues across registered repos, isolating per-repo errors."""
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
 
     for repo in read_fleet_registry(args.fleet_dir).select():
+        # Issue #2754: retired repos are not part of fleet-wide enumeration.
         if repo.read_retired():
             continue
         try:
@@ -1151,10 +1476,12 @@ def run_fleet_review_queue(args: argparse.Namespace) -> CommandResult:
 
 
 def run_fleet_operator_queue(args: argparse.Namespace) -> CommandResult:
+    """Read-only operator-queue aggregation across the fleet, isolating errors (issue #1314)."""
     per_repo: dict[str, Any] = {}
     errors: list[dict[str, str]] = []
 
     for repo in read_fleet_registry(args.fleet_dir).select():
+        # Issue #2754: retired repos are not part of fleet-wide enumeration.
         if repo.read_retired():
             continue
         try:
@@ -1204,11 +1531,21 @@ def run_command(app: OrchestratorApp, args: argparse.Namespace) -> CommandResult
     if args.command == "operator-queue":
         return app.operator_queue()
     if args.command == "why-charlie-hate":
+        # Issue #1695: a bare CLI invocation must not silently discard a
+        # still-valid recorded verdict -- review() voids a stale-head
+        # verdict to pending, flips status to "reviewing", and fires
+        # review_started. The guard lives at the CLI boundary only: the
+        # loop's internal review() callers are never consulted, and
+        # --force-rereview is the explicit opt-out. ``getattr`` because
+        # run_command is also invoked with hand-built Namespaces that
+        # never went through argparse (mirroring the no_cache read above).
         force_rereview = bool(getattr(args, "force_rereview", False))
         if not force_rereview:
             refusal = app.review_verdict_guard(args.pr)
             if refusal is not None:
                 return refusal
+        # Issue #2081: the flag must also reach review(), which voids a
+        # live-head verdict only when forced.
         return app.review(args.pr, force=force_rereview)
     if args.command == "verdict":
         try:
@@ -1219,7 +1556,16 @@ def run_command(app: OrchestratorApp, args: argparse.Namespace) -> CommandResult
                 summary_file=args.summary_file,
                 comment=args.comment,
                 reviewed_head=args.reviewed_head,
+                # Issue #1265: a human running this command is, by
+                # definition, the operator-manual provenance -- no flag to
+                # thread through, this is the one caller for which the value
+                # is always the same.
                 verdict_provenance="operator_manual",
+                # Issue #1072: the operator CLI is the one caller that may
+                # legitimately pin a verdict to a superseded head (issue #467's
+                # explicit-choice design). Automated callers use the default
+                # False and are refused by record_review()'s compare-and-swap
+                # guard when the live head has moved past the packet head.
                 allow_stale_head=True,
             )
         except OSError as exc:
@@ -1247,6 +1593,9 @@ def run_command(app: OrchestratorApp, args: argparse.Namespace) -> CommandResult
         from .supervise import run_supervised, try_acquire_supervisor_lock
 
         if args.once:
+            # Single-pass mode: check the supervisor lock first to avoid double-
+            # dispatching through the governor read→launch window when a supervised
+            # loop is already running.
             lock_path = layout.supervisor_lock_path(app.paths.root)
             lock = try_acquire_supervisor_lock(lock_path)
             if lock is None:
@@ -1270,12 +1619,32 @@ def run_command(app: OrchestratorApp, args: argparse.Namespace) -> CommandResult
 
 
 def _render_backlog_reachability(reachability: Any) -> str:
+    """Issue #944: one-line suffix saying why a repo has nothing to dispatch.
+
+    The counts on the fleet-status line all derive from the ready-FILTERED
+    issue query, so "nothing to do" and "the whole backlog is unreachable"
+    render identically as zeroes. Between 2026-07-31 and 2026-08-05 that
+    ambiguity hid a total dispatch stall: 87 open issues, 0 dispatchable, four
+    days, every pass green.
+
+    Returns "" when there is nothing to say -- a healthy repo with work
+    flowing keeps its line unchanged. ASCII only: the console codepage here is
+    cp437.
+    """
     if not isinstance(reachability, dict):
         return ""
     if not reachability.get("observed"):
+        # NOT the same as "0 open issues": the unfiltered fetch returned
+        # nothing, and an empty list is indistinguishable from a failed `gh`
+        # call. Saying "0 open" here would be the very error this exists to
+        # catch. See workflow.classify_backlog_reachability.
         return "  [backlog not observed]"
 
     notes: list[str] = []
+    # `is False` deliberately, not falsiness: `consistent` is tri-state and
+    # None means the cross-check never ran. Neither "passed" nor "failed" is
+    # an honest rendering of that, and it cannot reach here anyway -- the
+    # unobserved path returns above.
     if reachability.get("consistent") is False:
         notes.append("INCONSISTENT backlog fetch (missing ready-labelled issues)")
 
@@ -1297,6 +1666,9 @@ def _render_backlog_reachability(reachability: Any) -> str:
             )
             if reachability.get(reason)
         )
+        # The bins partition the backlog, so `reasons` is non-empty whenever
+        # open_total is. Kept as a guard rather than an assumption: an alarm
+        # that fires without naming a cause is worse than no alarm.
         if not reasons:
             reasons = "no reason recorded -- classifier bug"
         notes.append(f"!! {open_total} open, 0 dispatchable ({reasons})")
@@ -1305,6 +1677,11 @@ def _render_backlog_reachability(reachability: Any) -> str:
 
 
 def _render_api_worker_report(data: dict[str, Any]) -> None:
+    """Print the api-worker fleet report line when present (issue #483).
+
+    The line is omitted entirely when no registered repo configures the
+    ``api_worker`` section (``api_worker_report`` is ``None`` in that case).
+    """
     report = data.get("api_worker_report")
     if isinstance(report, dict) and report.get("line"):
         print(f"  {report['line']}")
@@ -1328,6 +1705,8 @@ def main(argv: list[str] | None = None) -> int:
     args.json_output = json_output or args.json_output
 
     configure_logging(verbose=getattr(args, "verbose", False))
+    # Issue #2660: the one pause gate for the one-shot pass entrypoints. It runs
+    # before any handler, so a paused fleet sees no self_deploy() and no dispatch.
     refusal = refuse_pass_while_paused(args)
     if refusal is not None:
         print_result(refusal, json_output=args.json_output)
@@ -1437,6 +1816,7 @@ def main(argv: list[str] | None = None) -> int:
         print(f"YAML error: {exc}", file=sys.stderr)
         return 2
 
+    # Custom human-readable rendering for fleet commands
     if args.command == "fleet" and not json_output:
         if args.fleet_command in ("review-queue", "operator-queue"):
             for line in render_fleet_queue(result.data, fleet_command=args.fleet_command):
@@ -1454,6 +1834,11 @@ def main(argv: list[str] | None = None) -> int:
                     f"  {repo_key}: {ready} ready, {active} active, "
                     f"{blocked} blocked, {stalled} stalled"
                 )
+                # Issue #944: every count above is derived from the
+                # ready-FILTERED issue query, so a repo with 87 open issues and
+                # none reachable prints identically to a repo with nothing to
+                # do. That ambiguity hid a four-day total dispatch stall. Say
+                # which one it is.
                 suffix = _render_backlog_reachability(repo_data.get("backlog_reachability"))
                 print(line + suffix)
                 cache_age = repo_data.get("cache_age_seconds")
@@ -1464,6 +1849,9 @@ def main(argv: list[str] | None = None) -> int:
                 print("Errors:")
                 for error in errors:
                     print(f"  {error['repo_key']}: {error['error']}")
+            # Issue #1372: stale entries are reported separately and do not
+            # affect the exit code; surface them so an operator can see and
+            # clean up corpses without mistaking them for live failing lanes.
             stale = result.data.get("stale", [])
             if stale:
                 print("Stale:")
@@ -1473,6 +1861,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.fleet_command in ("work", "bash-rats"):
             repos = result.data.get("repos", {})
             for repo_key, repo_data in sorted(repos.items()):
+                # repo_data now includes the ok field from fleet_dispatch
                 ok = repo_data.get("ok", True)
                 status = "OK" if ok else "FAILED"
                 if repo_data.get("pass_skipped"):
@@ -1492,23 +1881,51 @@ def main(argv: list[str] | None = None) -> int:
         if args.runners_command == "shadow-status" and result.ok:
             render_runners_shadow_status(result)
         else:
+            # Issue #3252: the status/ensure-started/scale-down/autoscale
+            # branches live in runners_pool_command.py; provision/allocate
+            # (issue #3254: runners_provision_allocate_command.py) have no
+            # rendering and fall through there as they did here.
             render_runners_pool_result(result, args.runners_command)
     elif args.command == "wait-pr" and not args.json_output:
         print(result.message)
     elif args.command == "lint-issue" and not args.json_output:
+        # Issue #3115: the command's stdout contract is exactly one JSON
+        # document -- the {ok, ready_label, results} payload the caller
+        # consumes -- so the generic message+data rendering does not apply.
         print(json.dumps(result.data, indent=2, sort_keys=True, default=str))
     else:
         print_result(result, json_output=args.json_output)
 
+    # #2444: wait-pr distinguishes failed (1) from timeout (2); ok alone can't.
     if isinstance(result.data, dict) and "wait_pr_exit_code" in result.data:
         return int(result.data["wait_pr_exit_code"])
 
+    # #862: a supervisor exit that asked to be replaced must be distinguishable
+    # from a deliberate stop, so the wrapper relaunches on the former and not
+    # the latter. Read out of result.data rather than switched on the command
+    # name: main() is generic across every command, and a name list here would
+    # need editing for each new long-lived command wanting the same signal.
+    # Deliberately NOT gated on result.ok. "Should I be replaced?" is orthogonal
+    # to "did I succeed?": a supervisor that self-deployed and then hit an error
+    # still has new code on disk and still needs relaunching -- relaunching is
+    # the recovery, not a reward for a clean run. Gating this on ok meant a
+    # preserved restart signal on a failed result was inert, so the wrapper sat
+    # out the interval exactly as in #862.
     if isinstance(result.data, dict) and result.data.get("restart_requested"):
         return EXIT_RESTART_REQUESTED
 
+    # Issue #1363: a fatal preflight failure at supervisor startup (disk
+    # floor, wrong venv/checkout) exits PREFLIGHT_REFUSAL_EXIT_CODE (4), not
+    # the generic 1 -- so the fleet pass log and the supervise-loop wrapper
+    # can both distinguish "refused to start, named reason" from an ordinary
+    # crash. Read out of result.data the same way restart_requested is,
+    # above: main() is generic across every command, and this keeps the
+    # signal out of the command-name dispatch.
     if isinstance(result.data, dict) and result.data.get("preflight_refused"):
         return PREFLIGHT_REFUSAL_EXIT_CODE
 
+    # Issue #1776: an honored pause flag exits EXIT_FLEET_PAUSED (5) so the
+    # launcher log reads "paused", not "clean stop" or "crash".
     if isinstance(result.data, dict) and result.data.get("fleet_paused"):
         return EXIT_FLEET_PAUSED
 
@@ -1516,4 +1933,16 @@ def main(argv: list[str] | None = None) -> int:
 
 
 if __name__ == "__main__":  # pragma: no cover - exercised by subprocess test
+    # Without this guard, `python -m charlie_work.cli <anything>` imports the
+    # module, runs nothing, prints nothing, and exits 0 -- a silent no-op
+    # indistinguishable from success (issue #959). That is worse than a
+    # traceback for write commands like `tripwire ack`: the operator records a
+    # mutation that never happened.
+    #
+    # SystemExit(main()) rather than a bare main() call, because main() returns
+    # a meaningful code and dropping it would reintroduce a quieter version of
+    # the same bug. EXIT_RESTART_REQUESTED (3) in particular is a cross-version
+    # wire contract read by the supervise-loop wrapper -- a module-form
+    # invocation that always exited 0 would make a restart request read as a
+    # clean exit, which is the #862 outage.
     raise SystemExit(main())

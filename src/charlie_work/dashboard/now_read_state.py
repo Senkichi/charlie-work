@@ -1,3 +1,10 @@
+"""Per-repo ``state.json`` + reviewer-sidecar reads for the Now collector (read-only).
+
+``state.json`` is replaced atomically by its writer, so a lock-free read never sees a torn
+file (the live-review counter takes the state lock; a read-only page
+must not contend for it). Unreadable inputs come back as ``None`` / empty, never as zero.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -10,6 +17,9 @@ from .. import layout
 from ..worker import iter_workers
 from . import sources as src
 
+# state.json ``issues[N]`` keys that stamp when an issue entered its sink, newest-meaning
+# first: ``terminal_since`` (escalation) else the merged-PR-mention flag (mention-flagged
+# human-needed issues carry no ``terminal_since``).
 _SINCE_KEYS = ("terminal_since", "merged_pr_mention_flagged_at")
 _DISPATCHED = "review_dispatch_dispatched"
 
@@ -17,7 +27,7 @@ _DISPATCHED = "review_dispatch_dispatched"
 @dataclass(frozen=True)
 class RepoStateRead:
     escalated_since: tuple[tuple[int, datetime], ...]
-    reviewers_live: int | None
+    reviewers_live: int | None  # None = could not be measured
 
 
 def _escalated_since(issues: Any) -> tuple[tuple[int, datetime], ...]:
@@ -34,6 +44,11 @@ def _escalated_since(issues: Any) -> tuple[tuple[int, datetime], ...]:
 
 
 def _live_reviewers(reviews_dir: Path, prs: Any) -> int:
+    """Sidecar-alive reviewers plus state.json-dispatched ghosts with a live pid.
+
+    Same corroboration as ``live_session_count.count_live_sessions`` (REVIEW_LANE):
+    a missing sidecar must not make a live reviewer invisible.
+    """
     live_prs: set[int] = set()
     for worker in iter_workers(reviews_dir):
         if worker.is_alive():

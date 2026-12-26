@@ -1,3 +1,5 @@
+"""``charlie dashboard serve``: kill switch, HEAD-drift restart, bind failure, CLI parse."""
+
 from __future__ import annotations
 
 import json

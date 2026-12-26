@@ -1,3 +1,5 @@
+"""Decision table for ``decide_merge`` (merge-path stage 4), via its public interface."""
+
 from __future__ import annotations
 
 import itertools
@@ -27,10 +29,11 @@ CHECK_ROUTE_EXCLUDED = (
     "manifest_written",
     "rework_requested",
 )
-DEBOUNCED = mf.persisted(failed_attempts=2)
+DEBOUNCED = mf.persisted(failed_attempts=2)  # prior + 1 >= alarm (3)
 
 
 def _conflict(**over: Any) -> Any:
+    """Readiness for an approved PR with a merge conflict and a blocked gate."""
     base: dict[str, Any] = {
         "gate": BLOCKED_GATE,
         "branch": mf.branch_gate(merge_conflict=True),
@@ -42,6 +45,11 @@ def _conflict(**over: Any) -> Any:
 def _checks_failed(**over: Any) -> Any:
     base: dict[str, Any] = {"gate": BLOCKED_GATE, "summary": FAILED}
     return mf.readiness(**{**base, **over})
+
+
+# --------------------------------------------------------------------------- #
+# Action matrix
+# --------------------------------------------------------------------------- #
 
 
 def test_self_merge_when_no_mergequeue_label_is_configured() -> None:
@@ -138,6 +146,11 @@ def test_unapproved_pr_may_merge_when_approval_is_not_required() -> None:
     assert plan.kind == PlanKind.MERGE
 
 
+# --------------------------------------------------------------------------- #
+# Holds
+# --------------------------------------------------------------------------- #
+
+
 @pytest.mark.parametrize(
     "over",
     [
@@ -152,6 +165,7 @@ def test_escalated_hold_blocks_actions_but_leaves_can_merge_intact(over: dict[st
     assert plan.escalated_merge_hold is True
     assert plan.holds == frozenset({Hold.ESCALATED})
     assert (plan.action_merge, plan.action_hand_off, plan.action_human_merge) == (False,) * 3
+    # #840 / #777b: the hold must not rewrite the gate the merge_ready event reports.
     assert plan.readiness.gate.can_merge is True
     assert plan.readiness.gate == readiness.gate
 
@@ -218,6 +232,11 @@ def test_a_stage_three_terminal_kind_is_carried_through(kind: PlanKind) -> None:
     assert plan.kind == kind
 
 
+# --------------------------------------------------------------------------- #
+# Conflict-rework route (#776) and its debounce
+# --------------------------------------------------------------------------- #
+
+
 @pytest.mark.parametrize(
     ("prior", "alarm", "routed"),
     [
@@ -270,6 +289,11 @@ def test_conflict_route_with_no_persisted_entry_counts_from_zero() -> None:
     assert plan.conflict_rework is False
 
 
+# --------------------------------------------------------------------------- #
+# Check-failure route
+# --------------------------------------------------------------------------- #
+
+
 @pytest.mark.parametrize("status", ALL_STATUSES, ids=str)
 def test_check_failure_route_status_exclusions(status: str | None) -> None:
     plan = decide_merge(_checks_failed(), mf.hold_facts(persisted=DEBOUNCED, issue_status=status))
@@ -304,6 +328,11 @@ def test_check_failure_route_preconditions(over: dict[str, Any]) -> None:
     assert plan.check_failure_rework is False
 
 
+# --------------------------------------------------------------------------- #
+# Exclusivity invariant
+# --------------------------------------------------------------------------- #
+
+
 @pytest.mark.parametrize(
     ("summary_ready", "approved", "sync_failed", "conflict", "failed", "human", "should_merge"),
     list(itertools.product([True, False], repeat=7)),
@@ -330,12 +359,16 @@ def test_rework_routes_exclude_merge_and_hand_off_actions(
             should_merge=should_merge,
             merge_hold=False,
         )
-        plan = decide_merge(readiness, facts)
+        plan = decide_merge(readiness, facts)  # must never trip the internal assertion
         routed = plan.conflict_rework or plan.check_failure_rework
         acted = plan.action_merge or plan.action_hand_off or plan.action_human_merge
         assert not (routed and acted)
         assert not (plan.action_merge and plan.action_hand_off)
 
+
+# --------------------------------------------------------------------------- #
+# mergequeue requeue cap (issue #2743)
+# --------------------------------------------------------------------------- #
 
 REQUEUE_CFG = mf.cfg(mergequeue_label=mf.LABEL)
 
@@ -349,6 +382,7 @@ def _requeue_persisted(requeues: int, head: str | None = mf.HEAD) -> Any:
 
 
 def _reverted_readiness(**over: Any) -> Any:
+    """Green approved readiness whose prior queue hand-off was reverted this pass."""
     base: dict[str, Any] = {
         "branch": mf.branch_gate(admission=mf.admission(mergequeue_label_reverted=True))
     }
@@ -356,9 +390,10 @@ def _reverted_readiness(**over: Any) -> Any:
 
 
 def test_requeue_cap_blocks_the_hand_off_and_routes_to_rework() -> None:
+    """The Nth same-head queue revert refuses the re-add and routes to rework."""
     facts = mf.hold_facts(
         config=REQUEUE_CFG,
-        persisted=_requeue_persisted(2),
+        persisted=_requeue_persisted(2),  # this pass's revert is the 3rd
         merge_hold=False,
         issue_status="pr_open",
         live_head_sha=mf.HEAD,
@@ -420,6 +455,7 @@ def test_requeue_cap_gate(
 
 
 def test_requeue_cap_without_a_mergequeue_label_never_applies() -> None:
+    """With the queue label unset the fleet self-merges; the cap is inert."""
     facts = mf.hold_facts(
         config=mf.cfg(mergequeue_requeue_cap=1),
         persisted=_requeue_persisted(9),
@@ -431,6 +467,7 @@ def test_requeue_cap_without_a_mergequeue_label_never_applies() -> None:
 
 
 def test_requeue_cap_needs_can_merge_to_count_the_revert() -> None:
+    """A same-pass check failure owns the revert (issue #823 lane) -- not the cap."""
     facts = mf.hold_facts(
         config=REQUEUE_CFG,
         persisted=_requeue_persisted(2),
@@ -472,6 +509,11 @@ def test_requeue_route_needs_a_linked_issue() -> None:
 
 
 def test_requeue_route_defers_to_a_human_merge_hand_off() -> None:
+    """A human-merge label escalates as policy; the rework route must not also fire.
+
+    Review round 1 (issue #2743): the hold also means no re-add was attempted,
+    so the ledger stays flat and the cap does not engage under it.
+    """
     facts = mf.hold_facts(
         config=REQUEUE_CFG,
         persisted=_requeue_persisted(2),
@@ -488,6 +530,7 @@ def test_requeue_route_defers_to_a_human_merge_hand_off() -> None:
 
 
 def _requeue_cap_facts(**over: Any) -> Any:
+    """Hold facts for a PR one counted revert under the cap of 3."""
     base: dict[str, Any] = {
         "config": REQUEUE_CFG,
         "persisted": _requeue_persisted(2),
@@ -506,15 +549,21 @@ def _requeue_cap_facts(**over: Any) -> Any:
     ],
 )
 def test_requeue_rework_requires_a_non_escalated_merge_pass(over: dict[str, Any]) -> None:
+    """Review round 1 (issue #2743): an escalated hold leaves ``can_merge``
+    intact but must neither cap the pass nor route it to rework by the queue
+    cap -- and the counter stays flat, because no re-add was attempted."""
     plan = decide_merge(_reverted_readiness(), _requeue_cap_facts(**over))
     assert plan.requeue_rework is False
     assert plan.mergequeue_requeue_capped is False
     assert Hold.REQUEUE_CAPPED not in plan.holds
     assert plan.mergequeue_requeues == 2
+    # The escalated hold itself still holds the pass as usual.
     assert plan.escalated_merge_hold is True
 
 
 def test_requeue_rework_requires_should_merge() -> None:
+    """Review round 1 (issue #2743): a non-merge pass is never routed to
+    rework, never capped, and never counts the reverted label."""
     plan = decide_merge(_reverted_readiness(), _requeue_cap_facts(should_merge=False))
     assert (plan.requeue_rework, plan.mergequeue_requeue_capped) == (False, False)
     assert plan.mergequeue_requeues == 2
@@ -530,6 +579,9 @@ def test_requeue_rework_requires_should_merge() -> None:
     ],
 )
 def test_requeue_cap_gates_on_a_merge_pass_even_at_the_cap(over: dict[str, Any]) -> None:
+    """The counting gate keeps the ledger flat below the cap; the verdict gate
+    is what stops a held pass from capping when its persisted count already
+    reached the cap (review round 1, issue #2743)."""
     plan = decide_merge(
         _reverted_readiness(), _requeue_cap_facts(persisted=_requeue_persisted(3), **over)
     )
@@ -540,6 +592,8 @@ def test_requeue_cap_gates_on_a_merge_pass_even_at_the_cap(over: dict[str, Any])
 
 
 def test_requeue_cap_still_holds_under_a_merge_hold_at_the_cap() -> None:
+    """A merge hold blocks the re-add, but the cap verdict itself stays so the
+    pass still surfaces the stuck queue budget (unchanged behaviour)."""
     plan = decide_merge(
         _reverted_readiness(),
         _requeue_cap_facts(persisted=_requeue_persisted(3), merge_hold=True),

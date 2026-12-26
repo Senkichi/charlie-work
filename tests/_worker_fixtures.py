@@ -1,3 +1,14 @@
+"""Shared helpers for the ``test_worker.py`` family of test modules.
+
+Hoisted out of ``tests/test_worker.py`` under the #1574 Track-1 shoulder split:
+``_wg`` is consumed by tests in both ``test_worker.py`` and the
+``test_worker_stalled_sessions.py``/``test_worker_rate_limit_deferral.py``
+siblings, and test modules may not import from each other, so the shared
+``WriteGate`` builder lives here. ``_make_stalled_devin_session`` and
+``_stale_devin_probe`` are shared by the stalled-session and rate-limit
+deferral siblings, so they live here too.
+"""
+
 from __future__ import annotations
 
 import os
@@ -24,10 +35,13 @@ def _make_stalled_devin_session(
     *,
     rate_limit_defer_until: str | None = None,
 ) -> tuple[Path, Path, Path]:
+    """Create a sessions directory, sidecar, and stale log for a live worker."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
     log_path = sessions_dir / f"issue-{issue_number}.log"
     log_path.write_text(log_text, encoding="utf-8")
+    # Set mtime to 30 minutes ago so the log looks stalled at the default
+    # 20-minute stall threshold.
     old_time = datetime.now(UTC) - timedelta(minutes=30)
     os.utime(log_path, (old_time.timestamp(), old_time.timestamp()))
 
@@ -55,6 +69,13 @@ def _make_stalled_devin_session(
 
 
 def _stale_devin_probe(*_args: object, **_kwargs: object) -> RealActivityProbe:
+    """Return a probe that is stale (not fresh) and not all-errored.
+
+    Issue #307: a worker with a stale sidecar log and a stale real-session
+    activity signal must still be classified as STALLED. Tests that exercise
+    the rate-limit defer path must not be tripped up by an all-errored probe,
+    which now defers to avoid the fail-open bug in Signal 3.
+    """
     now = datetime.now(UTC)
     timestamp = now - timedelta(minutes=30)
     return RealActivityProbe(

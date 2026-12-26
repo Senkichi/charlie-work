@@ -1,3 +1,28 @@
+"""Issue #1485: log-extracted review verdicts can assert false git-state
+claims (e.g. "already merged") that would discard real work if trusted.
+
+Regression tests for the provenance-caveat fix: when a review verdict was
+extracted from a dead reviewer's session artifacts (``verdict_source`` =
+``"log"``/``"events"``/``"file:<path>"``) rather than emitted as a clean
+structured completion, ``record_review`` persists a ``provenance_caveat``
+into ``review-decision.json`` and surfaces it in the PR comment, and the
+rework-prompt renderer prepends it to the required-changes section. A
+human reading the verdict knows to re-verify factual claims before acting
+on a destructive-adjacent action like closing a PR.
+
+Covers three layers:
+
+1. **Helper unit tests** -- ``is_extracted_verdict_source`` and
+   ``provenance_caveat_for`` correctly classify verdict sources.
+2. **``record_review`` integration tests** -- the caveat is persisted in
+   the decision file and surfaced in the PR comment for log-extracted
+   ``blocked``/``request_changes`` verdicts, and absent for ``approved``
+   or non-extracted (``verdict_source=None``) verdicts.
+3. **Renderer tests** -- ``_render_rework_prompt`` and
+   ``_render_round_findings`` prepend the caveat when the decision file
+   carries it.
+"""
+
 from __future__ import annotations
 
 import json
@@ -22,17 +47,25 @@ from _fakes_github import FakeGitHub
 from _review_fixtures import _PR_NUMBER
 
 
+# ---------------------------------------------------------------------------
+# Layer 1: helper unit tests
+# ---------------------------------------------------------------------------
+
+
 def test_is_extracted_verdict_source_identifies_extraction_sources() -> None:
+    """``"log"``, ``"events"``, and ``"file:<path>"`` are all extracted."""
     assert is_extracted_verdict_source("log") is True
     assert is_extracted_verdict_source("events") is True
     assert is_extracted_verdict_source("file:/tmp/review.md") is True
 
 
 def test_is_extracted_verdict_source_none_is_not_extracted() -> None:
+    """``None`` (operator/CI-gate direct call, no parser) is trusted."""
     assert is_extracted_verdict_source(None) is False
 
 
 def test_is_extracted_verdict_source_unknown_string_is_not_extracted() -> None:
+    """An unrecognized verdict_source string is not extracted (defensive)."""
     assert is_extracted_verdict_source("structured") is False
     assert is_extracted_verdict_source("") is False
 
@@ -80,7 +113,14 @@ def test_provenance_caveat_from_decision_empty_for_blank() -> None:
     assert _provenance_caveat_from_decision(decision) == ""
 
 
+# ---------------------------------------------------------------------------
+# Layer 2: record_review integration tests
+# ---------------------------------------------------------------------------
+
+
 class _CapturingGitHub(FakeGitHub):
+    """FakeGitHub subclass that records every ``pr_comment`` call's body."""
+
     def __init__(self) -> None:
         super().__init__()
         self.captured_comments: list[tuple[int, str]] = []
@@ -131,6 +171,8 @@ def _decision_file(app: OrchestratorApp) -> dict[str, Any]:
 
 
 def test_blocked_log_verdict_persists_provenance_caveat(tmp_path: Path) -> None:
+    """A log-extracted ``blocked`` verdict must carry ``provenance_caveat``
+    in ``review-decision.json``."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -153,6 +195,8 @@ def test_blocked_log_verdict_persists_provenance_caveat(tmp_path: Path) -> None:
 def test_request_changes_log_verdict_persists_provenance_caveat(
     tmp_path: Path,
 ) -> None:
+    """A log-extracted ``request_changes`` verdict must carry
+    ``provenance_caveat`` in ``review-decision.json``."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -168,6 +212,7 @@ def test_request_changes_log_verdict_persists_provenance_caveat(
 
 
 def test_events_source_verdict_persists_provenance_caveat(tmp_path: Path) -> None:
+    """An events-extracted verdict must also carry the caveat."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -184,6 +229,9 @@ def test_events_source_verdict_persists_provenance_caveat(tmp_path: Path) -> Non
 
 
 def test_approved_log_verdict_does_not_persist_caveat(tmp_path: Path) -> None:
+    """An ``approved`` verdict must NOT carry the caveat -- the issue scopes
+    to ``blocked``/``request_changes`` verdicts that route to operator
+    instructions."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -203,6 +251,9 @@ def test_approved_log_verdict_does_not_persist_caveat(tmp_path: Path) -> None:
 def test_blocked_no_verdict_source_does_not_persist_caveat(
     tmp_path: Path,
 ) -> None:
+    """A ``blocked`` verdict with ``verdict_source=None`` (operator CLI / CI
+    gate direct call, no parser) must NOT carry the caveat -- those
+    verdicts are trusted."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -218,6 +269,8 @@ def test_blocked_no_verdict_source_does_not_persist_caveat(
 
 
 def test_blocked_log_verdict_pr_comment_includes_caveat(tmp_path: Path) -> None:
+    """The PR comment for a log-extracted ``blocked`` verdict must include
+    the provenance caveat so an operator reading it knows to re-verify."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -238,6 +291,8 @@ def test_blocked_log_verdict_pr_comment_includes_caveat(tmp_path: Path) -> None:
 def test_blocked_no_verdict_source_pr_comment_excludes_caveat(
     tmp_path: Path,
 ) -> None:
+    """The PR comment for a trusted (``verdict_source=None``) ``blocked``
+    verdict must NOT include the caveat."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -256,6 +311,8 @@ def test_blocked_no_verdict_source_pr_comment_excludes_caveat(
 def test_approved_log_verdict_pr_comment_excludes_caveat(
     tmp_path: Path,
 ) -> None:
+    """The PR comment for a log-extracted ``approved`` verdict must NOT
+    include the caveat."""
     app, fake_gh = _app(tmp_path)
     _record(
         app,
@@ -270,7 +327,17 @@ def test_approved_log_verdict_pr_comment_excludes_caveat(
     assert "Provenance caveat" not in body
 
 
+# ---------------------------------------------------------------------------
+# Layer 3: renderer tests
+# ---------------------------------------------------------------------------
+
+
 def test_render_required_changes_section_prepends_caveat() -> None:
+    """``_render_required_changes_section`` renders the findings; the
+    rework-prompt renderer (``_render_rework_prompt``) prepends the
+    caveat at its call site. Here we test the call-site prepending
+    logic directly: a decision with ``provenance_caveat`` and a
+    non-empty required-changes section gets the caveat prepended."""
     decision = {
         "decision": "request_changes",
         "summary": "needs rework",
@@ -287,6 +354,8 @@ def test_render_required_changes_section_prepends_caveat() -> None:
 
 
 def test_render_round_findings_prepends_caveat() -> None:
+    """``_render_round_findings`` must prepend the provenance caveat to
+    the rendered round-history section when the decision carries it."""
     decision = {
         "decision": "request_changes",
         "summary": "needs rework",
@@ -300,6 +369,8 @@ def test_render_round_findings_prepends_caveat() -> None:
 
 
 def test_render_round_findings_no_caveat_for_trusted_verdict() -> None:
+    """``_render_round_findings`` must NOT prepend a caveat when the
+    decision has no ``provenance_caveat`` field."""
     decision = {
         "decision": "request_changes",
         "summary": "needs rework",
@@ -311,6 +382,18 @@ def test_render_round_findings_no_caveat_for_trusted_verdict() -> None:
 
 
 def test_render_round_findings_blocked_with_content_prepends_caveat() -> None:
+    """Regression for the round-history fallback path (review finding 1).
+
+    A ``blocked`` verdict with populated ``required_changes`` and ``summary``
+    reaches the fallback return path of ``_render_round_findings`` because
+    ``_render_required_changes_section`` intentionally suppresses
+    blocked-with-content to ``""`` (by design, for the worker-brief framing).
+    The provenance caveat must still be prepended on that fallback path -- a
+    blocked log-extracted verdict asserting "already merged" is exactly the
+    population this caveat exists to flag, and the round-history surface is
+    where it would resurface in a later review round, reproducing the
+    issue's own motivating risk.
+    """
     decision = {
         "decision": "blocked",
         "summary": "PR already merged, close it",
@@ -328,6 +411,8 @@ def test_render_round_findings_blocked_with_content_prepends_caveat() -> None:
 
 
 def test_render_round_findings_blocked_no_caveat_for_trusted_verdict() -> None:
+    """A ``blocked`` verdict with no ``provenance_caveat`` (trusted, not
+    log-extracted) must NOT prepend a caveat on the fallback path."""
     decision = {
         "decision": "blocked",
         "summary": "human judgment",
@@ -338,12 +423,25 @@ def test_render_round_findings_blocked_no_caveat_for_trusted_verdict() -> None:
     assert "Provenance caveat" not in rendered
 
 
+# ---------------------------------------------------------------------------
+# Layer 3b: _render_rework_prompt direct-call tests (review finding 2)
+# ---------------------------------------------------------------------------
+
+
 def _render_rework_prompt_for(
     tmp_path: Path,
     *,
     pr_number: int,
     decision: dict[str, Any],
 ) -> str:
+    """Invoke ``_render_rework_prompt`` directly with a decision file on disk.
+
+    Writes ``review-decision.json`` under the PR's state directory exactly as
+    ``record_review`` does, then calls the real renderer -- not a hand-
+    reimplementation of its prepend formula. This is the call site the
+    existing ``test_render_required_changes_section_prepends_caveat`` stood
+    in for with a self-consistency check that never called the real function.
+    """
     config = OrchestratorConfig()
     state_file = runtime_paths(tmp_path, config.runtime.state_dir).state_file
     pr_dir = state_file.parent / "prs" / f"pr-{pr_number}"
@@ -364,6 +462,9 @@ def _render_rework_prompt_for(
 def test_render_rework_prompt_prepends_caveat_request_changes(
     tmp_path: Path,
 ) -> None:
+    """Real call to ``_render_rework_prompt``: a ``request_changes`` verdict
+    with ``provenance_caveat`` on disk must surface the caveat in the
+    rendered brief, prepended to the non-empty required-changes section."""
     rendered = _render_rework_prompt_for(
         tmp_path,
         pr_number=777,
@@ -381,6 +482,14 @@ def test_render_rework_prompt_prepends_caveat_request_changes(
 def test_render_rework_prompt_prepends_caveat_blocked_empty_section(
     tmp_path: Path,
 ) -> None:
+    """Regression for the caveat-drop-on-empty-section gap (review finding 2).
+
+    A ``blocked``-with-content verdict is suppressed to ``""`` by
+    ``_render_required_changes_section`` (by design, for the worker-brief
+    framing). The provenance caveat must still appear in the rendered brief
+    -- gating it on a non-empty section would silently drop it for exactly
+    the blocked log-extracted verdicts the caveat exists to flag.
+    """
     rendered = _render_rework_prompt_for(
         tmp_path,
         pr_number=778,
@@ -400,6 +509,8 @@ def test_render_rework_prompt_prepends_caveat_blocked_empty_section(
 def test_render_rework_prompt_no_caveat_for_trusted_verdict(
     tmp_path: Path,
 ) -> None:
+    """A trusted (no ``provenance_caveat``) ``request_changes`` verdict must
+    NOT surface a caveat in the rendered brief."""
     rendered = _render_rework_prompt_for(
         tmp_path,
         pr_number=779,

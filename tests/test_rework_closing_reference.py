@@ -1,3 +1,5 @@
+"""Closing-reference rendering for rework briefs (issue #3442)."""
+
 from __future__ import annotations
 
 import json

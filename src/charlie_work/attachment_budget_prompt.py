@@ -1,3 +1,21 @@
+"""Attachment-budget prompt/packet text (issue #1460).
+
+Pure text-formatting only, extracted out of ``workflow.py`` per the #1442
+file-size ratchet's prescribed remedy for over-cap files: new code must land
+in a domain module and be re-exported through ``workflow.py``'s facade
+import block, not grow the monolith directly. See the
+``.dispatch_selection`` / ``.escalation`` / ``.verdict_parsing`` /
+``.rework_prompts`` / ``.ci_findings`` / ``.backlog_reachability`` /
+``.stalled_review_reap`` re-export blocks at the top of ``workflow.py`` for
+the established lineage this extraction follows.
+
+Both symbols here are pure and free of ``self``/``OrchestratorApp`` state:
+the stateful gating and I/O live in
+``OrchestratorApp._build_attachment_budget_value`` and
+``OrchestratorApp._build_attachment_budget_section`` in ``workflow.py``,
+which import from this module.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -5,6 +23,11 @@ from pathlib import Path
 
 from .attachment_contracts.review_delta import BudgetSection
 
+# Issue #1460: the static dispatch-clause prose emitted by
+# ``_build_attachment_budget_value`` when `.attachment-budgets/` is
+# present and structurally valid. A module-level constant (not inlined in
+# the method) so it renders identically regardless of call site and stays
+# trivially diffable against the plan's exact prose.
 ATTACHMENT_BUDGET_CLAUSE = """\
 ## Attachment-point placement contract
 
@@ -46,6 +69,22 @@ section of your review packet renders a "log not available" NOTE.
 
 
 def render_attachment_budget_section(section: BudgetSection | None) -> str:
+    """Render the ``$attachment_budget_section`` packet block (issue #1460).
+
+    Returns ``""`` when ``section`` is ``None`` (the review() cheap gate
+    decided this PR neither touches `.attachment-budgets/` nor a
+    baselined host file, or the marker is absent), mirroring
+    ``render_over_cap_section``'s disabled contract. When gated in, this
+    ALWAYS renders visible text -- even with zero findings -- rather than
+    ``""`` for a clean pass, the same never-silent contract: an advisory
+    section that goes silent on a clean run is indistinguishable, from the
+    packet alone, from one that never ran.
+
+    Row order: BLOCKING rows first (the ones a reviewer must act on), then
+    every new bump, then saturated-but-touched hosts, then redirects not
+    taken, then never-silent NOTE rows for anything the section could not
+    evaluate.
+    """
     if section is None:
         return ""
 
@@ -112,6 +151,11 @@ def render_attachment_budget_section(section: BudgetSection | None) -> str:
 
 
 def _diff_file_summary(diff: str) -> tuple[int, list[tuple[str, int, int]]]:
+    """Return (total_lines, per_file_stats) from a unified diff.
+
+    ``per_file_stats`` is a list of ``(filename, added, deleted)`` tuples.
+    ``total_lines`` counts content lines (not diff headers/meta lines).
+    """
     files: list[tuple[str, int, int]] = []
     current_file = ""
     added = 0
@@ -129,6 +173,7 @@ def _diff_file_summary(diff: str) -> tuple[int, list[tuple[str, int, int]]]:
             if current_file == "/dev/null":
                 current_file = ""
         elif line.startswith("--- "):
+            # Use the source file if the dest is /dev/null (deletion)
             if not current_file:
                 current_file = line[4:].strip()
                 if current_file == "/dev/null":
@@ -146,6 +191,15 @@ def _diff_file_summary(diff: str) -> tuple[int, list[tuple[str, int, int]]]:
 
 @dataclass(frozen=True)
 class OverCapFileFinding:
+    """One file whose post-diff line count exceeds the repo size cap and whose
+    diff adds code to it (issue #1445).
+
+    ``line_count`` is the post-diff line count (base file at ``repo_root`` plus
+    the diff's net added lines, or the added-line count for a new file).
+    ``added_lines`` is the diff's gross added content lines for this file --
+    the quantity the rubric flags as "new code added to an over-cap file".
+    """
+
     filename: str
     line_count: int
     cap: int
@@ -155,6 +209,19 @@ class OverCapFileFinding:
 def _over_cap_file_findings(
     diff: str, repo_root: Path, cap: int
 ) -> tuple[OverCapFileFinding, ...]:
+    """Detect files this diff adds code to that are over the repo size cap.
+
+    Returns findings only for files that (a) have at least one added content
+    line in the diff and (b) whose post-diff line count exceeds ``cap``. A
+    ``cap`` of 0 disables the check (returns ``()``) -- mirrors
+    ``turn_cap_large_file_threshold``'s 0-disables convention.
+
+    File sizes are read from ``repo_root`` (the orchestrator's checkout) plus
+    the diff's net added lines, mirroring ``_max_touched_file_line_count``; a
+    new file's size is its added lines. Best-effort: a file that cannot be read
+    is skipped, never raises -- the same posture as the static probe and
+    ``check_operator_containment``.
+    """
     if cap <= 0:
         return ()
     _total, files = _diff_file_summary(diff)
@@ -162,6 +229,12 @@ def _over_cap_file_findings(
     for name, added, deleted in files:
         if not name or added <= 0:
             continue
+        # Unified diff ``+++`` paths are prefixed with ``b/``; strip it so the
+        # path resolves under ``repo_root`` and the reported filename is the
+        # repo-relative path (not the diff's ``b/``-prefixed form). A literal
+        # ``b/...`` file would be vanishingly rare and only makes the lookup
+        # miss (falling back to the added-line count), never reads the wrong
+        # file -- mirrors ``_max_touched_file_line_count``'s stance.
         filename = name[2:] if name.startswith("b/") else name
         path = repo_root / filename
         if path.exists() and path.is_file():
@@ -172,6 +245,7 @@ def _over_cap_file_findings(
                 continue
             line_count = base + added - deleted
         else:
+            # New file (not present at repo_root): its size is the added lines.
             line_count = added
         if line_count > cap:
             findings.append(OverCapFileFinding(filename, line_count, cap, added))
@@ -179,6 +253,16 @@ def _over_cap_file_findings(
 
 
 def render_over_cap_section(findings: tuple[OverCapFileFinding, ...] | None) -> str:
+    """Render the ``$over_cap_section`` packet block (issue #1445).
+
+    Returns ``""`` when ``findings`` is ``None`` (cap disabled -- the caller in
+    ``review()`` passes ``None`` when ``file_size_cap_lines`` is 0), mirroring
+    ``render_static_probe_section``'s disabled contract. When enabled, this
+    ALWAYS renders visible text -- even with zero findings -- rather than ``"``
+    for a clean pass, mirroring ``render_static_probe_section``'s never-silent
+    contract: an advisory probe that goes silent on a clean run is
+    indistinguishable, from the rendered packet alone, from one that never ran.
+    """
     if findings is None:
         return ""
     if not findings:

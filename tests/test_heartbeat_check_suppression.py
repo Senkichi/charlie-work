@@ -1,3 +1,12 @@
+"""Suppression-registry tests for ``scripts/heartbeat_check.py``.
+
+Split out of ``tests/test_heartbeat_check.py`` (issue #1556, Track-1):
+the issue #1361 acceptance scenarios (missing file, name-only match,
+repo/substring narrowing, expiry boundary, unmatched accounting,
+malformed fails-closed) plus the seeded-registry and
+stale-issue-mentions integration checks.
+"""
+
 from __future__ import annotations
 
 from datetime import datetime, timezone
@@ -20,9 +29,26 @@ def hb() -> ModuleType:
     return _load_heartbeat_check()
 
 
+# ---------------------------------------------------------------------------
+# Suppression registry (issue #1361)
+# ---------------------------------------------------------------------------
+# Seven scenarios per the issue's acceptance criteria:
+#   1. empty/missing registry -> byte-identical to pre-#1361 behavior
+#   2. active entry matched by check name only -> SUPPRESSED, verbatim detail
+#   3. match narrowed by repo
+#   4. match narrowed by substring
+#   5. expiry boundary: an entry expiring today is expired
+#   6. unmatched accounting in the summary line
+#   7. malformed entry fails closed
+
+
 def test_suppression_registry_missing_file_is_empty_and_noop(
     hb: ModuleType, tmp_path: Path
 ) -> None:
+    """AC1: a missing registry file loads as zero entries, not an error, and
+    a Report with zero suppressions behaves exactly like pre-#1361 code --
+    every other test in this file constructs `hb.Report()` with no
+    suppressions arg for exactly this reason."""
     entries, err = hb.load_suppression_registry(tmp_path / "does-not-exist.yaml")
     assert entries == []
     assert err is None
@@ -36,6 +62,8 @@ def test_suppression_registry_missing_file_is_empty_and_noop(
 
 
 def test_suppression_active_entry_matched_by_check_name_only(hb: ModuleType) -> None:
+    """AC2: an active, unscoped (no repo, no match substring) entry converts
+    ANOMALY into SUPPRESSED and the detail text survives verbatim."""
     entry = hb.SuppressionEntry(
         check="some-check", issue=42, expires="2099-01-01", repo=None, match=""
     )
@@ -49,6 +77,9 @@ def test_suppression_active_entry_matched_by_check_name_only(hb: ModuleType) -> 
 
 
 def test_suppression_narrowed_by_repo(hb: ModuleType) -> None:
+    """AC3 (this issue's repo-narrowing scenario): an entry scoped to one
+    repo does not suppress the same check name emitted for a different
+    repo, but does suppress it for the repo it names."""
     entry = hb.SuppressionEntry(
         check="some-check", issue=7, expires="2099-01-01", repo="owner/repo-a"
     )
@@ -66,6 +97,8 @@ def test_suppression_narrowed_by_repo(hb: ModuleType) -> None:
 
 
 def test_suppression_narrowed_by_substring(hb: ModuleType) -> None:
+    """`match` narrows suppression to details containing that substring;
+    an unrelated detail for the same check still surfaces as ANOMALY."""
     entry = hb.SuppressionEntry(
         check="some-check", issue=9, expires="2099-01-01", match="known flaky condition"
     )
@@ -83,6 +116,9 @@ def test_suppression_narrowed_by_substring(hb: ModuleType) -> None:
 
 
 def test_suppression_expiry_boundary_expiring_today_is_expired(hb: ModuleType) -> None:
+    """AC7 boundary case: an entry whose `expires` date equals the run's
+    current date is already expired (inclusive), not suppressed for one
+    more day -- the resurfaced line is annotated and flips the exit code."""
     now = datetime(2026, 9, 30, 12, 0, tzinfo=timezone.utc)
     entry = hb.SuppressionEntry(check="some-check", issue=5, expires="2026-09-30")
     report = hb.Report(suppressions=[entry], now=now)
@@ -107,6 +143,9 @@ def test_suppression_expiry_boundary_day_before_is_still_active(hb: ModuleType) 
 
 
 def test_suppression_unmatched_accounting_in_summary(hb: ModuleType) -> None:
+    """AC5/AC7: the summary line accounts active/expired-by-date entries
+    plus, orthogonally, how many matched nothing this run -- a signal that
+    the underlying condition cleared and the entry is a deletion candidate."""
     now = datetime(2026, 8, 21, tzinfo=timezone.utc)
     matched_active = hb.SuppressionEntry(check="check-a", issue=1, expires="2099-01-01")
     unmatched_active = hb.SuppressionEntry(check="check-b", issue=2, expires="2099-01-01")
@@ -125,6 +164,8 @@ def test_suppression_no_suppressions_summary_is_none(hb: ModuleType) -> None:
 
 
 def test_suppression_malformed_yaml_fails_closed(hb: ModuleType, tmp_path: Path) -> None:
+    """AC4/AC7: unparseable YAML is a load error, entries come back empty
+    (fail closed -- nothing this run can be silently suppressed)."""
     path = tmp_path / "heartbeat-suppressions.yaml"
     path.write_text("check: [unterminated\n", encoding="utf-8")
 
@@ -138,6 +179,9 @@ def test_suppression_malformed_yaml_fails_closed(hb: ModuleType, tmp_path: Path)
 def test_suppression_malformed_entry_missing_required_field_fails_closed(
     hb: ModuleType, tmp_path: Path
 ) -> None:
+    """AC4/AC7: a syntactically valid YAML list whose entry is missing a
+    required field (`expires`) is malformed too -- fail closed rather than
+    silently defaulting the missing field."""
     path = tmp_path / "heartbeat-suppressions.yaml"
     path.write_text(
         "- check: some-check\n  issue: 1\n  note: missing expires\n",
@@ -150,6 +194,9 @@ def test_suppression_malformed_entry_missing_required_field_fails_closed(
     assert err is not None
     assert "entry 0" in err
 
+    # Wired through Report exactly like every other ANOMALY: fail-closed
+    # means this ANOMALY is additive, and with entries == [] nothing else
+    # this run can be suppressed.
     report = hb.Report(suppressions=entries)
     report.anom("suppression-registry", err)
     assert report.anomaly
@@ -173,7 +220,11 @@ def test_suppression_malformed_entry_bad_repo_type_fails_closed(
 def test_suppression_integration_with_check_stale_open_issue_mentions(
     hb: ModuleType, monkeypatch: Any, tmp_path: Path
 ) -> None:
-    repo = _make_repo(hb, tmp_path)
+    """End-to-end through the real per-repo check: the seeded-registry shape
+    (base check name + repo, no embedded repo suffix in `check`) suppresses
+    the actual stale-open-issue-mentions anomaly for the matching repo, and
+    the exit-code-relevant `anomaly` flag stays False."""
+    repo = _make_repo(hb, tmp_path)  # slug="owner/repo"
     _stale_mention_gh_dispatch(
         monkeypatch,
         hb,
@@ -210,6 +261,19 @@ def test_suppression_integration_with_check_stale_open_issue_mentions(
 
 
 def test_seeded_registry_loads_and_matches_both_fleet_repos(hb: ModuleType) -> None:
+    """The registry checked into the repo (scripts/heartbeat-suppressions.yaml)
+    parses cleanly and -- since issue #2048 retired the fleet-wide
+    stale-open-issue-mentions entry (#1361) rather than renewing it -- holds
+    no suppression for that check.
+
+    The leaf name predates the retirement and is kept verbatim: the
+    collect-only gate (issue #1538) treats test renames fail-closed. The
+    assertion below is deliberately not "zero entries" -- the file is a
+    live registry and a *different* check may legitimately seed an entry
+    later without this test reneging; what must never silently come back
+    is a stale-open-issue-mentions suppression, which the companion test
+    below pins behaviorally.
+    """
     registry_path = Path(__file__).parent.parent / "scripts" / "heartbeat-suppressions.yaml"
     entries, err = hb.load_suppression_registry(registry_path)
 
@@ -220,6 +284,14 @@ def test_seeded_registry_loads_and_matches_both_fleet_repos(hb: ModuleType) -> N
 def test_seeded_registry_actually_suppresses_the_real_per_repo_check_name(
     hb: ModuleType,
 ) -> None:
+    """Post-#2048 inversion of this test's original contract: the seeded
+    registry must NOT suppress the exact string
+    `check_stale_open_issue_mentions` emits for a real fleet repo slug
+    (f"stale-open-issue-mentions {repo.slug}") -- the #1361 suppression was
+    retired, not renewed, so the same detail line that used to come back
+    SUPPRESSED now stays ANOMALY. A stray re-add of the entry fails this
+    test loudly; parsing alone (the test above) would only see its shape,
+    not its effect on the real check name."""
     registry_path = Path(__file__).parent.parent / "scripts" / "heartbeat-suppressions.yaml"
     entries, err = hb.load_suppression_registry(registry_path)
     assert err is None

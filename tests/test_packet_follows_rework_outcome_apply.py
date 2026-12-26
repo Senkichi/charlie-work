@@ -1,3 +1,14 @@
+"""A verdictless review packet is rebuilt after a rework outcome apply rewrote the body (#2826).
+
+The reap-loop same-head packet skip keys currency on the head, the template digest and --
+for ``request_changes`` verdicts only (#1983) -- the body. With the apply now landing on
+every dead-worker route, a PR with no verdict at its head can have its body rewritten
+AFTER the packet was built; without a follow-through the reviewer is shown the OLD body
+and asks for a fix no worker can make. The trigger is the apply's own record
+(``rework_outcome_applied_bodies``), not "the body changed": a body edit nobody applied
+through the orchestrator never rebuilds a packet.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -43,6 +54,7 @@ def _packet_body(app: Any) -> str:
 
 
 def _verdictless_packet_app(tmp_path: Path, *, every_route: bool = True) -> tuple[Any, FakeGitHub]:
+    """An app whose PR 456 has a packet built from ``_OLD_BODY`` and no verdict."""
     app, gh = _make_loop_app(tmp_path, prs=[_pr(_OLD_BODY)])
     app.config = dataclasses.replace(
         app.config,
@@ -54,7 +66,7 @@ def _verdictless_packet_app(tmp_path: Path, *, every_route: bool = True) -> tupl
     decision = json.loads(
         (app.paths.prs / "pr-456" / "review-decision.json").read_text(encoding="utf-8")
     )
-    assert decision["decision"] == "pending"
+    assert decision["decision"] == "pending"  # a packet awaiting its first verdict
     assert _packet_body(app) == _OLD_BODY
     return app, gh
 
@@ -62,6 +74,11 @@ def _verdictless_packet_app(tmp_path: Path, *, every_route: bool = True) -> tupl
 def _apply_outcome(
     app: Any, gh: FakeGitHub, tmp_path: Path, body: str, *, server_body: str | None = None
 ) -> None:
+    """Run the real outcome apply: edits the PR body and records the applied body.
+
+    ``server_body`` is what GitHub then echoes back when it normalized the text the
+    apply wrote (e.g. trimmed a trailing newline); the live PR carries it afterwards.
+    """
     state = load_state(app.paths.state_file)
     state["issues"]["123"] = {"status": "pr_open", "branch_name": _BRANCH}
     save_state(app.paths.state_file, state)
@@ -101,6 +118,11 @@ def _loop_reviews(app: Any) -> tuple[list[int], Any]:
     return calls, app.loop(limit=0)
 
 
+# ---------------------------------------------------------------------------
+# Criterion 7: packet follow-through
+# ---------------------------------------------------------------------------
+
+
 def test_applied_body_rebuilds_a_verdictless_packet_before_reviewer_dispatch(
     tmp_path: Path,
 ) -> None:
@@ -121,7 +143,7 @@ def test_rebuilt_packet_is_current_so_the_next_pass_skips_it(tmp_path: Path) -> 
     app, gh = _verdictless_packet_app(tmp_path)
     _apply_outcome(app, gh, tmp_path, _NEW_BODY)
     first_calls, _ = _loop_reviews(app)
-    assert first_calls == [456]
+    assert first_calls == [456]  # the rebuild this test converges from
 
     calls, result = _loop_reviews(app)
 
@@ -131,7 +153,7 @@ def test_rebuilt_packet_is_current_so_the_next_pass_skips_it(tmp_path: Path) -> 
 
 def test_body_edit_with_no_recorded_apply_does_not_rebuild(tmp_path: Path) -> None:
     app, gh = _verdictless_packet_app(tmp_path)
-    gh.prs[0]["body"] = _NEW_BODY
+    gh.prs[0]["body"] = _NEW_BODY  # edited, but not through the outcome apply
 
     calls, result = _loop_reviews(app)
 
@@ -169,16 +191,17 @@ def test_server_side_whitespace_normalization_still_rebuilds_then_converges(
 
     calls, _ = _loop_reviews(app)
 
-    assert calls == [456]
+    assert calls == [456]  # the apply's own record still matches the echoed body
     assert _packet_body(app) == server_body
 
     calls, result = _loop_reviews(app)
 
-    assert calls == []
+    assert calls == []  # and the rebuilt packet reads as current
     assert result.data["skipped_reviews"] == 1
 
 
 def test_whitespace_only_difference_is_not_a_content_edit(tmp_path: Path) -> None:
+    """The strip must not widen the trigger: a real edit by someone else still never rebuilds."""
     app, gh = _verdictless_packet_app(tmp_path)
     _apply_outcome(app, gh, tmp_path, _NEW_BODY + "\n", server_body=_NEW_BODY + "\n\nHuman edit.")
 
@@ -189,8 +212,9 @@ def test_whitespace_only_difference_is_not_a_content_edit(tmp_path: Path) -> Non
 
 
 def test_no_op_gate_hash_stays_whitespace_sensitive() -> None:
+    """``_body_content_sha256`` feeds the #1939 gate, where whitespace is content: unchanged."""
     assert _body_content_sha256("body\n") != _body_content_sha256("body")
-    assert _body_content_sha256("a\r\nb") == _body_content_sha256("a\nb")
+    assert _body_content_sha256("a\r\nb") == _body_content_sha256("a\nb")  # CRLF still folded
 
 
 def test_kill_switch_off_leaves_the_packet_alone(tmp_path: Path) -> None:
@@ -204,7 +228,14 @@ def test_kill_switch_off_leaves_the_packet_alone(tmp_path: Path) -> None:
     assert _packet_body(app) == _OLD_BODY
 
 
+# ---------------------------------------------------------------------------
+# applied_body_outdates_packet: every return path
+# ---------------------------------------------------------------------------
+
+
 def _state_with_applied(pr_number: int, body: str) -> dict[str, Any]:
+    # The apply records the hash of the STRIPPED text, so a padded ``body`` records
+    # the same value as its trimmed form.
     return {APPLIED_BODIES_KEY: {str(pr_number): _body_content_sha256(body.strip())}}
 
 

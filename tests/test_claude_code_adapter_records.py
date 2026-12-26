@@ -1,3 +1,11 @@
+"""Worker sidecar records: ``read_worker_records`` round-trips and
+corrupt-entry skipping, ``ClaudeWorkerRecord`` serialization, ``_sidecar_path``.
+
+Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
+Track 1) -- bodies are verbatim relocations; shared helpers live in
+``tests/_claude_adapter_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -70,6 +78,7 @@ def test_read_worker_records_skips_sidecar_missing_required_fields(tmp_path: Pat
 
 
 def test_sidecar_path_returns_correct_path(tmp_path: Path) -> None:
+    """_sidecar_path returns the expected path for a given issue number."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
@@ -78,6 +87,7 @@ def test_sidecar_path_returns_correct_path(tmp_path: Path) -> None:
 
 
 def test_claude_worker_record_round_trips_new_fields(tmp_path: Path) -> None:
+    """``to_dict`` / ``from_dict`` carry ``adapter_kind`` and ``provider``."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
@@ -102,6 +112,7 @@ def test_claude_worker_record_round_trips_new_fields(tmp_path: Path) -> None:
 
 
 def test_claude_worker_record_from_dict_defaults_legacy_keys() -> None:
+    """Sidecars written before the new fields default them on read."""
     payload = {
         "issue_number": 9,
         "branch": "agent/issue-9",

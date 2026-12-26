@@ -1,3 +1,10 @@
+"""Rescue-candidate partition and rescue-review delegates for ``OrchestratorApp``.
+
+Track 2 Phase B leaf L01 batch 2 (issue #1645, parent #1632, umbrella #1582).
+Method bodies moved verbatim from ``OrchestratorApp`` in ``charlie_work.workflow``;
+the ``workflow_delegation`` installer re-attaches each ``def`` onto the class.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -14,6 +21,28 @@ from charlie_work.command_result import CommandResult
 def _partition_rescue_candidates(
     self, candidates: list[dict[str, Any]]
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """Split ``review_queue()`` candidates into normal vs rescue-marked
+    (issue #555), and process the rescue ones via ``_process_rescue_review``.
+
+    Routing keys on the durable ``rescue_attempted`` marker ALONE, never
+    on ``self.config.rescue.enabled``: an operator flipping ``enabled``
+    off while a rescue is in flight must not cause an already-marked PR
+    to fall through to a normal same-family reviewer, or (on a later
+    request_changes) to the legacy escalation path without the two
+    rescue artifacts. ``enabled`` only gates NEW rescue entry at the
+    three cap sites (record_review / _route_janitor_gate_failure_to_
+    rework) — routing of PRs that already carry the marker is
+    unconditional.
+
+    A rescue-marked PR whose ``pr_state["status"] == "escalated"`` is
+    dropped entirely — not processed again, not returned as a normal
+    candidate either. ``_process_rescue_review``'s escalation write does
+    not advance the review packet's recorded decision, so
+    ``review_queue()`` would otherwise keep requeuing it every pass,
+    re-running the (blocking, up to ``reviewer_timeout_seconds``)
+    cross-family review, reposting the escalation PR comment, and
+    re-firing ``rescue_review_escalated`` forever.
+    """
     rescue_snapshot = _wf.load_state_locked(self.paths.state_file)
     normal_candidates: list[dict[str, Any]] = []
     rescue_review_results: list[dict[str, Any]] = []
@@ -30,9 +59,39 @@ def _partition_rescue_candidates(
 
 
 def _process_rescue_review(self, candidate: dict[str, Any]) -> CommandResult:
+    """Run the cross-family rescue review for one rescue-marked PR
+    (issue #555) and apply the rescue tier's exit semantics.
+
+    Called from ``dispatch_reviews()`` INSTEAD of the normal Claude
+    reviewer dispatch for any candidate whose PR record already carries
+    ``rescue_attempted`` — i.e. its rescue rework was already dispatched
+    (via the normal rework-dispatch path, just adapter/model-overridden;
+    see ``_rescue_adapter_settings``) and has since pushed a new head.
+
+    Synchronous and one-shot (mirrors ``run_cross_family_review``'s own
+    contract): no new polling/reaping machinery is introduced. Exit
+    semantics per the issue spec:
+
+    - ``approved`` -> recorded through the SAME entry point normal
+      reviews use (``record_review``), so the existing ship-it/merge
+      path takes over exactly as it would for a normal approval.
+    - ``request_changes``/``blocked``/unparseable report -> escalates to
+      a human immediately (never loops back into another rework cycle):
+      both artifacts (the rescue PR/diff — this PR's current branch and
+      head SHA, since the rescue worker pushed directly to it — and the
+      cross-family report path) are attached to the escalation event
+      payload and posted as a PR comment.
+    """
     pr_number = int(candidate["pr"])
     issue_number = candidate.get("issue")
 
+    # Issue #618: short-circuit in dry-run BEFORE any writes or mutations.
+    # Threading dry_run to run_cross_family_review alone is actively
+    # harmful here: the dry-run branch returns a synthetic failure
+    # (ok=False), which drives this function into its escalation arm and
+    # would mark a PR escalated during a preview. The short-circuit
+    # avoids the mkdir, the cross-family subprocess, the state/label
+    # escalation write, and the PR comment entirely.
     if self.dry_run:
         return CommandResult(
             True,
@@ -73,7 +132,16 @@ def _process_rescue_review(self, candidate: dict[str, Any]) -> CommandResult:
         report_path=report_path,
         timeout_seconds=cfg.reviewer_timeout_seconds,
         head_ref_oid=head_sha,
+        # Issue #1767 finding #3: repo_root is the shared main checkout, not
+        # a per-session worktree, so the default sanitize_env derivation
+        # (keyed on repo_root) would give every rescue review of this repo
+        # the SAME never-cleaned directory. pr_dir is already this call's
+        # own per-PR scratch root (created above); give the review its own
+        # subdirectory of that instead, which run_cross_family_review
+        # reclaims once the subprocess finishes.
         tmp_dir=pr_dir / layout.WORKER_TMP_DIRNAME,
+        # Issue #2795: give sanitize_env the config so the api provider-key
+        # variable names are stripped from the rescue reviewer's env too.
         config=self.config,
     )
 
@@ -101,6 +169,9 @@ def _process_rescue_review(self, candidate: dict[str, Any]) -> CommandResult:
             },
         )
 
+    # request_changes / blocked / unparseable report -> escalate to a
+    # human immediately. Never re-enter the rework loop: this PR already
+    # spent its one rescue attempt (rescue_attempted stays durably set).
     verdict_summary = verdict["summary"] if verdict else (cf_result.error or "")
     comment_body = rescue_helpers.build_rescue_escalation_comment(
         cause=cause,
@@ -110,6 +181,13 @@ def _process_rescue_review(self, candidate: dict[str, Any]) -> CommandResult:
         verdict_summary=verdict_summary,
     )
     label_error: dict[str, Any] | None = None
+    # Issue #783: an explicit "blocked" rescue verdict is the same kind of
+    # human product/security decision as record_review's "blocked" path
+    # -- judgment, never auto-cleared. "request_changes" and an
+    # unparseable/failed cross-family report both escalate only because
+    # the rescue tier structurally cannot loop again (one-shot, no
+    # further rework cycle) -- that is a process limit, not a judgment
+    # call, so it is mechanical and eligible for re-evaluation.
     rescue_reason_class = (
         "judgment" if verdict is not None and verdict["decision"] == "blocked" else "mechanical"
     )

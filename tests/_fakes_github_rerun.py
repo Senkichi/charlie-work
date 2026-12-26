@@ -1,3 +1,13 @@
+"""``FakeGitHubWithRerunCapture`` -- the ``gh run rerun``-capturing fake.
+
+Split out of ``tests/_fakes_github.py`` (issue #1936 rework): adding the
+configurable ``workflow_runs`` probe payload tipped the shared fake module
+over the repo's 800-line file-size cap, and ``file_size_ratchet_baseline``
+marks are lowered-only by ``scripts/refresh_file_size_ratchet.py`` -- never
+raised by a feature diff. The class keeps the same name and semantics;
+importers switch to ``_fakes_github_rerun``.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -9,6 +19,8 @@ from charlie_work.github_capabilities.workflow_runs import RunCommand
 
 
 class FakeGitHubWithRerunCapture(FakeGitHubWithChecks):
+    """FakeGitHub that captures gh run rerun calls and can simulate failures."""
+
     def __init__(
         self,
         checks: list[dict[str, Any]] | None = None,
@@ -21,6 +33,10 @@ class FakeGitHubWithRerunCapture(FakeGitHubWithChecks):
         self.rerun_ok = rerun_ok
         self.rerun_error = rerun_error
         self.rerun_calls: list[list[str]] = []
+        # Issue #1936: configurable workflow_runs_for_head payload so tests
+        # can flip the containing run between in-progress and terminal.
+        # None means "probe not configured" -> returns None (probe failure),
+        # which the driver fails open on.
         self.workflow_runs = workflow_runs
         self.workflow_runs_calls: list[str] = []
 

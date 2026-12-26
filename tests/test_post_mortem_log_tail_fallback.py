@@ -1,3 +1,13 @@
+"""``classify_and_record`` log-tail fallback tests (issue #260).
+
+Split out of ``tests/test_post_mortem.py`` (issue #1567, Track 1): when
+sessions.db extraction misses entirely (unavailable / no matching session),
+the worker's own log tail is the only remaining signal. "A tool was
+rejected by the user" is the Devin CLI's own log/stdout surfacing of a
+PreToolUse hook block -- distinct from the "Tool blocked:" prefix that
+appears in sessions.db message-node content.
+"""
+
 from __future__ import annotations
 
 import json
@@ -16,12 +26,43 @@ from charlie_work.post_mortem import (
 from charlie_work.worker import WorkerView
 
 
+# ---------------------------------------------------------------------------
+# Log-tail fallback for worker_blocked (issue #260, corrected premise): when
+# sessions.db extraction misses entirely (unavailable / no matching session),
+# the worker's own log tail is the only remaining signal. "A tool was
+# rejected by the user" is the Devin CLI's own log/stdout surfacing of a
+# PreToolUse hook block -- distinct from the "Tool blocked:" prefix that
+# appears in sessions.db message-node content, which the tests above cover.
+# ---------------------------------------------------------------------------
+
+
 def test_classify_and_record_log_tail_fallback_detects_worker_blocked_when_db_unavailable(
     tmp_path: Path,
 ) -> None:
+    """(a) A tool-rejection tail with sessions.db unavailable (no session
+    matches this worker's working_directory/time window) must still
+    classify as worker_blocked via the log-tail fallback -- no
+    throttled_until, no retry semantics, and the sidecar failure_kind is
+    written the same way the DB-based path does (so the escalate/suppress-
+    redispatch integration in workflow.py / reconcile.py picks it up
+    unchanged; see test_charlie_work.py's
+    test_classify_dead_sessions_worker_blocked_log_tail_fallback_escalates_and_suppresses_redispatch
+    for the full escalation-level mirror of
+    test_classify_dead_sessions_worker_blocked_escalates_and_suppresses_redispatch).
+
+    MUTATION GATE: commenting out the
+    `_classify_worker_blocked_from_log_tail(...)` branch in
+    post_mortem.classify_and_record (so only the DB-based path can ever
+    return "worker_blocked") makes this test fail with
+    `assert None == "worker_blocked"`. Restoring the branch passes again.
+    """
     db_path = tmp_path / "sessions.db"
     _build_sessions_db(
         db_path,
+        # A session exists but for an unrelated working_directory, so
+        # _find_matching_session never matches this worker -- DB-based
+        # extraction degrades to matched=False, exactly as if the DB were
+        # entirely empty for this worker.
         working_directory="C:/repo/.var/worktrees/issue-999-different",
         nodes=[("tool", json.dumps({"tool": "bash"}), "2026-07-11T11:57:00")],
     )
@@ -48,6 +89,8 @@ def test_classify_and_record_log_tail_fallback_detects_worker_blocked_when_db_un
 
     assert result == "worker_blocked"
 
+    # The DB-based path still recorded its own (unmatched) diagnostic --
+    # the log-tail fallback is additive, it does not overwrite that record.
     record = read_post_mortem(sessions_dir, worker.issue_number)
     assert record is not None
     assert record.matched is False
@@ -56,8 +99,13 @@ def test_classify_and_record_log_tail_fallback_detects_worker_blocked_when_db_un
 def test_classify_and_record_log_tail_fallback_writes_failure_kind_to_devin_sidecar(
     tmp_path: Path,
 ) -> None:
+    """Same as test_classify_and_record_writes_failure_kind_to_devin_sidecar
+    but via the log-tail fallback (DB unavailable) rather than the DB path --
+    proves the sidecar-write integration is identical regardless of which
+    source detected worker_blocked."""
     from charlie_work.devin_shell import SessionRecord, _sidecar_path, _write_json
 
+    # No sessions.db at all -- _open_readonly fails outright.
     config = _config_with_db(tmp_path / "does-not-exist" / "sessions.db")
 
     log_path = tmp_path / "issue-42.log"
@@ -96,12 +144,19 @@ def test_classify_and_record_log_tail_fallback_writes_failure_kind_to_devin_side
     with _sidecar_path(sessions_dir, worker.issue_number).open("r", encoding="utf-8") as handle:
         payload = json.load(handle)
     assert payload["failure_kind"] == "worker_blocked"
+    # No throttle retry semantics leak into the sidecar from this path.
     assert "throttled_until" not in payload
 
 
 def test_classify_and_record_log_tail_fallback_ignores_genuine_rate_limit_tail(
     tmp_path: Path,
 ) -> None:
+    """(b) A genuine provider rate-limit tail (no worker_blocked signature
+    among default signature_rules) must NOT be classified worker_blocked by
+    the log-tail fallback -- rate-limit retry/cooldown is a separate,
+    adapter-owned concern (worker_fate.classify_for /
+    get_rate_limit_defer_until via throttle_signatures.match_throttle_tail),
+    not this module's."""
     config = _config_with_db(tmp_path / "does-not-exist" / "sessions.db")
 
     log_path = tmp_path / "issue-42.log"
@@ -132,6 +187,10 @@ def test_classify_and_record_log_tail_fallback_ignores_genuine_rate_limit_tail(
 def test_classify_and_record_log_tail_fallback_unknown_tail_returns_none(
     tmp_path: Path,
 ) -> None:
+    """(c) An unrelated log tail (neither a worker_blocked signature nor a
+    throttle signature) must fall through to None, leaving the caller's
+    fallback_kind ("stalled") to apply -- proven at the workflow level by
+    test_stall_reap_falls_back_to_stalled_when_no_throttle_signature."""
     config = _config_with_db(tmp_path / "does-not-exist" / "sessions.db")
 
     log_path = tmp_path / "issue-42.log"
@@ -157,6 +216,10 @@ def test_classify_and_record_log_tail_fallback_unknown_tail_returns_none(
 
 
 def test_classify_and_record_log_tail_fallback_skipped_when_disabled(tmp_path: Path) -> None:
+    """post_mortem.enabled=False must also suppress the log-tail fallback --
+    it shares the same opt-out contract as the DB-based path (both derive
+    from PostMortemConfig.signature_rules), so a fully disabled section
+    means fully disabled, not "DB off but log-tail fallback still on."""
     config = _config_with_db(tmp_path / "does-not-exist" / "sessions.db", enabled=False)
 
     log_path = tmp_path / "issue-42.log"

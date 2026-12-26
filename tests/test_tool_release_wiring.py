@@ -1,3 +1,11 @@
+"""Wiring for the stalled lane's pipe-holder release (#2794): every seam the decision crosses.
+
+``test_dws_stalled_release.py`` settles the decision and ``test_pipe_holder_release.py``
+the kill; these pin the joints between them -- which harness may release, how the
+shell serves the request, where the one-shot stamp is stored and read back, and the
+config kill switch -- so a decision cannot be correct yet unreachable.
+"""
+
 from __future__ import annotations
 
 import json
@@ -59,6 +67,7 @@ def _gate(tmp_path: Path, *, dry_run: bool) -> WriteGate:
 
 
 def test_only_the_opencode_profile_may_release_a_blocked_tool() -> None:
+    """The mechanism was reproduced on opencode alone; no other harness inherits it."""
     profiles = adapter_fate_profile._build_profiles()
 
     assert {kind for kind, p in profiles.items() if p.releases_blocked_tool} == {"opencode"}
@@ -98,6 +107,7 @@ def test_the_shell_serves_a_release_and_honours_dry_run(
 
 
 def test_the_release_request_is_a_member_of_the_stalled_request_set() -> None:
+    """``run_flow`` rejects a request outside the set; an unlisted one would abort the pass."""
     assert ReleaseBlockedTool in STALLED_REQUEST_TYPES
 
 
@@ -130,6 +140,7 @@ def _opencode_sidecar(sessions_dir: Path, log: Path, **extra: Any) -> Path:
 def test_the_release_stamp_round_trips_from_the_stall_stamp_to_the_decision_view(
     tmp_path: Path,
 ) -> None:
+    """Written by ``StampSidecar(tool_released_at=...)``, read back as ``WorkerView``."""
     log = tmp_path / "w.log"
     log.write_text("x\n", encoding="utf-8")
     sidecar = _opencode_sidecar(tmp_path, log)
@@ -143,6 +154,7 @@ def test_the_release_stamp_round_trips_from_the_stall_stamp_to_the_decision_view
 
 
 def test_a_later_stat_refresh_does_not_clear_the_release_stamp(tmp_path: Path) -> None:
+    """The lane stamps the sidecar every pass; the one-shot marker must survive that."""
     log = tmp_path / "w.log"
     log.write_text("x\n", encoding="utf-8")
     sidecar = _opencode_sidecar(tmp_path, log, tool_released_at=NOW.isoformat())

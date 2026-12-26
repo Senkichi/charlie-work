@@ -1,3 +1,16 @@
+"""``main()`` entry-point tests for scripts/worker_stop_gate.py.
+
+Split verbatim out of ``tests/test_worker_stop_gate.py`` (issue #1573,
+Track 1 shoulder). Shared helpers and the ``gate``/``repo`` fixtures live
+in ``tests/_worker_stop_gate_fixtures.py`` -- the ``tests/_*.py``
+hoisted-fixture convention is the sanctioned import target for shared
+test helpers (see ``tests/test_zero_cross_test_import_guard.py``).
+
+Covers the fail-closed error path, the pre-exhaustion fast path,
+``_run`` error wrapping, and end-to-end runs with a fully mocked
+subprocess layer.
+"""
+
 from __future__ import annotations
 
 import io
@@ -23,7 +36,15 @@ def test_main_preexhaustion_fast_path_skips_reevaluation(gate, monkeypatch, caps
 
     assert rc == 0
     assert gate.EXHAUSTED_MARKER in capsys.readouterr().err
+    # The fast path self-heals a stuck counter: a later, unrelated failure
+    # in the same session must get its own fresh streak, not an
+    # already-exhausted one.
     assert gate._read_block_count(gate._counter_path(session_id)) == 0
+
+
+# ---------------------------------------------------------------------------
+# Fail-closed error path.
+# ---------------------------------------------------------------------------
 
 
 def test_main_fails_closed_on_unexpected_exception(gate, monkeypatch, capsys):
@@ -55,6 +76,9 @@ def test_main_fails_closed_on_gate_error_with_reason(gate, monkeypatch, capsys):
 
 
 def test_main_fails_closed_when_decide_and_report_itself_raises(gate, monkeypatch, capsys):
+    # A failure while *recording* the decision (e.g. the counter-file write)
+    # must still block -- it must not bubble up as a bare non-2 exit, which
+    # the hook contract treats as fail-OPEN (see module docstring).
     def _boom(_session_id, _result):
         raise OSError("disk full")
 
@@ -111,6 +135,11 @@ def test_main_handles_malformed_stdin_without_crashing(gate, monkeypatch):
     rc = gate.main()
 
     assert rc == gate.BLOCK_EXIT_CODE
+
+
+# ---------------------------------------------------------------------------
+# End-to-end main() with a fully mocked subprocess layer.
+# ---------------------------------------------------------------------------
 
 
 def test_main_allows_clean_session_end_to_end(gate, repo, monkeypatch):

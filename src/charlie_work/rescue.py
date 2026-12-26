@@ -1,7 +1,25 @@
+"""Rescue tier (issue #555): one bounded strong-model rework + cross-family
+review attempt inserted between "cheap-worker cap exhausted" and escalating
+to a human.
+
+This module holds pure, state-free helpers only — prompt/comment text
+construction. State mutation, the durable ``rescue_attempted`` marker, and
+dispatch orchestration all live on ``OrchestratorApp`` in workflow.py so the
+existing ``_record_event``/``state_lock`` durable-write pattern is the only
+place PR/issue state is written (CLAUDE.md invariant: atomic JSON writes,
+never a parallel write path).
+"""
+
 from __future__ import annotations
 
 from typing import Any
 
+# Human-readable framing per eligible cause. Keys must match the ``reason``
+# strings used at the three eligible interception sites in workflow.py:
+# record_review's max_rework_cycles cap uses "rework_cycle_cap"; the shared
+# _route_janitor_gate_failure_to_rework escalation branch uses the same
+# ``reason`` values it already threads through ("merge_conflict",
+# "no_op_rework").
 _CAUSE_LABELS: dict[str, str] = {
     "rework_cycle_cap": "the normal rework-cycle cap (max_rework_cycles)",
     "merge_conflict": "the conflict-rework cap (max_conflict_rework_attempts)",
@@ -15,6 +33,12 @@ def cause_label(cause: str) -> str:
 
 
 def build_rescue_rework_summary(cause: str, original_summary: str) -> str:
+    """Prompt text handed to the rescue (Opus) rework worker.
+
+    Frames the attempt explicitly as the bounded rescue tier so the worker
+    understands this is the last automated attempt before a human looks at
+    the PR — distinct from a normal request_changes rework prompt.
+    """
     header = (
         "## Rescue-tier rework (issue #555)\n\n"
         f"This PR exhausted {cause_label(cause)}. This is a single, bounded "
@@ -34,6 +58,13 @@ def build_rescue_review_prompt(
     diff_text: str,
     cause: str,
 ) -> str:
+    """Prompt text for the cross-family rescue reviewer.
+
+    Asks the reviewer to emit the SAME fenced-JSON verdict contract normal
+    (Claude) reviewers use, so the result can be parsed with the existing
+    ``_extract_verdict_from_text``/``_validate_review_verdict`` helpers in
+    workflow.py instead of a second, parallel verdict grammar.
+    """
     return f"""# Cross-family rescue review — PR #{pr_number}
 
 This PR (branch `{branch}`, linked issue #{issue_number}) reached this review
@@ -76,6 +107,14 @@ def build_rescue_escalation_comment(
     cross_family_report_path: str,
     verdict_summary: str,
 ) -> str:
+    """PR comment posted when a rescue-review verdict escalates to a human.
+
+    Attaches BOTH artifacts per the issue spec: a reference to the rescue
+    worker's diff/PR (branch + head SHA — the PR itself IS that artifact,
+    since the rescue rework was pushed to the same PR branch) and the
+    cross-family review report path, so the human arbitrates two documented
+    positions instead of a bare stuck ticket.
+    """
     return (
         "## Rescue tier exhausted — escalated to a human\n\n"
         f"This PR exhausted {cause_label(cause)}, triggering the bounded "
@@ -95,6 +134,10 @@ def build_rescue_escalation_comment(
 
 
 def build_rescue_dataclass_kwargs(cause: str) -> dict[str, Any]:
+    """Marker/bookkeeping fields written onto a PR state record when a rescue
+    is dispatched. Centralized here so every interception site in workflow.py
+    stamps the identical shape.
+    """
     return {"rescue_attempted": True, "rescue_cause": cause}
 
 

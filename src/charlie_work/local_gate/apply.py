@@ -1,3 +1,10 @@
+"""Apply shell for a claimed Local merge-gate poll.
+
+Every state write, process kill, event and relaunch goes through the
+``OrchestratorApp`` member that owns it; this module only sequences the
+step ``decide_claim`` returned.
+"""
+
 from __future__ import annotations
 
 from typing import Any
@@ -76,6 +83,7 @@ def apply_claim_step(
     step: GateStep,
     paths: local_suite_runner.SuiteGatePaths,
 ) -> bool:
+    """Perform one decided gate step through the app's existing members."""
     pr_number = int(pr_key)
     issue_number = int(record.get("issue_number") or pr_number)
 

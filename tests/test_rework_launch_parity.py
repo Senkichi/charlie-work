@@ -1,3 +1,5 @@
+"""Characterization of dry-run versus live rework launch classification."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -61,8 +63,11 @@ def _bucket(data: dict[str, Any], issue_number: int = ISSUE_NUMBER) -> str:
         (PATCH_ID_UNKNOWN, "skipped_head_indeterminate", "skipped_head_indeterminate"),
         (STILL_CONFLICTING, "launch", "launch"),
         (REWORK_PUSHED, "routed_to_review", "routed_to_review"),
+        # Today's dry/live disagreement: dry-run applies no reap effect.
         (REAPABLE_WRITER, "blocked_environment_escalated", "launch"),
+        # Today's dry/live disagreement: dry-run applies no salvage effect.
         (SALVAGEABLE, "worker_death_escalated", "salvaged_to_review"),
+        # Today's dry/live disagreement: dry-run does not invoke review().
         (REVIEW_REFUSES, "routed_to_review", "review_blocked_retry"),
     ],
 )

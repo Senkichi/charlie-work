@@ -1,3 +1,12 @@
+"""Dispatch candidate selection, ordering, and exclusion rules.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1548, Track-1 wave 2/8):
+the selection seam of ``dispatch()`` -- ready-issue selection, oldest/newest
+ordering, explicit-subset selection, stalled-session and open-PR exclusions,
+and duplicate-worker guards. Shared fakes and helpers in
+``tests/_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -27,9 +36,18 @@ from _dispatch_fixtures import _stub_real_activity_probe_for_stalled_tests  # no
 
 
 def test_dispatch_selects_ready_issue_without_operator_queue_label(tmp_path: Path) -> None:
+    """Positive control for the operator_queue dispatch-exclusion test below:
+    the exact same fixture (ready label, no open tracked PR) but with no
+    ``operator_queue`` label present must dispatch normally. Without this
+    control, a dispatch-exclusion assertion of ``selected_count == 0`` would
+    be equally consistent with "the terminal check works" and with "this
+    fixture never dispatches for an unrelated reason" (see issue #257 above --
+    the default fixture's open tracked PR is exactly that trap)."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
+    # Clear the default fixture's open tracked PR so it cannot mask the
+    # terminal-label check under test.
     fake_gh.prs[0]["state"] = "CLOSED"
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
@@ -41,10 +59,13 @@ def test_dispatch_selects_ready_issue_without_operator_queue_label(tmp_path: Pat
 
 
 def test_dispatch_oldest_first_by_default(tmp_path: Path) -> None:
+    """Test that dispatch selects oldest issues first by default (issue #151)."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Create fake GitHub with issues created out of order
     fake_gh = FakeGitHub()
+    # Override issue_list to return issues with different creation dates
     fake_gh.issues = [
         {
             "number": 792,
@@ -54,7 +75,7 @@ def test_dispatch_oldest_first_by_default(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
             "assignees": [],
             "author": {"login": "test"},
-            "createdAt": "2026-07-01T00:00:00Z",
+            "createdAt": "2026-07-01T00:00:00Z",  # Oldest
             "updatedAt": "2026-07-01T00:00:00Z",
             "state": "OPEN",
         },
@@ -66,7 +87,7 @@ def test_dispatch_oldest_first_by_default(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
             "assignees": [],
             "author": {"login": "test"},
-            "createdAt": "2026-07-06T00:00:00Z",
+            "createdAt": "2026-07-06T00:00:00Z",  # Newest
             "updatedAt": "2026-07-06T00:00:00Z",
             "state": "OPEN",
         },
@@ -78,7 +99,7 @@ def test_dispatch_oldest_first_by_default(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
             "assignees": [],
             "author": {"login": "test"},
-            "createdAt": "2026-07-02T00:00:00Z",
+            "createdAt": "2026-07-02T00:00:00Z",  # Middle
             "updatedAt": "2026-07-02T00:00:00Z",
             "state": "OPEN",
         },
@@ -86,19 +107,23 @@ def test_dispatch_oldest_first_by_default(tmp_path: Path) -> None:
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=True)
 
+    # Dispatch 2 issues - should select oldest first (792, then 793)
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(limit=2)
 
     assert result.ok is True
     assert result.data["selected_count"] == 2
+    # Should select oldest issues: 792 (oldest), 793 (middle)
     selected_numbers = [s["issue_number"] for s in result.data["sessions"]]
     assert selected_numbers == [792, 793]
 
 
 def test_dispatch_newest_first_with_config(tmp_path: Path) -> None:
+    """Test that dispatch selects newest issues first when configured (issue #151)."""
     config = OrchestratorConfig(dispatch=DispatchConfig(order="newest"))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Create fake GitHub with issues created out of order
     fake_gh = FakeGitHub()
     fake_gh.issues = [
         {
@@ -109,7 +134,7 @@ def test_dispatch_newest_first_with_config(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
             "assignees": [],
             "author": {"login": "test"},
-            "createdAt": "2026-07-01T00:00:00Z",
+            "createdAt": "2026-07-01T00:00:00Z",  # Oldest
             "updatedAt": "2026-07-01T00:00:00Z",
             "state": "OPEN",
         },
@@ -121,7 +146,7 @@ def test_dispatch_newest_first_with_config(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
             "assignees": [],
             "author": {"login": "test"},
-            "createdAt": "2026-07-06T00:00:00Z",
+            "createdAt": "2026-07-06T00:00:00Z",  # Newest
             "updatedAt": "2026-07-06T00:00:00Z",
             "state": "OPEN",
         },
@@ -133,7 +158,7 @@ def test_dispatch_newest_first_with_config(tmp_path: Path) -> None:
             "labels": [{"name": "automated-ready"}],
             "assignees": [],
             "author": {"login": "test"},
-            "createdAt": "2026-07-02T00:00:00Z",
+            "createdAt": "2026-07-02T00:00:00Z",  # Middle
             "updatedAt": "2026-07-02T00:00:00Z",
             "state": "OPEN",
         },
@@ -141,19 +166,26 @@ def test_dispatch_newest_first_with_config(tmp_path: Path) -> None:
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=True)
 
+    # Dispatch 2 issues - should select newest first (808, then 793)
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(limit=2)
 
     assert result.ok is True
     assert result.data["selected_count"] == 2
+    # Should select newest issues: 808 (newest), 793 (middle)
     selected_numbers = [s["issue_number"] for s in result.data["sessions"]]
     assert selected_numbers == [808, 793]
 
 
 def test_dispatch_sorts_by_out_degree_blocked_dependents(tmp_path: Path) -> None:
+    """Test that dispatch sorts by out-degree (number of blocked dependents) per issue #152."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Create fake GitHub with dependency relationships:
+    # - Issue X (100) has 0 blocked dependents
+    # - Issue Y (200) has 3 blocked dependents (300, 400, 500)
+    # - Issues 300, 400, 500 are blocked by Y (have open blocker Y)
     fake_gh = FakeGitHub()
     fake_gh.issues = [
         {
@@ -218,6 +250,7 @@ def test_dispatch_sorts_by_out_degree_blocked_dependents(tmp_path: Path) -> None
         },
     ]
 
+    # Mock issue_list to return all ready issues for out-degree computation
     original_issue_list = fake_gh.issue_list
 
     def mock_issue_list(labels=None, state=None):
@@ -229,12 +262,14 @@ def test_dispatch_sorts_by_out_degree_blocked_dependents(tmp_path: Path) -> None
 
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=True)
 
+    # Dispatch 2 issues - should select Y (3 dependents) before X (0 dependents)
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(limit=2)
 
     assert result.ok is True
     assert result.data["selected_count"] == 2
     selected_numbers = [s["issue_number"] for s in result.data["sessions"]]
+    # Y (200) should be selected first due to higher out-degree
     assert selected_numbers == [200, 100]
 
 
@@ -244,6 +279,8 @@ def test_dispatch_only_issues_selects_explicit_subset(tmp_path: Path) -> None:
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
+    # Numbers not among the dispatchable candidates are skipped; only the
+    # explicit, dispatchable match is selected (dependency-ordered waves).
     app.gh.prs[0]["state"] = "CLOSED"
     result = app.dispatch(only_issues="999, 123")
 
@@ -255,6 +292,13 @@ def test_dispatch_only_issues_selects_explicit_subset(tmp_path: Path) -> None:
 def test_dispatch_only_issues_preserves_mixed_fresh_recovery_order(
     tmp_path: Path,
 ) -> None:
+    """Issue #506: --only-issues preserves operator order for mixed fresh/recovery.
+
+    When an operator explicitly lists recovery candidates before fresh work,
+    the requested order is honored, but recovery retries are still capped at
+    one per pass so a backlog of stuck recovery issues cannot consume the
+    budget.
+    """
     from charlie_work.state import empty_state, save_state
 
     config = OrchestratorConfig(
@@ -325,6 +369,11 @@ def test_dispatch_only_issues_preserves_mixed_fresh_recovery_order(
 def test_dispatch_fresh_candidates_take_priority_over_recovery_retry(
     tmp_path: Path,
 ) -> None:
+    """Issue #506: a stuck recovery-retry candidate must not starve fresh candidates.
+
+    With dispatch_limit=1, the fresh candidate must dispatch and the recovery
+    retry must not consume the only slot.
+    """
     from charlie_work.state import empty_state, save_state
 
     config = OrchestratorConfig(
@@ -381,11 +430,17 @@ def test_dispatch_fresh_candidates_take_priority_over_recovery_retry(
 
 
 def test_dispatch_excludes_issue_with_open_tracked_pr(tmp_path: Path) -> None:
+    """Issue #257: a labeled issue with an open tracked PR must never be a
+    dispatch candidate, even with no state.json entry (label drift after
+    manual salvage or escalation churn) — GitHub's open-PR set is the
+    ground truth, not labels or state."""
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
+    # The default FakeGitHub fixture is exactly the hazard case: issue 123 is
+    # labeled ready and has NO state entry, while open PR 456 tracks it.
     assert app.gh.prs[0]["state"] == "OPEN"
     result = app.dispatch(limit=1)
 
@@ -398,6 +453,14 @@ def test_dispatch_excludes_issue_with_open_tracked_pr(tmp_path: Path) -> None:
 
 
 def test_dispatch_excludes_issue_with_operator_queue_label(tmp_path: Path) -> None:
+    """Issue #1266: an issue carrying ``agent:operator-queue`` (a mechanical
+    escalation awaiting operator triage) must never be selected for dispatch,
+    even though it still carries ``automated-ready`` -- exactly the same
+    invariant ``human_needed`` already has via ``LabelConfig.terminal``.
+    Drives the real ``OrchestratorApp.dispatch`` -> ``_is_dispatchable`` path,
+    not the label-set membership in isolation (that is
+    ``test_label_config_operator_queue_in_terminal_set`` in test_config.py).
+    """
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
@@ -421,6 +484,7 @@ def test_dispatch_excludes_issue_with_operator_queue_label(tmp_path: Path) -> No
 def test_dispatch_excludes_stalled_session_dry_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Test that dispatch excludes issues with stalled sessions (dry-run path)."""
     from datetime import UTC, datetime, timedelta
     from charlie_work.devin_shell import SessionRecord
 
@@ -431,16 +495,19 @@ def test_dispatch_excludes_stalled_session_dry_run(
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh, dry_run=True)
 
+    # Create a session record for issue 123 with a live PID
     sessions_dir = app._layout.sessions_dir
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_file = sessions_dir / "issue-123.json"
     log_file = sessions_dir / "issue-123.log"
 
+    # Write a log file with old mtime (stalled)
     log_file.write_text("working on issue\nmaking progress\n", encoding="utf-8")
     old_time = datetime.now(UTC) - timedelta(minutes=25)
     timestamp = old_time.timestamp()
     os.utime(log_file, (timestamp, timestamp))
 
+    # Create a session record with a fake PID (we'll mock liveness check)
     session_record = SessionRecord(
         issue_number=123,
         branch="agent/issue-123-fix-search",
@@ -449,13 +516,20 @@ def test_dispatch_excludes_stalled_session_dry_run(
             tmp_path / ".var" / "charlie-work" / "issues" / "issue-123" / "worker-prompt.md"
         ),
         command=("devin", "--prompt-file", "{prompt_path}"),
-        pid=99999,
+        pid=99999,  # Fake PID - we'll mock liveness to return True
         started_at=datetime.now(UTC).isoformat(),
         log_path=str(log_file),
         process_start_time=time.time(),
     )
     session_file.write_text(json.dumps(session_record.to_dict()), encoding="utf-8")
 
+    # Issue #2401: the stalled lane's KillOrphans request runs a real
+    # PowerShell ``Get-CimInstance Win32_Process`` enumeration on Windows --
+    # ~all of this test's runtime on the CI host. The sweep's result only
+    # feeds kill effects and event payloads that are suppressed under
+    # dry-run, so stub it through the same ``effects_sessions`` seam the
+    # stalled-session test modules patch. Recording the call also pins that
+    # the stalled lane still reaches the sweep through this seam.
     from charlie_work.dead_worker_sweep import effects_sessions
 
     orphan_sweep_calls: list[str] = []
@@ -466,12 +540,17 @@ def test_dispatch_excludes_stalled_session_dry_run(
 
     monkeypatch.setattr(effects_sessions, "sweep_orphan_processes", _record_orphan_sweep)
 
+    # Mock the liveness check to return True (simulating a live but stalled process).
+    # Patch target is the single liveness seam, charlie_work.worker_fate.is_alive:
+    # the stalled-detection path goes through worker.WorkerView.is_alive(), which
+    # calls it through the module attribute (lazy import).
     from unittest.mock import patch
 
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         app.gh.prs[0]["state"] = "CLOSED"
         result = app.dispatch(limit=1)
 
+    # The stalled issue should be excluded from dispatch
     assert result.ok is True
     assert result.data["selected_count"] == 0
     assert result.data["stalled"] == [{"issue": 123, "pid": 99999, "health": "STALLED"}]
@@ -481,6 +560,7 @@ def test_dispatch_excludes_stalled_session_dry_run(
 def test_dispatch_excludes_stalled_session_real(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Test that dispatch excludes issues with stalled sessions (real dispatch path)."""
     from datetime import UTC, datetime, timedelta
     from charlie_work.devin_shell import SessionRecord
 
@@ -500,16 +580,19 @@ def test_dispatch_excludes_stalled_session_real(
     fake_gh = FakeGitHub()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
+    # Create a session record for issue 123 with a live PID
     sessions_dir = app._layout.sessions_dir
     sessions_dir.mkdir(parents=True, exist_ok=True)
     session_file = sessions_dir / "issue-123.json"
     log_file = sessions_dir / "issue-123.log"
 
+    # Write a log file with old mtime (stalled)
     log_file.write_text("working on issue\nmaking progress\n", encoding="utf-8")
     old_time = datetime.now(UTC) - timedelta(minutes=25)
     timestamp = old_time.timestamp()
     os.utime(log_file, (timestamp, timestamp))
 
+    # Create a session record with a fake PID (we'll mock liveness check)
     session_record = SessionRecord(
         issue_number=123,
         branch="agent/issue-123-fix-search",
@@ -518,13 +601,17 @@ def test_dispatch_excludes_stalled_session_real(
             tmp_path / ".var" / "charlie-work" / "issues" / "issue-123" / "worker-prompt.md"
         ),
         command=("devin", "--prompt-file", "{prompt_path}"),
-        pid=99999,
+        pid=99999,  # Fake PID - we'll mock liveness to return True
         started_at=datetime.now(UTC).isoformat(),
         log_path=str(log_file),
         process_start_time=time.time(),
     )
     session_file.write_text(json.dumps(session_record.to_dict()), encoding="utf-8")
 
+    # Issue #2401: stub the stalled lane's orphan sweep at the same
+    # ``effects_sessions`` seam as the dry-run sibling above -- on Windows it
+    # spawns a real ``Get-CimInstance Win32_Process`` enumeration that
+    # dominates this test's runtime. The recording double also pins the seam.
     from charlie_work.dead_worker_sweep import effects_sessions
 
     orphan_sweep_calls: list[str] = []
@@ -535,12 +622,14 @@ def test_dispatch_excludes_stalled_session_real(
 
     monkeypatch.setattr(effects_sessions, "sweep_orphan_processes", _record_orphan_sweep)
 
+    # Mock the liveness check to return True (simulating a live but stalled process)
     from unittest.mock import patch
 
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         app.gh.prs[0]["state"] = "CLOSED"
         result = app.dispatch(limit=1)
 
+    # The stalled issue should be excluded from dispatch
     assert result.ok is True
     assert result.data["selected_count"] == 0
     assert result.data["stalled"] == [{"issue": 123, "pid": 99999}]
@@ -560,6 +649,7 @@ def test_dispatch_issues_reports_skipped(tmp_path: Path) -> None:
 
 
 def test_dispatch_guard_blocks_second_worker_for_live_dispatched_issue(tmp_path: Path) -> None:
+    """A live dispatched issue is not re-dispatched even if label write failed."""
     from charlie_work.devin_shell import SessionRecord
 
     config = OrchestratorConfig(
@@ -568,11 +658,15 @@ def test_dispatch_guard_blocks_second_worker_for_live_dispatched_issue(tmp_path:
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = FakeGitHub()
+    # Simulate a prior dispatch that launched a worker but whose label write
+    # failed: state says "dispatched" but the issue still lacks active labels.
     seed = load_state(paths.state_file)
     seed["issues"]["123"] = {"number": 123, "status": "dispatched"}
     save_state(paths.state_file, seed)
+    # Create a genuinely live worker session record
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
+    # Spawn a short-lived process
     process = subprocess.Popen(
         [sys.executable, "-c", "import time; time.sleep(2)"],
         stdin=subprocess.DEVNULL,
@@ -590,6 +684,7 @@ def test_dispatch_guard_blocks_second_worker_for_live_dispatched_issue(tmp_path:
             started_at="2026-01-01T00:00:00Z",
             log_path="log.txt",
         )
+        # Write the session record manually (mirrors internal _write_json pattern)
         sidecar_path = sessions_dir / f"issue-{123}.json"
         tmp = sidecar_path.with_suffix(sidecar_path.suffix + ".tmp")
         tmp.write_text(json.dumps(record.to_dict()), encoding="utf-8")
@@ -599,7 +694,7 @@ def test_dispatch_guard_blocks_second_worker_for_live_dispatched_issue(tmp_path:
         app.gh.prs[0]["state"] = "OPEN"
         result = app.dispatch(limit=3)
 
-        assert result.data["attempted_count"] == 0
+        assert result.data["attempted_count"] == 0  # not re-dispatched
     finally:
         process.kill()
         process.wait()

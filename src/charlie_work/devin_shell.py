@@ -1,3 +1,25 @@
+"""Headless Devin CLI dispatch — non-blocking session launch with a durable
+sidecar so the orchestrator and ``doctor`` can see what is in flight.
+
+There is no Devin session-creation API (per the internal extraction dossier,
+"headless"/"--prompt-file"). Production reality is spawning the ``devin`` CLI
+in print mode: ``devin --prompt-file <path> --print --permission-mode
+dangerous``. Sessions run for many minutes, so dispatch must return immediately
+after ``Popen`` — callers must never block on the worker finishing. Each launch
+writes a JSON sidecar file (``sessions_dir/issue-<n>.json``) atomically (tmp +
+replace, matching ``adapters._write_json``) *before* returning, so a crash of
+the orchestrator process itself never loses track of a session that was actually
+spawned. A daemon-thread watcher (``process_utils.start_terminal_status_watcher``,
+issue #2052) then persists ``issue-<n>.devin.terminal.json`` once the spawned
+process exits — exit code, duration, and a copy of the worktree's
+``.worker-outcome.json`` — so ``worker_fate`` resolves a dead devin worker from
+the same durable terminal record it uses for claude-code.
+
+Each worker is launched in an isolated per-issue git worktree (created via
+``worktree.create_worktree()``, mirroring the claude-code adapter) so
+concurrent sessions do not contend over the shared checkout.
+"""
+
 from __future__ import annotations
 
 import json
@@ -50,6 +72,12 @@ from .worktree import apply_rework_conflict_notice
 
 logger = logging.getLogger(__name__)
 
+# ``--permission-mode dangerous`` is required for headless workers: without it
+# the Devin CLI defaults to ``auto`` (read-only tools), stalls on any
+# git/uv/gh call, and exits asking the operator to restart with this flag.
+# {model_args} is a placeholder for config-driven model selection (e.g.
+# "--model claude-sonnet-4-5"). When worker.model is empty, this renders
+# to an empty string, preserving CLI default behavior.
 DEFAULT_COMMAND_TEMPLATE: tuple[str, ...] = (
     "devin",
     "{model_args}",
@@ -58,6 +86,12 @@ DEFAULT_COMMAND_TEMPLATE: tuple[str, ...] = (
     "--print",
     "--permission-mode",
     "dangerous",
+    # A 2026-08 Devin CLI update enforces workspace trust in --print mode:
+    # non-interactive runs cannot show the trust prompt and fail hard in any
+    # untrusted directory. Worker worktrees are created fresh per issue and
+    # are never interactively trusted, so every headless launch died at
+    # startup (10 rework sessions across both lanes on 2026-08-08). The CLI's
+    # documented remedy for exactly this case is passing the flag explicitly.
     "--respect-workspace-trust",
     "false",
 )
@@ -74,20 +108,23 @@ class SessionRecord:
     started_at: str
     log_path: str
     error: str | None = None
-    failure_kind: str | None = None
-    process_start_time: float | None = None
-    reclaimed: str | None = None
-    last_activity_at: str | None = None
-    log_bytes: int | None = None
-    attempt_ref: str | None = None
-    attempt_ahead_of_main: int | None = None
-    rate_limit_defer_until: str | None = None
-    inconclusive_probe_deferred_count: int = 0
-    session_id: str | None = None
-    xdist_cap: str | None = None
-    uv_no_sync: str | None = None
+    failure_kind: str | None = None  # "rate_limited" | "quota_exhausted" | ...
+    process_start_time: float | None = None  # Unix timestamp in seconds (process creation time)
+    reclaimed: str | None = None  # WorktreeInfo.reclaimed: see the value list in worktree.py
+    last_activity_at: str | None = None  # ISO timestamp from log_path.stat().st_mtime
+    log_bytes: int | None = None  # log_path.stat().st_size
+    attempt_ref: str | None = None  # refs/charlie/attempts/issue-<n>/attempt-<k> (issue #261)
+    attempt_ahead_of_main: int | None = None  # commit count ahead of base_ref at snapshot time
+    rate_limit_defer_until: str | None = (
+        None  # ISO timestamp when the stall kill is deferred (issue #247)
+    )
+    inconclusive_probe_deferred_count: int = 0  # Signal-1 deferral counter (issue #338)
+    session_id: str | None = None  # unique session id for worktree writer marker (issue #400)
+    xdist_cap: str | None = None  # resolved PYTEST_XDIST_AUTO_NUM_WORKERS at launch (issue #646)
+    uv_no_sync: str | None = None  # resolved UV_NO_SYNC at launch, or None if no .venv (#646)
 
     def __post_init__(self) -> None:
+        """Enforce a canonical ISO-8601 UTC ``started_at`` at construction time."""
         canonical = _canonical_started_at(self.started_at, self.process_start_time)
         if canonical != self.started_at:
             object.__setattr__(self, "started_at", canonical)
@@ -156,11 +193,14 @@ def _render_command(
         "model_args": model_args,
     }
     rendered = tuple(part.format(**values) for part in command_template)
+    # Filter out empty-string placeholders to avoid spurious empty argv tokens.
+    # Also split model_args into separate tokens if it contains --model.
     result: list[str] = []
     for part in rendered:
         if not part:
             continue
         if part.startswith("--model "):
+            # Split "--model <value>" into two separate tokens
             result.extend(part.split())
         else:
             result.append(part)
@@ -189,13 +229,58 @@ def launch_devin_session(
     review_checkouts: Path | None = None,
     legacy_review_checkouts: Path | None = None,
 ) -> SessionRecord:
+    """Launch a headless Devin CLI session for one issue and return immediately.
+
+    Creates an isolated per-issue git worktree (via ``worktree.create_worktree``)
+    and launches the Devin CLI inside it, so concurrent workers do not contend
+    over a shared checkout. Mirrors the claude-code adapter's worktree lifecycle:
+    creation before launch; ``remove_worktree`` (junction-safe) on failure.
+
+    Non-blocking: uses ``Popen`` (never waits for the process). stdout/stderr
+    are redirected to a per-session log file since the worker can run for many
+    minutes. The sidecar JSON is written atomically before this function
+    returns, so any crash after that point still leaves a durable record for
+    ``read_session_records``/``doctor`` to find. Never raises — worktree-
+    creation failures, a missing ``devin`` binary, or any other ``OSError``
+    comes back as a record with ``pid=None`` and ``error`` set.
+
+    If ``rework`` is True, the worktree is created in rework mode (reuse existing
+    worktree or attach to existing branch instead of creating a new branch).
+
+    If ``recovery`` is provided (a dict with state file dispatch record), this is
+    a dead-worker recovery re-dispatch. The worktree layer will inspect the
+    leftover worktree/branch and either clean it (no commits) or reuse it (has
+    commits/dirty work).
+
+    If ``review`` is True (issue #1513), this launches a PR-reviewer session
+    instead of an issue worker: ``branch``/``worktrees_dir``/``rework``/
+    ``recovery``/``base_ref`` are ignored for worktree purposes and
+    ``sessions_dir`` is expected to be the caller's ``reviews_dir``; a
+    detached-HEAD checkout is created via ``worktree.create_review_checkout``
+    (keyed by ``issue_number`` interpreted as the PR number, at ``head_sha``,
+    which is required) instead of ``create_worktree``, and torn down via
+    ``worktree.remove_review_checkout`` on any launch failure. The command
+    template is sanitized via ``_sanitize_review_command_template`` regardless
+    of what ``command_template`` the caller passed, so no config combination
+    can grant a reviewer write access. ``prompt_path`` is used as-is (devin's
+    prompt file always lives outside the worktree, in both modes).
+    """
     if review:
         command_template = _sanitize_review_command_template(command_template)
     sessions_dir.mkdir(parents=True, exist_ok=True)
     log_path = _log_path(sessions_dir, issue_number, rework=rework)
+    # Issue #2036: the claude-code adapter's per-issue events.jsonl shares this
+    # sessions_dir and is read harness-agnostically by the verdict/miss/metrics
+    # readers. Only the claude launcher rotated it, so a devin session inherited
+    # the previous claude round's transcript as if it were its own. Retire it at
+    # launch so every reader sees this session's file or none.
     _rotate_old_log(_events_path(sessions_dir, issue_number, rework=rework, review=review))
     session_id = str(uuid.uuid4())
 
+    # Issue #2246: every error record produced below emits exactly one
+    # launch_failed event at the seam. State-dir resolution is a pure path
+    # computation -- no event is written on the success path. A reviewer's
+    # ``issue_number`` is really the PR number, so it lands on ``pr_number``.
     launch_state_path = launch_events.state_path_for(repo_root, config)
 
     def _emit_launch_failed(
@@ -213,6 +298,7 @@ def launch_devin_session(
             failure_kind=failure_kind,
         )
 
+    # --- worktree creation ---------------------------------------------------
     ops = spawn_ops_for("devin", sessions_dir, issue_number)
     prepared = prepare_checkout(
         CheckoutPlan(
@@ -258,6 +344,13 @@ def launch_devin_session(
     worktree = prepared.worktree
 
     def _fail(error: str, *, error_class: str) -> SessionRecord:
+        # Shared by the notice-write, command-rendering and env-sanitization
+        # failure paths below: each has already run the checkout teardown and
+        # just needs an identically shaped SessionRecord (pid/failure_kind at
+        # their defaults) persisted and returned. Deliberately not reused by
+        # the checkout-failure path above, which fills exception-dependent
+        # fields, or the launch except-block below, which does not return
+        # immediately.
         record = SessionRecord(
             issue_number=issue_number,
             branch=branch,
@@ -275,6 +368,13 @@ def launch_devin_session(
         _emit_launch_failed(error_class, error)
         return record
 
+    # The rework pre-merge hit a real conflict (worktree.py's
+    # _merge_update_rework_branch): the worktree still launches, but the
+    # worker must resolve it before touching the review feedback. Append the
+    # notice to prompt_path in place -- it is caller-supplied and lives
+    # outside the worktree (never copied in, unlike claude-code), but it is
+    # still the exact file the devin CLI reads -- rather than failing closed
+    # (see worktree.ReworkMergeConflict).
     if worktree.rework_conflict is not None:
         try:
             existing_prompt = prompt_path.read_text(encoding="utf-8")
@@ -289,6 +389,8 @@ def launch_devin_session(
                 error_class=launch_events.LAUNCH_ERR_PROMPT,
             )
 
+    # Issue #2289: the worktree was seeded from a throttle-killed attempt's
+    # preserved work -- tell the worker to continue it, not restart.
     if worktree.resumed_attempt is not None:
         try:
             existing_prompt = prompt_path.read_text(encoding="utf-8")
@@ -303,6 +405,7 @@ def launch_devin_session(
                 error_class=launch_events.LAUNCH_ERR_PROMPT,
             )
 
+    # --- command rendering (prompt_path is caller-supplied, lives outside wt) -
     launch_prompt_path = _write_devin_review_prompt(prompt_path) if review else prompt_path
     try:
         command = _render_command(
@@ -319,6 +422,14 @@ def launch_devin_session(
             error_class=launch_events.LAUNCH_ERR_RENDER,
         )
 
+    # Sanitize environment to prevent VIRTUAL_ENV leaks from the orchestrator,
+    # then merge user-provided worker_env overrides on top (e.g. PYTEST_XDIST_AUTO_NUM_WORKERS).
+    # sanitize_env drops GH_TOKEN/GITHUB_TOKEN and forces GH_CONFIG_DIR to a
+    # worktree-local empty directory so workers do not inherit the orchestrator's
+    # admin token or stored gh auth state (issue #502), and points TMP/TEMP/TMPDIR
+    # at a worktree-local directory so a concurrent session on this host cannot
+    # collide on a shared temp path (issue #1767). To give workers a scoped
+    # GitHub token, set worker_env={"GH_TOKEN": "<scoped-PAT>"} in the adapter config.
     try:
         sanitized_env = sanitize_env(worktree.path, config=config)
     except OSError as exc:
@@ -332,6 +443,9 @@ def launch_devin_session(
         **ledger_env("worker", issue_number),
         **{str(k): str(v) for k, v in (worker_env or {}).items()},
     }
+    # Issue #646: resolve what sanitize_env()+worker_env actually settled on,
+    # purely for the launch-time diagnostic log below (does not affect
+    # worker_env_dict itself, which already carries the real values).
     xdist_cap, xdist_cap_source = resolve_pytest_cap(sanitized_env, worker_env)
     uv_no_sync, uv_no_sync_source = resolve_uv_no_sync(worktree.path, sanitized_env, worker_env)
 
@@ -383,6 +497,11 @@ def launch_devin_session(
         return record
 
     def announce(spawned: SpawnedWorker) -> None:
+        # Issue #646: launch-time INFO log so a reader can answer "how many
+        # suites were running at <time>, from which worktrees, at what cap"
+        # without process forensics. Paired with the exit-side census log in
+        # dead_worker_sweep/effects_sessions.py (_log_worker_census) — join on
+        # session_id/pid/worktree.
         logger.info(
             "worker launch: adapter=devin-shell issue=%s worktree=%s pid=%s session_id=%s "
             "xdist_cap=%s(%s) uv_no_sync=%s(%s) at=%s",
@@ -443,10 +562,25 @@ _DEVIN_SIDECAR_STEM_RE = re.compile(r"^issue-\d+$")
 
 
 def read_session_records(sessions_dir: Path) -> list[SessionRecord]:
+    """Read every sidecar JSON in ``sessions_dir`` back into ``SessionRecord``s.
+
+    Unreadable or malformed sidecars are skipped rather than raising — a
+    corrupt file must not take down doctor/status reporting for every other
+    in-flight session.
+    """
     if not sessions_dir.is_dir():
         return []
     records: list[SessionRecord] = []
     for path in sorted(sessions_dir.glob("issue-*.json")):
+        # `issue-*.json` also matches every other adapter's/subsystem's
+        # sidecar that happens to share the `issue-<n>.<extra>.json` naming
+        # scheme in the same sessions_dir — e.g. the claude-code adapter's
+        # `issue-N.claude.json` and post_mortem's `issue-N.post-mortem.json`.
+        # A devin session sidecar's stem (path name minus the final `.json`)
+        # is exactly `issue-<digits>`; anything with additional dotted
+        # segments belongs to a different writer and must be skipped, or its
+        # foreign schema gets misread as a bogus SessionRecord (pid=None)
+        # that bypasses corroboration downstream (issue #343).
         if not _DEVIN_SIDECAR_STEM_RE.match(path.stem):
             continue
         try:
@@ -466,10 +600,15 @@ def read_session_records(sessions_dir: Path) -> list[SessionRecord]:
 def probe_devin(
     repo_root: Path, *, command: tuple[str, ...] = ("devin", "--version")
 ) -> RunResult:
+    """Run a cheap Devin CLI probe (e.g. ``devin --version``) for
+    ``doctor --adapter-probe``. Delegates to ``run_captured``, so a missing
+    binary or non-zero exit comes back as a not-ok result, never an exception.
+    """
     return run_captured(list(command), cwd=repo_root, timeout_seconds=30)
 
 
 def _get_process_start_time(pid: int) -> float | None:
+    """Process creation time as a Unix timestamp (delegates to ``process_utils``)."""
     return _process_utils.get_process_start_time(pid)
 
 

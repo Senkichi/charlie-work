@@ -1,3 +1,10 @@
+"""Allocation-pass wiring and digest emission for ``fleet_loop``.
+
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1);
+shared helpers and the autouse hermeticity fixtures live in
+``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -34,7 +41,23 @@ def test_fleet_loop_lane_failure_reaches_real_emit_digest(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """#6-G / G-AC2: the lane-failure entry must reach the real ``emit_digest``
-    sink, not just the raw ``digest["events"]`` list."""
+    sink, not just the raw ``digest["events"]`` list.
+
+    ``test_fleet_loop_config_load_error_isolated`` proves the raw event dict
+    is correct and that ``_build_fleet_attention_digest`` maps it to
+    ``health=ERROR`` -- but it calls ``_build_fleet_attention_digest`` itself
+    (out of band) and passes ``global_config=None`` to ``fleet_loop``, so the
+    real ``if notify_config is not None and notify_config.enabled`` /
+    ``if attention_digest.transitions`` gates that guard the actual
+    ``emit_digest(...)`` call at the end of ``fleet_loop`` are never entered.
+    That leaves open exactly the failure mode this AC exists to close: a gate
+    keyed on something only the loop()-succeeded path populates would still
+    pass the other test while leaving the desktop/file sink silent. This test
+    turns notify on for real and asserts ``emit_digest`` fires with an ERROR
+    entry for the failed repo, driving ``fleet_loop`` itself on the exact
+    pass where ``app.loop()`` never ran for repo1 -- rather than re-deriving
+    the mapping out of band.
+    """
     from charlie_work.config import NotifyConfig
 
     fleet_dir = tmp_path / "fleet"
@@ -69,6 +92,9 @@ def test_fleet_loop_lane_failure_reaches_real_emit_digest(
         fleet_dir=fleet_dir,
     )
 
+    # The real gate: notify_config comes from the *outer* global_config
+    # parameter (not from a per-repo loaded config), so this alone drives
+    # whether the digest-build-and-emit block at the end of fleet_loop runs.
     global_config = OrchestratorConfig(
         notify=NotifyConfig(
             enabled=True,
@@ -90,6 +116,8 @@ def test_fleet_loop_lane_failure_reaches_real_emit_digest(
 
     assert result.data["repos"]["owner/repo1"]["ok"] is False
 
+    # The discriminating assertion: the real sink actually fired, on the pass
+    # where repo1's app.loop() never ran (only repo2's did).
     assert mock_emit_digest.called is True
     emitted_digest = mock_emit_digest.call_args[0][1]
     matching = [e for e in emitted_digest.transitions if e.adapter_kind == "owner/repo1"]
@@ -102,6 +130,7 @@ def test_fleet_loop_dry_run_propagates(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """fleet_loop with dry_run=True propagates the policy to the Lane opener."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo1.mkdir()
@@ -140,6 +169,7 @@ def test_fleet_loop_digest_aggregation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """fleet_loop aggregates attention events from all repos into one digest."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -195,16 +225,19 @@ def test_fleet_loop_digest_aggregation(
         lane_opener=opener,
     )
 
+    # Verify digest includes events from both repos
     assert "digest" in result.data
     digest = result.data["digest"]
     assert "events" in digest
     assert len(digest["events"]) == 2
 
+    # Verify events are from different repos
     event_repo_keys = {e["repo_key"] for e in digest["events"]}
     assert event_repo_keys == {"owner/repo1", "owner/repo2"}
 
+    # Verify orphan_sweep_calls metric is present
     assert "orphan_sweep_calls" in digest
-    assert digest["orphan_sweep_calls"] == 2
+    assert digest["orphan_sweep_calls"] == 2  # One per repo
 
 
 @patch("charlie_work.fleet_dispatch.run_allocation_pass")
@@ -213,7 +246,18 @@ def test_fleet_loop_actually_reaches_the_allocation_pass(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Pin the wiring, not just the pieces."""
+    """Pin the wiring, not just the pieces.
+
+    Every prologue test calls ``_run_fleet_allocation_prologue`` directly and
+    every ``run_fleet_supervise`` test patches ``fleet_loop`` out, so nothing
+    asserted that a real fleet pass reaches allocation at all. This drives
+    ``fleet_loop`` unmocked and patches only one level below the prologue.
+
+    Scope, so this does not misdirect the next triage: it covers ``fleet_loop``
+    only. ``run_fleet_supervise``'s own ``load_layered_config(Path.cwd(), ...)``
+    and the HEAD-drift and self-deploy steps that run *before* ``fleet_loop`` are
+    still unexercised, and #590 could live in any of them.
+    """
     fleet_dir = tmp_path / "fleet"
     repo = _make_repo(tmp_path, "anchor", api_worker=None)
     _make_fleet_json(
@@ -252,6 +296,8 @@ def test_fleet_loop_actually_reaches_the_allocation_pass(
 
     mock_run_allocation_pass.assert_called_once()
     assert mock_run_allocation_pass.call_args.kwargs["dry_run"] is False
+    # The daemon must identify itself as the unattended writer: the doctor probe
+    # accepts only this value as evidence that allocation runs without an operator.
     assert mock_run_allocation_pass.call_args.kwargs["source"] == UNATTENDED_ALLOCATION_SOURCE
 
 
@@ -263,7 +309,29 @@ def test_fleet_loop_converged_pass_does_not_emit_digest(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Issue #610: a converged pass must not call emit_digest at all."""
+    """Issue #610: a converged pass must not call emit_digest at all.
+
+    A converged allocation pass emits a ``runner_allocation`` event (the
+    prologue fires it whenever anything moved *or any note was produced*, and
+    standing advisory notes persist for as long as the condition does). That
+    event is routed to an explicit ``continue`` in
+    ``_build_fleet_attention_digest``, so ``attention_events`` is non-empty
+    while ``transitions`` is empty.
+
+    Note: #669's inner ``if attention_digest.transitions:`` gate already
+    prevents ``emit_digest`` being called with ``transitions=()`` on this
+    scenario — so this test would pass identically without this PR's outer
+    gate change. It pins the inner gate's behavior on the
+    converged-allocation-note shape. This PR's actual behavior change (the
+    outer ``and attention_events`` removal) is exercised by
+    ``test_fleet_loop_empty_events_still_builds_digest_when_notify_on``.
+
+    This drives ``fleet_loop`` with the prologue's ``run_allocation_pass``
+    patched and the repo lane scripted so the gate at the emission site is
+    the thing under test. The per-repo loop returns an empty
+    ``CommandResult.data`` so no per-repo attention events are produced --
+    the only event is the converged ``runner_allocation``.
+    """
     from dataclasses import replace
 
     from charlie_work.config import NotifyConfig
@@ -285,6 +353,9 @@ def test_fleet_loop_converged_pass_does_not_emit_digest(
     mock_app = MagicMock()
     mock_app.loop.return_value = CommandResult(True, "ok", {})
     opener = scripted_lanes({"owner/anchor": mock_app}, fleet_dir=fleet_dir)
+    # Converged: nothing moved, but a standing advisory note is present -- the
+    # exact shape every recorded pass on this host had (verified against
+    # events.db). The prologue emits runner_allocation because notes is non-empty.
     mock_run_allocation_pass.return_value = AllocationPassResult(
         ok=True,
         plan=AllocationPlan(budget=8, budget_reason="configured", targets=(), changes=()),
@@ -311,6 +382,11 @@ def test_fleet_loop_converged_pass_does_not_emit_digest(
         lane_opener=opener,
     )
 
+    # The raw event list is non-empty (runner_allocation), but every event
+    # hit an explicit continue, so transitions is empty and the inner
+    # ``if attention_digest.transitions:`` gate (#669) blocks emit_digest.
+    # This pins that inner gate on the converged-allocation-note shape; the
+    # outer-gate removal this PR makes is covered by the empty-events test.
     mock_emit_digest.assert_not_called()
 
 
@@ -322,7 +398,30 @@ def test_fleet_loop_empty_events_still_builds_digest_when_notify_on(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Issue #610: the genuinely new path this PR opens -- empty attention_events."""
+    """Issue #610: the genuinely new path this PR opens -- empty attention_events.
+
+    Pre-PR the outer gate was ``notify_config.enabled and attention_events``,
+    so a pass with *zero* attention events (no prologue event, no per-repo
+    events) skipped the whole digest-build block: ``_build_fleet_attention_digest``
+    never ran and the fleet health-state sidecar was never written. This PR
+    drops ``and attention_events`` so the digest is built whenever notify is on.
+
+    #669's inner ``if attention_digest.transitions:`` gate already prevents
+    ``emit_digest`` being called with ``transitions=()`` on a converged pass
+    (the non-empty-events case) -- so this PR's value is *not* fixing a
+    currently-reproducing empty-envelope emission. Its value is removing the
+    redundant, contradictory outer raw-list test. This test exercises the one
+    behavior the diff actually changes: with ``attention_events == []`` and
+    notify on, the digest-build / health-state-write path now runs (the
+    sidecar file appears on disk), ``emit_digest`` is still not called
+    (transitions empty, #669's inner guard), and ``digest["emitted"]`` stays
+    ``False``.
+
+    Drives ``fleet_loop`` with ``run_allocation_pass`` returning a fully
+    converged result with empty notes (so the prologue emits no event) and the
+    scripted repo lane returning empty data (so no per-repo events). The only
+    thing under test is the outer gate.
+    """
     from dataclasses import replace
 
     from charlie_work.config import NotifyConfig
@@ -345,6 +444,9 @@ def test_fleet_loop_empty_events_still_builds_digest_when_notify_on(
     mock_app = MagicMock()
     mock_app.loop.return_value = CommandResult(True, "ok", {})
     opener = scripted_lanes({"owner/anchor": mock_app}, fleet_dir=fleet_dir)
+    # Fully converged and quiet: nothing moved, no notes -- the prologue
+    # emits no runner_allocation event (started/parked/notes all falsy), so
+    # attention_events stays empty.
     mock_run_allocation_pass.return_value = AllocationPassResult(
         ok=True,
         plan=AllocationPlan(budget=8, budget_reason="configured", targets=(), changes=()),
@@ -371,9 +473,15 @@ def test_fleet_loop_empty_events_still_builds_digest_when_notify_on(
         lane_opener=opener,
     )
 
+    # The new path: with attention_events empty and notify on, the digest is
+    # still built -- the health-state sidecar appears on disk. Pre-PR the
+    # outer ``and attention_events`` gate skipped this block entirely, so the
+    # file would not exist. This is the discriminating assertion for the diff.
     health_state = _fleet_health_state_path(str(fleet_dir))
     assert health_state.exists(), "digest-build path did not run on empty events"
 
+    # Emission is still gated on the built digest's transitions (#669's
+    # inner guard), so no envelope is written and emitted stays False.
     mock_emit_digest.assert_not_called()
     assert result.data["digest"]["emitted"] is False
 
@@ -387,7 +495,14 @@ def test_fleet_loop_gc_health_baseline_for_unregistered_repo(
     """Issue #1755: ``fleet_loop`` supplies the live fleet registry to the
     digest filter, so a persisted baseline key for a repo no longer in
     ``fleet.json`` is garbage-collected on the next pass instead of latching
-    forever (the live ``owner/repo:-1`` ERROR entry)."""
+    forever (the live ``owner/repo:-1`` ERROR entry).
+
+    Pins three outcomes at once: the unregistered ``owner/ghost`` key is
+    dropped; a registered repo whose lane was skipped this pass
+    (``owner/missing``, stale repo_root) keeps its key -- the #817 "absence
+    of a check is not evidence of health" protection; and the
+    ``self-deploy`` key survives because it is not a repo key at all.
+    """
     from charlie_work.config import NotifyConfig
     from charlie_work.fleet_dispatch import (
         _fleet_health_state_path,
@@ -396,6 +511,9 @@ def test_fleet_loop_gc_health_baseline_for_unregistered_repo(
 
     fleet_dir = tmp_path / "fleet"
     repo = _make_repo(tmp_path, "anchor", api_worker=None)
+    # owner/missing's repo_root does not exist: its lane is skipped as a
+    # stale registry entry (never observed), and with no last_seen it is not
+    # old enough to prune -- it stays a registered-but-unobserved member.
     _make_fleet_json(
         tmp_path,
         fleet_dir,
@@ -462,6 +580,12 @@ def test_fleet_loop_records_fleet_lane_completed_event(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Issue #1078: ``fleet_loop`` records a ``fleet_lane_completed`` event to
+    the fleet-level events.db for each repo after every pass, so an operator
+    can observe per-repo lane liveness from one query without hand-querying
+    each repo's individual events.db. This closes the diagnostic trap where
+    silence in the shared fleet log was indistinguishable from a broken fleet.
+    """
     from charlie_work.fleet_paths import fleet_dir
 
     fleet_dir_path = tmp_path / "fleet"
@@ -509,9 +633,12 @@ def test_fleet_loop_records_fleet_lane_completed_event(
         lane_opener=opener,
     )
 
+    # Both repos ran successfully.
     assert result.data["repos"]["owner/repo1"]["ok"] is True
     assert result.data["repos"]["owner/repo2"]["ok"] is True
 
+    # The fleet-level events.db must carry one fleet_lane_completed event per
+    # repo, with the expected payload fields.
     fleet_state_path = layout.state_file_path(fleet_dir(override=str(fleet_dir_path)))
     events = query_events(fleet_state_path, kind="fleet_lane_completed")
     assert len(events) == 2, f"expected 2 fleet_lane_completed events, got {len(events)}"

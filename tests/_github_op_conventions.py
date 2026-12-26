@@ -1,3 +1,5 @@
+"""The declared failure convention of each named GitHub operation."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -19,16 +21,31 @@ class OpConvention:
     kwargs: tuple[tuple[str, Any], ...] = ()
 
 
+# One row per named operation, keyed by its ``GitHubLike`` member name; each
+# later unit adds its own rows.
 OP_CONVENTIONS: dict[str, OpConvention] = {
     "workflow_run_command": OpConvention("value", (7, "rerun")),
     "workflow_runs_on_branch": OpConvention("value", ("CI", "main")),
     "workflow_run": OpConvention("none", (7,)),
     "actions_job_log": OpConvention("none", (9,)),
     "issue_timeline_events": OpConvention("none", (7,)),
+    "issue_blocked_by": OpConvention("value", (9,)),
+    "pr_numbers_for_head": OpConvention("value", ("agent/issue-7-x",)),
+    "pr_merge_state": OpConvention("value", (7,)),
+    "issue_state": OpConvention("value", (7,)),
+    "all_pull_requests": OpConvention("rows"),
+    "all_issues": OpConvention("rows"),
+    "pr_discussion": OpConvention("none", (7,)),
+    "auth_status": OpConvention("value"),
 }
 
 
 def check_convention(op: str, convention: Convention, call: Callable[[], Any]) -> None:
+    """Assert one failed operation call keeps its declared convention.
+
+    The none convention is fail-open against a MagicMock by design, so only
+    value and rows members get that check.
+    """
     try:
         result = call()
     except GitHubError as exc:

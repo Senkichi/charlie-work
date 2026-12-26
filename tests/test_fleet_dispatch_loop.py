@@ -1,3 +1,10 @@
+"""Per-repo lane mechanics for ``fleet_loop``: dispatch, label ensure, lock handling.
+
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1); shared
+helpers and the autouse hermeticity fixtures live in
+``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -86,6 +93,7 @@ def test_fleet_loop_api_worker_report_none_when_unconfigured(
 
 
 def test_fleet_loop_calls_loop_per_repo(tmp_path: Path) -> None:
+    """fleet_loop calls app.loop() exactly once per repo with that repo's config."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -122,18 +130,28 @@ def test_fleet_loop_calls_loop_per_repo(tmp_path: Path) -> None:
         lane_opener=opener,
     )
 
+    # Verify loop() was called exactly once per repo
     assert mock_app1.loop.call_count == 1
     assert mock_app2.loop.call_count == 1
 
+    # Verify loop() was called with correct args
+    # Issue #1948: the in-pass deadline predicate is now threaded into the
+    # lane's loop() call -- asserted loosely here (ANY); the predicate's
+    # own behavior is covered by test_fleet_lane_deadline.py.
     mock_app1.loop.assert_called_once_with(3, merge=True, deadline_exceeded=ANY)
     mock_app2.loop.assert_called_once_with(3, merge=True, deadline_exceeded=ANY)
 
+    # Verify result includes both repos
     assert "repos" in result.data
     assert "owner/repo1" in result.data["repos"]
     assert "owner/repo2" in result.data["repos"]
 
 
 def test_fleet_loop_ensure_labels_calls_ensure_per_repo(tmp_path: Path) -> None:
+    """Issue #1339: fleet_loop(ensure_labels=True) calls app.ensure_labels()
+    once per repo before its lane, so a new LabelConfig field converges to its
+    label on the supervisor's first pass.
+    """
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -172,10 +190,12 @@ def test_fleet_loop_ensure_labels_calls_ensure_per_repo(tmp_path: Path) -> None:
 
     mock_app1.ensure_labels.assert_called_once()
     mock_app2.ensure_labels.assert_called_once()
+    # The lane still ran after the ensure.
     mock_app1.loop.assert_called_once_with(3, merge=True, deadline_exceeded=ANY)
 
 
 def test_fleet_loop_ensure_labels_failure_does_not_block_lane(tmp_path: Path) -> None:
+    """Issue #1339 AC #2: an ensure_labels exception must not block the lane."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo1.mkdir()
@@ -202,11 +222,17 @@ def test_fleet_loop_ensure_labels_failure_does_not_block_lane(tmp_path: Path) ->
         lane_opener=opener,
     )
 
+    # The lane still ran despite the ensure raising.
     mock_app.loop.assert_called_once_with(3, merge=True, deadline_exceeded=ANY)
     assert "owner/repo1" in result.data["repos"]
 
 
 def test_fleet_loop_missing_repo_root_records_stale_event_to_daemon(tmp_path: Path) -> None:
+    """#1372: a repo whose repo_root no longer exists is STALE, not a failing
+    lane. The ``fleet_registry_stale_entry`` warning is emitted into the
+    DAEMON's own events.db (fleet_state_path), never into the dead entry's
+    recorded state_dir — which would resurrect a zombie directory under %TEMP%
+    via log_event's auto-mkdir (#746). The pass completes with ok=True."""
     fleet_dir = tmp_path / "fleet"
     repo1_state_dir = tmp_path / "repo1-state"
     repo1_state_dir.mkdir(parents=True)
@@ -245,6 +271,7 @@ def test_fleet_loop_missing_repo_root_records_stale_event_to_daemon(tmp_path: Pa
         lane_opener=opener,
     )
 
+    # repo1 is stale (ok=True), repo2 still runs.
     assert result.data["repos"]["owner/repo1"]["ok"] is True
     assert result.data["repos"]["owner/repo1"].get("stale") is True
     assert "stale entry skipped" in result.data["repos"]["owner/repo1"]["message"]
@@ -254,6 +281,7 @@ def test_fleet_loop_missing_repo_root_records_stale_event_to_daemon(tmp_path: Pa
     assert mock_app2.loop.call_count == 1
     assert mock_app2.dispatch.call_count == 0
 
+    # The stale warning is recorded to the DAEMON's events.db, not repo1's.
     fleet_state_path = layout.state_file_path(fleet_dir)
     daemon_recorded = query_events(fleet_state_path, kind="fleet_registry_stale_entry")
     assert len(daemon_recorded) == 1
@@ -261,16 +289,24 @@ def test_fleet_loop_missing_repo_root_records_stale_event_to_daemon(tmp_path: Pa
     assert daemon_recorded[0]["payload"]["repo_key"] == "owner/repo1"
     assert daemon_recorded[0]["payload"]["reason"] == "repo_root_missing"
 
+    # NOTHING is written to the dead entry's state_dir — no zombie directory
+    # is resurrected under the recorded state_dir path.
     repo1_state_path = layout.state_file_path(repo1_state_dir)
     repo1_recorded = query_events(repo1_state_path, kind="fleet_pass_config_error")
     assert len(repo1_recorded) == 0
 
+    # The fleet digest does NOT carry an ERROR entry for the stale repo.
     digest_events = result.data["digest"]["events"]
     stale_digest_events = [e for e in digest_events if e.get("repo_key") == "owner/repo1"]
     assert len(stale_digest_events) == 0
 
 
 def test_fleet_loop_missing_repo_root_skipped(tmp_path: Path) -> None:
+    """fleet_loop skips repos with missing repo_root as stale (issue #1372).
+
+    A stale entry is not a failing lane: ok=True, pass_skipped=True, and the
+    repo is listed under the result's ``stale`` key for prune-after-grace.
+    """
     fleet_dir = tmp_path / "fleet"
     _make_fleet_json(
         tmp_path,
@@ -289,16 +325,19 @@ def test_fleet_loop_missing_repo_root_skipped(tmp_path: Path) -> None:
         lane_opener=scripted_lanes(fleet_dir=fleet_dir),
     )
 
+    # Verify result includes the stale repo (ok=True, not a failure)
     assert "repos" in result.data
     assert "owner/repo1" in result.data["repos"]
     assert result.data["repos"]["owner/repo1"]["ok"] is True
     assert result.data["repos"]["owner/repo1"].get("stale") is True
     assert result.data["repos"]["owner/repo1"].get("pass_skipped") is True
     assert "stale entry skipped" in result.data["repos"]["owner/repo1"]["message"]
+    # The stale key is collected for prune-after-grace
     assert "owner/repo1" in result.data.get("stale", [])
 
 
 def test_fleet_loop_releases_lock_after_each_repo(tmp_path: Path) -> None:
+    """The per-repo supervisor lock is released after each repo, and the next repo can acquire it."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -348,6 +387,7 @@ def test_fleet_loop_releases_lock_after_each_repo(tmp_path: Path) -> None:
 
 
 def test_fleet_loop_skips_repo_when_supervisor_lock_held(tmp_path: Path) -> None:
+    """If the supervisor lock is held, the repo is skipped and others are still processed."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -386,18 +426,22 @@ def test_fleet_loop_skips_repo_when_supervisor_lock_held(tmp_path: Path) -> None
         lane_opener=opener,
     )
 
+    # repo1 was skipped because the lock was held
     assert "owner/repo1" in result.data["repos"]
     repo1_data = result.data["repos"]["owner/repo1"]
     assert repo1_data["ok"] is True
     assert repo1_data["pass_skipped"] is True
     assert repo1_data["reason"] == "supervisor_lock_held"
 
+    # repo2 still ran
     assert "owner/repo2" in result.data["repos"]
     assert result.data["repos"]["owner/repo2"]["ok"] is True
     assert mock_app2.loop.call_count == 1
 
+    # The lock taken for repo2 was released
     lock.release.assert_called_once_with()
 
+    # The fleet digest surfaces the skipped repo
     skipped_events = [e for e in result.data["digest"]["events"] if e["type"] == "skipped"]
     assert len(skipped_events) == 1
     assert skipped_events[0]["repo_key"] == "owner/repo1"
@@ -409,7 +453,13 @@ def test_fleet_loop_threads_api_worker_report_into_data(
     mock_compute_report: MagicMock,
     tmp_path: Path,
 ) -> None:
-    """fleet_loop places compute_api_worker_fleet_report's dict into CommandResult.data."""
+    """fleet_loop places compute_api_worker_fleet_report's dict into CommandResult.data.
+
+    The standalone compute function is covered by the tests above; this
+    verifies the fleet_loop wiring (the api_worker_report key in the returned
+    CommandResult.data) so a silent breakage in the key-lookup path can't ship
+    undetected. An empty registry means no per-repo work runs.
+    """
     fleet_dir = tmp_path / "fleet"
     _make_fleet_json(tmp_path, fleet_dir, {})
     report = ApiWorkerFleetReport(
@@ -438,6 +488,8 @@ def test_fleet_loop_threads_api_worker_report_into_data(
     assert result.data["api_worker_report"] == report.to_dict()
     assert result.data["api_worker_report"]["provider"] == "kimi-k3"
     assert "line" in result.data["api_worker_report"]
+    # The compute function is called with the fleet_dir override and the
+    # configs fleet_loop already loaded this pass (no redundant reload).
     mock_compute_report.assert_called_once_with(
         fleet_dir_override=str(fleet_dir),
         preloaded_configs={},
@@ -445,6 +497,7 @@ def test_fleet_loop_threads_api_worker_report_into_data(
 
 
 def test_fleet_loop_work_only_calls_dispatch(tmp_path: Path) -> None:
+    """fleet_loop with work_only=True calls app.dispatch() instead of loop()."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo1.mkdir()
@@ -469,13 +522,16 @@ def test_fleet_loop_work_only_calls_dispatch(tmp_path: Path) -> None:
         lane_opener=opener,
     )
 
+    # Verify dispatch() was called instead of loop()
     assert mock_app.dispatch.call_count == 1
     assert mock_app.loop.call_count == 0
 
+    # Verify dispatch() was called with correct args
     mock_app.dispatch.assert_called_once_with(3)
 
 
 def test_fleet_loop_work_only_skips_locked_repo(tmp_path: Path) -> None:
+    """The dispatch-only (work_only) path also respects the supervisor lock."""
     fleet_dir = tmp_path / "fleet"
     repo1 = tmp_path / "repo1"
     repo1.mkdir()

@@ -1,3 +1,32 @@
+"""Provider API key storage — OS keyring only.
+
+**v1.0 lockdown (R-D, principal decision Q-4).** The plaintext fallback path
+that existed in v0.x (write the key to a JSON file under the app data dir)
+is removed entirely. Two reasons:
+
+1. The fallback wrote with default umask, surfaced no audit metadata, and was
+   silently exercised on any keyring failure. That is a security primitive
+   we cannot defend.
+2. Every supported platform ships a keyring backend. If the user's
+   environment lacks one (typically minimal headless Linux), the correct
+   answer is a clear, actionable error — not "freecode silently weakened
+   your security posture".
+
+Public surface:
+
+- `store_api_key(provider_id, api_key)` — writes to OS keyring or raises
+  `KeyringUnavailable` with platform-specific remediation guidance.
+- `get_api_key(provider_id)` — returns the stored key, or `None` if absent;
+  emits a `security.key.accessed` decision event on success (provider id only,
+  never the key bytes).
+- `delete_api_key(provider_id)` — best-effort delete from OS keyring; never
+  raises on absence.
+
+There is no `--allow-plaintext-keys` flag, no `plaintext_keys.json` file, and
+no parameter on this surface that re-enables the legacy path. Tests assert
+this explicitly.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -12,7 +41,12 @@ SERVICE_NAME = "freecode"
 
 
 class KeyringUnavailable(RuntimeError):
-    ...
+    """Raised when no usable OS keyring backend is available.
+
+    The string carries platform-specific remediation guidance so the user
+    sees a clear next step, not a stack trace. Caller (CLI) maps this to
+    exit code `EXIT_KEYRING_UNAVAILABLE`.
+    """
 
 
 _PLATFORM_REMEDIATION: dict[str, str] = {
@@ -49,6 +83,16 @@ def _wrap_keyring_failure(operation: str, exc: BaseException) -> KeyringUnavaila
 
 
 def _win_vault_get_password(provider_id: str) -> str | None:
+    """Windows-only: read credential with stable lookup order.
+
+    :class:`keyring.backends.Windows.WinVaultKeyring` checks the bare
+    ``TargetName=service`` first. When that row exists with the same
+    ``UserName`` as requested, it returns immediately — even if a compound
+    row ``{username}@{service}`` holds the real UTF-16 secret (common after
+    Credential Manager edits). The bare row can then contain a stale one-byte
+    blob while ``groq@freecode`` is correct. Prefer compound first, then bare,
+    matching how credentials are displayed in Credential Manager.
+    """
     try:
         from keyring.backends.Windows import DecodingCredential, WinVaultKeyring
     except ImportError:
@@ -69,10 +113,17 @@ def _win_vault_get_password(provider_id: str) -> str | None:
     return None
 
 
+# Tests monkeypatch this symbol so ``keyring.get_password`` mocks stay effective
+# without disabling :func:`_win_vault_get_password` itself (see ``tests/conftest.py``).
 _win_vault_reader = _win_vault_get_password
 
 
 def store_api_key(provider_id: str, api_key: str) -> None:
+    """Write `api_key` to the OS keyring for `provider_id`.
+
+    Raises:
+        KeyringUnavailable: if no usable backend is configured.
+    """
     if not provider_id:
         raise ValueError("provider_id must be non-empty")
     if not api_key:
@@ -86,6 +137,12 @@ def store_api_key(provider_id: str, api_key: str) -> None:
 
 
 def get_api_key(provider_id: str) -> str | None:
+    """Return the stored API key for `provider_id`, or None if absent.
+
+    Emits exactly one `security.key.accessed` decision event when a key is
+    returned (with `provider_id` and `present=true`); emits nothing when
+    the key is absent so we don't generate noise on routine misses.
+    """
     if not provider_id:
         raise ValueError("provider_id must be non-empty")
     try:
@@ -100,6 +157,8 @@ def get_api_key(provider_id: str) -> str | None:
         raise _wrap_keyring_failure("get_password", exc) from exc
     if value is None:
         return None
+    # CRLF/whitespace from paste → invalid Authorization header (some APIs return
+    # HTTP 400 with empty body instead of 401).
     value = value.strip()
     if not value:
         return None
@@ -113,6 +172,7 @@ def get_api_key(provider_id: str) -> str | None:
 
 
 def delete_api_key(provider_id: str) -> None:
+    """Best-effort delete from the OS keyring; silent on absence."""
     if not provider_id:
         raise ValueError("provider_id must be non-empty")
     try:

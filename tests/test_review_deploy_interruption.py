@@ -1,3 +1,5 @@
+"""Issue #2103: a reviewer killed by a code-only self_deploy is not a miss."""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta

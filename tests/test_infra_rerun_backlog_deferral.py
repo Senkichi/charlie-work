@@ -1,3 +1,14 @@
+"""Infra-rerun deferral while the repo's CI queue is backlogged (DD-13).
+
+A ``gh run rerun`` adds a full run to a lane that is already queuing; when
+the freshest ``runner_allocation`` event says the repo's oldest queued job has
+waited longer than ``auto_merge.infra_rerun_backlog_defer_seconds``, the
+driver defers the rerun to a later pass without consuming an attempt.
+
+``tests/conftest.py``'s autouse fixture points ``CHARLIE_WORK_FLEET_DIR`` at a
+per-test directory, so ``fleet_dir()`` is isolated here.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -18,7 +29,7 @@ from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state
 from charlie_work.workflow import OrchestratorApp
 
-REPO_SLUG = "test-owner/test-repo"
+REPO_SLUG = "test-owner/test-repo"  # FakeGitHub.name_with_owner()
 _RUN_LINK = "https://github.com/owner/repo/actions/runs/12345/job/67890"
 _CANCELLED_CHECKS = [
     {"name": "Tests passed", "state": "CANCELLED", "link": _RUN_LINK},
@@ -55,6 +66,9 @@ def _log_allocation(oldest: Any, repo: str = REPO_SLUG) -> None:
     )
 
 
+# --------------------------------------------------------------------------- ci_backlog
+
+
 def test_backlog_above_threshold_returns_seconds() -> None:
     _log_allocation(1200)
     assert (
@@ -81,7 +95,7 @@ def test_backlog_fails_open() -> None:
         infra_rerun_backlog_seconds(REPO_SLUG, fleet_state_path=path, threshold_seconds=900)
         is None
     )
-    _log_allocation(True)
+    _log_allocation(True)  # bool is not a reading
     assert (
         infra_rerun_backlog_seconds(REPO_SLUG, fleet_state_path=path, threshold_seconds=900)
         is None
@@ -107,6 +121,9 @@ def test_backlog_disabled_and_stale() -> None:
         )
         is None
     )
+
+
+# --------------------------------------------------------------------------- driver wiring
 
 
 def _app(tmp_path: Path, fake_gh: FakeGitHubWithRerunCapture, *, defer_seconds: int | None = None):
@@ -148,7 +165,7 @@ def test_backlog_defers_rerun_without_consuming_attempt(tmp_path: Path) -> None:
     pr_state = load_state(paths.state_file)["prs"]["456"]
     assert pr_state.get("infra_rerun_attempts", {}) == {}
     assert pr_state["infra_rerun_backlog_deferred"] == {"sha-abc123": True}
-    assert len(_events(paths, "infra_rerun_backlog_deferred")) == 1
+    assert len(_events(paths, "infra_rerun_backlog_deferred")) == 1  # transition only
 
 
 def test_rerun_fires_once_backlog_clears_and_resets_marker(tmp_path: Path) -> None:

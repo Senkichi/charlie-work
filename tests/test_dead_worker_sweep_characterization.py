@@ -1,3 +1,24 @@
+"""Characterization of the dead-worker sweep's end-to-end routing (wave B, dws-1).
+
+Pins CURRENT behaviour of ``workflow._detect_and_handle_orphaned_workers`` --
+one test per routing decision path -- so the dead-worker-sweep consolidation
+can move the code without changing where a dead ``dispatched`` Worker's issue
+ends up. Every test drives the real sweep (real ``state.json`` + events, a
+``FakeGitHub``); none asserts a decision helper in isolation.
+
+Decision map (recon ``dws-recon.md`` section a.4 / a.5):
+
+- no open PR, pre-lock escalations: declared-blocked, zero-artifact loop,
+  zero-artifact throttle exemption, cross-repo scope gate;
+- no open PR, reclaim family: #417 relabel, label-write failure retry, local
+  park, terminal-label-only flag, dead-dispatched backstop and its throttle
+  re-arm, redispatch cap and its throttle exemption;
+- no open PR, pushed branch: PR opened / PR create failed (stranded) / salvage
+  push refreshing the head / live-PID stale-outcome handoff;
+- open PR and spine cases live in
+  ``test_dead_worker_sweep_characterization_with_pr.py`` (800-line cap).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -31,6 +52,10 @@ from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.paths import runtime_paths
 from charlie_work.state import PASSIVE_OPEN_STATUS
 
+# ---------------------------------------------------------------------------
+# No open PR: pre-lock escalations
+# ---------------------------------------------------------------------------
+
 
 def test_no_pr_worker_declared_blocked_escalates_to_operator_queue(
     tmp_path: Path, monkeypatch
@@ -58,6 +83,8 @@ def test_no_pr_worker_declared_blocked_escalates_to_operator_queue(
     assert entry["status"] == "escalated"
     assert entry["escalation_reason"] == "worker_declared_blocked"
     assert (1453, config.labels.in_progress) in gh.labels_removed
+    # Pre-lock fallback label, then the post-lock reap transition swaps it for
+    # the operator queue edge.
     assert (1453, config.labels.human_needed) in gh.labels_added
     assert (1453, config.labels.operator_queue) in gh.labels_added
     assert (1453, config.labels.ready) not in gh.labels_added
@@ -153,12 +180,18 @@ def test_no_pr_cross_repo_scoped_issue_escalates_cross_repo_hop(
     assert event["payload"]["reason"] == "cross_repo_hop"
 
 
+# ---------------------------------------------------------------------------
+# No open PR: reclaim family
+# ---------------------------------------------------------------------------
+
+
 def test_no_pr_active_label_is_reclaimed_to_ready(tmp_path: Path, monkeypatch) -> None:
     config, paths, gh = no_pr_bed(tmp_path, 1176, dispatched_at="2026-07-14T17:24:55Z")
 
     run_sweep(tmp_path, paths, config, gh, monkeypatch=monkeypatch)
 
     entry = issue_entry(paths, 1176)
+    # The #282 liveness fingerprint survives; status stays dispatched.
     assert entry["status"] == "dispatched"
     assert entry["worker_pid"] == 99999
     assert entry["orphan_flagged_at"] is not None
@@ -219,6 +252,7 @@ def test_no_pr_terminal_label_only_is_flagged_and_reaped_after_grace(
 
     run_sweep(tmp_path, paths, config, gh, monkeypatch=monkeypatch)
     entry = issue_entry(paths, 1421)
+    # Nothing to reclaim: drift branch stamps both markers, status unchanged.
     assert entry["status"] == "dispatched"
     assert entry["orphan_flagged_at"] is not None
     assert entry["orphan_drift_at"] is not None
@@ -262,6 +296,8 @@ def test_no_pr_throttle_death_backstop_rearms_instead_of_escalating(
 
 
 def _cap_bed(tmp_path: Path, **fields: Any) -> tuple[Any, Any, NoPrGitHub]:
+    """Dead dispatch #4 of a no-progress loop: three counted attempts already
+    inside the window, none of them this dispatch."""
     config = sweep_config(max_auto_redispatch=3)
     return no_pr_bed(
         tmp_path,
@@ -289,6 +325,8 @@ def test_no_pr_redispatch_cap_exceeded_without_progress_escalates(
     (event,) = events_of(paths, "orphan_sweep_redispatch_escalated")
     assert event["payload"]["redispatch_count"] == 4
     assert events_of(paths, "session_failed_relabeled") == []
+    # Current wire shape: the escalation swaps the active label for the
+    # operator queue (the ready label rides along on the same transition).
     assert (1243, config.labels.in_progress) in gh.labels_removed
     assert (1243, config.labels.operator_queue) in gh.labels_added
 
@@ -348,6 +386,8 @@ def test_no_pr_local_backend_parks_committed_work_for_review(
     assert labels_cfg.review_ready in names
     assert labels_cfg.in_progress not in names
     entry = issue_entry(paths, 1923)
+    # Parked in one write: off dispatched, drift markers cleared, so the
+    # armed 120-minute backstop cannot escalate already-parked work.
     assert entry["status"] == PASSIVE_OPEN_STATUS
     assert "orphan_drift_at" not in entry
     (ready,) = events_of(paths, "local_work_ready")
@@ -355,6 +395,10 @@ def test_no_pr_local_backend_parks_committed_work_for_review(
     assert events_of(paths, "session_failed_relabeled") == []
     assert events_of(paths, "dead_dispatched_worker_reaped") == []
 
+
+# ---------------------------------------------------------------------------
+# No open PR: pushed branch
+# ---------------------------------------------------------------------------
 
 _PUSHED_BRANCH = "agent/issue-935-workers-push-a-finished-branch-but-cannot-open-t"
 
@@ -388,6 +432,7 @@ def test_no_pr_pushed_branch_pr_create_failure_is_stranded_not_redispatched(
     tmp_path: Path, monkeypatch
 ) -> None:
     config, paths, gh = _pushed_branch_bed(tmp_path, pr_create_return=None)
+    # A worker-reported push whose PR create failed (terminal record carries it).
     from charlie_work.process_utils import (
         worker_terminal_status_path,
         write_worker_terminal_status,
@@ -450,4 +495,5 @@ def test_live_pid_stale_handoff_outcome_opens_pr_without_waiting_for_exit(
     (event,) = events_of(paths, "worker_handoff_pr_opened")
     assert event["payload"]["worker_pid_still_running"] is True
     assert events_of(paths, "orphaned_worker_opened_pr") == []
+    # A completed handoff is not a death.
     assert "worker_death_at" not in entry and "orphan_drift_at" not in entry

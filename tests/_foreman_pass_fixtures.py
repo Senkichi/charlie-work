@@ -1,3 +1,17 @@
+"""Shared helpers for the ``charlie scheme`` pass test modules (issue #3122).
+
+Hoisted when ``tests/test_foreman_pass.py`` crossed the 800-line module cap
+(file-size ratchet, issue #1442) and split into seam-named siblings —
+``test_foreman_pass.py`` (wake predicate + deferral bounds),
+``test_foreman_pass_turn.py`` (Turn bookkeeping, resume, failure
+accounting), and ``test_foreman_pass_cli.py`` (dry-run modes, locks,
+pass-level gates, the CLI seam). The cross-test-module import guard
+(``tests/test_zero_cross_test_import_guard.py``, issue #1284) forbids a
+``test_*.py -> test_*.py`` import, so the builders more than one sibling
+shares live here: the seeded-world wrapper, the Decide-launcher installer,
+the state patchers, and the pass/events readers.
+"""
+
 from __future__ import annotations
 
 import json
@@ -24,6 +38,7 @@ from charlie_work.subprocess_runner import RunResult
 
 
 def _envelope(actions: list[dict[str, Any]] | None = None) -> str:
+    """A successful harness result envelope carrying ``structured_output``."""
     return json.dumps(
         {
             "type": "result",
@@ -44,6 +59,8 @@ def _envelope(actions: list[dict[str, Any]] | None = None) -> str:
 
 def _world(tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch, **kw: Any) -> _World:
     world = _build_world(tmp_path, wt_scratch, monkeypatch, **kw)
+    # The pass's Apply resolves the repo's issue client from config; the
+    # file-backed lane keeps every Turn hermetic.
     (world.repo_root / "orchestrator.config.yaml").write_text(
         "local_issues:\n  enabled: true\n", encoding="utf-8"
     )
@@ -56,6 +73,7 @@ def _authored(*numbers: int) -> dict[int, AuthoredIssue]:
 
 
 def _finish(world: _World, *pairs: tuple[int, str]) -> None:
+    """Log ``lifecycle_transition`` events — each ``(issue_number, to_state)``."""
     for i, (number, to_state) in enumerate(pairs):
         world.log(
             "lifecycle_transition",
@@ -72,6 +90,7 @@ def _patch_state(world: _World, **changes: Any) -> ForemanState:
 
 
 def _quiesce(world: _World, **changes: Any) -> ForemanState:
+    """Drain every wake source so only the tested condition can fire."""
     foreman = world.foreman()
     inbox = f_journal.read_inbox(world.foreman_root)
     signals = f_journal.read_signals(world.foreman_root)
@@ -79,6 +98,7 @@ def _quiesce(world: _World, **changes: Any) -> ForemanState:
         "lifecycle_fingerprint": lifecycle_fingerprint(foreman),
         "inbox_cursor": max((m.id for m in inbox), default=0),
         "signal_cursor": max((s.id for s in signals), default=0),
+        # Past the seeded 09:00 item answer, inside the min-turn-interval.
         "last_turn_at": "2026-11-25T11:00:00Z",
     }
     base.update(changes)
@@ -94,6 +114,7 @@ def _succeeding_decide(
 
 
 def _events(world: _World, kind: str) -> list[dict[str, Any]]:
+    """Event payloads of ``kind`` recorded in the foreman's events.db."""
     return [
         row["payload"]
         for row in instrumentation.query_events(f_paths.state_path(world.foreman_root), kind=kind)

@@ -1,3 +1,5 @@
+"""main_sync_state: per-repo counters survive restarts and never crash on bad files."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -58,7 +60,7 @@ def test_unknown_keys_are_ignored(tmp_path: Path) -> None:
 def test_save_never_raises(tmp_path: Path) -> None:
     blocker = tmp_path / "main-sync"
     blocker.write_text("a file where the directory should be", encoding="utf-8")
-    save_sync_state(tmp_path, "o/r", RepoSyncState(failure_streak=1))
+    save_sync_state(tmp_path, "o/r", RepoSyncState(failure_streak=1))  # logs, does not raise
 
 
 def test_alarmed_property() -> None:

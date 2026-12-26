@@ -1,3 +1,11 @@
+"""Request handlers for the pre-lock phase: network reads, fate resolution, parking.
+
+Every handler takes the :class:`SweepContext` and one frozen request from
+``model.py`` and returns that request's result value. Module functions are called
+through their modules (``module.func(...)``), never ``from`` -imported, so a suite
+patch on the source module stays live exactly as it did against the original sweep.
+"""
+
 from __future__ import annotations
 
 import copy
@@ -120,6 +128,7 @@ def fetch_open_prs(ctx: SweepContext, _req: FetchOpenPrs) -> dict[int, dict[str,
 
 
 def fetch_open_issues(ctx: SweepContext, req: FetchOpenIssues) -> IssuesResult:
+    # Later lanes re-fetch an empty listing (a swallowed gh error reads as ``{}``).
     if ctx.issues is None or (req.lane != "no_pr" and not ctx.issues):
         found: dict[int, dict[str, Any]] = {}
         for issue in ctx.gh.issue_list(state="open"):
@@ -168,6 +177,9 @@ def resolve_fate(ctx: SweepContext, req: ResolveFate) -> FateResult:
         branch = f"{ctx.config.dispatch.branch_prefix}-{number}-{slug}"
     ctx.branches[number] = branch
     worktree_path = _worktree(ctx, branch)
+    # Issue #2274: classify the dead worker's log BEFORE its fate resolves -- this
+    # is the first locus every pass reaches, ahead of the redispatch and phantom
+    # lanes that overwrite or reap the sidecar.
     entry = pre_classification.classify_before_fate(ctx, number, entry)
     fate = no_pr_orphan_fate.resolve_no_pr_orphan_fate(
         issue_number=number,
@@ -216,6 +228,14 @@ def strip_and_flag(ctx: SweepContext, req: StripAndFlag) -> LabelWrite:
 def close_verified_no_changes(
     ctx: SweepContext, req: CloseVerifiedNoChanges
 ) -> VerifiedCloseResult:
+    """Guard a ``verified_no_changes`` claim (#2185), then close the issue.
+
+    The claim is accepted only when the issue is not escalated and the worker's
+    worktree is provably clean at the dispatch base (``NO_COMMITS``: no commits
+    ahead, no worker-authored dirt). Anything else -- including a probe that
+    could not run -- refuses, and the sweep falls through to today's handling, so
+    a worker cannot use the outcome to abandon real work.
+    """
     number = req.issue
     labels = ctx.config.labels
     issue_labels = label_names(_issue(ctx, number))
@@ -243,11 +263,14 @@ def close_verified_no_changes(
             body_path.write_text(resolution_comment(req.detail), encoding="utf-8")
             ctx.gh.issue_comment(number, body_path)
     except (OSError, GitHubError):
+        # The resolution record is the operator's only trace of why this closed;
+        # without it the claim is not honoured (the next sweep pass retries).
         logger.warning("verified_no_changes comment failed issue=%d", number, exc_info=True)
         return VerifiedCloseResult(ok=False, reason=REFUSED_CLOSE_FAILED)
     if not ctx.gh.close_issue(number):
         return VerifiedCloseResult(ok=False, reason=REFUSED_CLOSE_FAILED)
     active = issue_labels & labels.active
+    # Success edge: strips active + ready + merge-hold from a closed issue.
     ctx.write_gate.transition(ctx.gh, labels, number, "closed_unmerged")
     ctx.escalations["verified_no_changes"][number] = {"label_write_ok": True}
     return VerifiedCloseResult(ok=True, removed_labels=tuple(sorted(active)))
@@ -346,6 +369,7 @@ def salvage_push(ctx: SweepContext, req: SalvagePush) -> SalvagePushResult:
         commit_count=result.commit_count,
         skip_reason=result.skip_reason,
         error=result.error,
+        push_transient=result.push_transient,
     )
 
 

@@ -1,3 +1,5 @@
+"""Pin every per-repo Lane-open disposition of a real fleet pass (issue #3472)."""
+
 from __future__ import annotations
 
 import json

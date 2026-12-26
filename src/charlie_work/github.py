@@ -25,22 +25,25 @@ from .github_body_scan import (  # noqa: F401  (deliberate re-export)
 from .github_capabilities import (
     ChecksLike,
     CommentsLike,
+    DiagnosticsLike,
     GitHubRunResult,
     build_circuit_breaker_state,
-    ISSUE_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
-    ISSUE_VIEW_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
+    ISSUE_LIST_FIELDS,  # noqa: F401
+    ISSUE_VIEW_FIELDS,  # noqa: F401
     IssuesLike,
-    LABEL_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
+    LABEL_LIST_FIELDS,  # noqa: F401
     LabelsLike,
+    ListingsLike,
+    LookupsLike,
     MERGED_PR_LIST_FIELDS,  # noqa: F401  (deliberate re-export; test_github.py et al.)
     MergeBranchLike,
     MergedPRSearchResult,
-    PR_CHECKS_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
-    PR_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
-    PR_VIEW_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
+    PR_CHECKS_FIELDS,  # noqa: F401
+    PR_LIST_FIELDS,  # noqa: F401
+    PR_VIEW_FIELDS,  # noqa: F401
     PullRequestsLike,
-    RECONCILE_ISSUE_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
-    RECONCILE_PR_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py)
+    RECONCILE_ISSUE_FIELDS,  # noqa: F401
+    RECONCILE_PR_FIELDS,  # noqa: F401
     RepoMetaLike,
     TimelineLike,
     WorkflowRunsLike,
@@ -64,7 +67,6 @@ from .github_capabilities._outcome import (  # noqa: F401  (deliberate re-export
     is_not_found_gh_error as _is_not_found_gh_error,
 )
 from .ci_fleet_client import CiFleetClient
-from .github_capabilities.legacy_run import run_legacy
 from .github_capabilities.transport_wiring import build_guarded_transport
 from .github_transport.guarded import Adapters
 
@@ -75,13 +77,9 @@ logger = logging.getLogger(__name__)
 
 _JITTER_FRACTION = 0.25
 
-PR_VIEW_MERGED_FIELDS = "state,mergedAt,headRefOid"
-WORKTREE_PR_HEAD_FIELDS = "number"
-WORKTREE_ISSUE_STATE_FIELDS = "state"
 MERGED_PR_REST_ONLY_FIELDS = ("mergeCommitOid",)
 CLOSING_KEYWORD_PR_FIELDS = "title,body,headRefName,baseRefName,headRefOid,isCrossRepository"
 PR_CLOSING_ISSUES_FIELDS = "closingIssuesReferences"
-PROBE_NUMBER_FIELDS = "number"
 
 _DELETE_BRANCH_FLAG = "--delete-branch"
 ORCHESTRATOR_MANAGED_MERGE_FLAGS: frozenset[str] = frozenset(
@@ -120,22 +118,6 @@ class GitHub:
         for collab_attr, collab_cls in _COLLABORATORS:
             object.__setattr__(self, collab_attr, collab_cls(self))
 
-    def run(
-        self,
-        args: list[str],
-        *,
-        json_output: bool = False,
-        allow_failure: bool = False,
-        long_call: bool = False,
-    ) -> Any:
-        return run_legacy(
-            self,
-            args,
-            json_output=json_output,
-            allow_failure=allow_failure,
-            long_call=long_call,
-        )
-
     def ci_fleet_client(self) -> GitHubClient:
         return CiFleetClient(self._transport_v2)
 
@@ -154,19 +136,13 @@ class GitHubLike(
     MergeBranchLike,
     TimelineLike,
     WorkflowRunsLike,
+    LookupsLike,
+    ListingsLike,
+    DiagnosticsLike,
     Protocol,
 ):
     @property
     def dry_run(self) -> bool: ...
-
-    def run(
-        self,
-        args: list[str],
-        *,
-        json_output: bool = False,
-        allow_failure: bool = False,
-        long_call: bool = False,
-    ) -> Any: ...
 
     def ci_fleet_client(self) -> GitHubClient: ...
 

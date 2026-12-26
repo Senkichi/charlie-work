@@ -1,3 +1,32 @@
+"""Driver for ``test_reviewer_dispatch_parity.py``: runs one scenario through both
+Reviewer dispatchers -- ``dispatch_reviews`` (the PR path) and
+``_local_dispatch_reviewers`` (the Local path) -- and flattens each outcome to
+``path -> value`` for comparison.
+
+Modelled on ``_verdict_parity_driver.py``; the claim projection reuses the
+``CLAIM_KEYS`` census and the seeded-instant normalisation of
+``_review_claim_sites_driver.py`` (same series). Per scenario the driver builds:
+
+* a PR path app: ``FakeGitHub`` through ``_dispatch_reviews_app``, packets
+  through ``_write_review_packet`` -- a PR numbered apart from its issue
+  (PR 100 for issue 10 in slot ``a``, PR 200 for issue 20 in slot ``b``,
+  PR 300 for issue 30 in slot ``c``);
+* a Local path app: ``LocalFileGitHub`` over a scratch repo, built the way
+  ``tests/test_local_review_dispatch_event_counts.py`` builds it, then
+  ``app._local_review_packets()`` -- a record sharing its issue's number.
+
+The same claim fields are seeded on the same slots on both paths, the same
+``FakeReviewLauncher`` outcomes / ``FakeSessionCounter`` live-Reviewer count /
+``FakeProcessProbe`` liveness are installed through the host ports, and
+``OrchestratorApp._run_review_reap_sweeps`` is stubbed to the empty summary it
+returns under ``dry_run`` for BOTH drives (the sweeps are one shared function;
+stubbing isolates the dispatchers' own claim rules).
+
+Outcomes are keyed by scenario slot, not by PR number: every PR/issue number
+inside payloads and records is normalised to its slot name. ISO instants other
+than the seeded ones (``SEED_INSTANTS``) normalise to ``"<now>"``.
+"""
+
 from __future__ import annotations
 
 import shutil
@@ -42,7 +71,12 @@ from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, save_state, state_lock
 from charlie_work.workflow import OrchestratorApp
 
+# ---------------------------------------------------------------------------
+# Slots and numbering
+# ---------------------------------------------------------------------------
+
 SLOTS = ("a", "b", "c")
+# PR path numbers a PR apart from its issue; a Local record shares its issue's.
 SLOT_PR = {"a": 100, "b": 200, "c": 300}
 SLOT_ISSUE = {"a": 10, "b": 20, "c": 30}
 SLOT_BRANCH = {"a": "agent/issue-10-x", "b": "agent/issue-20-x", "c": "agent/issue-30-x"}
@@ -51,6 +85,9 @@ _NUMBER_TO_SLOT = {100: "a", 200: "b", 300: "c", 10: "a", 20: "b", 30: "c"}
 _STR_NUMBER_TO_SLOT = {"100": "a", "200": "b", "300": "c", "10": "a", "20": "b", "30": "c"}
 
 FROZEN_NOW = datetime(2026, 2, 3, 12, 0, tzinfo=UTC)
+# Seed instants, derived from FROZEN_NOW: ``fresh`` inside every timeout,
+# ``stale`` past the 5-minute stale-claim timeout, ``backstop`` past the
+# 15-minute dead-dispatched-claim backstop.
 INSTANT_FRESH = "2026-02-03T11:59:00Z"
 INSTANT_STALE = "2026-02-03T11:54:00Z"
 INSTANT_BACKSTOP = "2026-02-03T11:44:00Z"
@@ -66,8 +103,18 @@ class _Missing:
 MISSING = _Missing()
 
 
+# ---------------------------------------------------------------------------
+# Scenario
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class SlotSpec:
+    """One slot's seed. ``fields`` are claim/record fields written verbatim on
+    both paths (``None`` values are written; use ``drop`` to remove a key).
+    ``issue_status``/``issue_fields`` seed the issue entry; ``prompt=False``
+    deletes the packet's ``review-prompt.md`` after the packet exists."""
+
     fields: tuple[tuple[str, Any], ...] = ()
     drop: tuple[str, ...] = ()
     issue_status: str | None = None
@@ -81,12 +128,19 @@ class SlotSpec:
 @dataclass(frozen=True)
 class Scenario:
     name: str
+    # slot name -> SlotSpec; slots not named are not seeded at all.
     slots: tuple[tuple[str, SlotSpec], ...] = (("a", SlotSpec()),)
+    # review_dispatch config overrides applied to BOTH paths.
     config: tuple[tuple[str, Any], ...] = ()
+    # FakeReviewLauncher outcomes, consumed in launch order on each path.
     launcher: tuple[Any, ...] = ()
     live_reviews: int = 0
+    # pids the probe reports alive (start time 1.0).
     alive_pids: tuple[int, ...] = ()
+    # (path, value) pairs asserted on BOTH outcomes.
     expect: tuple[tuple[str, Any], ...] = ()
+    # pairs asserted on one path only, for scenarios whose named behaviour is
+    # the difference a declared row exempts.
     expect_remote: tuple[tuple[str, Any], ...] = ()
     expect_local: tuple[tuple[str, Any], ...] = ()
 
@@ -98,8 +152,8 @@ class Scenario:
 class Diff:
     scenario: str
     path: str
-    remote: Any
-    local: Any
+    remote: Any  # the PR path (dispatch_reviews)
+    local: Any  # the Local path (_local_dispatch_reviewers)
 
     def __str__(self) -> str:
         return (
@@ -107,6 +161,10 @@ class Diff:
             f"dispatch_reviews={self.remote!r} _local_dispatch_reviewers={self.local!r}"
         )
 
+
+# ---------------------------------------------------------------------------
+# Number/timestamp normalisation
+# ---------------------------------------------------------------------------
 
 _SCALAR_KEYS = {"pr_number", "issue_number", "pr", "issue", "number"}
 _LIST_KEYS = {"pr_numbers", "launched", "failed"}
@@ -133,7 +191,13 @@ def _normalise(value: Any, seeded: Iterable[str]) -> Any:
     return _normalise_numbers(normalize_instants(value, seeded))
 
 
+# ---------------------------------------------------------------------------
+# Sweep stub
+# ---------------------------------------------------------------------------
+
+
 def _empty_sweep_summary() -> dict[str, Any]:
+    """Byte-identical to what ``_run_review_reap_sweeps`` returns under dry_run."""
     return {
         "verdict_result": {"recorded": [], "missed": []},
         "reconciled_verdicts": [],
@@ -147,9 +211,18 @@ def _stub_sweeps(_self: Any, _resolved_now: Any) -> dict[str, Any]:
     return _empty_sweep_summary()
 
 
+# ---------------------------------------------------------------------------
+# Shared seeding
+# ---------------------------------------------------------------------------
+
+
+# The claim-field base every seeded slot starts from on BOTH paths. The Local
+# packet build pre-writes several of these (attempt count 0, streaks, the
+# packet head); writing them explicitly here keeps the two records comparable
+# before the call, so any projection difference is the dispatchers' own work.
 def _base_fields(issue_number: int) -> dict[str, Any]:
     return {
-        "number": 0,
+        "number": 0,  # overwritten per path below; wrong on purpose is never read
         "issue_number": issue_number,
         "status": "reviewing",
         "review_dispatch_attempt_count": 0,
@@ -195,6 +268,11 @@ SLOT_BRANCH_BY_ISSUE = {10: SLOT_BRANCH["a"], 20: SLOT_BRANCH["b"], 30: SLOT_BRA
 
 def _successful_launch(_harness: str, kwargs: dict[str, Any]) -> Any:
     return _fake_claude_worker_record(int(kwargs["pr_number"]), str(kwargs.get("branch") or ""))
+
+
+# ---------------------------------------------------------------------------
+# PR path
+# ---------------------------------------------------------------------------
 
 
 def _remote_pr(slot: str) -> dict[str, Any]:
@@ -248,6 +326,8 @@ def _run_remote(scenario: Scenario, root: Path) -> dict[str, Any]:
     events_before = len(query_events(app.paths.state_file))
     result = app.dispatch_reviews(now=FROZEN_NOW)
     events = query_events(app.paths.state_file)[events_before:]
+    # ``launched`` is not part of the PR-path CommandResult; the review_dispatch
+    # event payload is written in the same settle lock from the same list.
     launched: list[int] = []
     for event in events:
         if event["kind"] == "review_dispatch":
@@ -263,10 +343,16 @@ def _run_remote(scenario: Scenario, root: Path) -> dict[str, Any]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Local path
+# ---------------------------------------------------------------------------
+
+
 _REPO_TEMPLATES: dict[Any, Path] = {}
 
 
 def _repo_template() -> Path:
+    """One scratch repo (every slot's branch committed) per process/environment."""
     if not _git_templates.reuse_enabled():
         return _make_lane_repo()
     key = _git_templates.env_fingerprint()
@@ -329,6 +415,10 @@ def _run_local(scenario: Scenario, fleet_dir: Path) -> dict[str, Any]:
     )
 
 
+# ---------------------------------------------------------------------------
+# Outcome collection
+# ---------------------------------------------------------------------------
+
 _ESCALATION_KEYS = ("status", "escalation_reason", "escalation_reasons_seen")
 _ISSUE_KEYS = ("status", "escalation_reason", "reason_class", "escalation_reasons_seen")
 
@@ -362,6 +452,7 @@ def _collect(
         projection = {
             key: record.get(key, MISSING) for key in (*CLAIM_KEYS, *_ESCALATION_KEYS[1:])
         }
+        # ``status`` is in CLAIM_KEYS already; escalation_reason/reasons_seen are not.
         for key, value in projection.items():
             if isinstance(value, int) and key in ("number", "issue_number"):
                 value = _NUMBER_TO_SLOT.get(value, value)
@@ -386,9 +477,18 @@ def _collect(
         base = f"events.{kind}#{index}"
         out[f"{base}.level"] = event.get("level")
         payload = dict(event.get("payload") or {})
+        # ``launched``/``failed`` inside the dispatch events echo the outcome
+        # keys of the same name one-for-one; keeping them would force every
+        # behavioural row to exempt its own echo without covering anything the
+        # outcome keys do not already cover.
         payload.pop("launched", None)
         payload.pop("failed", None)
         if kind == "lifecycle_transition":
+            # ``from_state`` is read back out of the events.db lifecycle
+            # history, which the two fixtures build differently (a parked
+            # local issue transitions on the way in; the PR path fixture does
+            # not) -- transport, not dispatcher behaviour. ``to_state`` and
+            # ``cause`` are the transition the pass itself chose and stay in.
             payload.pop("from_state", None)
         _flatten(
             f"{base}.payload",
@@ -415,9 +515,17 @@ def _diffs(scenario: str, remote: dict[str, Any], local: dict[str, Any]) -> list
     return out
 
 
+# ---------------------------------------------------------------------------
+# The drive
+# ---------------------------------------------------------------------------
+
+
 def _install_host(patch: pytest.MonkeyPatch, scenario: Scenario) -> None:
     import dataclasses
 
+    # Never the empty-outcomes default: it builds its success record through
+    # ``error_record``, and that constructor emits a ``launch_failed`` event as
+    # a side effect (issue #2246 seam) even though the launch then succeeds.
     outcomes = list(scenario.launcher) or [_successful_launch]
     ports = dataclasses.replace(
         host_pkg.current(),
@@ -430,10 +538,15 @@ def _install_host(patch: pytest.MonkeyPatch, scenario: Scenario) -> None:
 
 
 def run_both(scenario: Scenario) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The scenario through ``dispatch_reviews`` and ``_local_dispatch_reviewers``."""
     scratch = Path(tempfile.mkdtemp(prefix="cw-dispatch-parity-"))
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(OrchestratorApp, "_run_review_reap_sweeps", _stub_sweeps)
         _install_host(patch, scenario)
+        # The fleet-scoped quota ledger is keyed on CHARLIE_WORK_FLEET_DIR. A
+        # quota scenario writes a restriction on the first drive that would
+        # exhaust the chain on the second, so each path drives against its own
+        # ledger.
         patch.setenv("CHARLIE_WORK_FLEET_DIR", str(scratch / "fleet-remote"))
         remote = _run_remote(scenario, scratch / "remote")
         patch.setenv("CHARLIE_WORK_FLEET_DIR", str(scratch / "fleet-local"))

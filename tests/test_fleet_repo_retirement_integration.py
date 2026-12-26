@@ -1,3 +1,13 @@
+"""End-to-end retirement tests (issue #2754): real wind-down and a full pass.
+
+The unit tests pin each skip independently; these drive a real
+``OrchestratorApp`` over a real (no-remote) local-issues repo so the
+wind-down contract is proven by the reaper's own side effects -- the dead
+worker's sidecar disappears because it was reaped, not because a test
+unlinked it -- and a retired but worker-eligible repo cannot launch
+anything through ``fleet_loop``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -39,6 +49,8 @@ def _retirement_data(*, retired: bool = True) -> dict[str, Any]:
         "fleet": {"retired": retired},
         "local_issues": {"enabled": True, "issues_dir": "docs/issues"},
         "dispatch": {"test_command": 'python -c "pass"'},
+        # A bare test environment has no real sessions.db, so the probe is
+        # inconclusive; 0 reaps on the first pass instead of deferring.
         "watchdog": {"max_inconclusive_probe_deferrals": 0},
         "post_mortem": {"enabled": False},
     }
@@ -126,6 +138,16 @@ def _write_dead_session(app: OrchestratorApp, repo: Path, number: int, branch: s
 def _warm_plain_git_template(
     tmp_path_factory: pytest.TempPathFactory,
 ) -> _git_templates.EnvKey | None:
+    """Charge the ``plain`` git-template cold build to module setup.
+
+    The first ``plain`` materialization in a pytest process runs the template's
+    multi-spawn git build; later materializations are spawn-free copies. Under
+    file-scoped xdist distribution this module's first row otherwise pays that
+    shared cold-start cost in its own ``call`` phase. Module fixtures run before
+    the function-scoped git isolation fixture, so apply the same ``GIT_CONFIG_*``
+    values here: the registry keys templates by environment fingerprint, and a
+    template built without them is never looked up during a test.
+    """
     if not _git_templates.reuse_enabled():
         return None
     with pytest.MonkeyPatch.context() as mp:
@@ -145,6 +167,15 @@ def test_plain_git_template_warmed_by_module_setup(
     _warm_plain_git_template: _git_templates.EnvKey | None,  # noqa: F811 (fixture by name)
     tmp_path: Path,
 ) -> None:
+    """The shared ``plain`` template cold build belongs in module setup.
+
+    Every real repo in this module materializes the ``plain`` template. If the
+    first materialization in an xdist worker happens inside a test row, that
+    row pays the multi-spawn template build in ``call`` even though the cost is
+    shared process state. This pin requires the module warm-up to register the
+    template under the same environment fingerprint the call phase uses, and
+    requires a later materialization to be a spawn-free copy.
+    """
     warmed_env = _warm_plain_git_template
     assert warmed_env is not None, (
         "module setup did not leave a plain template registered "
@@ -171,6 +202,7 @@ def test_plain_git_template_warmed_by_module_setup(
 def test_real_wind_down_reaps_a_dead_worker_and_leaves_no_live_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Real reaper, real app: the sidecar is gone because it was reaped."""
     repo = tmp_path / "repo"
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
@@ -195,6 +227,9 @@ def test_real_wind_down_reaps_a_dead_worker_and_leaves_no_live_work(
     assert retired_pass_disposition("owner/retired", repo, app.config, app.paths.root, {}) is True
 
 
+# Every OrchestratorApp entry point a launch, rework, rescue, reviewer, merge-gate
+# suite or tracker commit flows through. ``monkeypatch.setattr`` is strict, so a
+# rename fails this test loudly instead of silently shrinking the checked set.
 _LAUNCH_ENTRY_POINTS = (
     "dispatch",
     "_dispatch_impl",
@@ -210,6 +245,7 @@ _LAUNCH_ENTRY_POINTS = (
     "merge_ready",
     "loop",
 )
+# The process-launch / commit primitives underneath those entry points.
 _LAUNCH_PRIMITIVES = (
     "charlie_work.workflow.launch_claude_worker",
     "charlie_work.workflow.launch_devin_session",
@@ -223,6 +259,15 @@ _LAUNCH_PRIMITIVES = (
 def test_run_wind_down_reaches_no_launch_entry_point(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Wind-down reaps and ingests verdicts; it must never launch anything.
+
+    Round-4 review of #2791: the full-loop test's reviewer/suite assertions were
+    vacuous, so adding a launch to ``run_wind_down`` could not fail any test.
+    Here every launch entry point and primitive is a tripwire. Each records the
+    call *before* raising, because a broad ``except`` inside wind-down would
+    swallow the raise and leave a green run. The same call also does real reap
+    work, so the tripwires sit on a live path rather than an empty one.
+    """
     repo = tmp_path / "repo"
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
@@ -258,6 +303,7 @@ def test_run_wind_down_reaches_no_launch_entry_point(
 
 
 def _write_review_sidecar(reviews: Path, *, pr: int, pid: int) -> Path:
+    """A claude-code review sidecar whose claim is well past the stale timeout."""
     reviews.mkdir(parents=True, exist_ok=True)
     log_path = reviews / f"issue-{pr}-review.claude.log"
     log_path.write_text("reviewer log\n", encoding="utf-8")
@@ -288,12 +334,25 @@ def _write_review_sidecar(reviews: Path, *, pr: int, pid: int) -> Path:
     return sidecar
 
 
+# The launch hooks the active positive control PROVES can fire for this fixture
+# (``test_active_worker_eligible_repo_launches_work`` asserts each one). The
+# retired run's ``== []`` is only able to fail for these. ``reviewers`` and
+# ``suites`` are recorded below purely as hermetic stubs: this fixture has no
+# review-ready branch, so they never fire even when active, and asserting
+# ``== []`` for them here would be vacuous. They are covered where they can
+# genuinely fail -- ``test_run_wind_down_reaches_no_launch_entry_point``.
 _CONTROLLED_LAUNCH_HOOKS = ("workers", "tracker_commits")
 
 
 def _run_worker_eligible_passes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, retired: bool
 ) -> dict[str, Any]:
+    """Run two real ``fleet_loop`` passes over the same worker-eligible fixture.
+
+    Issue 1 is labeled ready but has a dead dispatched worker; issue 2 is
+    plainly ready. The retired run must launch nothing, the active run must
+    launch at least one thing (the positive control).
+    """
     repo = tmp_path / "repo"
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
@@ -391,6 +450,7 @@ def _run_worker_eligible_passes(
 def test_retired_worker_eligible_repo_launches_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Full pass: wind-down only, then the quiescent retired repo is skipped."""
     run = _run_worker_eligible_passes(tmp_path, monkeypatch, retired=True)
     first = run["first"]
     second = run["second"]
@@ -413,6 +473,11 @@ def test_retired_worker_eligible_repo_launches_nothing(
 def test_active_worker_eligible_repo_launches_work(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Positive control for the retirement test: the same fixture does launch.
+
+    Without this, ``== []`` above could never fail for a fixture that was
+    simply not dispatchable.
+    """
     run = _run_worker_eligible_passes(tmp_path, monkeypatch, retired=False)
     launches = run["launches"]
 
@@ -425,6 +490,14 @@ def test_active_worker_eligible_repo_launches_work(
 def test_retired_repo_reaps_dead_and_live_reviewers_then_goes_quiescent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The reviewer half of wind-down (issue #2754 rework).
+
+    A retired repo with a live and a dead review sidecar counts both as live
+    work (so it does not skip), reaps the dead one through
+    ``_run_review_reap_sweeps``, stays non-quiescent while the live one is
+    alive, and only skips once the last reviewer is reaped. This guards the
+    "winds down forever and never skips" failure.
+    """
     repo = tmp_path / "repo"
     _init_repo(repo)
     issues_dir = repo / "docs" / "issues"
@@ -453,6 +526,8 @@ def test_retired_repo_reaps_dead_and_live_reviewers_then_goes_quiescent(
     assert remaining.quiescent is False
     assert retired_pass_disposition("owner/retired", repo, app.config, app.paths.root, {}) is False
 
+    # The last reviewer dies; the next wind-down reaps it and the repo is
+    # quiescent, so the following pass skips it entirely.
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_a: False)
     second = run_wind_down(app)
 

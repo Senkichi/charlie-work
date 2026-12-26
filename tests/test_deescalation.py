@@ -1,3 +1,44 @@
+"""Tests for issue #783's automated de-escalation sweep.
+
+Escalation to ``agent:human-needed`` used to be a one-way door: four
+``labels.py`` edges (``escalated``, ``blocked``, ``redispatch_escalated``,
+``merged_pr_mention_flagged``) add the label; nothing in the automated loop
+ever removed it, so PRs whose underlying artifact was already fine (pushed,
+open, CI green, ``janitor_ok``) sat stuck behind a worker's process failure
+(e.g. ``session_failed_escalated``) until an operator ran
+``charlie unescalate`` by hand.
+
+``OrchestratorApp._maybe_deescalate_mechanical`` /
+``OrchestratorApp._deescalate_mechanical_issue`` are the automated re-entry
+point for exactly that process-failure class, and only that class:
+
+- Only ``reason_class == "mechanical"`` entries are ever candidates (written
+  atomically alongside every ``status -> escalated/blocked`` transition at
+  its call site). ``judgment`` escalations, and any pre-existing escalation
+  with no recorded ``reason_class`` at all, fail closed and are never
+  auto-cleared -- this module's two required regression tests
+  (``test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched``
+  and ``test_deescalation_sweep_leaves_missing_reason_class_untouched``)
+  prove exactly that.
+- Clearing additionally requires a live, freshly-fetched PR that is OPEN,
+  not ``mergeable == "CONFLICTING"`` (mirrors ``janitor._check_mergeable``'s
+  own permissive definition -- a transient ``"UNKNOWN"`` mergeability value,
+  the normal state for a few minutes after any push, is not treated as a
+  conflict), and passes a freshly-computed ``run_janitor().ok``.
+- ``auto_deescalation_count`` bounds how many times the sweep may clear the
+  same issue (the oscillation guard, hazard (a) in issue #783): once it
+  reaches ``config.deescalation.max_auto_deescalations``, the sweep stops
+  clearing and instead emits ``deescalation_cap_exhausted`` exactly once,
+  guarded by a ``deescalation_cap_notified_at`` marker that only a manual
+  ``charlie unescalate`` resets.
+
+These tests reuse ``FakeGitHub`` and the ``_second_mergequeue_pr`` two-issue
+fixture helper from test_charlie_work.py, and the ``_app`` isolation helper
+from test_fix_unescalate.py (pointing ``post_mortem.db_path`` at a
+nonexistent path so ``issue_worker_liveness`` never picks up a real
+self-hosted-runner ``sessions.db`` for the test PID).
+"""
+
 from __future__ import annotations
 
 import ast
@@ -32,8 +73,18 @@ from _unescalate_fixtures import _app, _dry_run_app, _events
 def test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched(
     tmp_path: Path,
 ) -> None:
+    """AC5 + AC2: one sweep pass over two escalated issues clears the
+    ``mechanical`` one and leaves the ``judgment`` one on the same-shaped PR
+    completely untouched -- proving the sweep is a loop-level scan (not
+    PR-number-driven) that discriminates purely on ``reason_class``.
+
+    Issue 123/PR 456 also pins the mergeable-permissiveness fix: ``mergeable``
+    is explicitly ``"UNKNOWN"`` (the common transient value in the minutes
+    after any push), which must still clear -- only literal ``"CONFLICTING"``
+    may block, mirroring ``janitor._check_mergeable`` exactly.
+    """
     app = _app(tmp_path)
-    _second_mergequeue_pr(app.gh)
+    _second_mergequeue_pr(app.gh)  # adds issue 124 / PR 789
     app.gh.prs[0] = {**app.gh.prs[0], "mergeable": "UNKNOWN"}
 
     with state_lock(app.paths.state_file):
@@ -68,6 +119,8 @@ def test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched(
 
     state = load_state(app.paths.state_file)
 
+    # The mechanical issue cleared: back to the passive open status, every
+    # escalation-specific field dropped, the oscillation-guard counter bumped.
     issue_123 = state["issues"]["123"]
     assert issue_123["status"] == PASSIVE_OPEN_STATUS
     assert "reason_class" not in issue_123
@@ -76,10 +129,15 @@ def test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched(
     assert (123, app.config.labels.pr_open) in app.gh.labels_added
     assert (123, app.config.labels.human_needed) in app.gh.labels_removed
 
+    # Issue #1093: the PR record's escalation_reason must be mirror-cleared
+    # alongside the issue's, so the rework router's short-circuit on
+    # existing_pr_state.get("escalation_reasons_seen") (issue #1461: was
+    # "escalation_reason") no longer fires.
     pr_456 = state["prs"]["456"]
     assert "escalation_reason" not in pr_456
     assert "escalation_reasons_seen" not in pr_456
 
+    # The judgment issue on an identically-shaped PR is completely untouched.
     issue_124 = state["issues"]["124"]
     assert issue_124["status"] == "escalated"
     assert issue_124["reason_class"] == "judgment"
@@ -87,6 +145,7 @@ def test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched(
     assert "auto_deescalation_count" not in issue_124
     assert all(num != 124 for (num, _label) in app.gh.labels_added)
     assert all(num != 124 for (num, _label) in app.gh.labels_removed)
+    # The judgment PR's escalation_reason is also untouched.
     pr_789 = state["prs"]["789"]
     assert pr_789["escalation_reason"] == "merged_pr_mention_flagged"
 
@@ -101,10 +160,17 @@ def test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched(
 
     passes = _events(state, "deescalation_pass_completed")
     assert len(passes) == 1
+    # Only the mechanical issue was ever a candidate -- the judgment issue's
+    # entry never enters the candidate query at all (AC2).
     assert passes[0]["payload"]["candidates"] == 1
 
 
 def test_deescalation_sweep_leaves_missing_reason_class_untouched(tmp_path: Path) -> None:
+    """AC6: an escalation recorded before this field existed -- no
+    ``reason_class`` key at all -- must fail closed and stay exactly as
+    terminal as it was, never retroactively guessed at, even though the PR
+    itself is green and mergeable.
+    """
     app = _app(tmp_path)
 
     with state_lock(app.paths.state_file):
@@ -119,6 +185,8 @@ def test_deescalation_sweep_leaves_missing_reason_class_untouched(tmp_path: Path
             "number": 123,
             "status": "escalated",
             "escalation_reason": "session_failed_escalated",
+            # Deliberately no "reason_class" key: every escalation written
+            # before issue #783 shipped looks exactly like this.
         }
         save_state(app.paths.state_file, state)
 
@@ -136,10 +204,25 @@ def test_deescalation_sweep_leaves_missing_reason_class_untouched(tmp_path: Path
 
     passes = _events(state, "deescalation_pass_completed")
     assert len(passes) == 1
+    # The candidate query itself requires reason_class == "mechanical", so an
+    # entry with the key absent never even enters the candidate list.
     assert passes[0]["payload"]["candidates"] == 0
 
 
 def test_deescalation_cap_exhausted_stops_clearing_and_notifies_once(tmp_path: Path) -> None:
+    """Hazard (a) oscillation guard: once ``auto_deescalation_count`` reaches
+    ``max_auto_deescalations`` (default 2), the sweep must stop clearing the
+    issue -- even though it is still ``reason_class == "mechanical"`` on a
+    green PR -- and must emit ``deescalation_cap_exhausted`` exactly once,
+    not on every subsequent pass, via the ``deescalation_cap_notified_at``
+    dedup marker.
+
+    Issue #1266: cap exhaustion also applies a real "escalated" label
+    transition (human_needed added, operator_queue and every other
+    workflow label stripped) so a human actually sees the issue -- a
+    capped-out mechanical escalation must not sit silently in
+    operator_queue forever.
+    """
     app = _app(tmp_path)
     assert app.config.deescalation.max_auto_deescalations == 2
 
@@ -160,6 +243,7 @@ def test_deescalation_cap_exhausted_stops_clearing_and_notifies_once(tmp_path: P
         }
         save_state(app.paths.state_file, state)
 
+    # First evaluation: cap already reached -> must not clear, must notify.
     outcome = app._deescalate_mechanical_issue(123)
     assert outcome == {"cap_exhausted": True, "issue_number": 123}
 
@@ -179,6 +263,10 @@ def test_deescalation_cap_exhausted_stops_clearing_and_notifies_once(tmp_path: P
         "max_auto_deescalations": 2,
     }
 
+    # Second evaluation (simulating the next periodic pass): the issue is
+    # still capped, but the dedup marker must suppress a second event -- the
+    # terminal state is diagnosable from the first event, not re-announced
+    # forever.
     outcome_again = app._deescalate_mechanical_issue(123)
     assert outcome_again == {"skipped": "cap_already_notified", "issue_number": 123}
 
@@ -187,7 +275,11 @@ def test_deescalation_cap_exhausted_stops_clearing_and_notifies_once(tmp_path: P
     assert state["issues"]["123"]["status"] == "escalated"
 
 
+# --- issue #797 legacy reason_class backfill tests ---
+
+
 def _log_escalation_event(state_path: Path, issue_number: int, kind: str) -> None:
+    """Write a single escalation event directly to ``events.db``."""
     payload = {"issue_number": issue_number, "reason": "legacy"}
     if kind == "janitor_rework_escalated":
         payload["pr_number"] = 456
@@ -199,6 +291,9 @@ def _log_escalation_event(state_path: Path, issue_number: int, kind: str) -> Non
 def test_backfill_reason_class_makes_legacy_session_failed_visible_but_stays_terminal(
     tmp_path: Path,
 ) -> None:
+    """Issue 645/673 scenario: a legacy ``session_failed_escalated`` issue
+    acquires ``reason_class == "mechanical"`` and becomes a sweep candidate,
+    but without a live, green, OPEN PR it still cannot clear."""
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 123, "session_failed_escalated")
 
@@ -208,6 +303,7 @@ def test_backfill_reason_class_makes_legacy_session_failed_visible_but_stays_ter
             "number": 123,
             "status": "escalated",
             "escalation_reason": "session_failed_escalated",
+            # Deliberately no reason_class: legacy state.
         }
         save_state(app.paths.state_file, state)
 
@@ -234,6 +330,8 @@ def test_backfill_reason_class_makes_legacy_session_failed_visible_but_stays_ter
 def test_backfill_reason_class_leaves_janitor_rework_escalated_untouched(
     tmp_path: Path,
 ) -> None:
+    """Issue 662 scenario: ``janitor_rework_escalated`` is a deliberately
+    preserved forensic record and must stay fail-closed."""
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 662, "janitor_rework_escalated")
 
@@ -261,6 +359,8 @@ def test_backfill_reason_class_leaves_janitor_rework_escalated_untouched(
 def test_backfill_reason_class_leaves_missing_event_untouched(
     tmp_path: Path,
 ) -> None:
+    """Issues 602/627 scenario: no escalation-transition event was recorded,
+    so there is no evidence to backfill from."""
     app = _app(tmp_path)
 
     with state_lock(app.paths.state_file):
@@ -285,6 +385,8 @@ def test_backfill_reason_class_leaves_missing_event_untouched(
 
 
 def test_backfill_reason_class_is_idempotent(tmp_path: Path) -> None:
+    """A second sweep on an already-backfilled issue must not re-emit the
+    migration event or rewrite the field."""
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 123, "session_failed_escalated")
 
@@ -304,6 +406,7 @@ def test_backfill_reason_class_is_idempotent(tmp_path: Path) -> None:
 
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
+        # Force the sweep to run again.
         state["deescalation_pass"] = {"next_deescalation_at": "2000-01-01T00:00:00Z"}
         save_state(app.paths.state_file, state)
 
@@ -317,6 +420,8 @@ def test_backfill_reason_class_is_idempotent(tmp_path: Path) -> None:
 def test_backfill_reason_class_preserves_attempt_counters(
     tmp_path: Path,
 ) -> None:
+    """Backfilling only writes ``reason_class``; it must not reset or bypass
+    any existing per-mechanism or oscillation-guard counter."""
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 123, "session_failed_escalated")
 
@@ -345,6 +450,8 @@ def test_backfill_reason_class_preserves_attempt_counters(
 
 
 def test_backfill_reason_class_then_clears_green_pr(tmp_path: Path) -> None:
+    """A legacy mechanical issue with a green, OPEN, transiently-unknown PR
+    is first backfilled, then de-escalated and relabeled in the same sweep."""
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 123, "session_failed_escalated")
 
@@ -375,6 +482,8 @@ def test_backfill_reason_class_then_clears_green_pr(tmp_path: Path) -> None:
         }
         save_state(app.paths.state_file, state)
 
+    # mergeable UNKNOWN is the permissive stale-head case the existing sweep
+    # tests use; the default FakeGitHub is otherwise green and OPEN.
     app.gh.prs[0] = {**app.gh.prs[0], "mergeable": "UNKNOWN"}
 
     app._maybe_deescalate_mechanical()
@@ -395,8 +504,12 @@ def test_backfill_reason_class_then_clears_green_pr(tmp_path: Path) -> None:
 
 
 def test_backfill_reason_class_positive_control(tmp_path: Path) -> None:
+    """Positive control from issue #797: 6 of 9 legacy escalations acquire
+    ``reason_class == "mechanical"`` and become visible; 3 named exclusions
+    remain fail-closed."""
     app = _app(tmp_path)
 
+    # Six session_failed escalations, three no-event, one janitor_rework.
     session_failed = [592, 593, 606, 645, 648, 673]
     no_event = [602, 627]
     janitor = [662]
@@ -436,6 +549,16 @@ def test_backfill_reason_class_positive_control(tmp_path: Path) -> None:
 def test_backfill_reason_class_mechanical_shadowed_by_later_unclassified_event(
     tmp_path: Path,
 ) -> None:
+    """``_backfill_missing_reason_classes`` keys off ``escalation_events[-1]``
+    -- the most recent matching event, not merely the presence of a mapped
+    one. An issue whose history has an early ``session_failed_escalated``
+    (mechanical) followed by a later ``janitor_rework_escalated`` (a fresh
+    re-escalation after a failed rework attempt) must stay fail-closed: the
+    later event is the operative reason, and it is deliberately
+    unclassified. ``query_events`` orders by insertion id, so logging the two
+    events in this order deterministically reproduces "session_failed first,
+    janitor_rework later" without needing to fake timestamps.
+    """
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 123, "session_failed_escalated")
     _log_escalation_event(app.paths.state_file, 123, "janitor_rework_escalated")
@@ -446,6 +569,7 @@ def test_backfill_reason_class_mechanical_shadowed_by_later_unclassified_event(
             "number": 123,
             "status": "escalated",
             "escalation_reason": "janitor_rework_escalated",
+            # Deliberately no reason_class: legacy state.
         }
         save_state(app.paths.state_file, state)
 
@@ -464,6 +588,11 @@ def test_backfill_reason_class_mechanical_shadowed_by_later_unclassified_event(
 def test_backfill_reason_class_unclassified_shadowed_by_later_mechanical_event(
     tmp_path: Path,
 ) -> None:
+    """Mirror of the case above: an early ``janitor_rework_escalated``
+    followed by a later ``session_failed_escalated`` must classify as
+    ``mechanical`` from the latest event, proving the ordering dependency
+    runs both directions rather than "any unclassified event in history
+    poisons the issue forever"."""
     app = _app(tmp_path)
     _log_escalation_event(app.paths.state_file, 123, "janitor_rework_escalated")
     _log_escalation_event(app.paths.state_file, 123, "session_failed_escalated")
@@ -474,6 +603,7 @@ def test_backfill_reason_class_unclassified_shadowed_by_later_mechanical_event(
             "number": 123,
             "status": "escalated",
             "escalation_reason": "session_failed_escalated",
+            # Deliberately no reason_class: legacy state.
         }
         save_state(app.paths.state_file, state)
 
@@ -491,10 +621,20 @@ def test_backfill_reason_class_unclassified_shadowed_by_later_mechanical_event(
     assert backfilled[0]["payload"]["reason_class"] == "mechanical"
 
 
+# --- mapping completeness machine check ---
+
+
 def _is_event_call(func: ast.expr) -> bool:
     if isinstance(func, ast.Name):
         return func.id in ("append_event", "_record_event")
     if isinstance(func, ast.Attribute):
+        # Issue #1264/#1329 (W6 PR4): WriteGate-routed sites call
+        # self.write_gate.append_event(...)/self.write_gate.record_event(...)
+        # instead of the bare functions above -- same event-kind vocabulary,
+        # different call shape. Without this, a migrated escalation-kind
+        # emit site becomes invisible to this scanner, and the mapping
+        # completeness check silently stops covering it (exactly the
+        # fail-closed-forever failure mode this test exists to prevent).
         return func.attr in ("_record_event", "append_event", "record_event")
     return False
 
@@ -515,6 +655,17 @@ def _dict_literal_keys(node: ast.expr) -> set[str]:
 
 
 def _escalation_scan_sources() -> list[str]:
+    """Source of every module that can host an escalation emit site: workflow.py
+    plus every ``charlie_work.orchestration`` submodule.
+
+    Track 2 Phase B leaves move escalator methods out of workflow.py into
+    orchestration submodules (e.g. ``_check_janitor_rework_stall``, which emits
+    ``janitor_rework_escalated``, relocated by leaf L01 b1). Deriving the file
+    list from the live package with ``pkgutil`` -- instead of the single
+    hard-coded ``charlie_work.workflow`` path -- keeps this scanner following
+    the members wherever they land, with no member-name list. Paths come from
+    each module's own ``__file__``.
+    """
     import charlie_work.orchestration as _orchestration
 
     sources: list[str] = []
@@ -528,14 +679,41 @@ def _escalation_scan_sources() -> list[str]:
         origin = getattr(module, "__file__", None)
         assert origin is not None, f"{module.__name__} has no __file__ to scan"
         sources.append(Path(origin).read_text(encoding="utf-8"))
+    # Issue #3103: the Verdict decision rules live at the package root, not in orchestration/.
     verdict_rules = importlib.import_module("charlie_work.verdict_rules")
     sources.append(Path(str(verdict_rules.__file__)).read_text(encoding="utf-8"))
     return sources
 
 
 def _escalation_event_kinds_from_workflow() -> set[str]:
+    """Discover escalation-transition event kinds by inspecting the orchestrator
+    source -- workflow.py plus every ``charlie_work.orchestration`` submodule.
+
+    An escalation event is an ``append_event`` / ``_record_event`` call --
+    bare, or WriteGate-routed as ``self.write_gate.append_event(...)`` /
+    ``self.write_gate.record_event(...)`` (issue #1264/#1329, W6 PR4) --
+    whose ``kind`` ends with ``_escalated``, or a ``_record_event``-shaped
+    call in a function that also assigns a ``reason_class`` and whose
+    payload carries an ``escalated`` key.
+
+    The scan spans every module a Phase B leaf may have moved an escalator into.
+    All trees share one ``calls_by_name`` call graph, so the escalators closure
+    (grown from ``_escalate_issue`` / ``escalation_reason_class``) resolves
+    across module boundaries exactly as it did when every method was lexically
+    in workflow.py -- a method moved into an orchestration submodule that calls
+    ``_wf._escalate_issue`` is still recognised as an escalator.
+
+    The test is deliberately conservative: only kinds that unambiguously mark
+    an ``escalated``/``blocked`` status transition with a ``reason_class`` are
+    discovered. Any new escalation kind that does not match these patterns must
+    be explicitly added to the mapping/unclassified sets, so it fails CI
+    instead of silently degrading to fail-closed-forever.
+    """
     trees = [ast.parse(source) for source in _escalation_scan_sources()]
 
+    # Build one parent map across all trees (node objects are unique per tree,
+    # so a single identity-keyed dict is unambiguous) so we can find the
+    # enclosing function for any node.
     parents: dict[ast.AST, ast.AST] = {}
 
     class _ParentVisitor(ast.NodeVisitor):
@@ -573,6 +751,13 @@ def _escalation_event_kinds_from_workflow() -> set[str]:
             calls_by_func[func] = called
             calls_by_name.setdefault(func.name, set()).update(called)
 
+    # Derive the set of escalation-performing callables from the source itself
+    # instead of hard-coding names. Start from the two primitives that own the
+    # escalation fields, then repeatedly absorb any function that calls a known
+    # escalator, until the set stops growing. Extracting escalation behind a new
+    # helper (as ``_escalate_issue`` did) is then picked up automatically; a
+    # hard-coded name list would silently stop discovering the kinds those call
+    # sites emit, and the test would pass while covering less.
     escalators = {"escalation_reason_class", "_escalate_issue"}
     while True:
         grown = {
@@ -582,9 +767,12 @@ def _escalation_event_kinds_from_workflow() -> set[str]:
             break
         escalators |= grown
 
+    # Identify functions that perform an escalation transition. This filters out
+    # diagnostics-only events that merely observe an already-escalated PR.
     def _performs_escalation(func: ast.AST) -> bool:
         return bool(calls_by_func.get(func, _called_names(func)) & escalators)
 
+    # First pass: collect local dict-literal assignments per function.
     func_dicts: dict[ast.AST, dict[str, set[str]]] = {}
     for tree in trees:
         for func in ast.walk(tree):
@@ -632,6 +820,10 @@ def _escalation_event_kinds_from_workflow() -> set[str]:
 
 
 def test_escalation_event_kind_mapping_is_complete() -> None:
+    """Every escalation-transition event kind the code can emit is either
+    classified in ``ESCALATION_REASON_CLASS_BY_EVENT_KIND`` or explicitly
+    listed as deliberately unclassified. A new kind that is not accounted for
+    fails CI instead of silently degrading to fail-closed-forever."""
     discovered = _escalation_event_kinds_from_workflow()
     expected = set(ESCALATION_REASON_CLASS_BY_EVENT_KIND) | set(
         DELIBERATELY_UNCLASSIFIED_ESCALATION_EVENT_KINDS
@@ -642,7 +834,13 @@ def test_escalation_event_kind_mapping_is_complete() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Skip-reason histogram in deescalation_pass_completed
+# ---------------------------------------------------------------------------
+
+
 def _janitor_blocked_verdict() -> JanitorVerdict:
+    """A janitor verdict that fails the gate, so the sweep skips at it."""
     return JanitorVerdict(
         ok=False,
         failures=("PR diff unchanged since request_changes verdict (patch-id abcdef123456...)",),
@@ -652,6 +850,7 @@ def _janitor_blocked_verdict() -> JanitorVerdict:
 
 
 def _escalated_pr_456(app: OrchestratorApp, *, reason: str) -> None:
+    """Put issue 123 / PR 456 into a mechanical escalation with ``reason``."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"]["456"] = {
@@ -672,19 +871,36 @@ def _escalated_pr_456(app: OrchestratorApp, *, reason: str) -> None:
 def test_pass_event_records_why_each_candidate_was_skipped(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A pass reporting "N candidates, 0 cleared" must be diagnosable straight
+    from events.db.
+
+    Before this, every not-acted-on branch returned ``None`` and the caller
+    dropped it on the floor, so the steady state on the job-cannon fleet (274
+    consecutive passes, 48 candidates, 0 cleared) recorded no reason at all
+    and cost a full investigation to explain.
+
+    Deliberately mixes two DIFFERENT skip reasons in one pass. A single-reason
+    pass is also satisfied by a caller that hardcodes one bucket or collapses
+    everything into one key -- the discrimination is the whole point of a
+    histogram, so it is what gets asserted.
+    """
     app = _app(tmp_path)
+    # Issue 123 / PR 456 is open and non-conflicting, so it reaches the janitor
+    # gate and is blocked there -- a second, distinct bucket.
     monkeypatch.setattr(
         "charlie_work.workflow.run_janitor", lambda *a, **k: _janitor_blocked_verdict()
     )
     _escalated_pr_456(app, reason="dispatch_failed_cap_exceeded")
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
+        # No PR bound to this issue at all.
         state["issues"]["901"] = {
             "number": 901,
             "status": "escalated",
             "escalation_reason": "dispatch_failed_cap_exceeded",
             "reason_class": "mechanical",
         }
+        # A PR exists but is already merged, so it is not an open PR either.
         state["prs"]["902"] = {"number": 902, "issue_number": 902, "status": "merged"}
         state["issues"]["902"] = {
             "number": 902,
@@ -703,7 +919,20 @@ def test_pass_event_records_why_each_candidate_was_skipped(
     assert passes[-1]["payload"]["skipped"] == {"janitor_blocked": 1, "no_open_pr": 2}
 
 
+# ---------------------------------------------------------------------------
+# Drift guards for the histogram's completeness
+# ---------------------------------------------------------------------------
+
+
 def _deescalate_issue_func() -> ast.FunctionDef:
+    # Locate ``_deescalate_mechanical_issue`` through its installed delegate on
+    # ``OrchestratorApp`` and parse whatever module now hosts it, so this
+    # structural guard follows the member wherever a leaf moves it (Track 2
+    # Phase B leaf L01 batch 2, #1645, relocated it into
+    # ``charlie_work.orchestration.state_mechanical``) instead of hard-coding
+    # ``workflow.py``. Mirrors the member-following scan pattern batch 1
+    # introduced in test_stale_checks_detection_regression.py's
+    # ``_guard_member_modules``.
     member = OrchestratorApp._deescalate_mechanical_issue
     module = inspect.getmodule(member)
     assert module is not None and getattr(module, "__file__", None) is not None
@@ -718,6 +947,14 @@ def _deescalate_issue_func() -> ast.FunctionDef:
 
 
 def test_deescalate_mechanical_issue_never_returns_none() -> None:
+    """The histogram is only complete if every branch names its own reason.
+
+    A branch that returns ``None`` -- explicitly, via a bare ``return``, or
+    by someone widening the annotation back to ``| None`` -- would land in
+    the caller's ``else`` and be counted as ``"unknown"``, silently
+    reintroducing the exact blind spot this change removes. Asserted
+    structurally so a new branch cannot regress it.
+    """
     func = _deescalate_issue_func()
     assert func.returns is not None
     assert ast.unparse(func.returns) == "dict[str, Any]", (
@@ -739,11 +976,19 @@ def test_deescalate_mechanical_issue_never_returns_none() -> None:
 
 
 def test_skip_reason_vocabulary_is_derived_from_the_branches() -> None:
+    """Positive control for the guard above: the branches really do name
+    reasons (so an all-empty derivation cannot pass), and each reason is used
+    exactly once -- a copy-pasted duplicate would silently merge two distinct
+    skips into one histogram bucket."""
     func = _deescalate_issue_func()
     reasons = [
         node.args[0].value
         for node in ast.walk(func)
         if isinstance(node, ast.Call)
+        # Match both the bare ``_deescalation_skip(...)`` call (as written when
+        # this member lived in workflow.py) and the ``_wf._deescalation_skip(...)``
+        # attribute form produced by leaf L01's #1627 namespace rebind once the
+        # member moved into a charlie_work.orchestration submodule (#1645).
         and (
             (isinstance(node.func, ast.Name) and node.func.id == "_deescalation_skip")
             or (isinstance(node.func, ast.Attribute) and node.func.attr == "_deescalation_skip")
@@ -753,13 +998,34 @@ def test_skip_reason_vocabulary_is_derived_from_the_branches() -> None:
     ]
     assert len(reasons) >= 9, f"expected the known skip branches, found {reasons}"
     assert len(reasons) == len(set(reasons)), f"duplicate skip reasons: {reasons}"
+    # The three checks split out of what used to be one composite condition
+    # must stay separately attributable -- collapsing them back into a single
+    # `if not (... and ... and ...)` is what made "0 cleared" unreadable, and
+    # only `janitor_blocked` means "the sweep works but the PR is not ready".
     assert {"janitor_blocked", "pr_not_open", "pr_conflicting", "no_open_pr"} <= set(reasons)
+    # Issue #2899: the durable-exit skip for an unchanged empty-diff head is
+    # its own histogram bucket, distinct from every health-based skip.
     assert "empty_diff_head_unchanged" in reasons
 
 
+# --- Issue #807: worktree_unsafe split — local commits must NOT auto-de-escalate ---
+
+
 def test_worktree_unsafe_local_commits_not_auto_deescalated(tmp_path: Path) -> None:
+    """Issue #807 AC: a ``worktree_unsafe`` escalation caused by genuine local
+    commits (``worktree_unsafe_local_commits``, ``reason_class="judgment"``)
+    must NOT be auto-de-escalated by the mechanical sweep, even when the PR is
+    open, mergeable, and janitor-ok — the exact conditions that WOULD clear a
+    ``mechanical`` escalation.
+
+    Returning the issue to dispatch is not a no-op for this trigger: it
+    actively fights the safety system that raised the escalation and risks a
+    second writer on a branch that already has divergent local work. The
+    one-writer-per-branch invariant is enforced by the dispatch label;
+    de-escalating releases that mutex.
+    """
     app = _app(tmp_path)
-    _second_mergequeue_pr(app.gh)
+    _second_mergequeue_pr(app.gh)  # adds issue 124 / PR 789 (untouched control)
 
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -780,6 +1046,8 @@ def test_worktree_unsafe_local_commits_not_auto_deescalated(tmp_path: Path) -> N
 
     state = load_state(app.paths.state_file)
     issue_123 = state["issues"]["123"]
+    # The judgment escalation is completely untouched — still escalated, still
+    # judgment, no auto_deescalation_count, no label transitions.
     assert issue_123["status"] == "escalated"
     assert issue_123["reason_class"] == "judgment"
     assert issue_123["escalation_reason"] == "worktree_unsafe_local_commits"
@@ -787,19 +1055,38 @@ def test_worktree_unsafe_local_commits_not_auto_deescalated(tmp_path: Path) -> N
     assert all(num != 123 for (num, _label) in app.gh.labels_added)
     assert all(num != 123 for (num, _label) in app.gh.labels_removed)
 
+    # No deescalation_cleared event was emitted for this issue.
     cleared = _events(state, "deescalation_cleared")
     assert all(e["payload"].get("issue_number") != 123 for e in cleared)
 
     passes = _events(state, "deescalation_pass_completed")
     assert len(passes) == 1
+    # The candidate query requires reason_class == "mechanical", so a
+    # "judgment" entry never enters the candidate list.
     assert passes[0]["payload"]["candidates"] == 0
 
 
+# --- Issue #849: worktree_unsafe de-escalation safety re-check ---
+
+# git-for-windows cannot ``worktree add`` a target whose path exceeds
+# MAX_PATH (~260 chars): the ``<wt>/.git`` file write fails, and
+# ``core.longpaths`` does not cover it.  The repo-side metadata path
+# ``<repo>/.git/worktrees/<basename>/`` has the same limit, so the staged
+# worktree must keep a SHORT basename, not the branch slug.  When pytest
+# runs inside a nested agent worktree (deep ``tmp_path``), both limits
+# trip; the real worktree is staged at a shallow path with a short name
+# and the layout-expected path is joined to it by a junction -- junctions
+# need no elevation and ``git -C`` probes resolve them transparently.
+# ``git worktree remove`` must then be given the RESOLVED path
+# (``wt_path.resolve()``): git registers the staging path and does not
+# resolve junctions itself.
 _MAX_PATH_WORKTREE_LIMIT = 230
 _staging_worktrees: list[Path] = []
 
 
 def _add_worktree_for_deescalation(repo: Path, wt_path: Path, branch: str) -> None:
+    """``git worktree add`` ``branch`` at ``wt_path``, staging shallow and
+    junctioning when ``wt_path`` would exceed MAX_PATH."""
     import subprocess
 
     target = wt_path
@@ -809,6 +1096,8 @@ def _add_worktree_for_deescalation(repo: Path, wt_path: Path, branch: str) -> No
         local = os.environ.get("LOCALAPPDATA")
         staging_root = Path(local) / "Temp" if local else Path(tempfile.gettempdir())
         staging_root.mkdir(parents=True, exist_ok=True)
+        # The mkdtemp dir itself is the worktree: its short basename keeps
+        # ``<repo>/.git/worktrees/<basename>/`` under MAX_PATH too.
         target = Path(tempfile.mkdtemp(prefix="cw-wt-", dir=staging_root))
         _staging_worktrees.append(target)
     subprocess.run(
@@ -833,6 +1122,9 @@ atexit.register(_cleanup_staging_worktrees)
 
 
 def _init_repo_for_deescalation(tmp_path: Path, branch: str) -> Path:
+    """Init a git repo at tmp_path, create a worktree at the layout-expected
+    path, and leave it dirty so ``_worktree_refuse_to_reset_reason`` returns a
+    reason. Returns the worktree path."""
     import subprocess
 
     subprocess.run(["git", "init", "-b", "main", str(tmp_path)], check=True, capture_output=True)
@@ -858,6 +1150,8 @@ def _init_repo_for_deescalation(tmp_path: Path, branch: str) -> Path:
     wt_path = worktree_path_for_branch(app.repo_root, branch, app._layout.worktrees)
     wt_path.parent.mkdir(parents=True, exist_ok=True)
     _add_worktree_for_deescalation(tmp_path, wt_path, branch)
+    # Make the worktree dirty (writes through the junction land in the
+    # staging dir when the MAX_PATH fallback engaged).
     (wt_path / "worker_wip.txt").write_text("uncommitted work\n", encoding="utf-8")
     return wt_path
 
@@ -865,6 +1159,13 @@ def _init_repo_for_deescalation(tmp_path: Path, branch: str) -> Path:
 def test_deescalation_skips_worktree_unsafe_when_worktree_still_dirty(
     tmp_path: Path,
 ) -> None:
+    """AC5 (automated): ``_deescalate_mechanical_issue`` must NOT clear a
+    ``worktree_unsafe`` escalation while the worktree still has uncommitted
+    worker-authored content. Clearing the label based on PR-level health
+    (OPEN, not CONFLICTING, janitor_ok) without inspecting the worktree
+    reports success for an operation that changed nothing causal — the next
+    rework dispatch reproduces the escalation deterministically (issue #849).
+    """
     branch = "agent/issue-849-deescalation-skip"
     wt_path = _init_repo_for_deescalation(tmp_path, branch)
 
@@ -891,21 +1192,32 @@ def test_deescalation_skips_worktree_unsafe_when_worktree_still_dirty(
 
     state = load_state(app.paths.state_file)
     issue_123 = state["issues"]["123"]
+    # The escalation is NOT cleared — the label stays.
     assert issue_123["status"] == "escalated"
     assert issue_123["escalation_reason"] == "worktree_unsafe_shim_dirt"
+    # No auto-deescalation count bump — the sweep did not act.
     assert "auto_deescalation_count" not in issue_123
+    # The dirty worktree content survives.
     assert (wt_path / "worker_wip.txt").read_text(encoding="utf-8") == "uncommitted work\n"
 
 
 def test_deescalation_clears_worktree_unsafe_when_worktree_cleaned(
     tmp_path: Path,
 ) -> None:
+    """AC5 (automated, positive case): once the worktree is cleaned (the
+    blocker is gone), ``_deescalate_mechanical_issue`` proceeds normally and
+    clears the ``worktree_unsafe`` escalation. This proves the check is a
+    gate, not a permanent block — removing the cause unblocks the sweep."""
     branch = "agent/issue-849-deescalation-clear"
     _init_repo_for_deescalation(tmp_path, branch)
 
     app = _app(tmp_path)
     wt_path = worktree_path_for_branch(app.repo_root, branch, app._layout.worktrees)
 
+    # Remove the dirty worktree — the blocker is gone. ``resolve()`` maps
+    # ``wt_path`` through the junction to the registered staging path when
+    # the MAX_PATH fallback engaged; it is a no-op otherwise (``git
+    # worktree remove`` does not resolve junctions itself).
     import subprocess
 
     subprocess.run(
@@ -935,14 +1247,38 @@ def test_deescalation_clears_worktree_unsafe_when_worktree_cleaned(
 
     state = load_state(app.paths.state_file)
     issue_123 = state["issues"]["123"]
+    # The escalation IS cleared — the worktree blocker is gone.
     assert issue_123["status"] == PASSIVE_OPEN_STATUS
     assert "escalation_reason" not in issue_123
     assert issue_123["auto_deescalation_count"] == 1
+    # Issue #1093: PR-side escalation_reason mirror-cleared
+    # (issue #1461: escalation_reasons_seen also cleared).
     assert "escalation_reason" not in state["prs"]["456"]
     assert "escalation_reasons_seen" not in state["prs"]["456"]
 
 
+# ---------------------------------------------------------------------------
+# Issue #1093: de-escalation clear and the rework router read different
+# halves of the same state.  The sweep cleared the issue-side
+# escalation_reason but never the PR-side one, so the router's short-circuit
+# on existing_pr_state.get("escalation_reason") still fired after a "clear".
+# These tests pin the mirror-clear and the once-per-episode rework-budget
+# reset.
+# ---------------------------------------------------------------------------
+
+
 def test_sweep_mirror_clears_pr_escalation_reason(tmp_path: Path) -> None:
+    """The sweep must clear ``escalation_reason`` on the PR record, not just
+    the issue record.
+
+    Before #1093 the sweep cleared only ``fresh_state["issues"][...]``, leaving
+    the PR carrying a stale ``escalation_reason``.  The downstream router
+    (``_route_janitor_gate_failure_to_rework``) short-circuits on
+    ``existing_pr_state.get("escalation_reason")``, so the issue looked
+    unstuck but routed nowhere.  This test uses the exact scenario from the
+    issue (``no_op_rework_attempts_cap_exceeded``) to prove both halves are
+    cleared.
+    """
     app = _app(tmp_path)
     reason = "no_op_rework_attempts_cap_exceeded"
     with state_lock(app.paths.state_file):
@@ -967,9 +1303,11 @@ def test_sweep_mirror_clears_pr_escalation_reason(tmp_path: Path) -> None:
     app._maybe_deescalate_mechanical()
 
     state = load_state(app.paths.state_file)
+    # Issue-side: cleared.
     issue_123 = state["issues"]["123"]
     assert issue_123["status"] == PASSIVE_OPEN_STATUS
     assert "escalation_reason" not in issue_123
+    # PR-side: also cleared — this is the #1093 fix.
     pr_456 = state["prs"]["456"]
     assert "escalation_reason" not in pr_456
     assert "escalation_reasons_seen" not in pr_456
@@ -978,6 +1316,19 @@ def test_sweep_mirror_clears_pr_escalation_reason(tmp_path: Path) -> None:
 def test_sweep_resets_over_cap_rework_counter_on_first_clear(
     tmp_path: Path,
 ) -> None:
+    """The first clear after an escalation resets the per-mechanism rework
+    counter that ACTUALLY gates the cleared escalation_reason on the PR so
+    the issue gets a fresh rework budget (issue #1093).
+
+    The PR's reproduction scenario is ``no_op_rework_attempts_cap_exceeded``,
+    which ``_route_janitor_gate_failure_to_rework`` gates on
+    ``no_op_rework_attempts`` -- NOT on ``request_changes_count`` (that
+    counter gates the unrelated ``max_rework_cycles_exceeded`` review lane).
+    The original fix reset only ``request_changes_count``, so the router
+    re-escalated on the next detection.  This test populates the real gating
+    field at/over cap and asserts the sweep zeroes it, while leaving the
+    unrelated ``request_changes_count`` untouched (reason-scoped reset).
+    """
     app = _app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -990,6 +1341,7 @@ def test_sweep_resets_over_cap_rework_counter_on_first_clear(
             "no_op_rework_attempts_last_head": "sha-stale-baseline",
             "no_op_rework_attempts_stall_since": "2026-08-14T11:00:00Z",
             "no_op_rework_attempts_stall_head": "sha-stale-baseline",
+            # Unrelated lane counter -- must NOT be reset by a no_op clear.
             "request_changes_count": 3,
         }
         state["issues"]["123"] = {
@@ -1005,13 +1357,20 @@ def test_sweep_resets_over_cap_rework_counter_on_first_clear(
 
     state = load_state(app.paths.state_file)
     pr_456 = state["prs"]["456"]
+    # The real gating counter is reset -- this is the #1093 fix.
     assert pr_456["no_op_rework_attempts"] == 0
+    # The head-baseline and stall-clock companions are cleared so the next
+    # detection re-baselines instead of inheriting the exhausted episode's
+    # snapshot.
     assert "no_op_rework_attempts_last_head" not in pr_456
     assert "no_op_rework_attempts_stall_since" not in pr_456
     assert "no_op_rework_attempts_stall_head" not in pr_456
+    # The unrelated review-lane counter is left untouched (reason-scoped).
     assert pr_456["request_changes_count"] == 3
+    # The episode marker is set on the issue.
     issue_123 = state["issues"]["123"]
     assert issue_123["rework_budget_reset_for_terminal_since"] == "2026-08-14T12:00:00Z"
+    # The event records that the budget was reset.
     cleared = _events(state, "deescalation_cleared")
     assert cleared[0]["payload"]["rework_budget_reset"] is True
 
@@ -1019,6 +1378,13 @@ def test_sweep_resets_over_cap_rework_counter_on_first_clear(
 def test_sweep_does_not_re_reset_rework_counter_in_same_episode(
     tmp_path: Path,
 ) -> None:
+    """Repeated clears within the same escalation episode do not re-reset the
+    per-mechanism counter (issue #1093 operator ruling).
+
+    Simulated by pre-setting the episode marker to match the current
+    ``terminal_since``: the sweep clears the escalation but treats the budget
+    as already reset for this episode.
+    """
     app = _app(tmp_path)
     terminal_since = "2026-08-14T12:00:00Z"
     with state_lock(app.paths.state_file):
@@ -1036,6 +1402,7 @@ def test_sweep_does_not_re_reset_rework_counter_in_same_episode(
             "escalation_reason": "no_op_rework_attempts_cap_exceeded",
             "reason_class": "mechanical",
             "terminal_since": terminal_since,
+            # Marker already set for this episode — budget was already reset.
             "rework_budget_reset_for_terminal_since": terminal_since,
         }
         save_state(app.paths.state_file, state)
@@ -1044,17 +1411,26 @@ def test_sweep_does_not_re_reset_rework_counter_in_same_episode(
 
     state = load_state(app.paths.state_file)
     pr_456 = state["prs"]["456"]
+    # Counter NOT reset — already reset for this episode.
     assert pr_456["no_op_rework_attempts"] == 2
+    # Escalation still cleared on both sides.
     assert "escalation_reason" not in state["issues"]["123"]
     assert "escalation_reason" not in pr_456
     cleared = _events(state, "deescalation_cleared")
     assert cleared[0]["payload"]["rework_budget_reset"] is False
+    # Issue #1683: distinguishable from the no-map-entry case -- here the
+    # per-episode reset window was NOT consumed (already spent), whereas a
+    # no-counter reason reports ``rework_budget_reset_needed is True``.
     assert cleared[0]["payload"]["rework_budget_reset_needed"] is False
 
 
 def test_sweep_resets_rework_counter_again_after_re_escalation(
     tmp_path: Path,
 ) -> None:
+    """A re-escalation starts a new episode (new ``terminal_since``), so the
+    next sweep clear resets the per-mechanism counter again (issue #1093
+    operator ruling).
+    """
     app = _app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -1071,6 +1447,7 @@ def test_sweep_resets_rework_counter_again_after_re_escalation(
             "escalation_reason": "no_op_rework_attempts_cap_exceeded",
             "reason_class": "mechanical",
             "terminal_since": "2026-08-14T15:00:00Z",
+            # Marker from a PREVIOUS episode — different terminal_since.
             "rework_budget_reset_for_terminal_since": "2026-08-14T12:00:00Z",
         }
         save_state(app.paths.state_file, state)
@@ -1079,6 +1456,7 @@ def test_sweep_resets_rework_counter_again_after_re_escalation(
 
     state = load_state(app.paths.state_file)
     pr_456 = state["prs"]["456"]
+    # Counter IS reset — new episode.
     assert pr_456["no_op_rework_attempts"] == 0
     issue_123 = state["issues"]["123"]
     assert issue_123["rework_budget_reset_for_terminal_since"] == "2026-08-14T15:00:00Z"
@@ -1087,6 +1465,15 @@ def test_sweep_resets_rework_counter_again_after_re_escalation(
 
 
 def test_sweep_resets_conflict_rework_attempts_lane(tmp_path: Path) -> None:
+    """The reason-scoped reset also covers the ``conflict_rework_attempts``
+    lane (issue #1093).
+
+    ``_route_janitor_gate_failure_to_rework`` is shared by the merge-conflict
+    and no-op-rework lanes; both gate on their own ``attempts_key``.  A
+    ``conflict_rework_attempts_cap_exceeded`` clear must zero
+    ``conflict_rework_attempts`` and clear its head/stall companions, while
+    leaving the unrelated no-op and review-lane counters untouched.
+    """
     app = _app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -1097,9 +1484,13 @@ def test_sweep_resets_conflict_rework_attempts_lane(tmp_path: Path) -> None:
             "escalation_reason": "conflict_rework_attempts_cap_exceeded",
             "conflict_rework_attempts": 3,
             "conflict_rework_attempts_last_head": "sha-conflict-baseline",
+            # Issue #2900: the merge lane's skip anchor, stamped at the cap
+            # escalation. The clear must pop it or the skip would keep the
+            # re-armed PR out of the merge lane.
             "conflict_rework_attempts_escalated_head": "sha-conflict-baseline",
             "conflict_rework_attempts_stall_since": "2026-08-14T11:00:00Z",
             "conflict_rework_attempts_stall_head": "sha-conflict-baseline",
+            # Unrelated lane counters -- must NOT be reset by a conflict clear.
             "no_op_rework_attempts": 2,
             "request_changes_count": 4,
         }
@@ -1118,9 +1509,11 @@ def test_sweep_resets_conflict_rework_attempts_lane(tmp_path: Path) -> None:
     pr_456 = state["prs"]["456"]
     assert pr_456["conflict_rework_attempts"] == 0
     assert "conflict_rework_attempts_last_head" not in pr_456
+    # Issue #2900: the skip anchor clears with the episode.
     assert "conflict_rework_attempts_escalated_head" not in pr_456
     assert "conflict_rework_attempts_stall_since" not in pr_456
     assert "conflict_rework_attempts_stall_head" not in pr_456
+    # Unrelated lanes untouched.
     assert pr_456["no_op_rework_attempts"] == 2
     assert pr_456["request_changes_count"] == 4
     assert "escalation_reason" not in pr_456
@@ -1130,6 +1523,15 @@ def test_sweep_resets_conflict_rework_attempts_lane(tmp_path: Path) -> None:
 def test_sweep_resets_request_changes_count_for_review_lane(
     tmp_path: Path,
 ) -> None:
+    """The reason-scoped reset still zeroes ``request_changes_count`` when the
+    cleared reason is the review lane's own ``max_rework_cycles_exceeded``
+    (issue #1093).
+
+    Pins that the reason-scoping did not drop the original lane the fix
+    targeted: ``request_changes_count`` gates ``record_review``'s
+    ``max_rework_cycles_exceeded`` escalation, so a clear of THAT reason must
+    reset it -- while leaving the janitor-rework-router counters untouched.
+    """
     app = _app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -1139,6 +1541,7 @@ def test_sweep_resets_request_changes_count_for_review_lane(
             "status": "escalated",
             "escalation_reason": "max_rework_cycles_exceeded",
             "request_changes_count": 5,
+            # Unrelated lane counters -- must NOT be reset by a review-lane clear.
             "no_op_rework_attempts": 2,
             "conflict_rework_attempts": 1,
         }
@@ -1156,6 +1559,7 @@ def test_sweep_resets_request_changes_count_for_review_lane(
     state = load_state(app.paths.state_file)
     pr_456 = state["prs"]["456"]
     assert pr_456["request_changes_count"] == 0
+    # Unrelated lanes untouched.
     assert pr_456["no_op_rework_attempts"] == 2
     assert pr_456["conflict_rework_attempts"] == 1
     assert "escalation_reason" not in pr_456
@@ -1163,6 +1567,15 @@ def test_sweep_resets_request_changes_count_for_review_lane(
 
 
 def test_sweep_resets_no_op_rework_attempts_stall_lane(tmp_path: Path) -> None:
+    """The stall-exceeded variant of a lane is the same ``attempts_key``, so a
+    clear of ``no_op_rework_attempts_stall_exceeded`` must also reset
+    ``no_op_rework_attempts`` (issue #1093).
+
+    ``_route_janitor_gate_failure_to_rework`` short-circuits on both
+    ``f"{attempts_key}_cap_exceeded"`` and ``f"{attempts_key}_stall_exceeded"``,
+    so a stale stall-escalation on the PR would re-trip the router just like
+    the cap variant.  Both must clear the same counter.
+    """
     app = _app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -1197,6 +1610,14 @@ def test_sweep_resets_no_op_rework_attempts_stall_lane(tmp_path: Path) -> None:
 def test_sweep_does_not_reset_rework_counter_for_non_rework_reason(
     tmp_path: Path,
 ) -> None:
+    """An escalation reason with no per-mechanism rework counter (e.g.
+    ``session_failed_escalated``) resets no PR counter on clear (issue #1093).
+
+    The reason-scoped map intentionally omits such reasons: there is no
+    rework budget to reset for them.  The clear itself (escalation_reason
+    mirror-clear) is the fix for #1093 on these lanes; the budget reset is
+    scoped to lanes that actually exhausted a rework counter.
+    """
     app = _app(tmp_path)
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
@@ -1205,6 +1626,7 @@ def test_sweep_does_not_reset_rework_counter_for_non_rework_reason(
             "issue_number": 123,
             "status": "escalated",
             "escalation_reason": "session_failed_escalated",
+            # Counters present but belonging to other lanes -- untouched.
             "request_changes_count": 3,
             "no_op_rework_attempts": 2,
             "conflict_rework_attempts": 1,
@@ -1222,17 +1644,31 @@ def test_sweep_does_not_reset_rework_counter_for_non_rework_reason(
 
     state = load_state(app.paths.state_file)
     pr_456 = state["prs"]["456"]
+    # No rework counter reset for a non-rework reason.
     assert pr_456["request_changes_count"] == 3
     assert pr_456["no_op_rework_attempts"] == 2
     assert pr_456["conflict_rework_attempts"] == 1
+    # Escalation still cleared on both sides (the core #1093 fix).
     assert "escalation_reason" not in pr_456
     assert "escalation_reason" not in state["issues"]["123"]
     cleared = _events(state, "deescalation_cleared")
+    # Issue #1683: ``rework_budget_reset`` reports whether a counter was
+    # actually zeroed -- for a no-map-entry reason that is False even
+    # though the per-episode reset window WAS consumed (the marker is
+    # still stamped, so the field must distinguish "reset attempted, no
+    # counter" from "counter reset").
     assert cleared[0]["payload"]["rework_budget_reset"] is False
     assert cleared[0]["payload"]["rework_budget_reset_needed"] is True
 
 
+# --- issue #1327: dry-run state/label divergence ---
+
+
 def _seed_escalated_mechanical(tmp_path: Path, app: OrchestratorApp) -> None:
+    """Seed issue 123 / PR 456 as an escalated ``mechanical`` issue on a
+    janitor-green, OPEN, mergeable PR -- exactly the fixture
+    ``test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched``
+    proves the sweep DOES clear under ``dry_run=False``."""
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"]["456"] = {
@@ -1253,6 +1689,26 @@ def _seed_escalated_mechanical(tmp_path: Path, app: OrchestratorApp) -> None:
 def test_deescalation_sweep_dry_run_leaves_state_and_labels_unchanged(
     tmp_path: Path,
 ) -> None:
+    """Issue #1327: under ``dry_run=True`` the de-escalation sweep must not
+    clear ``status`` in ``state.json`` while the paired GitHub label
+    transition is suppressed at the sink -- that divergence is exactly the
+    invariant ("issue workflow state is stored as GitHub labels on the issue
+    and mirrored to state.json") this repo exists to preserve.
+
+    The sweep's raw ``save_state`` calls (the headline mutation at the
+    clear site, the cadence-arm write, the cap-exhaustion marker, and the
+    per-pass summary event) must all be routed through ``self.write_gate``
+    so they are suppressed in lockstep with the already-gated
+    ``transition()`` call. Binding decision C1.2 ("no event at all under
+    dry-run") applies one level up: a dry-run sweep pass must be
+    byte-identical to a pass that never ran.
+
+    Positive control: the same seed under ``dry_run=False`` (the existing
+    ``test_deescalation_sweep_clears_mechanical_and_leaves_judgment_untouched``)
+    really does clear the issue and apply the label edge -- so this is NOT
+    an empty-queue fixture that passes without ever reaching the converted
+    code.
+    """
     app = _dry_run_app(tmp_path)
     _seed_escalated_mechanical(tmp_path, app)
 
@@ -1261,6 +1717,7 @@ def test_deescalation_sweep_dry_run_leaves_state_and_labels_unchanged(
 
     app._maybe_deescalate_mechanical()
 
+    # C1.2: state.json byte-identical to a pass that never ran.
     assert app.paths.state_file.read_bytes() == before_bytes, (
         "issue #1327: a dry_run=True de-escalation sweep must not clear "
         "status in state.json -- the paired label transition is already "
@@ -1275,9 +1732,12 @@ def test_deescalation_sweep_dry_run_leaves_state_and_labels_unchanged(
     assert issue_123["reason_class"] == "mechanical"
     assert issue_123["escalation_reason"] == "session_failed_escalated"
     assert "auto_deescalation_count" not in issue_123
+    # The PR record's escalation_reason must also be untouched.
     assert state["prs"]["456"]["escalation_reason"] == "session_failed_escalated"
+    # No cadence-arm write either: ``deescalation_pass`` must not appear.
     assert "deescalation_pass" not in state
 
+    # C1.2: zero new events.db rows -- "no event at all under dry-run".
     events_after = sum(event_counts_by_kind(app.paths.state_file).values())
     assert events_after == events_before, (
         f"issue #1327: dry_run=True sweep emitted events (events.db row "
@@ -1288,6 +1748,8 @@ def test_deescalation_sweep_dry_run_leaves_state_and_labels_unchanged(
     assert _events(state, "deescalation_cleared") == []
     assert _events(state, "deescalation_pass_completed") == []
 
+    # The GitHub label transition is gated at the sink already; assert it
+    # here too so a future regression at either layer is caught.
     assert app.gh.labels_added == []
     assert app.gh.labels_removed == []
 
@@ -1295,6 +1757,13 @@ def test_deescalation_sweep_dry_run_leaves_state_and_labels_unchanged(
 def test_deescalate_mechanical_issue_dry_run_does_not_clear_status(
     tmp_path: Path,
 ) -> None:
+    """Issue #1327, per-issue entry point: ``_deescalate_mechanical_issue``
+    itself (not just the sweep wrapper) must not clear ``status`` in
+    ``state.json`` under ``dry_run=True``. This is the function that owns
+    the headline mutation -- the raw ``save_state`` that writes
+    ``status: PASSIVE_OPEN_STATUS`` -- so it is tested directly, not only
+    through ``_maybe_deescalate_mechanical``.
+    """
     app = _dry_run_app(tmp_path)
     _seed_escalated_mechanical(tmp_path, app)
 
@@ -1303,6 +1772,9 @@ def test_deescalate_mechanical_issue_dry_run_does_not_clear_status(
 
     outcome = app._deescalate_mechanical_issue(123)
 
+    # Under dry-run the issue must NOT be reported as cleared -- the state
+    # write that records the clear is suppressed, so reporting ``cleared``
+    # would itself be a divergence between the return value and state.json.
     assert not outcome.get("cleared"), (
         f"_deescalate_mechanical_issue must not report a clear under "
         f"dry_run=True (outcome={outcome}) -- the state write backing that "

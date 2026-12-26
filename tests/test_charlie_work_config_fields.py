@@ -1,3 +1,9 @@
+"""Config dataclass parsing/defaults/validation and config-path discovery.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1554,
+Track-1 wave 8/8).
+"""
+
 from __future__ import annotations
 
 import errno
@@ -18,6 +24,7 @@ import charlie_work.state as state_module
 
 
 def test_runner_scaling_config_parses_with_enabled_flag(tmp_path: Path) -> None:
+    """RunnerScalingConfig parses with enabled=true and custom values."""
     config_file = tmp_path / "orchestrator.config.yaml"
     config_file.write_text(
         """
@@ -52,6 +59,7 @@ runner_scaling:
 
 
 def test_runner_scaling_config_rejects_invalid_numeric_types(tmp_path: Path) -> None:
+    """RunnerScalingConfig rejects non-numeric values for numeric fields."""
     from charlie_work.config import ConfigError
 
     config_file = tmp_path / "orchestrator.config.yaml"
@@ -70,6 +78,7 @@ runner_scaling:
 
 
 def test_runner_scaling_config_rejects_invalid_string_types(tmp_path: Path) -> None:
+    """RunnerScalingConfig rejects non-string values for string fields."""
     from charlie_work.config import ConfigError
 
     config_file = tmp_path / "orchestrator.config.yaml"
@@ -87,6 +96,7 @@ runner_scaling:
 
 
 def test_runner_scaling_config_rejects_invalid_boolean_type(tmp_path: Path) -> None:
+    """RunnerScalingConfig rejects non-boolean values for enabled field."""
     from charlie_work.config import ConfigError
 
     config_file = tmp_path / "orchestrator.config.yaml"
@@ -103,6 +113,9 @@ runner_scaling:
 
 
 def test_auto_merge_config_rejects_stale_base_deadlock(tmp_path: Path) -> None:
+    """Issue #368: require_current_base=True + update_open_prs='off' is a silent
+    permanent merge deadlock, so it is rejected at config construction.
+    """
     from charlie_work.config import (
         AutoMergeConfig,
         ConfigError,
@@ -127,12 +140,15 @@ auto_merge:
     with pytest.raises(ConfigError, match=deadlock):
         load_config(config_file)
 
+    # Coherent combinations load without error.
     assert AutoMergeConfig(require_current_base=False, update_open_prs="off")
     assert AutoMergeConfig(require_current_base=True, update_open_prs="next")
     assert AutoMergeConfig(require_current_base=True, update_open_prs="all")
 
 
 def test_auto_merge_config_mergequeue_label_defaults_to_none(tmp_path: Path) -> None:
+    """Aviator MergeQueue handoff (task #10) is off by default: the default
+    AutoMergeConfig() must preserve today's self-merge behavior byte-for-byte."""
     from charlie_work.config import AutoMergeConfig
 
     assert AutoMergeConfig().mergequeue_label is None
@@ -151,6 +167,7 @@ def test_coverage_probe_config_is_frozen() -> None:
 
 
 def test_orchestrator_config_ctor_wires_coverage_probe_field() -> None:
+    """OrchestratorConfig() carries a coverage_probe field with defaults."""
     from charlie_work.config import CoverageProbeConfig
 
     config = OrchestratorConfig()
@@ -170,10 +187,15 @@ def test_find_config_path_prefers_explicit_then_repo_root(tmp_path: Path) -> Non
 
 
 def test_auto_merge_config_queue_bot_login_defaults_to_none(tmp_path: Path) -> None:
+    """Issue #1194: the default AutoMergeConfig() must disable queue sync-merge
+    recognition entirely, preserving today's #502 tripwire behavior."""
     assert AutoMergeConfig().queue_bot_login is None
 
 
 def test_auto_merge_config_mergequeue_wedge_hours_defaults_to_24() -> None:
+    """Issue #1401: default AutoMergeConfig() enables the time-in-mergequeue
+    watchdog at 24h -- the live #1751 case ran 28h+ undetected, so the default
+    must be on, not opt-in."""
     assert AutoMergeConfig().mergequeue_wedge_hours == 24.0
 
 
@@ -186,12 +208,27 @@ def test_claude_code_example_config_selects_claude_worker() -> None:
 def test_claude_code_example_config_sets_bounded_xdist_worker_env() -> None:
     config = load_config(EXAMPLES_DIR / "orchestrator.config.claude-code.yaml")
 
+    # The shipped example bounds local test parallelism at the launch boundary
+    # (the RUNBOOK "Local host saturation ceiling" section references this).
     assert config.claude_code.worker_env == {"PYTEST_XDIST_AUTO_NUM_WORKERS": "2"}
 
 
 def test_describe_config_file_separates_absent_from_unreachable(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A config that could not be reached must not read as one that is absent.
+
+    ``Path.exists()`` returns a bare False for every error in
+    ``pathlib._ignore_error`` -- ENOENT, ENOTDIR, EBADF, ELOOP and the Windows
+    unready-device / unresolvable-path winerrors. All of them take
+    load_layered_config's silent-``{}`` branch and yield pristine dataclass
+    defaults with no error raised, which is #590's symptom exactly. The cause
+    must survive into the log instead of collapsing into "absent".
+
+    ENOTDIR is used rather than EACCES deliberately: permission errors are *not*
+    in the ignored set, so they raise instead of silently defaulting, which is
+    why they cannot be #590's mechanism.
+    """
     from charlie_work.global_config import describe_config_file
 
     missing = tmp_path / "nope.yaml"
@@ -210,6 +247,7 @@ def test_describe_config_file_separates_absent_from_unreachable(
 
     monkeypatch.setattr(Path, "stat", not_a_dir)
 
+    # The precondition that makes this helper necessary: exists() hides this.
     assert present.exists() is False, "precondition: exists() collapses ENOTDIR to False"
 
     described = describe_config_file(present)
@@ -219,6 +257,7 @@ def test_describe_config_file_separates_absent_from_unreachable(
 
 
 def test_signature_rule_is_frozen() -> None:
+    """SignatureRule is a frozen dataclass."""
     import dataclasses
 
     rule = SignatureRule(pattern="x", kind="worker_blocked")
@@ -228,11 +267,17 @@ def test_signature_rule_is_frozen() -> None:
 
 
 def test_orchestrator_app_init_wires_event_ring_size_from_config(tmp_path: Path) -> None:
+    """Issue #525: OrchestratorApp.__init__ sets state.EVENT_RING_SIZE from
+    RuntimeConfig.event_ring_size so the default append_event cap is
+    config-driven. A regression here silently leaves the ring at the hardcoded
+    default regardless of operator config."""
     from charlie_work.config import RuntimeConfig
 
     custom_size = 7777
     config = OrchestratorConfig(runtime=RuntimeConfig(event_ring_size=custom_size))
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
+    # Snapshot the module global before construction and restore it after so
+    # the test does not leak the override into other tests in the same process.
     saved = state_module.EVENT_RING_SIZE
     try:
         OrchestratorApp(tmp_path, paths, config, FakeGitHub())

@@ -1,4 +1,5 @@
 # ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
+"""Drill pages over corrupt or hostile stored rows: typed at the seam, escaped at the sink."""
 
 from __future__ import annotations
 
@@ -76,6 +77,7 @@ def test_batch_rework_pr_never_joins_another_issues_timeline(fleet) -> None:
       {"issue_number": 3010, "pr_number": 3050})  # fmt: skip
     e(fleet.alpha, "2026-10-01T07:01:00Z", "worker_handoff_pr_opened",
       {"issue_number": 3011, "pr_number": 3051})  # fmt: skip
+    # one batch event, one representative pr_number (3010's), three issues
     e(fleet.alpha, "2026-10-01T07:30:00Z", "dispatch_rework",
       {"issue_numbers": [3010, 3011, 3012], "pr_number": 3050})  # fmt: skip
     assert rollup.run_rollup(fleet.sources(), NOW).errors == ()
@@ -90,4 +92,4 @@ def test_batch_rework_pr_never_joins_another_issues_timeline(fleet) -> None:
     assert rows == [(3010, None), (3011, None), (3012, None)]
     got = drill.issue_drill(ALPHA, 3011, fleet.sources().db_path, None, NOW)
     assert isinstance(got, drill.IssueDrill) and got.prs == (3051,)
-    assert any(t.event_kind == "dispatch_rework" for t in got.timeline)
+    assert any(t.event_kind == "dispatch_rework" for t in got.timeline)  # still on 3011

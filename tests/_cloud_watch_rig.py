@@ -1,3 +1,8 @@
+"""A real local origin, a fleet worktree on the dispatched branch, and a fake cloud driver.
+
+Shared by the watcher's tests; the cloud session itself is played by a second clone.
+"""
+
 from __future__ import annotations
 
 import json
@@ -14,6 +19,7 @@ BLOCKED = {"outcome": "blocked", "reason_kind": "needs_host", "detail": "needs t
 
 
 def private_repo(repo: Path, env: Mapping[str, str]) -> str | None:
+    """A visibility lookup that finds a private repo, so no test reaches ``gh``."""
     return "PRIVATE"
 
 
@@ -47,6 +53,7 @@ class FakeDriver:
 
 
 def _build_repos(root: Path) -> None:
+    """The spawn path: seven git children build the arrangement in place."""
     origin = root / "origin.git"
     git(root, "init", "--quiet", "--bare", "--initial-branch=main", str(origin))
     worktree = root / "worktree"
@@ -59,6 +66,15 @@ def _build_repos(root: Path) -> None:
 
 
 def _materialize_repos(root: Path) -> bool:
+    """Copy the per-process rig template into ``root``; False means "take the spawn path".
+
+    The arrangement is deterministic -- same seed content, same branch checkout --
+    so one template build per xdist worker serves every test through
+    ``shutil.copytree`` plus the ``url =`` rewrite the clone shapes use
+    (``tests/_git_templates.py``). The template root holds both repos, so one
+    copytree lands the pair; only the worktree's clone config and reflogs point
+    back at the template's own ``origin.git`` path and need the rewrite.
+    """
     if not _git_templates.reuse_enabled():
         return False
     if not root.is_absolute() or not all(
@@ -98,6 +114,8 @@ def _materialize_repos(root: Path) -> bool:
 
 
 class Rig:
+    """An origin, the fleet's worktree on the dispatched branch, and the session's own clone."""
+
     def __init__(self, root: Path) -> None:
         if not _materialize_repos(root):
             _build_repos(root)
@@ -145,6 +163,7 @@ class Rig:
         )
 
     def session_commits(self) -> str:
+        """The session clones the dispatched branch, commits, and pushes it; returns the head."""
         if not self.vm.exists():
             git(self.vm.parent, "clone", "--quiet", "--branch", BRANCH, str(self._origin), "vm")
         (self.vm / "fix.txt").write_text("fixed\n", encoding="utf-8")
@@ -154,6 +173,7 @@ class Rig:
         return git(self.vm, "rev-parse", "HEAD")
 
     def session_reports(self, outcome: dict, attempt: int = 1) -> None:
+        """The session pushes its outcome branch, once however often it is asked."""
         if f"fleet-outcome/issue-7-a{attempt}" in self.remote_branches():
             return
         aux_branch.push_file_branch(

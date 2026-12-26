@@ -1,3 +1,11 @@
+"""Supervisor launch-stall Tripwire integration rows (issue #3459).
+
+The decision-table rows live in ``tests/test_dws_stalled_decision.py``; these
+rows prove the apply shell computes the launch-window flag from the Sidecar
+log's real mtime and that the dead-worker sweep owns disposition after the
+Supervisor's kill.
+"""
+
 from __future__ import annotations
 
 import json

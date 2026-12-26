@@ -1,3 +1,14 @@
+"""Horizontal lane chart: one lane per lifecycle stage, one band per visit (issue drill-down).
+
+Position carries the reading (Franconeri rule 7): every lane shares one local-time x axis, so
+"where did the time go" is a length comparison along a common baseline. Each lane is labelled
+directly on the left and states its own total and visit count on the right (no legend,
+rule 3); the takeaway names the longest stage and is computed from the same bands. Bands are
+neutral ink (one loud thing per view, rule 1). Approximate bands are hollow and dashed and
+say "approx."; a still-open visit runs to the "now" rule and says "open", so neither state is
+colour alone.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass
@@ -44,6 +55,7 @@ def lane_summary(lane: Lane, approx: bool) -> str:
 
 
 def lane_takeaway(lanes: tuple[Lane, ...], approx: bool) -> str | None:
+    """Deterministic headline from the drawn bands: the stage that held the item longest."""
     timed = [lane for lane in lanes if lane.bands]
     if not timed:
         return None
@@ -57,6 +69,7 @@ def _ticks(t0: datetime, t1: datetime, tz: tzinfo | None) -> tuple[TimeTick, ...
     ticks = tuple(t for t in time_ticks(t0, t1, tz) if t0 <= t.at <= t1)
     if len(ticks) >= 2:
         return ticks
+    # A span shorter than the smallest step: label both ends so the axis is never bare.
     return (TimeTick(t0, f"{t0.astimezone(tz):%H:%M}"), TimeTick(t1, f"{t1.astimezone(tz):%H:%M}"))
 
 
@@ -93,6 +106,7 @@ def lane_chart(
     width: float = 820.0,
     tz: tzinfo | None = None,
 ) -> str:
+    """A captioned ``<figure>``: stage lanes over one shared local-time axis."""
     if not any(lane.bands for lane in lanes):
         return empty_figure(title, "no stage visits recorded for this item")
     t0, t1 = window

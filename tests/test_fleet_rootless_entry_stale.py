@@ -1,3 +1,14 @@
+"""Issue #3348: a fleet registry entry with no recorded repo_root is stale, never the cwd.
+
+``Path("")`` resolves to the process working directory, which always passes
+``is_dir()`` — so ``entry.get("repo_root") or ""`` turned a damaged entry
+(absent, null, or blank ``repo_root``) into a full Lane against whatever
+checkout the ``fleet supervise`` process was started in. These tests pin the
+new contract: the entry joins the issue-#1372 stale path (skipped, reported,
+pruned after grace) in ``fleet_loop``, ``fleet status``, and the heartbeat's
+``load_repos``.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -189,6 +200,10 @@ def test_heartbeat_load_repos_skips_rootless_entry(
 def test_fleet_status_reports_stored_retired_rootless_entry_as_stale(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_value: object
 ) -> None:
+    """A stored ``retired: true`` flag does not survive derivation on a
+    rootless entry -- ``entry_is_retired`` cannot consult a config without a
+    root, so the row reports as *stale* with ``""``, never ``"."``
+    (``str(Path(""))``) in either status bucket."""
     fleet_dir = tmp_path / "override-fleet"
     _supervisor_cwd(tmp_path, monkeypatch)
     entry = _rootless_entry(root_value)
@@ -206,6 +221,14 @@ def test_fleet_status_reports_stored_retired_rootless_entry_as_stale(
 def test_allocation_prologue_rootless_registry_never_anchors_on_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_value: object
 ) -> None:
+    """A rootless-only registry leaves the prologue with no gh anchor.
+
+    ``Path("")`` passes ``is_dir()`` against the process cwd, so the anchor
+    loop used to adopt the supervisor's own checkout and run the allocation
+    pass against it. The only acceptable outcome for a registry with no
+    recorded root is the recorded "no usable repo root" skip — the GitHub
+    client and the delegated pass must never run.
+    """
     fleet_dir = tmp_path / "fleet"
     _supervisor_cwd(tmp_path, monkeypatch)
     _write_fleet(fleet_dir, {"owner/rootless": _rootless_entry(root_value)})
@@ -238,6 +261,14 @@ def test_autoscale_prologue_rootless_registry_finds_no_representative(
     caplog: pytest.LogCaptureFixture,
     root_value: object,
 ) -> None:
+    """A rootless-only registry yields no representative repo from the cwd.
+
+    ``Path("").exists()`` is true under any cwd, so a rootless entry used to
+    resolve the process working directory as the representative repo and run
+    the fleet-wide autoscale decision against it. The prologue must skip the
+    entry instead — ``load_layered_config`` is never reached for it, no
+    GitHub client is built, and the pass logs its decline.
+    """
     fleet_dir = tmp_path / "fleet"
     _supervisor_cwd(tmp_path, monkeypatch)
     _write_fleet(fleet_dir, {"owner/rootless": _rootless_entry(root_value)})
@@ -277,6 +308,13 @@ def test_autoscale_prologue_rootless_registry_finds_no_representative(
 def test_fleet_reap_sweep_skips_rootless_entry_never_sweeps_cwd(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, root_value: object
 ) -> None:
+    """A rootless entry is skipped by the sweep; only the live repo is reaped.
+
+    The sibling test covers a repo_root pointing at a nonexistent path; this
+    pins the falsy-root guard — ``load_layered_config``/``OrchestratorApp``
+    must only ever see the recorded live root, never the process cwd that
+    ``Path("")`` would resolve to.
+    """
     _supervisor_cwd(tmp_path, monkeypatch)
     live_root = tmp_path / "live"
     live_root.mkdir()

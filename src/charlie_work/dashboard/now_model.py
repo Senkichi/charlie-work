@@ -1,3 +1,16 @@
+"""Pure builder for the dashboard "Now" model (spec section 4, "Now").
+
+``build_now_model`` does no I/O and never calls GitHub: it folds the already-read
+sources (``SourcesRead``) and the shared alarm findings into frozen value objects.
+Snapshot ``issues`` / ``prs`` / ``backlog_reachability`` were fetched from GitHub when
+the loop pass wrote the snapshot, so every field derived from them is marked
+``as_of_snapshot`` (snapshot recon section 1).
+
+Commands shown in Needs-me rows use only subcommands that exist in ``cli.py``
+(``unescalate``, ``verdict``, ``fleet resume``); ``tests/test_dashboard_now_model.py`` parses
+each one through ``cli.build_parser`` so a rename breaks the test, not the page.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Sequence
@@ -24,6 +37,10 @@ from .now_types import (
 )
 from .sources import _parse_utc
 
+# Reasons a Ready issue is held back, in classifier order (backlog_reachability.py
+# :255-320). ``missing_ready`` and ``parked_unready`` are deliberately absent: neither
+# carries the ready label, so they are not "Ready but not dispatchable". ``dispatchable``
+# is the other side.
 NOT_DISPATCHABLE_REASONS = (
     "terminal_label",
     "active_label",
@@ -41,6 +58,7 @@ def _freshness(
     stale: dict[str, bool] = {}
     for repo in repos:
         snap = repo.snapshot
+        # An unreadable snapshot is stale by definition: there is nothing to show.
         is_stale = (
             snap.error is not None or snap.age_seconds is None or snap.age_seconds > threshold
         )
@@ -52,6 +70,11 @@ def _freshness(
 
 
 def counted_stages(labels: LabelConfig) -> tuple[tuple[str, str], ...]:
+    """``(stage name, label)`` for the label-counted Flow stages.
+
+    The one definition: Now counts issues carrying each label and the stage drill-down
+    (``/flow/<stage>``) lists the same issues, so the number and its list cannot drift.
+    """
     return (
         ("Queued", labels.queued),
         ("In progress", labels.in_progress),
@@ -91,6 +114,8 @@ def _flow(
                 if isinstance(nums, list):
                     examples[reason].extend(f"{repo.key}#{n}" for n in nums)
         else:
+            # ``observed`` false means unknown, not "none blocked": fall back to the
+            # per-issue flag rather than reporting zero.
             dispatchable_by_repo[repo.key] = sum(
                 1 for i in issues if i.get("dispatchable") is True
             )
@@ -141,6 +166,7 @@ def _capacity(
         workers_live=live,
         workers_cap=fleet_cap,
         workers_by_repo=workers,
+        # No readable count anywhere is unknown, not an idle fleet.
         reviewers_live=sum(r.live for r in reviewers) if reviewers else None,
         reviewers_cap=sources.global_review_cap or None,
         reviewers_by_repo=reviewers,
@@ -195,6 +221,7 @@ def build_now_model(
     now: datetime,
     findings: Sequence[FindingLike] = (),
 ) -> NowModel:
+    """Fold read sources + alarm findings into the Now model (pure; ``now`` injected)."""
     hb = sources_read.supervisor_heartbeat
     threshold = now_cadence.stale_threshold_seconds(
         hb.data if hb is not None else None,

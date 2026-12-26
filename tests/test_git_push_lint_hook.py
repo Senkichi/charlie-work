@@ -1,3 +1,20 @@
+"""Tests for ``scripts/git_push_lint_hook.py``'s ``main()`` (#1309).
+
+The W2 follow-up PreToolUse hook that lints before ``git push`` leaves the
+machine. Reuses ``worker_stop_gate``'s changed-set derivation and scoped-ruff
+machinery -- the tests here verify ``main()``'s deny/allow decisions and the
+fail-open/fail-closed contract (plus the ``.claude/settings.json`` wiring),
+not the reused machinery (which has its own coverage in
+``test_worker_stop_gate.py``). The ``_is_git_push`` detector and the
+``_resolve_cwd`` / ``_leading_cd_target`` cwd-resolution seam live in the
+sibling modules ``test_git_push_lint_hook_is_git_push.py`` and
+``test_git_push_lint_hook_resolve_cwd.py`` (Track-1 split, issue #1577).
+
+``_load_stop_gate`` is monkeypatched to return a lightweight stand-in module
+so no real ``ruff`` subprocesses run; the detached-HEAD fail-open test drives
+a real ``git init``-ed ``tmp_path`` repo against the real stop gate.
+"""
+
 from __future__ import annotations
 
 import io
@@ -20,6 +37,7 @@ def _load_module() -> ModuleType:
 
 @pytest.fixture()
 def hook(monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """A fresh module instance per test."""
     return _load_module()
 
 
@@ -31,6 +49,11 @@ def _bash_payload(command: str, **extra: Any) -> dict[str, Any]:
     payload: dict[str, Any] = {"tool_name": "Bash", "tool_input": {"command": command}}
     payload.update(extra)
     return payload
+
+
+# ---------------------------------------------------------------------------
+# main() -- non-push and non-Bash paths (must allow / leave undecided).
+# ---------------------------------------------------------------------------
 
 
 def test_main_non_bash_tool_allows(
@@ -82,6 +105,11 @@ def test_main_non_dict_tool_input_allows(
     assert capsys.readouterr().out.strip() == ""
 
 
+# ---------------------------------------------------------------------------
+# main() -- push + lint check (subprocess mocked via _load_stop_gate).
+# ---------------------------------------------------------------------------
+
+
 def _fake_stop_gate(
     *,
     changed: tuple[Any, ...] = (),
@@ -89,6 +117,8 @@ def _fake_stop_gate(
     ruff_reason: str = "",
     repo_root_path: Path | None = None,
 ) -> ModuleType:
+    """A minimal stand-in for worker_stop_gate with just the functions
+    the push hook calls."""
     import types
 
     fake = types.ModuleType("fake_stop_gate")
@@ -114,6 +144,10 @@ def _fake_stop_gate(
         return changed
 
     def _ruff_lint_paths(changed_files: tuple[Any, ...]) -> tuple[str, ...]:
+        # Mirrors the real worker_stop_gate._ruff_lint_paths predicate;
+        # getattr because several tests pass ad-hoc CF objects that carry
+        # no ``untracked`` attribute (treated as tracked, like the real
+        # dataclass's ``untracked=False`` default).
         return tuple(
             sorted(
                 cf.path
@@ -183,7 +217,7 @@ def test_main_push_ruff_check_failure_denies(
 
     rc = hook.main()
 
-    assert rc == 0
+    assert rc == 0  # blocking is via JSON, not exit code
     out = json.loads(capsys.readouterr().out)
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "ruff check failed" in out["hookSpecificOutput"]["permissionDecisionReason"]
@@ -236,6 +270,8 @@ def test_main_push_deleted_py_file_skipped_allows(
     tmp_path: Path,
     capsys: pytest.CaptureFixture,
 ) -> None:
+    # A deleted .py file must not be in the ruff scope -- the same
+    # behavior as worker_stop_gate's _evaluate (cf.deleted is filtered).
     fake = _fake_stop_gate(
         changed=(type("CF", (), {"path": "src/gone.py", "deleted": True})(),),
     )
@@ -246,6 +282,11 @@ def test_main_push_deleted_py_file_skipped_allows(
 
     assert rc == 0
     assert capsys.readouterr().out.strip() == ""
+
+
+# ---------------------------------------------------------------------------
+# main() -- fail-closed on internal error during a confirmed push.
+# ---------------------------------------------------------------------------
 
 
 def test_main_push_repo_root_error_fails_closed(
@@ -262,7 +303,7 @@ def test_main_push_repo_root_error_fails_closed(
 
     rc = hook.main()
 
-    assert rc == 0
+    assert rc == 0  # blocking is via JSON, not exit code
     out = json.loads(capsys.readouterr().out)
     assert out["hookSpecificOutput"]["permissionDecision"] == "deny"
     assert "failing closed" in out["hookSpecificOutput"]["permissionDecisionReason"]
@@ -316,6 +357,15 @@ def test_main_push_ruff_subprocess_error_fails_closed(
     assert "failing closed" in out["hookSpecificOutput"]["permissionDecisionReason"]
 
 
+# ---------------------------------------------------------------------------
+# Fail-open fallback: branch-base ambiguity narrows to working-tree-only
+# (inherited from worker_stop_gate._committed_diff_files, not re-implemented).
+# This test verifies the integration: the push hook does NOT block when
+# the committed-diff surface cannot be derived -- it silently narrows to
+# working-tree-only scope, same as the Stop gate.
+# ---------------------------------------------------------------------------
+
+
 def _run_git(args: list[str], cwd: Path) -> None:
     subprocess.run(["git", *args], cwd=cwd, check=True, capture_output=True, text=True)
 
@@ -326,6 +376,9 @@ def test_main_push_detached_head_fail_open_narrows_to_working_tree(
     tmp_path: Path,
     capsys: pytest.CaptureFixture,
 ) -> None:
+    """On a detached HEAD (no branch to define 'diverged from'),
+    _committed_diff_files returns () -- the push hook must not block on
+    the ambiguity, only on actual ruff failures in the working-tree scope."""
     root = tmp_path / "repo"
     root.mkdir()
     _run_git(["init"], cwd=root)
@@ -334,12 +387,16 @@ def test_main_push_detached_head_fail_open_narrows_to_working_tree(
     (root / "README.md").write_text("placeholder\n", encoding="utf-8")
     _run_git(["add", "README.md"], cwd=root)
     _run_git(["commit", "-m", "init"], cwd=root)
+    # Detach HEAD so _committed_diff_files short-circuits to ().
     head_sha = subprocess.run(
         ["git", "rev-parse", "HEAD"], cwd=root, check=True, capture_output=True, text=True
     ).stdout.strip()
     _run_git(["checkout", "--detach", head_sha], cwd=root)
+    # Add a clean .py file to the working tree -- ruff should pass.
     (root / "clean.py").write_text("x = 1\n", encoding="utf-8")
 
+    # Load the REAL worker_stop_gate (not a fake) to verify the fail-open
+    # integration. Monkeypatch _run_ruff to avoid shelling out to ruff.
     real_gate = hook._load_stop_gate()
     monkeypatch.setattr(
         real_gate, "_run_ruff", lambda repo_root, py_files: real_gate.GateResult(block=False)
@@ -353,12 +410,21 @@ def test_main_push_detached_head_fail_open_narrows_to_working_tree(
     assert capsys.readouterr().out.strip() == ""
 
 
+# ---------------------------------------------------------------------------
+# main() -- the cd-prefix override scopes the lint check to the cd target,
+# not payload.cwd (the issue's specified regression test).
+# ---------------------------------------------------------------------------
+
+
 def test_main_push_cd_prefix_scopes_lint_to_cd_target(
     hook: ModuleType,
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
     capsys: pytest.CaptureFixture,
 ) -> None:
+    """A ``cd <other-repo> && git push`` command scopes the lint check to
+    ``<other-repo>``, not ``payload.cwd`` (#1468). Verifies the cwd handed
+    to ``worker_stop_gate._repo_root`` is the cd target."""
     other = tmp_path / "worktree"
     other.mkdir()
     payload_cwd = tmp_path / "session-default"
@@ -394,6 +460,7 @@ def test_main_push_no_cd_uses_payload_cwd(
     tmp_path: Path,
     capsys: pytest.CaptureFixture,
 ) -> None:
+    """Without a cd prefix, payload.cwd is used (the pre-fix behavior)."""
     payload_cwd = tmp_path / "session-default"
     payload_cwd.mkdir()
 
@@ -424,6 +491,12 @@ def test_main_push_tilde_cd_target_falls_back_to_payload_cwd(
     tmp_path: Path,
     capsys: pytest.CaptureFixture,
 ) -> None:
+    """``cd ~/x && git push`` falls back to ``payload.cwd`` rather than
+    producing a GateError-driven deny (#1468 rework). ``shlex`` never
+    expands ``~``, so ``Path("~/x")`` is a nonexistent path; trusting it
+    would hand ``_repo_root`` a path with no repo, surfacing as a spurious
+    fail-closed deny. Instead ``payload.cwd`` wins and the lint check
+    proceeds normally (here: no changes -> allow)."""
     payload_cwd = tmp_path / "session-default"
     payload_cwd.mkdir()
 
@@ -459,6 +532,10 @@ def test_main_push_relative_cd_target_falls_back_to_payload_cwd(
     tmp_path: Path,
     capsys: pytest.CaptureFixture,
 ) -> None:
+    """``cd ../other && git push`` falls back to ``payload.cwd`` (#1468
+    rework). A relative target resolves against an unknown base (the
+    hook's spawn cwd, not ``payload.cwd``); trusting it would scope the
+    lint check to the wrong repo. ``payload.cwd`` wins instead."""
     payload_cwd = tmp_path / "session-default"
     payload_cwd.mkdir()
 
@@ -484,11 +561,17 @@ def test_main_push_relative_cd_target_falls_back_to_payload_cwd(
     assert captured == [payload_cwd]
 
 
+# ---------------------------------------------------------------------------
+# .claude/settings.json wiring.
+# ---------------------------------------------------------------------------
+
+
 def test_claude_settings_wires_git_push_lint_hook() -> None:
     settings_path = REPO_ROOT / ".claude" / "settings.json"
     settings = json.loads(settings_path.read_text(encoding="utf-8"))
     pre_tool_use = settings["hooks"]["PreToolUse"]
 
+    # The Bash matcher entry must contain the git push lint hook.
     bash_entry = None
     for entry in pre_tool_use:
         if entry["matcher"] == "Bash":

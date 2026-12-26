@@ -1,3 +1,5 @@
+"""Pure decisions for the local merge gate."""
+
 from __future__ import annotations
 
 import dataclasses

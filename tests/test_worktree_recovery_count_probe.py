@@ -1,3 +1,5 @@
+"""Recovery must treat an undetermined commit count as 'has commits', not 'none'."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -29,6 +31,8 @@ def _fault(monkeypatch: pytest.MonkeyPatch, match) -> list[list[str]]:
 
 
 def _recovery_count(branch: str):
+    # Fault only the recovery site's count (``<merge-base>..<branch>``), not the
+    # reset guard's (which counts ``..<local sha>``).
     return lambda c: c[:3] == ["git", "rev-list", "--count"] and c[-1].endswith(f"..{branch}")
 
 
@@ -36,7 +40,7 @@ def test_recovery_failed_count_keeps_partial_work_branch_without_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    _init_repo(repo)  # no origin
     branch = "agent/issue-2-recovery-count"
     tip = _seed_diverged_branch(repo, branch)
 
@@ -56,7 +60,7 @@ def test_recovery_failed_count_keeps_partial_work_leftover_worktree(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     repo = tmp_path / "repo"
-    _init_repo(repo)
+    _init_repo(repo)  # no origin
     branch = "agent/issue-6-recovery-count-wt"
     info = create_worktree(repo, branch, base_ref="HEAD")
     (info.path / "work.txt").write_text("partial\n", encoding="utf-8")

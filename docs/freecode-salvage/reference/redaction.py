@@ -29,6 +29,8 @@ _SECRET_PATTERNS = [
 
 
 def scrub(value: Any, *, _path: tuple[str, ...] = ()) -> Any:
+    """Return a JSON-safe copy with secret-bearing fields and strings redacted."""
+
     if isinstance(value, Mapping):
         out: dict[str, Any] = {}
         for key, item in value.items():

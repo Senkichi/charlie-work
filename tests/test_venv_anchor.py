@@ -1,3 +1,11 @@
+"""Tests for charlie_work.venv_anchor — interpreter-anchored editable-.pth guard.
+
+Everything is built from tmp_path fixtures. ``prefix`` is passed explicitly in
+every test except the ``prefix=None`` cases, which monkeypatch ``sys.prefix``/
+``sys.base_prefix`` instead of touching the real interpreter. No network, no
+subprocesses, no real venv is required.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -9,6 +17,7 @@ from charlie_work.venv_anchor import VenvAnchorResult, verify_interpreter_anchor
 
 
 def _make_venv(root: Path) -> Path:
+    """Create ``<root>/.venv/Lib/site-packages`` and return the venv path."""
     venv = root / ".venv"
     site_packages = venv / "Lib" / "site-packages"
     site_packages.mkdir(parents=True)
@@ -24,6 +33,11 @@ def _write_pyproject(root: Path, sources_toml: str = "") -> None:
         '[project]\nname = "fake-project"\nversion = "0.0.0"\n' + sources_toml,
         encoding="utf-8",
     )
+
+
+# ---------------------------------------------------------------------------
+# 1. Clean case
+# ---------------------------------------------------------------------------
 
 
 def test_clean_pth_targets_ok(tmp_path: Path) -> None:
@@ -49,6 +63,11 @@ def test_clean_pth_targets_ok(tmp_path: Path) -> None:
     assert isinstance(result, VenvAnchorResult)
 
 
+# ---------------------------------------------------------------------------
+# 2. Poisoned case — the incident shape
+# ---------------------------------------------------------------------------
+
+
 def test_poisoned_pth_target_is_violation(tmp_path: Path) -> None:
     root = tmp_path / "checkout"
     root.mkdir()
@@ -70,6 +89,11 @@ def test_poisoned_pth_target_is_violation(tmp_path: Path) -> None:
     assert str(scratch_clone) in result.detail
 
 
+# ---------------------------------------------------------------------------
+# 3. Import lines / comments / blank lines ignored
+# ---------------------------------------------------------------------------
+
+
 def test_import_and_comment_and_blank_lines_ignored(tmp_path: Path) -> None:
     root = tmp_path / "checkout"
     root.mkdir()
@@ -81,6 +105,9 @@ def test_import_and_comment_and_blank_lines_ignored(tmp_path: Path) -> None:
     scratch_clone = tmp_path / "scratchpad" / "unrelated" / "src"
     scratch_clone.mkdir(parents=True)
 
+    # A .pth file whose only "content" lines are non-target lines, plus one
+    # real (clean) target line — the import/comment/blank lines must not be
+    # mistaken for violations or otherwise affect the outcome.
     (site_packages / "_virtualenv.pth").write_text(
         "import _virtualenv\n# a comment describing this file\n\n   \n" + str(root / "src") + "\n",
         encoding="utf-8",
@@ -91,7 +118,15 @@ def test_import_and_comment_and_blank_lines_ignored(tmp_path: Path) -> None:
     assert result.ok is True
     assert result.abstained is False
 
+    # Sanity: if those lines WERE treated as targets they'd resolve to bogus
+    # paths outside any allowed root and should have tripped a violation —
+    # confirm the scratch clone (untouched by this file) plays no role here.
     assert str(scratch_clone) not in result.detail
+
+
+# ---------------------------------------------------------------------------
+# 4. In-venv target is allowed
+# ---------------------------------------------------------------------------
 
 
 def test_target_inside_venv_itself_is_allowed(tmp_path: Path) -> None:
@@ -112,10 +147,16 @@ def test_target_inside_venv_itself_is_allowed(tmp_path: Path) -> None:
     assert result.abstained is False
 
 
+# ---------------------------------------------------------------------------
+# 5. Abstentions
+# ---------------------------------------------------------------------------
+
+
 def test_abstains_when_no_pyproject_above_venv(tmp_path: Path) -> None:
     root = tmp_path / "checkout"
     root.mkdir()
     venv = _make_venv(root)
+    # deliberately no pyproject.toml written at root
 
     result = verify_interpreter_anchored_editables(prefix=venv)
 
@@ -128,12 +169,15 @@ def test_abstains_on_invalid_pyproject_toml(tmp_path: Path) -> None:
     root = tmp_path / "checkout"
     root.mkdir()
     venv = _make_venv(root)
+    # Garbage bytes that tomllib will reject as invalid TOML.
     (root / "pyproject.toml").write_bytes(b"this is [not valid toml =::: \x00\xff")
 
     result = verify_interpreter_anchored_editables(prefix=venv)
 
     assert result.ok is True
     assert result.abstained is True
+    # Detail should surface the exception type raised by tomllib so an
+    # operator can distinguish "no pyproject" from "broken pyproject".
     assert "raised" in result.detail
     assert "Error" in result.detail or "Decode" in result.detail
 
@@ -152,6 +196,11 @@ def test_abstains_when_prefix_none_and_not_in_virtualenv(
     assert "not running inside a virtualenv" in result.detail
 
 
+# ---------------------------------------------------------------------------
+# 6. Relative .pth lines resolve against site-packages
+# ---------------------------------------------------------------------------
+
+
 def test_relative_pth_line_resolves_against_site_packages(tmp_path: Path) -> None:
     root = tmp_path / "checkout"
     root.mkdir()
@@ -160,6 +209,9 @@ def test_relative_pth_line_resolves_against_site_packages(tmp_path: Path) -> Non
     venv = _make_venv(root)
     site_packages = _site_packages(venv)
 
+    # site-packages/../../../src  ==  venv/Lib/site-packages/../../../src
+    # Lib/site-packages -> Lib -> venv -> root, so "../../../src" from
+    # site-packages lands on root/src (three levels up from site-packages).
     relative_line = "../../../src"
     resolved_target = (site_packages / relative_line).resolve()
     assert resolved_target == (root / "src").resolve()
@@ -182,6 +234,8 @@ def test_relative_pth_line_escaping_root_is_violation(tmp_path: Path) -> None:
 
     escape_target = tmp_path / "escaped-sibling"
     escape_target.mkdir()
+    # Compute a relative path from site_packages to the escape target so this
+    # test isn't tied to the exact directory depth of the venv layout.
     import os
 
     relative_line = os.path.relpath(escape_target, site_packages)
@@ -194,7 +248,18 @@ def test_relative_pth_line_escaping_root_is_violation(tmp_path: Path) -> None:
     assert "escape.pth" in result.detail
 
 
+# ---------------------------------------------------------------------------
+# 7. Real-venv smoke test
+# ---------------------------------------------------------------------------
+
+
 def test_real_process_smoke_no_args_never_raises() -> None:
+    """Calling with no args in the real test process must not raise.
+
+    Test-run contexts vary (worktree PYTHONPATH shadowing, non-venv
+    interpreters, etc.), so this deliberately does not assert on ``ok`` —
+    only that the call is well-typed and safe.
+    """
     result = verify_interpreter_anchored_editables()
 
     assert isinstance(result, VenvAnchorResult)

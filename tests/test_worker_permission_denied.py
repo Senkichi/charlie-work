@@ -1,3 +1,5 @@
+"""Issue #2010: headless claude-code worker permissions."""
+
 from __future__ import annotations
 
 import json
@@ -27,6 +29,8 @@ _classify_session_failure = partial(worker_fate.classify_for, "claude-code")
 def _run_check(repo: Path, config: OrchestratorConfig) -> list[tuple[str, bool, str]]:
     out: list[tuple[str, bool, str]] = []
     _check_claude_worker_permissions(lambda n, ok, d, **_: out.append((n, ok, d)), repo, config)
+    # Issue #2836 added a second finding ("claude-code worker tool scope") to
+    # this check's output; these tests see only the permission finding.
     return [(n, ok, d) for (n, ok, d) in out if n == "claude-code worker permissions"]
 
 
@@ -94,11 +98,23 @@ def test_worker_permission_denied_from_log_or_detail(tmp_path: Path) -> None:
     assert not worker_permission_denied(sessions, 7)
 
 
+# Issue #2814 rework round 3: the stream-json tee is the default, so the
+# log-tail check must not read a ``tool_result``'s QUOTE of the denial
+# signature as a denial — event bodies are excluded via
+# ``failure_classifier.signature_match_text``, exactly as in the other
+# log-tail signature matchers.
+
+
 def _stream_json_line(top_level: dict) -> str:
     return json.dumps(top_level)
 
 
 def _quoted_denial_stream_log(quoting_text: str) -> str:
+    """A stream-json log tail whose last line is a huge ``user`` event
+    carrying a ``tool_result`` that merely quotes a denial signature inside a
+    >2KB log (the quote survives into the 2KB byte slice, and — because the
+    slice cuts the line — matches only through the cut fragment before the
+    fix)."""
     tool_result = _stream_json_line(
         {
             "type": "user",
@@ -118,6 +134,9 @@ def _quoted_denial_stream_log(quoting_text: str) -> str:
 
 
 def test_worker_permission_denied_stream_json_quote_not_denied(tmp_path: Path) -> None:
+    """A tee'd stream-json tail quoting 'requires your approval' inside a
+    ``tool_result`` (>2KB log, the quote survives the slice) is NOT a denial —
+    the worker observed a denial, the CLI did not surface one."""
     sessions = tmp_path / "s"
     log = tmp_path / "w.log"
     log.write_text(_quoted_denial_stream_log(DENIAL), encoding="utf-8")
@@ -128,6 +147,8 @@ def test_worker_permission_denied_stream_json_quote_not_denied(tmp_path: Path) -
 def test_worker_permission_denied_stream_json_stderr_denial_is_denied(
     tmp_path: Path,
 ) -> None:
+    """Real-death control: the CLI's own denial surfaced as a plain (merged-
+    stderr) line in the same stream-json log tail still reads as a denial."""
     sessions = tmp_path / "s"
     log = tmp_path / "w.log"
     log.write_text(_quoted_denial_stream_log("") + DENIAL + "\n", encoding="utf-8")
@@ -135,7 +156,24 @@ def test_worker_permission_denied_stream_json_stderr_denial_is_denied(
     assert worker_permission_denied(sessions, 7)
 
 
+# Issue #2814 rework round 4: the REAL shape of a headless denial on a tee'd
+# log is not an error — the CLI ends the session reporting it was denied, with
+# the terminal ``result`` event carrying ``is_error: false`` (and
+# ``permission_denials``), and the assistant's final turn carrying the ask.
+# The strict is_error filter made those denials invisible; both entry points
+# (``worker_permission_denied`` and ``worker_fate.classify_for`` ->
+# ``failure_classifier.classify_failure``) must detect them in permission
+# mode, while a ``tool_result`` that merely quotes the phrase stays excluded.
+
+
 def _real_denial_stream_log(*, carrier: str, pad: int = 0) -> str:
+    """The real headless-denial stream shape, with the denial signature placed
+    by ``carrier``: ``"assistant"`` (the final assistant turn), ``"result"``
+    (the terminal ``is_error: false`` ``result`` event, with
+    ``permission_denials``), or ``"tool_result"`` (a ``user`` tool_result that
+    merely QUOTES the phrase — the negative-control carrier). ``pad`` pads the
+    carrying text so its line exceeds 2KB (when it is the log's last line, the
+    2KB slice then starts INSIDE it — the straddling-window variant)."""
     init = _stream_json_line({"type": "system", "subtype": "init"})
     now_iso = datetime.now(UTC).isoformat()
     assistant_text = "I tried to run the test suite."
@@ -190,6 +228,9 @@ def _real_denial_stream_log(*, carrier: str, pad: int = 0) -> str:
 def test_worker_permission_denied_stream_json_real_result_denial_is_denied(
     tmp_path: Path,
 ) -> None:
+    """Real-shape control (round 4): the terminal ``result`` event carries the
+    ask with ``is_error: false`` and ``permission_denials`` — the real headless
+    denial shape — and must read as a denial on a tee'd log."""
     sessions = tmp_path / "s"
     log = tmp_path / "w.log"
     log.write_text(_real_denial_stream_log(carrier="result"), encoding="utf-8")
@@ -200,6 +241,10 @@ def test_worker_permission_denied_stream_json_real_result_denial_is_denied(
 def test_worker_permission_denied_stream_json_straddling_result_denial_is_denied(
     tmp_path: Path,
 ) -> None:
+    """Real-shape control, straddling-window variant: a >2KB earlier event
+    straddles the 2KB slice (its cut fragment — a benign tool_result — is
+    DROPPED, so its text cannot leak either way), and the terminal result
+    event carrying the ask still reads as a denial for both entry points."""
     sessions = tmp_path / "s"
     log = tmp_path / "w.log"
     init = _stream_json_line({"type": "system", "subtype": "init"})
@@ -234,6 +279,10 @@ def test_worker_permission_denied_stream_json_straddling_result_denial_is_denied
 def test_worker_permission_denied_stream_json_tool_result_quote_stays_excluded(
     tmp_path: Path,
 ) -> None:
+    """Negative control in permission mode: a ``tool_result`` (a ``user``
+    event body) that merely quotes the denial phrase — even with real
+    assistant/result lines present around it — must NOT manufacture a
+    denial when the CLI itself never carried one."""
     sessions = tmp_path / "s"
     log = tmp_path / "w.log"
     line = _stream_json_line(
@@ -261,6 +310,9 @@ def test_worker_permission_denied_stream_json_tool_result_quote_stays_excluded(
 
 
 def test_worker_permission_denied_stream_json_assistant_ask_is_denied(tmp_path: Path) -> None:
+    """The ask riding the assistant's final turn (the other half of the real
+    shape) is admitted in permission mode — and the same turn carrying the
+    phrase does not re-arm a THROTTLE check (strict filter unchanged)."""
     sessions = tmp_path / "s"
     log = tmp_path / "w.log"
     log.write_text(_real_denial_stream_log(carrier="assistant"), encoding="utf-8")

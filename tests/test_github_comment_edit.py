@@ -1,3 +1,5 @@
+"""Tests for ``GitHub.edit_issue_comment`` (issue #3609)."""
+
 from __future__ import annotations
 
 import json

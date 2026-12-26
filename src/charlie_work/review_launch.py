@@ -1,3 +1,13 @@
+"""Reviewer launch functions and the harness dispatch table.
+
+Moved verbatim out of ``workflow.py`` (wave D, D6a). The primitive launchers
+are reached through a lazy ``_wf()`` accessor (``workflow.launch_claude_worker``
+etc.) so patches on the ``workflow`` module's bindings, and conftest
+``wrap_launchers``, still intercept them. The ``_launch_review_*`` functions
+and ``_REVIEW_LAUNCHERS`` itself are reached on *this* module by the host
+launch port's Real (issue #2235 deleted the ``workflow`` re-exports).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -45,6 +55,8 @@ def _launch_review_claude_code(
         materialize_dirs=materialize_dirs,
         review=True,
         head_sha=head_sha,
+        # Force-enabled for reviewers: the structured events.jsonl is needed
+        # for verdict fallback parsing (issue #540) and token/turn monitoring.
         tee_stream_json=True,
         resolved_review_effort=resolved_review_effort,
         max_turns_override=max_turns_override,
@@ -71,6 +83,9 @@ def _launch_review_devin_shell(
     model_override: str | None,
     api_worker_config: ApiWorkerConfig | None,
 ) -> Any:
+    # devin_shell has no notion of review-effort/turn-cap resolution (those
+    # are claude-code CLI concepts -- --effort and --max-turns flags); a
+    # devin-routed reviewer runs with the CLI's own defaults for both.
     return _wf().launch_devin_session(
         pr_number,
         branch,
@@ -107,7 +122,12 @@ def _launch_review_api(
     model_override: str | None,
     api_worker_config: ApiWorkerConfig | None,
 ) -> Any:
-    assert api_worker_config is not None
+    # model_override is deliberately unused here: an api-routed reviewer
+    # always runs the configured provider's pinned model (see
+    # api_worker.launch_api_worker's own model_override=provider.model),
+    # the same as an api-routed worker -- reviewer.model has no effect on
+    # this harness.
+    assert api_worker_config is not None  # only None for a non-api harness
     return _wf().launch_api_worker(
         pr_number,
         branch,
@@ -146,6 +166,13 @@ def _launch_review_opencode(
     model_override: str | None,
     api_worker_config: ApiWorkerConfig | None,
 ) -> Any:
+    # opencode reads the prompt on stdin (prompt_text, like claude-code).
+    # resolved_review_effort is folded into the --model pin as
+    # provider/model#variant (opencode 2.x has no --variant flag);
+    # max_turns_override is ignored -- no such CLI concept, same as
+    # devin-shell. The read-only posture lives in
+    # opencode_review_policy._REVIEWER_CONFIG + the --agent/--server strip and
+    # the --standalone pin, not argv.
     return _wf().launch_opencode_worker(
         pr_number,
         branch,
@@ -165,6 +192,18 @@ def _launch_review_opencode(
     )
 
 
+# Single dispatch table keyed by ``reviewer.harness`` name -- this, not a
+# per-harness if/elif chain, is what ``OrchestratorApp.dispatch_reviews``
+# consumes (issue #1513). Every launcher above shares one keyword-only
+# signature so the call site does not need to know which positional/keyword
+# convention the underlying launch function uses (``launch_claude_worker``/
+# ``launch_api_worker`` take ``prompt_text``; ``launch_devin_session`` takes
+# ``prompt_path``); each returns a record with ``.error``/``.pid``/
+# ``.process_start_time``, which is all the post-launch handling below reads.
+# The assertion is the drift guard: it fails at import time if a harness is
+# ever added to (or removed from) ``harnesses.REVIEWER_HARNESSES`` without a
+# matching entry here, the same pattern ``adapters._ADAPTER_DISPATCHERS``
+# uses for the worker side.
 _REVIEW_LAUNCHERS: dict[str, Callable[..., Any]] = {
     "claude-code": _launch_review_claude_code,
     "devin-shell": _launch_review_devin_shell,

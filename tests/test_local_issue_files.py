@@ -1,3 +1,10 @@
+"""Tests for local_issue_files.py: parse/scan/rewrite of markdown issue files.
+
+Tests that exercise malformed files assert on ``scan_issues``'s return value;
+what a problem *costs* a pass is ``LocalFileGitHub._handle_scan_problems``'s
+policy, tested in test_local_issues.py.
+"""
+
 from __future__ import annotations
 
 import re
@@ -38,6 +45,9 @@ def _issue_text(
     if created:
         content.append(f"created: {created}")
     if not content:
+        # The frontmatter fence regex requires a (possibly blank) line
+        # between the two "---" markers; an empty frontmatter block still
+        # needs that blank line to be present.
         content.append("")
     lines = ["---", *content, "---", body]
     return "\n".join(lines) + "\n"
@@ -45,6 +55,9 @@ def _issue_text(
 
 def _path(tmp_path: Path, name: str = "001_2026-09-17_a.md") -> Path:
     return tmp_path / name
+
+
+# -- 1. Filename selection ---------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -65,7 +78,7 @@ def test_issue_number_from_name(name: str, expected: int | None) -> None:
 def test_scan_issues_skips_a_directory_named_like_an_issue_file(tmp_path: Path) -> None:
     issues_dir = tmp_path / "issues"
     issues_dir.mkdir()
-    (issues_dir / "002_dir.md").mkdir()
+    (issues_dir / "002_dir.md").mkdir()  # a directory, not a file
     (issues_dir / "001_real.md").write_text(_issue_text(title="Real"), encoding="utf-8")
 
     scan = scan_issues(issues_dir)
@@ -74,11 +87,14 @@ def test_scan_issues_skips_a_directory_named_like_an_issue_file(tmp_path: Path) 
     assert scan.problems == ()
 
 
+# -- 2. Parse -----------------------------------------------------------------
+
+
 @pytest.mark.parametrize(
     ("labels_yaml", "expected"),
     [
         ("[bug, automated-ready]", ("bug", "automated-ready")),
-        ("[bug, agent:queued]", ("bug", "agent:queued")),
+        ("[bug, agent:queued]", ("bug", "agent:queued")),  # unquoted-colon form
         ("'agent:queued'", ("agent:queued",)),
         ("[]", ()),
     ],
@@ -128,6 +144,9 @@ def test_parse_title_falls_back_to_file_stem(tmp_path: Path) -> None:
     assert issue.title == "007_2026-09-17_widget"
 
 
+# -- 3. Parse errors ----------------------------------------------------------
+
+
 @pytest.mark.parametrize(
     ("text", "match"),
     [
@@ -142,6 +161,9 @@ def test_parse_title_falls_back_to_file_stem(tmp_path: Path) -> None:
 def test_parse_errors(tmp_path: Path, text: str, match: str) -> None:
     with pytest.raises(IssueFileError, match=re.escape(match)):
         parse_issue_text(text, _path(tmp_path))
+
+
+# -- 4. scan_issues -----------------------------------------------------------
 
 
 def test_scan_issues_excludes_malformed_file_but_keeps_good_ones(tmp_path: Path) -> None:
@@ -190,6 +212,9 @@ def test_scan_issues_is_not_recursive(tmp_path: Path) -> None:
     assert [i.number for i in scan.issues] == [1]
 
 
+# -- 5. rewrite_frontmatter_key -----------------------------------------------
+
+
 def test_rewrite_frontmatter_key_confines_mutation_to_frontmatter() -> None:
     text = (
         "---\n"
@@ -211,6 +236,9 @@ def test_rewrite_frontmatter_key_confines_mutation_to_frontmatter() -> None:
     title_line = next(line for line in step2.splitlines() if line.startswith("title:"))
     assert title_line == 'title: "fix labels: parsing"'
 
+    # Positive control: a naive whole-file substitution DOES corrupt the body
+    # line, proving this fixture is capable of detecting the corruption class
+    # (i.e. the confinement assertion above is not vacuous).
     naive = re.sub(r"(labels:).*", r"\1 [x]", text)
     assert naive.split("---\n", 2)[2] != original_body
 
@@ -282,6 +310,9 @@ def test_rewrite_and_parse_labels_round_trip(tmp_path: Path, labels: tuple[str, 
     assert issue.labels == labels
 
 
+# -- 6. append_comment ---------------------------------------------------------
+
+
 def test_append_comment_preserves_body_and_appends_once_then_twice(tmp_path: Path) -> None:
     text = _issue_text(title="T", body="Original body.")
     path = _path(tmp_path)
@@ -298,6 +329,9 @@ def test_append_comment_preserves_body_and_appends_once_then_twice(tmp_path: Pat
     assert len(issue2.comments) == 2
     assert issue2.comments[1] == "**charlie-work** (2026-09-17T01:00:00Z)\n\nsecond comment"
     assert twice.count(COMMENTS_MARKER) == 1
+
+
+# -- 7. write_text_atomic -------------------------------------------------------
 
 
 def test_write_text_atomic_writes_bytes_verbatim_and_leaves_no_tmp(tmp_path: Path) -> None:

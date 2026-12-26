@@ -1,3 +1,14 @@
+"""The selected metric's detail on History: headline, window drawers, chart data.
+
+``render_head`` is the headline ("PRs merged: 315 in the last 7 days up 28% vs prior")
+with the takeaway sentence from ``takeaways.py`` verbatim beneath it and the caveats in
+words. ``render_lower`` is the "By repo" / "By reason" bar drawers over the whole window
+plus the coverage note. ``chart_entry`` is the data ``history-chart.js`` draws from; every
+number in it is pre-formatted here (``history_model.fmt_value``) so the page and the
+script cannot disagree about units. There is one block of each per metric and
+``history.js`` shows the selected one. Pure; every dynamic value is escaped.
+"""
+
 from __future__ import annotations
 
 import statistics
@@ -12,7 +23,7 @@ from .now_fmt import esc, repo_url, short_repo, slug
 from .routes import routed
 
 LIFECYCLE_ISSUE = "#2226"
-MAX_ROWS = 8
+MAX_ROWS = 8  # bars per drawer; the rest are counted in a note
 ERROR_DETAIL = {
     "data": "a stored row it reads is malformed",
     "takeaway": "its takeaway could not be computed",
@@ -26,6 +37,7 @@ def _lifecycle(metric_id: str) -> bool:
 
 
 def flag_notes(card: Card) -> tuple[str, ...]:
+    """The honest caveats, as words (never colour alone)."""
     notes = []
     if card.approx:
         notes.append(
@@ -39,6 +51,7 @@ def flag_notes(card: Card) -> tuple[str, ...]:
 
 
 def stats_text(card: Card) -> str:
+    """``median 39m · p90 2.1h · n 162`` for a duration with samples, else ""."""
     if card.stats is None:
         return ""
     n, median, p90 = card.stats
@@ -52,6 +65,7 @@ def _local_day(ts: str, tz: tzinfo | None) -> str:
 
 
 def coverage_note(series: Series, tz: tzinfo | None) -> str:
+    """Each source's own coverage start, earliest first, plus where the data ends early."""
     spans = sorted(series.repo_coverage.items(), key=lambda kv: (kv[1][0], kv[0]))
     if not spans:
         return '<p class="cov-note">No source covers this metric yet.</p>'
@@ -79,6 +93,7 @@ def _sentence(text: str) -> str:
 
 
 def render_head(card: Card, range_key: str, error_kind: str = "internal") -> str:
+    """The headline block for one metric (hidden until ``history.js`` selects it)."""
     name = esc(card.name)
     head = _open("mhead", card, "head")
     if card.state == "error":
@@ -100,6 +115,7 @@ def render_head(card: Card, range_key: str, error_kind: str = "internal") -> str
     bad = ' data-bad="1"' if card.bad else ""
     num = fmt_value(card.value, card.unit)
     if card.prs is not None:
+        # "<prs> PRs (<value> attempts)": distinct PRs lead the headline (issue #2476).
         num = f"{fmt_value(card.prs, card.unit)} PRs ({num} attempts)"
     sentences = [_sentence(n) for n in flag_notes(card)]
     if card.stats is not None:
@@ -121,12 +137,18 @@ def _part_key(child: Series, head: Series) -> str:
 
 
 def _cause_key(child: Series, head: Series) -> str:
+    """The category of a ``<head>.cause.<x>`` series: the cause label alone."""
     prefix = f"{head.name}.cause."
     key = child.name[len(prefix) :] if child.name.startswith(prefix) else child.name
     return key.replace("_", " ")
 
 
 def _children(metric: MetricData) -> tuple[Series | None, list[Series], list[Series]]:
+    """Split a metric's children: ``(prs companion, category series, cause series)``.
+
+    ``<head>.prs`` is the distinct-PR companion, not a category (issue #2476);
+    ``<head>.cause.<x>`` children are the cause breakdown axis; everything else
+    is a plain category of the headline's count."""
     head = metric.headline
     prs: Series | None = None
     parts: list[Series] = []
@@ -142,6 +164,7 @@ def _children(metric: MetricData) -> tuple[Series | None, list[Series], list[Ser
 
 
 def repo_rows(card: Card, head: Series) -> list[tuple[str, float]]:
+    """``(repo, window value)`` per repo, largest first; repos with nothing are left out."""
     rows = []
     for repo, pts in head.per_repo.items():
         value = summarize(pts, card.summary, head.samples.get(repo, ()))
@@ -153,6 +176,7 @@ def repo_rows(card: Card, head: Series) -> list[tuple[str, float]]:
 def _category_rows(
     card: Card, children: list[Series], key: Callable[[Series], str]
 ) -> list[tuple[str, float]]:
+    """``(category, window value)`` per child series, largest first."""
     rows = []
     for child in children:
         value = summarize(child.points, card.summary)
@@ -162,11 +186,13 @@ def _category_rows(
 
 
 def part_rows(card: Card, metric: MetricData) -> list[tuple[str, float]]:
+    """``(category, window value)`` per category of a category metric, largest first."""
     _, parts, _ = _children(metric)
     return _category_rows(card, parts, lambda c: _part_key(c, metric.headline))
 
 
 def cause_rows(card: Card, metric: MetricData) -> list[tuple[str, float]]:
+    """``(cause, window value)`` per ``.cause.*`` child (issue #2476), largest first."""
     _, _, causes = _children(metric)
     return _category_rows(card, causes, lambda c: _cause_key(c, metric.headline))
 
@@ -182,6 +208,7 @@ def _bar_row(label: str, value: float, top: float, unit: str, first: bool) -> st
 
 
 def _repo_label(repo: str, known: frozenset[str]) -> str:
+    """A registry repo links to its drill-down; any other source is plain text."""
     url = routed(repo_url(repo)) if repo in known else None
     name, full = esc(short_repo(repo)), esc(repo)
     if url is None:
@@ -203,6 +230,7 @@ def _drawer(title: str, rows: list[tuple[str, float]], labels: list[str], unit: 
 
 
 def render_lower(card: Card, metric: MetricData, known: frozenset[str], tz: tzinfo | None) -> str:
+    """The window drawers and coverage note for one metric (hidden until selected)."""
     lower = _open("mlower", card, "lower")
     if card.state != "ok":
         return f"{lower}</div>"
@@ -243,6 +271,7 @@ def _cells(points: tuple[Point, ...], index: dict[str, int], unit: str) -> list[
 
 
 def chart_entry(card: Card, metric: MetricData, grid: tuple[str, ...]) -> dict:
+    """What ``history-chart.js`` draws for one metric over the bucket grid ``grid``."""
     if card.state != "ok":
         word = "Not instrumented yet" if card.state == "missing" else "Could not be drawn"
         return {"chart": "none", "msg": word}
@@ -271,6 +300,8 @@ def chart_entry(card: Card, metric: MetricData, grid: tuple[str, ...]) -> dict:
             r: c for r, pts in sorted(head.per_repo.items()) if (c := _cells(pts, index, unit))
         },
         "parts": {_part_key(s, head): c for s in parts if (c := _cells(s.points, index, unit))},
+        # Issue #2476 companions: distinct PRs per bucket (``prs``) and the
+        # cause breakdown (``causes``), keyed by the cause label alone.
         "prs": _cells(prs.points, index, unit) if prs is not None else [],
         "causes": {_cause_key(s, head): c for s in causes if (c := _cells(s.points, index, unit))},
     }

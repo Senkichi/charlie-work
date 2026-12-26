@@ -1,3 +1,5 @@
+"""``memory/*.md`` bounds and escapes (issue #3117)."""
+
 from __future__ import annotations
 
 import sys
@@ -30,11 +32,13 @@ def test_write_list_read_delete_round_trip(tmp_path: Path) -> None:
     assert read_memory(fdir, "decomp").value == "the plan\n"
     assert delete_memory(fdir, "decomp").ok
     assert list_memory(fdir) == ("facts",)
+    # Deleting an absent file is a clean no-op.
     assert delete_memory(fdir, "decomp").ok
     assert not read_memory(fdir, "decomp").ok
 
 
 def test_non_utf8_memory_read_is_an_error_value(tmp_path: Path) -> None:
+    """A non-UTF-8 memory file is an error value, not a UnicodeDecodeError raise."""
     fdir = _foreman(tmp_path)
     (fdir / "memory").mkdir()
     (fdir / "memory" / "binary.md").write_bytes("note\n".encode("utf-16"))
@@ -60,6 +64,7 @@ def test_count_bound_refused_but_rewrite_ok(tmp_path: Path) -> None:
     result = write_memory(fdir, "one-too-many", "x")
     assert not result.ok
     assert str(MAX_MEMORY_FILES) in result.error
+    # Rewriting an existing file still fits.
     assert write_memory(fdir, "m00", "y").ok
 
 
@@ -87,6 +92,7 @@ def test_symlink_inside_memory_escaping_is_refused(tmp_path: Path) -> None:
 
 @pytest.mark.skipif(sys.platform != "win32", reason="junctions are a Windows reparse point")
 def test_memory_junction_escape_is_refused(tmp_path: Path) -> None:
+    """A ``memory/`` junction resolving outside the foreman dir refuses every name."""
     fdir = _foreman(tmp_path)
     outside = tmp_path / "outside-mem"
     outside.mkdir()

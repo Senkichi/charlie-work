@@ -1,3 +1,5 @@
+"""CI helper scripts for the sharded ``Tests`` aggregate (DD-4)."""
+
 from __future__ import annotations
 
 import json
@@ -20,7 +22,7 @@ durations = load_script_module(
 def _shards(*conclusions: str | None) -> list[tuple[str, str | None]]:
     n = len(conclusions)
     return [(f"Tests shard {i}/{n}", c) for i, c in enumerate(conclusions, start=1)] + [
-        ("Lint", "failure"),
+        ("Lint", "failure"),  # non-shard jobs are ignored
     ]
 
 
@@ -34,6 +36,9 @@ def _decide(jobs, **kw):
     }
     base.update(kw)
     return verdict.decide(jobs, **base)
+
+
+# --------------------------------------------------------------------------- verdict
 
 
 def test_all_shards_success_passes() -> None:
@@ -76,6 +81,7 @@ def test_cancelled_gate_cancels() -> None:
 
 
 def test_failed_gate_does_not_fail_tests() -> None:
+    # The gate is its own required check; Tests only needs its uploaded collection.
     assert (
         _decide(_shards("success", "success", "success"), gate_result="failure").verdict == "pass"
     )
@@ -136,6 +142,9 @@ def test_verdict_cli_unreadable_jobs_fails_closed(tmp_path: Path, capsys) -> Non
     assert capsys.readouterr().out.splitlines()[0] == "verdict=fail"
 
 
+# --------------------------------------------------------------------------- annotations
+
+
 def _failing_junit(n: int, classname: str = "tests.test_x.TestA") -> str:
     cases = "".join(
         f'<testcase classname="{classname}" name="test_{i}">'
@@ -183,10 +192,13 @@ def test_annotations_cli_writes_summary_and_exits_zero(
     assert "2 failed test(s)" in summary.read_text(encoding="utf-8")
 
 
+# --------------------------------------------------------------------------- durations
+
+
 def test_merge_keeps_fresh_values_from_every_shard() -> None:
     baseline = {"a": 1.0, "b": 2.0}
-    shard1 = {"a": 1.5, "b": 2.0}
-    shard2 = {"a": 1.0, "b": 2.5, "c": 3.0}
+    shard1 = {"a": 1.5, "b": 2.0}  # re-timed a
+    shard2 = {"a": 1.0, "b": 2.5, "c": 3.0}  # re-timed b, new c
     assert durations.merge(baseline, [shard1, shard2]) == {"a": 1.5, "b": 2.5, "c": 3.0}
 
 

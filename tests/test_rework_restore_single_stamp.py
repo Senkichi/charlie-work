@@ -1,3 +1,7 @@
+"""A Rework launch stamps ``redispatch_at`` once; the dead-session restore of
+that same Worker must not stamp it again, so one launch-and-death cycle is not
+a no-op."""
+
 from __future__ import annotations
 
 import dataclasses
@@ -90,11 +94,13 @@ def test_one_launch_and_one_death_is_not_a_no_op(tmp_path: Path) -> None:
     (paths.prs / f"pr-{PR}" / "rework-prompt.md").write_text("Fix the issues", encoding="utf-8")
     app = OrchestratorApp(tmp_path, paths, config, gh)
 
+    # Launch: the real Rework dispatch stamps redispatch_at once.
     _dispatch(app)
     entry = load_state(paths.state_file)["issues"][str(ISSUE)]
     assert entry["status"] == "dispatched"
     assert len(entry["redispatch_at"]) == 1
 
+    # Death: the dead-session restore of that Worker, an ordinary crash.
     worker = WorkerView(
         adapter_kind="devin",
         issue_number=ISSUE,
@@ -123,4 +129,5 @@ def test_one_launch_and_one_death_is_not_a_no_op(tmp_path: Path) -> None:
     entry = load_state(paths.state_file)["issues"][str(ISSUE)]
     assert entry["status"] == "rework_requested"
     assert len(entry["worker_death_at"]) == 1
+    # One attempt, one death: no no-op may be recorded.
     assert len(entry["redispatch_at"]) == 1, entry["redispatch_at"]

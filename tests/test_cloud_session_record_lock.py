@@ -1,3 +1,5 @@
+"""Every writer of the cloud session record takes the record's advisory lock."""
+
 from __future__ import annotations
 
 import threading

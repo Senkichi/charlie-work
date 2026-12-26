@@ -1,3 +1,20 @@
+"""Pure decision stages of the **Merge path**.
+
+Five functions, each fed by one gather step and each a pure function of its
+arguments: no clock, no ``gh``, no state file, no config object beyond the
+``MergePathConfig`` slice. Effects run between the stages in a thin shell; two
+stages (admission, branch) are called a second time with the result of an
+effect the first call requested (the carry-forward refetch, the branch sync).
+
+    decide_admission -> decide_branch -> decide_readiness -> decide_merge
+                                                         \\-> decide_accounting
+
+Every rule below was transcribed from ``OrchestratorApp.merge_ready``; the
+comments name the lane or issue that motivated it so a later edit can see what
+it would undo. ADR-0003 (merge-queue hand-off) invariants are pinned in
+``decide_merge`` / ``decide_accounting`` and their table tests.
+"""
+
 from __future__ import annotations
 
 from dataclasses import asdict, replace
@@ -50,17 +67,36 @@ from .rules import (
 
 _SYNC_STRATEGIES = frozenset({"front_of_train", "broadcast"})
 _CARRY_FORWARD_FROM_REVOKE = "stale_head_pending_carry_forward"
+# Revocations reconcile made ON PURPOSE: the missing label is not a failed
+# hand-off, so it must not climb the failed-attempt counter or raise the
+# "label failed to apply" alarm. ("not_approved" is absent: it already keeps
+# can_merge False.)
 _SELF_REVOKE_REASONS = frozenset({_CARRY_FORWARD_FROM_REVOKE, MERGEQUEUE_WEDGED_REVOKE})
 SYNC_STRATEGIES = _SYNC_STRATEGIES
 
 
+# --------------------------------------------------------------------------- #
+# Gather guards: the one definition of "does this stage need that fact"
+# --------------------------------------------------------------------------- #
+# A gather step reads a fact only when the stage below would consume it; the
+# predicates live here, next to the stage, so a guard cannot drift from the
+# decision it feeds (the stage raises FactNotGathered if it ever does).
+
+
 def is_head_moved(verdict: VerdictFact, live_head_sha: str | None) -> bool:
+    """The approved head is unknown or differs from the live head."""
     reviewed = verdict.reviewed_head_sha
     return reviewed is None or live_head_sha != reviewed
 
 
 def needs_carry_forward(verdict: VerdictFact, live_head_sha: str | None) -> bool:
+    """``AdmissionFacts.carry_forward`` is consumed: approved, head moved, live head known."""
     return verdict.approved and is_head_moved(verdict, live_head_sha) and bool(live_head_sha)
+
+
+# --------------------------------------------------------------------------- #
+# Stage 1: admission
+# --------------------------------------------------------------------------- #
 
 
 def decide_admission(
@@ -69,6 +105,18 @@ def decide_admission(
     observed_carry_forward: bool = False,
     preview_unknown_live_head_proceeds: bool = False,
 ) -> Admission:
+    """Skip / not-found / re-review / proceed, from the PR's persisted and live facts.
+
+    ``observed_carry_forward`` is the second-call argument: the approval head
+    was carried forward (and the PR refetched), so the head-moved check is not
+    repeated -- this bounds the stage to one extra call and matches today's
+    behaviour on a refetch race.
+
+    ``preview_unknown_live_head_proceeds`` reproduces the legacy dry-run, which
+    skips the carry-forward check (and so proceeds) when the live head is
+    unknown, where the live path re-reviews. Only the preview driver sets it;
+    it disappears with the preview flips.
+    """
     persisted = f.persisted
     if persisted is not None and persisted.status == "merged":
         return Admission(kind=PlanKind.SKIP)
@@ -78,6 +126,8 @@ def decide_admission(
     label = f.config.mergequeue_label
     prior_status = persisted.status if persisted is not None else None
     reverted = bool(label and prior_status == "mergequeue" and label not in f.live_labels)
+    # A reconcile-recorded stale-head or wedged revocation is a self-revocation;
+    # a "not_approved" revocation already keeps can_merge False (issue #1402).
     revoked_reason = persisted.mergequeue_revoked_reason if persisted is not None else None
     self_revoked = bool(reverted and revoked_reason in _SELF_REVOKE_REASONS)
     base = Admission(
@@ -103,6 +153,8 @@ def decide_admission(
     elif preview_unknown_live_head_proceeds:
         return base
 
+    # Head moved and not carried forward: re-review (issue #833 escalation
+    # gate -- an escalated PR is told to re-review but nothing is stamped).
     escalated = f.pr_escalated or f.issue_escalated
     dispatch_enabled = f.config.review_dispatch_enabled
     return replace(
@@ -117,12 +169,28 @@ def decide_admission(
     )
 
 
+# --------------------------------------------------------------------------- #
+# Stage 2: branch gate
+# --------------------------------------------------------------------------- #
+
+
 def branch_precheck(f: BranchFacts) -> tuple[BranchGate | None, bool, bool]:
+    """Conflict and train-head stages: ``(stop_gate, merge_conflict, sync_failed)``.
+
+    The first stage of ``decide_branch``, exposed so a gather step can stop
+    before the reads the later stages need (a conflict or a non-head PR returns
+    before any base-currency read, as the legacy body did). ``train_head=None``
+    with no ``train_head_param`` means "no other head", so a caller that has
+    not yet listed PRs gets the conflict and param stops only.
+    """
     adm = f.admission
     strategy = f.config.update_branch_strategy
     sync_failed = False
     merge_conflict = False
 
+    # Issue #2900: past the conflict lane's rework cap on the head it
+    # escalated at, the pair is on agent:human-needed and nothing downstream
+    # is reachable without a head move or an operator act -- see rules.py.
     if f.conflict_cap_stop:
         return (
             BranchGate(
@@ -158,6 +226,7 @@ def branch_precheck(f: BranchFacts) -> tuple[BranchGate | None, bool, bool]:
                 True,
                 False,
             )
+        # Any other status -- including "escalated" (issue #776) -- routes.
         merge_conflict = True
         sync_failed = True
 
@@ -174,6 +243,13 @@ def branch_precheck(f: BranchFacts) -> tuple[BranchGate | None, bool, bool]:
 
 
 def decide_branch(f: BranchFacts, sync: SyncOutcome | None = None) -> BranchGate:
+    """Conflict / train-head / branch-sync / stale-base gate.
+
+    ``sync=None`` is the first call: when a branch sync is needed the result
+    carries ``request_sync=True`` and no further verdict. The shell performs
+    the sync, re-gathers, and calls again with the :class:`SyncOutcome`.
+    Unapproved PRs short-circuit (none of these reads ever ran for them).
+    """
     adm = f.admission
     if not adm.approved:
         return BranchGate(kind=StageKind.PROCEED, admission=adm)
@@ -196,6 +272,8 @@ def decide_branch(f: BranchFacts, sync: SyncOutcome | None = None) -> BranchGate
         sync_failed = True
 
     if sync is None and not sync_failed and gated and strategy in _SYNC_STRATEGIES:
+        # Already-queued PRs suppress OUR sync (Aviator owns the branch) but
+        # still pass through the freshness gate below (ADR-0003).
         if not already_in_mergequeue:
             if f.should_update_branch is None:
                 raise FactNotGathered("should_update_branch is needed before a branch sync")
@@ -242,7 +320,19 @@ def _not_train_head(adm: Admission, merge_conflict: bool) -> BranchGate:
     )
 
 
+# --------------------------------------------------------------------------- #
+# Stage 3: readiness
+# --------------------------------------------------------------------------- #
+
+
 def decide_readiness(f: ReadinessFacts) -> Readiness:
+    """Cross-PR revert, readiness-no-CI stall, infra remediation, gate inputs.
+
+    ``kind`` is REQUEST_REWORK for a stall and RERUN_OR_ESCALATE for an
+    eligible infra failure. Live treats the stall as terminal; it treats infra
+    as terminal only if the remediation helper returns a result, and otherwise
+    continues with ``dataclasses.replace(readiness, kind=StageKind.PROCEED)``.
+    """
     branch = f.branch
     approved = branch.admission.approved
     cfg = f.config
@@ -279,6 +369,8 @@ def decide_readiness(f: ReadinessFacts) -> Readiness:
     )
     stall = stall_window and f.issue_status not in CHECK_ROUTE_EXCLUDED_STATUSES
 
+    # Infra remediation: the janitor's sole-blocker predicate in this lane's
+    # vocabulary (issue #1912). Pending checks are deliberately not excluded.
     infra_eligible = not (
         (not approved and cfg.require_approved_review)
         or sync_failed
@@ -334,7 +426,18 @@ def decide_readiness(f: ReadinessFacts) -> Readiness:
     )
 
 
+# --------------------------------------------------------------------------- #
+# Stage 4: merge plan
+# --------------------------------------------------------------------------- #
+
+
 def decide_merge(readiness: Readiness, holds: HoldFacts) -> MergePlan:
+    """Self-merge / hand-off / human-merge / rework-route / hold, after de-escalation.
+
+    ``holds`` is gathered after the stage-3 effects, so the escalation flags
+    are the post-de-escalation ones. The escalated hold leaves
+    ``gate.can_merge`` untouched (#840 / #777b): it only blocks the actions.
+    """
     cfg = holds.config
     gate = readiness.gate
     can_merge = gate.can_merge
@@ -351,8 +454,15 @@ def decide_merge(readiness: Readiness, holds: HoldFacts) -> MergePlan:
         raise FactNotGathered("merge_hold is needed: a mergequeue hand-off is possible")
     merge_hold = read_merge_hold and holds.merge_hold is True
     merge_hold_unavailable = read_merge_hold and holds.merge_hold_unavailable
+    # Issue #2763: a human's outstanding request-changes holds a merge AND a
+    # hand-off -- unlike ``merge_hold`` it is not gated on the queue label.
     human_block = human_block_gate(enter, holds)
 
+    # Issue #2743: the projected same-head queue-revert count and cap verdict,
+    # counted only when this pass would attempt the re-add (a held pass is a
+    # a hold, not an Aviator revert). The cap gate itself holds only on a
+    # merge pass -- should_merge, no escalated hold -- so a held PR never
+    # caps and is never routed to rework by the queue cap.
     re_add_pending = mergequeue_re_add_pending(readiness, holds)
     requeue = requeue_gate(readiness, holds, re_add_pending=re_add_pending)
     requeue_capped = requeue.capped
@@ -362,6 +472,9 @@ def decide_merge(readiness: Readiness, holds: HoldFacts) -> MergePlan:
     action_merge = enter and not label and not human_block.held
     action_human_merge = human_hold and can_merge and should_merge and not escalated_merge_hold
 
+    # ``int()``: legacy coerced the persisted counter (a hand-edited state file).
+    # Both rework routes require ``not can_merge``, so the counter is read only
+    # then; a malformed counter on a mergeable PR must not raise (#2206).
     threshold = cfg.failed_attempt_alarm
     debounced = False
     if threshold > 0 and not can_merge:
@@ -380,6 +493,8 @@ def decide_merge(readiness: Readiness, holds: HoldFacts) -> MergePlan:
         and holds.issue_status not in CONFLICT_ROUTE_EXCLUDED_STATUSES
         and debounced
     )
+    # The hand-off-failed exclusion in today's check-failure guard is implied:
+    # a failed hand-off needs can_merge, and this route needs not can_merge.
     check_failure_rework = (
         not merge_conflict
         and not readiness.cross_pr_revert_detected
@@ -445,6 +560,8 @@ def decide_merge(readiness: Readiness, holds: HoldFacts) -> MergePlan:
         human_block=human_block.blocked,
         human_block_unavailable=human_block.unavailable,
         human_block_source=human_block.source,
+        # A re-apply while the label is still reverted must not reset the
+        # counter (ADR-0003): the revert is what keeps it climbing.
         reset_failed_attempts_on_hand_off=not adm.mergequeue_label_reverted,
         holds=frozenset(held),
         conflict_rework=conflict_rework,
@@ -455,6 +572,11 @@ def decide_merge(readiness: Readiness, holds: HoldFacts) -> MergePlan:
     )
 
 
+# --------------------------------------------------------------------------- #
+# Stage 5: accounting
+# --------------------------------------------------------------------------- #
+
+
 def _frozen(data: Mapping[str, Any]) -> Mapping[str, Any]:
     return MappingProxyType(dict(data))
 
@@ -462,6 +584,13 @@ def _frozen(data: Mapping[str, Any]) -> Mapping[str, Any]:
 def decide_accounting(
     plan: MergePlan, results: EffectResults, facts: AccountingFacts
 ) -> Accounting:
+    """Failed-attempt counter, alarm, mergequeue stamps and events.
+
+    ``facts`` is gathered inside the state lock after the merge, because
+    ``deadline_spent`` must be read after the irreversible effect (C6). A
+    hand-off never writes "merged" and never yields ``merge_succeeded``; only
+    ``results.merge_output`` does (ADR-0003).
+    """
     readiness = plan.readiness
     gate = readiness.gate
     adm = readiness.branch.admission
@@ -483,6 +612,8 @@ def decide_accounting(
     threshold = cfg.failed_attempt_alarm
     counts = (approved and not can_merge and not readiness.pending_only) or handoff_failed
     if not facts.deadline_spent and counts:
+        # Coerced only on this path: a malformed counter on a pass that resets
+        # or carries it must not raise (#2206).
         attempts = int(facts.locked.failed_attempts) + 1
         if threshold > 0:
             attempts = min(attempts, threshold + 1)
@@ -529,6 +660,12 @@ def decide_accounting(
         else:
             since, head_sha = facts.locked.mergequeue_since, facts.locked.mergequeue_head_sha
 
+    # Issue #2743 (review round 1): the requeue ledger advances only when this
+    # pass engaged the queue cycle -- a re-add was attempted (the hand-off
+    # effect ran and reported its outcome) or the cap gate itself refused one
+    # at the crossing/post-cap pass. A held pass (merge-hold, escalated or
+    # human-merge hold, should_merge=False) observes the reverted label but
+    # stays flat: no re-add, no climb, no cap event.
     re_add_wanted = (
         plan.action_hand_off
         or results.mergequeue_label_applied is not None

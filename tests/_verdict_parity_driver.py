@@ -1,3 +1,6 @@
+"""Driver for ``test_verdict_parity.py``: runs one scenario through both Verdict
+entry points and flattens each outcome to ``path -> value`` for comparison."""
+
 from __future__ import annotations
 
 import json
@@ -30,7 +33,7 @@ from charlie_work.paths import runtime_paths
 from charlie_work.state import load_state, save_state, state_lock
 from charlie_work.workflow import ORCHESTRATOR_COMMENT_MARKER, OrchestratorApp
 
-ISSUE = 7
+ISSUE = 7  # the PR number and the issue number: the Local path keys a record by its issue
 BRANCH = "agent/issue-7-x"
 PROVENANCE = "fresh_llm_review"
 
@@ -43,6 +46,11 @@ class _Missing:
 MISSING = _Missing()
 
 
+# ---------------------------------------------------------------------------
+# Scenarios
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class Scenario:
     name: str
@@ -50,8 +58,12 @@ class Scenario:
     summary: str = "Add a regression test for the new branch."
     required_changes: tuple[str, ...] = ()
     provenance: str = PROVENANCE
+    # The packet (pr.json + diff.patch) the reviewer read: pinned to the live
+    # head ("live-head"), an older head ("stale"), or absent ("none").
     packet: str = "live-head"
-    reviewed_head: str = "none"
+    reviewed_head: str = "none"  # "none" | "live" | "packet"
+    # prs[7] before the call. ``prior_head``: "none" (first verdict), "older"
+    # (the head has advanced since the last verdict) or "same" (it has not).
     pr_status: str = "reviewing"
     prior_count: int = 0
     prior_head: str = "none"
@@ -62,23 +74,31 @@ class Scenario:
     comment: bool = False
     post_verdict_comment: bool = True
     allow_stale_head: bool = False
-    rescue_attempted: bool = False
+    rescue_attempted: bool = False  # prs[7].rescue_attempted already set before the call
     verdict_source: str | None = None
     session_metrics: tuple[tuple[str, Any], ...] | None = None
+    # (path, value) pairs asserted on BOTH outcomes, so a scenario cannot pass by
+    # both entry points failing for a reason other than the one it names.
     expect: tuple[tuple[str, Any], ...] = ()
-    expect_remote: tuple[tuple[str, Any], ...] = ()
-    expect_local: tuple[tuple[str, Any], ...] = ()
+    # Per-side pins, for scenarios where the two paths differ by declaration.
+    expect_remote: tuple[tuple[str, Any], ...] = ()  # record_review
+    expect_local: tuple[tuple[str, Any], ...] = ()  # record_local_review
 
 
 @dataclass(frozen=True)
 class Diff:
     scenario: str
     path: str
-    remote: Any
-    local: Any
+    remote: Any  # the PR path (record_review)
+    local: Any  # the Local path (record_local_review)
 
     def __str__(self) -> str:
         return f"[{self.scenario}] {self.path}: record_review={self.remote!r} record_local_review={self.local!r}"
+
+
+# ---------------------------------------------------------------------------
+# Driving the two entry points
+# ---------------------------------------------------------------------------
 
 
 @dataclass
@@ -86,8 +106,8 @@ class _Repo:
     root: Path
     older_head: str
     head: str
-    diff_text: str
-    older_diff_text: str
+    diff_text: str  # the live head's diff against main
+    older_diff_text: str  # the older head's diff against main
 
 
 def _make_repo() -> _Repo:
@@ -113,6 +133,16 @@ _REPO_TEMPLATES: dict[_git_templates.EnvKey, _Repo] = {}
 
 
 def _repo_template() -> _Repo:
+    """The one ``_make_repo`` build per (process, git environment).
+
+    Every caller drives the identical history (``main`` plus one branch with
+    two commits), so the ~12-subprocess build is paid once and each consumer
+    copies the result (``_fresh_repo``). Keyed by
+    ``_git_templates.env_fingerprint()`` like the registry's shapes: a repo
+    built under a different ``GIT_*`` environment is never handed to the call
+    phase (the issue-#2565 rule ``_git_templates`` documents).
+    ``CI_FLEET_TEST_REUSE=off`` forces the fresh build.
+    """
     if not _git_templates.reuse_enabled():
         return _make_repo()
     key = _git_templates.env_fingerprint()
@@ -123,6 +153,14 @@ def _repo_template() -> _Repo:
 
 
 def _fresh_repo() -> _Repo:
+    """A per-caller ``shutil.copytree`` of ``_repo_template()`` (~0.5 s -> ~0.05 s).
+
+    The Local path uses ``root`` as its app/checkout directory and writes into
+    it (issue files, ``.var`` state, ``ci-fleet.toml``), so every caller gets
+    its own tree; the template stays pristine. Copies share commit SHAs --
+    fine here because no caller pushes, fetches or merges between two of these
+    repos.
+    """
     template = _repo_template()
     root = new_repo_root()
     shutil.copytree(template.root, root, dirs_exist_ok=True)
@@ -130,6 +168,17 @@ def _fresh_repo() -> _Repo:
 
 
 def warm_repo_template() -> None:
+    """Build ``_repo_template()`` during fixture setup, not a test's call phase.
+
+    ``_fresh_repo`` builds the ~12-subprocess template on the first call in each
+    pytest process (~0.5 s on the CI host). xdist scheduling and shard
+    splits decide which worker pays that per-process cost, and the test ledger
+    samples call time only (issue #3188). ``_isolate_git_env``'s GIT_CONFIG_*
+    trio is function-scoped, so it is applied here for the module-setup build to
+    land under the call-phase fingerprint -- the issue-#2565 rule
+    ``_git_templates`` documents. ``CI_FLEET_TEST_REUSE=off`` makes
+    ``_repo_template`` per-call, leaving nothing to warm.
+    """
     if not _git_templates.reuse_enabled():
         return
     with pytest.MonkeyPatch.context() as patch:
@@ -150,6 +199,7 @@ def _prior_head_sha(scenario: Scenario, repo: _Repo) -> str | None:
 
 
 def _seed(app: OrchestratorApp, scenario: Scenario, repo: _Repo, *, local: bool) -> None:
+    """Seed prs[7]/issues[7]; the same fields on both paths, plus the Local marker."""
     record: dict[str, Any] = {
         "number": ISSUE,
         "issue_number": ISSUE,
@@ -184,6 +234,7 @@ def _write_packet(app: OrchestratorApp, scenario: Scenario, repo: _Repo) -> None
     (pr_dir / "pr.json").write_text(
         json.dumps({"number": ISSUE, "headRefOid": packet_head}), encoding="utf-8"
     )
+    # The packet holds the diff of the head it was built for.
     packet_diff = repo.diff_text if scenario.packet == "live-head" else repo.older_diff_text
     (pr_dir / "diff.patch").write_text(packet_diff, encoding="utf-8")
 
@@ -243,6 +294,8 @@ def _remote_app(scenario: Scenario, repo: _Repo, root: Path) -> tuple[Orchestrat
         }
     ]
     gh.diffs[ISSUE] = repo.diff_text
+    # The commit the external-findings window is bounded by (``before``); the
+    # external comment below is dated before it, so it falls inside the window.
     gh.commits[repo.head] = {
         "parents": [],
         "commit": {"committer": {"date": "2020-06-01T00:00:00Z"}},
@@ -279,10 +332,16 @@ def _label_names(issue: dict[str, Any]) -> frozenset[str]:
     return frozenset(names)
 
 
+# ---------------------------------------------------------------------------
+# Outcome extraction and normalisation
+# ---------------------------------------------------------------------------
+
 _TS_KEY = re.compile(r"(_at|_ts|_since)$")
 
 
 def _normalise(value: Any, *, root: Path, extra_roots: tuple[Path, ...] = ()) -> Any:
+    """Transport-only normalisation: timestamps become ``"<set>"``; absolute paths
+    under a scratch root become ``"<path>"``. Nothing else is touched."""
     if isinstance(value, dict):
         out: dict[str, Any] = {}
         for key, item in value.items():
@@ -313,6 +372,8 @@ def _flatten(prefix: str, value: Any, out: dict[str, Any]) -> None:
 
 
 def _events_since(state_path: Path, before: int) -> list[dict[str, Any]]:
+    """Events emitted by the call, from the unbounded ``events.db`` (a superset of
+    the capped ``state.json`` ring: ``lifecycle_transition`` lands only there)."""
     return query_events(state_path)[before:]
 
 
@@ -390,7 +451,7 @@ def _collect(
     out: dict[str, Any] = {}
     data = dict(result.data or {})
     for key in ("decision_path",):
-        data.pop(key, None)
+        data.pop(key, None)  # absolute path: transport
     data["rework_path"] = bool(data.get("rework_path"))
     out["result.ok"] = result.ok
     out["result.message"] = _normalise(result.message, root=root, extra_roots=extra)
@@ -400,7 +461,7 @@ def _collect(
     _flatten("issue", issue, out)
     pr_record = dict(state["prs"].get(str(ISSUE)) or {})
     for seed_only in ("branch", "baseRefName"):
-        pr_record.pop(seed_only, None)
+        pr_record.pop(seed_only, None)  # seeded on the Local path only; the call rewrites neither
     pr_record.pop("decision_path", None)
     _flatten("pr_record", _normalise(pr_record, root=root, extra_roots=extra), out)
 
@@ -436,6 +497,8 @@ def _collect(
     else:
         out["decision_file"] = MISSING
     out["rework_prompt"] = (pr_dir / "rework-prompt.md").is_file()
+    # The prompt itself is rendered from a per-path template and legitimately
+    # differs; the dispatch note is not.
     note = pr_dir / "rework-dispatch-note.txt"
     out["rework_dispatch_note"] = (
         _normalise(note.read_text(encoding="utf-8"), root=root, extra_roots=extra)
@@ -456,6 +519,8 @@ def _run_remote(scenario: Scenario, repo: _Repo, start_labels: frozenset[str]) -
     _seed(app, scenario, repo, local=False)
     _write_packet(app, scenario, repo)
     labels_before = start_labels
+    # Replay the parking edge ``_parked_issue`` applied on the Local path, so the
+    # issue's event chain (which ``lifecycle_transition.from_state`` reads) matches.
     transition(gh, app.config.labels, ISSUE, "local_work_ready", state_path=app.paths.state_file)
     gh.labels_added.clear()
     gh.labels_removed.clear()
@@ -513,6 +578,14 @@ _FAKE_CI_FLEET = Path("ci-fleet")
 
 
 def _pin_worker_selection(*roots: Path) -> None:
+    """Pin the worker test-selection answer so the Events carry no host detail.
+
+    ``selection_wrapper.worker_selection`` reports why it cannot wrap the test
+    command; with no executable the detail names ``sys.executable``, which differs
+    per host. An executable that exists (patched, as ``test_selection_wrapper.py``
+    does) plus the repo's own ``enabled = false`` kill switch gives the same
+    deterministic ``worker_test_selection_disabled`` answer everywhere.
+    """
     for root in roots:
         (root / "ci-fleet.toml").write_text(
             "[test_selection]\nenabled = false\n", encoding="utf-8"
@@ -520,6 +593,7 @@ def _pin_worker_selection(*roots: Path) -> None:
 
 
 def run_both(scenario: Scenario) -> tuple[dict[str, Any], dict[str, Any]]:
+    """The scenario through ``record_review`` and ``record_local_review``."""
     repo = _fresh_repo()
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(selection_wrapper, "ci_fleet_executable", lambda: _FAKE_CI_FLEET)

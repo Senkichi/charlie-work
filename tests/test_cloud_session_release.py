@@ -1,4 +1,10 @@
 # ruff: noqa: F811  (the imported fixtures are re-bound as test parameters)
+"""The release process, ``watch --release-only``, and the lock on the session record.
+
+The fleet starts this process when it reaps a watcher whose session never finished
+(``tests/test_cloud_session_reap.py``). It, the watcher and the next attempt's watcher
+all write the record of that session.
+"""
 
 from __future__ import annotations
 
@@ -311,6 +317,9 @@ def test_release_arguments_are_refused_outside_release_mode(tmp_path: Path) -> N
     assert exit_info.value.code == 2
 
 
+# --- the record is serialised across its writers ----------------------------------
+
+
 def test_a_newer_attempts_record_saved_while_the_release_writes_is_not_overwritten(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -425,6 +434,8 @@ def test_a_record_that_is_locked_too_long_leaves_the_release_unfinished(
     assert watch.MARK_WATCHER_ERROR in log_file.read_text(encoding="utf-8")
 
 
+# --- the fire token never reaches the release process's children ----------------------
+
 TOKEN_ENV = "TOKEN_ENV_PLACEHOLDER"
 
 
@@ -434,6 +445,7 @@ def _holds_token(env: object) -> bool:
 
 @pytest.fixture
 def git_envs(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """The environment every branch removal is given."""
     seen: list[object] = []
 
     def delete_branch(repo: Path, branch: str, *, env: object = None) -> bool:

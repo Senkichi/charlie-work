@@ -1,3 +1,14 @@
+"""Loopback-only, read-only HTTP server for the fleet dashboard (ADR-0008).
+
+``make_server`` builds (never starts) the server and returns a ``ServerError`` value on
+a config problem (non-loopback host, bind failure). ``run_server`` starts the collector
+thread(s) plus the accept loop and blocks until a stop ``Event`` is set. The server never
+writes fleet state and never calls GitHub: Now reads ``ReadModel``; History reads
+``dashboard.db`` read-only through the per-(tab, range) ``HistoryCache``; the drill-downs
+(``server_drill``) read ``dashboard.db`` and, for one loop pass, one registered events.db,
+both read-only.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -58,11 +69,17 @@ _STATIC_TYPES = {
 
 @dataclass(frozen=True)
 class ServerError:
+    """Returned (not raised) by ``make_server`` when the server cannot be built."""
+
     message: str
 
 
 @dataclass(frozen=True)
 class DashboardSources:
+    """Injected data sources: the collector pass, the optional rollup pass, the
+    ``dashboard.db`` History reads (None: History says the rollup is not available), and the
+    fleet registry's repos (the loop-pass drill-down opens one of their events.db files)."""
+
     collect: Collect
     rollup: RollupRun | None = None
     history_db: Path | None = None
@@ -70,6 +87,7 @@ class DashboardSources:
 
 
 def default_sources(fleet_dir_override: str | None, collector_interval: float) -> DashboardSources:
+    """Real fleet sources (read-only collector + alarm leaves, and the rollup)."""
     from .. import layout
     from .alarm_feed import loop_pass_findings
     from .now_collect import collect_sources_read
@@ -120,6 +138,8 @@ def _utcnow() -> datetime:
 
 
 class _App:
+    """Per-server state the handler reads (set on the httpd instance)."""
+
     def __init__(
         self,
         holder: ReadModel,
@@ -144,6 +164,7 @@ class _Handler(SecureHandler):
     def app(self) -> _App:
         return self.server.app  # type: ignore[attr-defined]
 
+    # -- plumbing ---------------------------------------------------------
     def _send(self, status: int, body: bytes, ctype: str, extra: dict[str, str] | None = None):
         self.send_response(status)
         self.send_header("Content-Type", ctype)
@@ -151,7 +172,7 @@ class _Handler(SecureHandler):
         for key, value in (extra or {}).items():
             self.send_header(key, value)
         self.end_headers()
-        if self.command != "HEAD":
+        if self.command != "HEAD":  # HEAD carries the headers (incl. length), never a body
             self.wfile.write(body)
 
     def _text(self, status: int, text: str, extra: dict[str, str] | None = None) -> None:
@@ -163,9 +184,11 @@ class _Handler(SecureHandler):
     def _json(self, payload: Any, status: int = 200) -> None:
         self._send(status, json.dumps(payload).encode("utf-8"), "application/json")
 
+    # -- dispatch ---------------------------------------------------------
     def _guard(self) -> bool:
+        """DNS-rebinding defence: only our own loopback Host values pass."""
         if self.headers.get("Host", "") not in self.app.allowed_hosts:
-            self.close_connection = True
+            self.close_connection = True  # never read a body from an unvetted peer
             self._text(421, "misdirected request")
             return False
         return True
@@ -221,14 +244,14 @@ class _Handler(SecureHandler):
             self._html(drilled[1], drilled[0])
         elif path.startswith("/api/"):
             self._text(404, "not found")
-        else:
+        else:  # every other unknown page is the house-style 404, with nav and skip link
             self._html(not_found_page(state), 404)
 
     def do_GET(self) -> None:  # noqa: N802
         try:
             self._route()
         except (ConnectionError, TimeoutError):
-            raise
+            raise  # an aborted peer: logged as one line by the server's handle_error
         except Exception as exc:  # noqa: BLE001 - a render bug is a 500, never a dropped socket
             log.exception("dashboard request failed: %s %s", self.command, self.path)
             self._html(
@@ -240,8 +263,10 @@ class _Handler(SecureHandler):
     do_HEAD = do_GET  # noqa: N815 - same routes, no body (see ``_send``)
 
     def _history(self, params: dict[str, list[str]], state: ModelState, *, fragment: bool) -> None:
+        """One range, every tab (the tab dots need all four), each from the cache."""
         tab = pick_tab((params.get("tab") or [None])[0])
         range_key = pick_range((params.get("range") or [None])[0])
+        # the same registry the /repo drill admits, so a drawer link never 404s
         known = frozenset(f.repo for f in state.model.freshness) if state.model else frozenset()
         results = {key: self.app.history.get(key, range_key) for key in TAB_KEYS}
         render = render_region if fragment else render_history
@@ -270,8 +295,11 @@ class _Handler(SecureHandler):
         self._send(200, data, _STATIC_TYPES.get(suffix, "application/octet-stream"))
 
     def _method_not_allowed(self) -> None:
-        if not self._guard():
+        if not self._guard():  # Host check BEFORE touching the body
             return
+        # Drain a small body so closing does not RST the socket before the client reads the
+        # 405 (observed on Windows); a larger one just gets the connection cut. The socket
+        # timeout bounds a body that never arrives.
         try:
             length = int(self.headers.get("Content-Length") or 0)
         except ValueError:
@@ -291,6 +319,7 @@ def make_server(
     *,
     clock: Callable[[], datetime] = _utcnow,
 ) -> DashboardServer | ServerError:
+    """Bind (but do not serve) the dashboard; config problems come back as values."""
     if not _is_loopback_host(config.host):
         return ServerError(
             f"dashboard.host {config.host!r} is not loopback; the dashboard has no auth "
@@ -311,6 +340,7 @@ def make_server(
 
 
 def run_server(server: DashboardServer, stop: threading.Event) -> None:
+    """Start the collector thread(s) and serve until ``stop`` is set, then shut down."""
     start_workers(
         server.holder,
         stop,

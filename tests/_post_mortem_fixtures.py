@@ -1,3 +1,11 @@
+"""Shared fixtures for the ``tests/test_post_mortem_*.py`` siblings (issue #1567).
+
+Moved verbatim out of ``tests/test_post_mortem.py``: the ``WorkerView``
+builder, the sessions.db fixture wrappers around ``make_sessions_db`` (the
+real-schema helper in ``_sessions_db_fixtures``), the ``OrchestratorConfig``
+builder, and the shared ``_NOW`` instant.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime
@@ -34,6 +42,9 @@ def _make_worker(
 
 
 def _node_to_row(spec: tuple | list) -> dict[str, Any]:
+    """Convert a ``(role, content, created_at)`` or ``(role, content, created_at, extra)``
+    tuple into the row-dict format used by ``make_sessions_db``.
+    """
     role, content, created_at = spec[0], spec[1], spec[2]
     row: dict[str, Any] = {"role": role, "content": content, "created_at": created_at}
     if len(spec) > 3:
@@ -51,6 +62,13 @@ def _build_sessions_db(
     created_at: str | int = "2026-07-11T11:56:00",
     nodes: tuple[tuple, ...] | list[tuple] = (),
 ) -> None:
+    """Build a fixture sessions.db using the shared real-schema helper.
+
+    ``nodes`` entries are ``(role, content, created_at)`` or
+    ``(role, content, created_at, extra)`` where ``extra`` is a dict merged
+    into the ``chat_message`` JSON blob (e.g. ``tool_calls`` on an
+    assistant node, ``tool_call_id`` on a tool-result node).
+    """
     make_sessions_db(
         db_path,
         session_id=session_id,
@@ -68,6 +86,9 @@ def _insert_session_row(
     created_at: str,
     nodes: list[tuple[str, str, str]] = (),
 ) -> None:
+    """Insert an additional session row and its message_nodes into an existing
+    fixture sessions.db created by ``_build_sessions_db``.
+    """
     make_sessions_db(
         db_path,
         session_id=session_id,

@@ -1,3 +1,17 @@
+"""Launch contracts for ``scripts/hook-python.sh`` and ``.claude/hooks/session-start.sh``.
+
+The launcher is what every tracked ``.claude/settings.json`` hook now goes
+through: it picks ``.venv/Scripts/python.exe`` (Windows host) before
+``.venv/bin/python`` (Linux/macOS, Claude Code on the web) and fails OPEN
+with a stderr note when neither exists. The SessionStart hook runs
+``uv sync --all-extras`` only when ``CLAUDE_CODE_REMOTE=true``; that gate is
+the one thing keeping it away from the live orchestrator venv on the host.
+
+Everything runs under bash, the way the harness runs hook commands. The
+PreToolUse cwd-drift tests mirror ``test_stop_hook_command_survives_cwd_drift``
+in ``test_worker_stop_gate_hook_command.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -49,6 +63,7 @@ def _run_bash(
 
 
 def _copy_launcher(root: Path) -> Path:
+    """Place a copy of the launcher at ``root/scripts/`` so it resolves ``root/.venv``."""
     dest = root / "scripts" / _LAUNCHER.name
     dest.parent.mkdir(parents=True)
     shutil.copyfile(_LAUNCHER, dest)
@@ -61,6 +76,11 @@ def _fake_interpreter(path: Path, label: str) -> None:
     path.chmod(0o755)
 
 
+# ---------------------------------------------------------------------------
+# scripts/hook-python.sh
+# ---------------------------------------------------------------------------
+
+
 @pytest.mark.skipif(
     sys.platform == "win32",
     reason="fake interpreters are shell scripts; Windows can't exec one named python.exe "
@@ -70,6 +90,11 @@ def _fake_interpreter(path: Path, label: str) -> None:
     ("present", "expected"),
     [
         (("Scripts/python.exe", "bin/python"), "Scripts/python.exe"),
+        # The solo-layout params are kept on purpose (ci-fleet redundancy
+        # report, issue #3076): the both-present param's unique coverage is
+        # the tie-break ORDERING. Each single-file layout asserts that
+        # layout resolves with the other ABSENT -- the layout a real host's
+        # venv actually carries (Windows: only Scripts/, POSIX: only bin/).
         (("bin/python",), "bin/python"),
         (("Scripts/python.exe",), "Scripts/python.exe"),
     ],
@@ -123,6 +148,8 @@ def test_launcher_fails_open_without_a_venv(tmp_path):
 
 
 def test_launcher_runs_this_checkouts_venv(tmp_path):
+    """Real launch, on whatever platform the suite runs on: the interpreter the
+    launcher execs is this checkout's venv, whichever layout it has."""
     _require_repo_venv()
     proc = _run_bash(
         f"bash {shlex.quote(_LAUNCHER.as_posix())} -c "
@@ -136,9 +163,17 @@ def test_launcher_runs_this_checkouts_venv(tmp_path):
     assert Path(proc.stdout.strip()) == (REPO_ROOT / ".venv").resolve()
 
 
+# ---------------------------------------------------------------------------
+# .claude/hooks/session-start.sh
+# ---------------------------------------------------------------------------
+
+
 def _run_session_start(
     tmp_path: Path, remote: str | None
 ) -> tuple[subprocess.CompletedProcess[str], Path]:
+    """Run a copy of the hook against a throwaway root with ``uv`` stubbed as a
+    bash function (takes precedence over PATH on every platform), so no real
+    sync ever runs. Returns the process and the stub's marker file."""
     root = tmp_path / "project"
     hook = root / ".claude" / "hooks" / _SESSION_START.name
     hook.parent.mkdir(parents=True)
@@ -167,6 +202,8 @@ def test_session_start_syncs_all_extras_from_the_repo_root_in_cloud(tmp_path):
     proc, marker = _run_session_start(tmp_path, "true")
 
     assert proc.returncode == 0, proc.stderr
+    # The stub writes relative to its cwd, so the marker's location proves the
+    # hook cd'd to the repo root (two levels above .claude/hooks/).
     assert marker.exists(), "uv was not invoked with CLAUDE_CODE_REMOTE=true"
     assert marker.read_text(encoding="utf-8").strip() == "sync --all-extras"
 
@@ -182,6 +219,11 @@ def test_settings_json_session_start_runs_this_hook_anchored():
     assert commands == ['bash "$CLAUDE_PROJECT_DIR/.claude/hooks/session-start.sh"']
 
 
+# ---------------------------------------------------------------------------
+# PreToolUse hooks launch from a drifted cwd
+# ---------------------------------------------------------------------------
+
+
 def _pre_tool_use_commands() -> list[tuple[str, str]]:
     settings = json.loads(_SETTINGS_PATH.read_text(encoding="utf-8"))
     return [
@@ -193,6 +235,7 @@ def _pre_tool_use_commands() -> list[tuple[str, str]]:
 
 
 def _strip_fail_open(command: str) -> str:
+    """Drop the ``|| true`` crash net so a launch failure is visible, not masked."""
     stripped = command.strip()
     assert stripped.endswith("|| true"), command
     return stripped.removesuffix("|| true").strip()
@@ -204,6 +247,10 @@ def _strip_fail_open(command: str) -> str:
     ids=[f"{m}:{c.split()[-3]}" for m, c in _pre_tool_use_commands()],
 )
 def test_pre_tool_use_hook_launches_from_drifted_cwd(tmp_path, matcher, command):
+    """A cwd that is not the project dir and has no ``.venv`` -- the drifted
+    worktree shape. With the crash net removed the hook must still launch
+    through the anchored launcher and allow a harmless call; the cwd-relative
+    form is run first as a positive control that the drift is real."""
     _require_repo_venv()
     drifted_cwd = tmp_path / "drifted-worktree"
     drifted_cwd.mkdir()

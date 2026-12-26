@@ -1,3 +1,12 @@
+"""One REST/ETag open-issues read per pass (issue #2443).
+
+Parity: REST-mapped issues equal what gh's GraphQL dialect printed for the same
+issues. Call counting: ``issue_list`` makes zero GraphQL calls, however many
+label queries a pass runs, and an unchanged repo's second pass costs only 304s
+(real ``HttpAdapter`` + ``FileEtagCache`` over a scripted server). Failure and
+kill switch both restore the GraphQL path.
+"""
+
 from __future__ import annotations
 
 import hashlib
@@ -78,6 +87,7 @@ def test_parity_with_the_graphql_dialect() -> None:
                 2, labels={"nodes": [_gql_label("agent:queued", "ready"), _gql_label("bug")]}
             ),
         ),
+        # body None: GraphQL's body is "" where REST sends null.
         (_rest_issue(3, body=None), _graphql_node(3, body="")),
         (
             _rest_issue(4, user={"login": "dependabot[bot]", "node_id": "B_dep", "type": "Bot"}),
@@ -102,6 +112,9 @@ def test_label_filter_is_and_and_case_insensitive() -> None:
 
 
 class _Server:
+    """Scripted REST server: paged ``issues`` with ETags, 304 on a matching
+    ``If-None-Match``, and a counter for every request class."""
+
     def __init__(self, items: list[dict[str, Any]], per_page: int = 100) -> None:
         self.items = items
         self.per_page = per_page
@@ -158,6 +171,7 @@ def _github_over(server: _Server, tmp_path: Path):
 
 def _items() -> list[dict[str, Any]]:
     items = [_rest_issue(n, labels=[_rest_label("agent:queued")]) for n in range(1, 151)]
+    # PR rows share the endpoint; they must be dropped.
     items.insert(3, _rest_issue(900, pull_request={"url": "x"}))
     items.insert(120, _rest_issue(901, pull_request={"url": "x"}))
     items.append(_rest_issue(902, labels=[_rest_label("other")]))
@@ -174,11 +188,11 @@ def test_pass_makes_zero_graphql_issue_lists_and_paginates(tmp_path: Path) -> No
     again = gh.issue_list(["agent:queued"])
 
     assert [i["number"] for i in queued] == list(range(1, 151))
-    assert len(everything) == 151
+    assert len(everything) == 151  # 150 + #902, PRs dropped
     assert [i["number"] for i in other] == [902]
-    assert again is queued
+    assert again is queued  # per-pass cache still answers repeats
     assert server.graphql == 0
-    assert server.full == 2
+    assert server.full == 2  # 153 rows -> two pages, fetched once for the whole pass
 
 
 def test_unchanged_repo_second_pass_costs_only_304s(tmp_path: Path) -> None:
@@ -186,7 +200,7 @@ def test_unchanged_repo_second_pass_costs_only_304s(tmp_path: Path) -> None:
     gh = _github_over(server, tmp_path)
     first = gh.issue_list(["agent:queued"])
 
-    gh.invalidate_list_cache()
+    gh.invalidate_list_cache()  # next pass
     second = gh.issue_list(["agent:queued"])
     gh.issue_list(["other"])
 
@@ -298,10 +312,10 @@ def test_rest_failure_is_attempted_and_reported_once_per_pass(tmp_path: Path) ->
     gh.issue_list(state="open")
 
     assert attempts_first >= 1
-    assert len(rest_calls) == attempts_first
+    assert len(rest_calls) == attempts_first  # no REST retry for later label queries
     assert fallbacks() == 1
 
-    gh.invalidate_list_cache()
+    gh.invalidate_list_cache()  # next pass tries REST again
     gh.issue_list(["a"])
     assert len(rest_calls) > attempts_first
     assert fallbacks() == 2
@@ -324,7 +338,7 @@ def test_pr_list_with_checks_reads_the_rollup_and_caches_separately(tmp_path: Pa
     gh.pr_list_with_checks()
     gh.pr_list()
 
-    assert len(documents) == 2
+    assert len(documents) == 2  # each variant read once, repeats hit the cache
     plain, with_checks = documents
     assert "statusCheckRollup" not in plain
     assert "statusCheckRollup" in with_checks
@@ -335,6 +349,9 @@ def test_pr_list_with_checks_reads_the_rollup_and_caches_separately(tmp_path: Pa
 def test_broadcast_update_guard_reads_the_rollup_via_pr_list_with_checks(
     tmp_path: Path,
 ) -> None:
+    """#209 wedge guard: the in-flight required-check skip needs the rollup,
+    which only ``pr_list_with_checks`` carries (#2443). If the broadcast call
+    site reverts to ``pr_list()`` the PR is wrongly updated."""
     from _fakes_github import FakeGitHub
     from charlie_work.config import AutoMergeConfig, OrchestratorConfig
     from charlie_work.paths import runtime_paths
@@ -362,7 +379,7 @@ def test_broadcast_update_guard_reads_the_rollup_via_pr_list_with_checks(
 
     class SplitListGitHub(FakeGitHub):
         def pr_list(self):
-            return [dict(row)]
+            return [dict(row)]  # no statusCheckRollup, like the real narrow list
 
         def pr_list_with_checks(self):
             return [{**row, "statusCheckRollup": rollup}]
@@ -382,6 +399,8 @@ def test_broadcast_update_guard_reads_the_rollup_via_pr_list_with_checks(
 
 
 def test_effects_rework_absent_rollup_is_unknown_not_stale_empty_checks() -> None:
+    """#2443: ``pr_list`` rows carry no rollup key. A stale PR with the key
+    absent must not read as ``stale_empty_checks``; a fetched empty rollup must."""
     from datetime import UTC, datetime, timedelta
 
     from charlie_work.config import OrchestratorConfig

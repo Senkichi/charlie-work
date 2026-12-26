@@ -1,3 +1,11 @@
+"""Rule 3 (Worker fate): ``_worktree_still_unsafe`` salvages stranded commits
+before the ``worktree_unsafe`` escalation clears.
+
+Covers both callers of the gate: the operator ``unescalate`` command and the
+mechanical de-escalation sweep. Kept out of test_fix_unescalate.py and
+test_deescalation.py, which are at their file-size ratchet marks.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -34,6 +42,10 @@ def _remote_branch_sha(remote: Path, branch: str) -> str | None:
 
 
 def test_unescalate_worktree_unsafe_local_commits_salvages_then_clears(tmp_path: Path) -> None:
+    """Rule 3: committed-but-unpushed work is published (ff-only push) and the
+    escalation then clears, because the post-salvage re-check is clean.
+    Clearing without the push would let the next worktree reset discard the
+    commits."""
     from _worktree_fixtures import _git
 
     branch = "agent/issue-123-salvage-clear"
@@ -55,10 +67,14 @@ def test_unescalate_worktree_unsafe_local_commits_salvages_then_clears(tmp_path:
 
 
 def test_unescalate_worktree_unsafe_salvage_failure_keeps_label(tmp_path: Path) -> None:
+    """A diverged remote branch cannot be fast-forwarded: salvage is skipped,
+    nothing is pushed, and the ORIGINAL reason keeps the label."""
     from _worktree_fixtures import _git
 
     branch = "agent/issue-123-salvage-diverged"
     app, repo, _wt_path, remote = _stranded_worktree_bed(tmp_path, branch)
+    # A foreign commit lands on origin/<branch>: same object store, so the
+    # remote head is present locally and is NOT an ancestor of the worktree.
     _git(repo, "checkout", "-q", "-b", "other-tip", "main")
     (repo / "other.txt").write_text("foreign work\n", encoding="utf-8")
     _git(repo, "add", "other.txt")
@@ -82,6 +98,8 @@ def test_unescalate_worktree_unsafe_salvage_failure_keeps_label(tmp_path: Path) 
 
 
 def test_unescalate_worktree_unsafe_dry_run_never_clears(tmp_path: Path) -> None:
+    """``--dry-run`` never pushes and never reports a local-commits blocker as
+    cleared: the commits are still only local afterwards."""
     branch = "agent/issue-123-salvage-dry-run"
     app, _repo, _wt_path, remote = _stranded_worktree_bed(tmp_path, branch)
     _seed_stranded_issue(app, branch)
@@ -97,6 +115,8 @@ def test_unescalate_worktree_unsafe_dry_run_never_clears(tmp_path: Path) -> None
 
 
 def test_unescalate_worktree_unsafe_shim_dirt_unchanged(tmp_path: Path) -> None:
+    """Worker-authored dirt is not the stranded case: no salvage is attempted
+    (nothing is pushed), the dirt survives, and the label stays."""
     branch = "agent/issue-123-salvage-dirt"
     app, _repo, wt_path, remote = _stranded_worktree_bed(tmp_path, branch)
     (wt_path / "worker_wip.txt").write_text("uncommitted work\n", encoding="utf-8")
@@ -114,6 +134,8 @@ def test_unescalate_worktree_unsafe_shim_dirt_unchanged(tmp_path: Path) -> None:
 
 
 def test_unescalate_worktree_unsafe_no_origin_parks_then_clears(tmp_path: Path) -> None:
+    """No origin remote: the #1944 archive park stands in for the push. The
+    tip is preserved on ``archive/<branch>-<date>`` before the label clears."""
     from _worktree_fixtures import _git
 
     branch = "agent/issue-123-salvage-park"
@@ -134,6 +156,10 @@ def test_unescalate_worktree_unsafe_no_origin_parks_then_clears(tmp_path: Path) 
 
 
 def test_mechanical_deescalation_salvages_stranded_before_clear(tmp_path: Path) -> None:
+    """Rule 3 on the mechanical path: a ``mechanical`` worktree_unsafe
+    escalation whose worktree holds only committed-but-unpushed work is
+    salvaged (ff-only push) by ``_worktree_still_unsafe`` and only then
+    cleared -- the sweep no longer skips it as ``worktree_still_unsafe``."""
     from _unescalate_fixtures import _stranded_worktree_bed
     from _worktree_fixtures import _git
 

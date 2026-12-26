@@ -1,3 +1,10 @@
+"""Characterization pins for the GitHub reads still reached through the legacy argv edge.
+
+Every case drives the production caller over a real ``GitHub`` client whose transport is
+scripted, so the wire request and caller-visible outcome survive the named-operation
+migration even when the argv spelling underneath them is gone.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -25,13 +32,11 @@ from charlie_work.aggregate_job_heal import _open_prs
 from charlie_work.config import OrchestratorConfig
 from charlie_work.doctor import run_doctor
 from charlie_work.github import (
-    ISSUE_LIST_FIELDS,
-    LABEL_LIST_FIELDS,
-    PR_LIST_FIELDS,
     RECONCILE_ISSUE_FIELDS,
     RECONCILE_PR_FIELDS,
     GitHubError,
 )
+from charlie_work.github_capabilities._field_probes import field_list_probes
 from charlie_work.github_capabilities.issues import get_github_issue_dependencies
 from charlie_work.github_transport import (
     CliCommand,
@@ -41,13 +46,14 @@ from charlie_work.github_transport import (
     RestRequest,
 )
 from charlie_work.github_transport.capability import resolve_capability
+from charlie_work.github_transport.json_read import JsonRead
 from charlie_work.instrumentation import close_db
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.merge_path import gather
 from charlie_work.paths import runtime_paths
 from charlie_work.reconcile import _fetch_issues, _fetch_prs
 from charlie_work.supervise import _self_deploy_state_path
-from charlie_work.workflow import _collect_external_findings, _gh_api_list
+from charlie_work.workflow import _collect_external_findings
 from charlie_work.worktree_closed_reclaim import issue_confirmed_closed
 from charlie_work.worktree_pr_lanes import pr_lane_verdict
 from charlie_work.worktree_pr_lookup import _pr_number_for_head_branch
@@ -58,6 +64,7 @@ _EMPTY_CONNECTION = {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor"
 
 
 def _scripted_github(tmp_path: Path, handler: Any) -> tuple[Any, FakeAdapter, list[str]]:
+    """A real client over *handler*, with the spend label recorded at send time."""
     labels: list[str] = []
 
     def recording(request: Any) -> Any:
@@ -71,6 +78,7 @@ def _scripted_github(tmp_path: Path, handler: Any) -> tuple[Any, FakeAdapter, li
 
 
 def _rest_wire(adapter: FakeAdapter) -> list[tuple[str, str, dict[str, str]]]:
+    """``(method, route, query)`` for REST requests, with the seeded slug abstracted."""
     wire = []
     for (method, route, _body), request in zip(sent(adapter), adapter.api_requests, strict=True):
         if isinstance(request, RestRequest):
@@ -146,6 +154,8 @@ def _doctor_client(tmp_path: Path, graphql_reply: Any) -> tuple[Any, FakeAdapter
     def handler(request: Any) -> Any:
         if isinstance(request, RestRequest) and request.route == f"{_REPO}/labels":
             return ok([{"name": "agent:queued"}])
+        if isinstance(request, RestRequest) and request.route == f"{_REPO}/actions/runs":
+            return ok({"workflow_runs": []})
         if isinstance(request, GraphQLRequest):
             return graphql_reply
         return ok([])
@@ -303,10 +313,10 @@ def test_collect_external_findings_reads_pages_and_a_failed_surface_as_empty(
 
     assert _collect_external_findings(gh, 5) == ["first", "second", "review body"]
     assert _rest_wire(adapter) == [
-        ("GET", f"{_WIRE_REPO}/issues/5/comments", {}),
+        ("GET", f"{_WIRE_REPO}/issues/5/comments", {"per_page": "100"}),
         ("GET", f"{_WIRE_REPO}/issues/5/comments", {"page": "2"}),
-        ("GET", f"{_WIRE_REPO}/pulls/5/reviews", {}),
-        ("GET", f"{_WIRE_REPO}/pulls/5/comments", {}),
+        ("GET", f"{_WIRE_REPO}/pulls/5/reviews", {"per_page": "100"}),
+        ("GET", f"{_WIRE_REPO}/pulls/5/comments", {"per_page": "100"}),
     ]
 
 
@@ -489,16 +499,11 @@ def test_issue_confirmed_closed_inactive_backends(tmp_path: Path, backend: str) 
 def test_doctor_field_list_probes_pass(tmp_path: Path) -> None:
     gh, _adapter, _labels = _doctor_empty_client(tmp_path)
     rows = _doctor_rows(gh)
-    constants = {
-        "ISSUE_LIST_FIELDS": ISSUE_LIST_FIELDS,
-        "PR_LIST_FIELDS": PR_LIST_FIELDS,
-        "LABEL_LIST_FIELDS": LABEL_LIST_FIELDS,
-        "RECONCILE_PR_FIELDS": RECONCILE_PR_FIELDS,
-        "RECONCILE_ISSUE_FIELDS": RECONCILE_ISSUE_FIELDS,
-    }
+    probes = field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS)
 
-    for name, fields in constants.items():
-        passed, detail, _severity = rows[f"gh field list: {name}"]
+    assert len(rows) == len(probes)
+    for constant, fields, _probe in probes:
+        passed, detail, _severity = rows[f"gh field list: {constant}"]
         assert passed is True
         assert detail == f"valid ({len(fields.split(','))} fields)"
 
@@ -508,16 +513,13 @@ def test_doctor_field_list_field_errors_are_named_invalid(tmp_path: Path) -> Non
     gh, _adapter, _labels = _doctor_client(tmp_path, reply)
     rows = _doctor_rows(gh)
 
-    for name in (
-        "ISSUE_LIST_FIELDS",
-        "PR_LIST_FIELDS",
-        "RECONCILE_PR_FIELDS",
-        "RECONCILE_ISSUE_FIELDS",
-    ):
-        passed, detail, _severity = rows[f"gh field list: {name}"]
-        assert passed is False
-        assert detail.startswith("invalid field(s): ")
-    assert rows["gh field list: LABEL_LIST_FIELDS"][0] is True
+    for constant, _fields, probe in field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS):
+        passed, detail, _severity = rows[f"gh field list: {constant}"]
+        if isinstance(probe, JsonRead):
+            assert passed is False
+            assert detail == "invalid field(s): bogus"
+        else:
+            assert passed is True
 
 
 def test_doctor_field_list_non_field_failure_is_not_a_field_error(tmp_path: Path) -> None:
@@ -526,17 +528,14 @@ def test_doctor_field_list_non_field_failure_is_not_a_field_error(tmp_path: Path
     )
     rows = _doctor_rows(gh)
 
-    for name in (
-        "ISSUE_LIST_FIELDS",
-        "PR_LIST_FIELDS",
-        "RECONCILE_PR_FIELDS",
-        "RECONCILE_ISSUE_FIELDS",
-    ):
-        assert rows[f"gh field list: {name}"][:2] == (
-            False,
-            "probe failed (not a field error): gh: Validation Failed (HTTP 422)",
-        )
-    assert rows["gh field list: LABEL_LIST_FIELDS"][0] is True
+    for constant, _fields, probe in field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS):
+        if isinstance(probe, JsonRead):
+            assert rows[f"gh field list: {constant}"][:2] == (
+                False,
+                "probe failed (not a field error): gh: Validation Failed (HTTP 422)",
+            )
+        else:
+            assert rows[f"gh field list: {constant}"][0] is True
 
 
 @pytest.mark.parametrize("authenticated", [True, False], ids=["authenticated", "failure_text"])
@@ -561,20 +560,36 @@ def test_doctor_auth_status_row(
 @pytest.mark.parametrize(
     ("read", "expected_label"),
     [
-        ("fetch_prs", "rest.pulls"),
-        ("open_prs", "rest.pulls"),
-        ("fetch_issues", "rest.issues"),
-        ("issue_comments", "rest.issues"),
-        ("review_bodies", "rest.pulls"),
-        ("inline_comments", "rest.pulls"),
-        ("blocked_by", "rest.issues"),
-        ("head_branch", "gh.pr_list"),
-        ("pr_view", "gh.pr_view"),
-        ("issue_state", "gh.issue_view"),
-        ("doctor_issue_list", "gh.issue_list"),
-        ("doctor_pr_list", "gh.pr_list"),
-        ("auth_status", "gh.auth_status"),
+        ("fetch_prs", "listings"),
+        ("open_prs", "listings"),
+        ("fetch_issues", "listings"),
+        ("issue_comments", "comments"),
+        ("review_bodies", "comments"),
+        ("inline_comments", "comments"),
+        ("blocked_by", "lookups"),
+        ("head_branch", "lookups"),
+        ("pr_view", "lookups"),
+        ("issue_state", "lookups"),
+        ("doctor_issue_list", "diagnostics"),
+        ("doctor_pr_list", "diagnostics"),
+        ("auth_status", "diagnostics"),
     ],
+    # why: collect-only leaf identity is the pre-migration id, not the row's current expectation.
+    ids=(
+        "fetch_prs-rest.pulls",
+        "open_prs-rest.pulls",
+        "fetch_issues-rest.issues",
+        "issue_comments-rest.issues",
+        "review_bodies-rest.pulls",
+        "inline_comments-rest.pulls",
+        "blocked_by-rest.issues",
+        "head_branch-gh.pr_list",
+        "pr_view-gh.pr_view",
+        "issue_state-gh.issue_view",
+        "doctor_issue_list-gh.issue_list",
+        "doctor_pr_list-gh.pr_list",
+        "auth_status-gh.auth_status",
+    ),
 )
 def test_spend_label_today(
     tmp_path: Path,
@@ -598,6 +613,8 @@ def test_spend_label_today(
             )
         if isinstance(request, RestRequest) and request.route == f"{_REPO}/labels":
             return ok([{"name": "agent:queued"}])
+        if isinstance(request, RestRequest) and request.route == f"{_REPO}/actions/runs":
+            return ok({"workflow_runs": []})
         return ok([])
 
     gh, _adapter, labels = _scripted_github(tmp_path, handler)
@@ -608,11 +625,11 @@ def test_spend_label_today(
     elif read == "fetch_issues":
         _fetch_issues(gh)
     elif read == "issue_comments":
-        _gh_api_list(gh, "repos/{owner}/{repo}/issues/5/comments")
+        gh.pr_discussion(5)
     elif read == "review_bodies":
-        _gh_api_list(gh, "repos/{owner}/{repo}/pulls/5/reviews")
+        gh.pr_discussion(5, "reviews")
     elif read == "inline_comments":
-        _gh_api_list(gh, "repos/{owner}/{repo}/pulls/5/comments")
+        gh.pr_discussion(5, "review_comments")
     elif read == "blocked_by":
         get_github_issue_dependencies(gh, 3)
     elif read == "head_branch":
@@ -631,11 +648,8 @@ def test_spend_label_today(
     else:
         raise AssertionError(f"unknown read {read}")
 
-    if read == "doctor_issue_list":
-        assert labels[1] == expected_label
-        assert labels.count(expected_label) == 3
-    elif read == "doctor_pr_list":
-        assert labels[0] == expected_label
-        assert labels.count(expected_label) == 3
+    if read.startswith("doctor_"):
+        probe_count = len(field_list_probes(RECONCILE_PR_FIELDS, RECONCILE_ISSUE_FIELDS))
+        assert labels == [expected_label] * probe_count
     else:
         assert labels == [expected_label]

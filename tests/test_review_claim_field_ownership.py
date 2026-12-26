@@ -1,3 +1,10 @@
+"""Ratchet: hand-written Review claim fields only move into ``review_claim``.
+
+The scan is deliberately syntactic and two-way exact: every literal claim-field
+write outside the owning package is counted, so removing one must lower its
+file's pin in the same change and adding one must be justified where it lands.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -11,11 +18,20 @@ from charlie_work.unescalate_reset_fields import UNESCALATE_PR_RESET_FIELDS
 PACKAGE_ROOT = Path(charlie_work.__file__).resolve().parent
 
 PINNED: dict[str, int] = {
+    # Resume metadata re-stamps the dispatched Reviewer identity.
     "devin_review_resume.py": 3,
+    # The reap compare-and-set writes and clears review_reaped_for; the other
+    # two literals copy review-effort telemetry into session metrics.
     "orchestration/misc_review_verdicts.py": 4,
+    # The operator re-dispatch command resets the attempt count.
     "orchestration/state_operator_commands.py": 1,
+    # The dry-run claim scan report literal names the Reviewer pid field.
     "orchestration/state_review_reap.py": 1,
+    # Issue #3583: measured owner. LaunchAbandoned covers the claim rollback
+    # but not the harness-auth classifier's reset of the three death-streak
+    # counters and turn-limit summary latch, so those four writes remain here.
     "review_harness_auth.py": 4,
+    # The release primitive's six literal None writes.
     "state.py": 6,
 }
 

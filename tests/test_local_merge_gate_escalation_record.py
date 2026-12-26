@@ -1,3 +1,12 @@
+"""The merge gate's Escalation writes the PR record through ``_escalate_issue``.
+
+``_local_merge_error_escalate`` used to hand-write the PR record half
+(``status`` and ``escalation_reason`` only) and pass a free-text
+``merge_alert`` that ``_escalate_issue`` always overwrote with ``"OK"``.
+It now passes ``pr_number=`` so the shared helper writes both halves, the
+same way the Local path Rework cap Escalation already does.
+"""
+
 from __future__ import annotations
 
 import tempfile
@@ -19,6 +28,7 @@ from _local_gate_async_fixtures import (  # noqa: E402
 
 @pytest.fixture
 def lane_repo() -> Path:
+    """Real git repo under the system temp dir (``$GIT_DIR`` path headroom)."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-esc-"))
 
 

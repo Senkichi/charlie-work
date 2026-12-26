@@ -1,3 +1,11 @@
+"""Issue #3247: ``charlie unescalate`` is a durable operator decision at a head.
+
+A reviewer that quotes the phrase "needs a human decision" in order to have it
+removed trips the #1642 marker match. Before the fix, every release of the PR
+ended with the verdict reclassified to ``blocked`` again, with no rework worker
+ever started, until the head moved.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -8,7 +16,7 @@ from charlie_work.unescalate_reset_fields import UNESCALATE_RELEASED_HEAD_KEY
 from charlie_work.workflow import OrchestratorApp
 
 _QUOTING_ITEM = "Correct the PR body: remove the 'needs a human decision' framing."
-_HEAD = "sha-abc123"
+_HEAD = "sha-abc123"  # FakeGitHub's default headRefOid for PR #456
 
 
 def _park_blocked(app: OrchestratorApp) -> None:
@@ -30,6 +38,12 @@ def _park_blocked(app: OrchestratorApp) -> None:
 
 
 def _repark(app: OrchestratorApp, reason: str) -> None:
+    """Re-park the existing PR and issue records for a second ``unescalate``.
+
+    ``_park_blocked`` REPLACES the PR record, which would silently drop the
+    release stamp (and the recorded verdict) the second unescalate is meant
+    to be tested against -- re-park by editing the records in place instead.
+    """
     with state_lock(app.paths.state_file):
         state = load_state(app.paths.state_file)
         state["prs"]["456"]["status"] = "blocked"
@@ -170,6 +184,11 @@ def test_second_unescalate_for_another_reason_clears_the_release(tmp_path: Path)
 
 
 def test_issue_only_unescalate_clears_the_release(tmp_path: Path) -> None:
+    """An unescalate that rewrites only the issue still drops a stale stamp.
+
+    The PR is not stuck, so the lock path leaves its record in place -- the
+    stamp must leave with it anyway.
+    """
     app = _app(tmp_path)
     _park_blocked(app)
     assert app.unescalate(pr_number=456).ok is True
@@ -216,6 +235,8 @@ def test_refused_verdict_does_not_spend_the_release(tmp_path: Path) -> None:
 
 
 def test_plain_request_changes_spends_the_release(tmp_path: Path) -> None:
+    """Accepted limit (#3334): a plain verdict at the released head spends the
+    stamp, so a marker-quoting verdict at the same head parks as ``blocked``."""
     app = _app(tmp_path)
     _park_blocked(app)
     assert app.unescalate(pr_number=456).ok is True

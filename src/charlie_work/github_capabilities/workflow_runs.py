@@ -1,3 +1,5 @@
+"""Workflow-runs capability: named workflow-run operations."""
+
 from __future__ import annotations
 
 from typing import Any, Literal, Protocol, runtime_checkable
@@ -25,6 +27,8 @@ WORKFLOW_RUN_ROW_FIELDS = RUN_LIST_FIELDS + ",headSha"
 
 @runtime_checkable
 class WorkflowRunsLike(Protocol):
+    """Structural interface for workflow-run operations."""
+
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult: ...
 
     def workflow_runs_on_branch(
@@ -43,6 +47,14 @@ class WorkflowRunsLike(Protocol):
 
 
 class WorkflowRuns(CapabilityCollaborator):
+    """Workflow-run capability collaborator.
+
+    Command failures, including refusals such as "already running", come back
+    as ``ok=False`` with GitHub's message in ``error``. A command dry-run
+    comes back as ``ok=True`` without a request. Only an unknown ``command``
+    raises.
+    """
+
     def workflow_run_command(self, run_id: int, command: RunCommand) -> GitHubRunResult:
         try:
             suffix = _SUFFIXES[command]

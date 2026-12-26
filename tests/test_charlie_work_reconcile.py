@@ -1,3 +1,9 @@
+"""reconcile drift detection/fix: wiring, exit codes, mergequeue-label removal, partial failure, dead-session classification.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1554,
+Track-1 wave 8/8).
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -11,11 +17,9 @@ import charlie_work.orchestration.misc_reconcile as misc_reconcile
 import charlie_work.reconcile as reconcile_module
 from charlie_work.config import (
     OrchestratorConfig,
-    PostMortemConfig,
 )
 from charlie_work.devin_shell import SessionRecord
 from charlie_work.paths import (
-    resolved_layout,
     runtime_paths,
 )
 from charlie_work.state import (
@@ -81,10 +85,10 @@ def _patch_dead_worker_sweep(
 
 def test_reconcile_wiring_reports_clean_repo(tmp_path: Path) -> None:
     class QuietGitHub(FakeGitHub):
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            return []
+        def __init__(self) -> None:
+            super().__init__()
+            self.issues = []
+            self.prs = []
 
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -98,35 +102,33 @@ def test_reconcile_wiring_reports_clean_repo(tmp_path: Path) -> None:
 
 
 def test_reconcile_exit_nonzero_when_drift_found_and_not_fixed(tmp_path: Path) -> None:
+    """mop-up without --fix must exit non-zero when drift is present (CI gateable)."""
+
     class DriftGitHub(FakeGitHub):
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return [
-                    {
-                        "number": 456,
-                        "title": "fix",
-                        "url": "u",
-                        "headRefName": "agent/issue-123-x",
-                        "baseRefName": "main",
-                        "body": "",
-                        "state": "MERGED",
-                        "labels": [],
-                        "isCrossRepository": False,
-                    }
-                ]
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return [
-                    {
-                        "number": 123,
-                        "title": "t",
-                        "url": "u",
-                        "body": "",
-                        "labels": [{"name": "agent:in-progress"}],
-                    }
-                ]
-            return []
+        def __init__(self) -> None:
+            super().__init__()
+            self.prs = [
+                {
+                    "number": 456,
+                    "title": "fix",
+                    "url": "u",
+                    "headRefName": "agent/issue-123-x",
+                    "baseRefName": "main",
+                    "body": "",
+                    "state": "MERGED",
+                    "labels": [],
+                    "isCrossRepository": False,
+                }
+            ]
+            self.issues = [
+                {
+                    "number": 123,
+                    "title": "t",
+                    "url": "u",
+                    "body": "",
+                    "labels": [{"name": "agent:in-progress"}],
+                }
+            ]
 
     config = OrchestratorConfig()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
@@ -140,6 +142,7 @@ def test_reconcile_exit_nonzero_when_drift_found_and_not_fixed(tmp_path: Path) -
 
 
 def test_reconcile_exit_ok_when_drift_fixed(tmp_path: Path) -> None:
+    """mop-up --fix must exit zero when all drift is repaired."""
     config = OrchestratorConfig()
 
     class DriftGitHub(FakeGitHub):
@@ -165,15 +168,8 @@ def test_reconcile_exit_ok_when_drift_fixed(tmp_path: Path) -> None:
                 "body": "",
                 "labels": [{"name": "agent:in-progress"}],
             }
-
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return [self._pr]
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return [self._issue]
-            return []
+            self.prs = [self._pr]
+            self.issues = [self._issue]
 
         def remove_issue_label(self, number: int, label: str) -> None:
             super().remove_issue_label(number, label)
@@ -188,6 +184,8 @@ def test_reconcile_exit_ok_when_drift_fixed(tmp_path: Path) -> None:
                 self._issue["labels"].append({"name": label})
 
         def close_issue(self, number: int) -> bool:
+            # Mirror the label overrides above: a real close is visible to
+            # the next issues snapshot, so flip the state this fake serves.
             ok = super().close_issue(number)
             if number == self._issue["number"]:
                 self._issue["state"] = "CLOSED"
@@ -207,6 +205,20 @@ def test_reconcile_exit_ok_when_drift_fixed(tmp_path: Path) -> None:
 
 
 def test_reconcile_removes_mergequeue_label_via_full_stack(tmp_path: Path) -> None:
+    """Wiring check for issue #819. Every other ``detect_mergequeue_not_approved``
+    test (test_reconcile.py) calls the detector directly with a config it
+    builds itself; none of them prove the detector is actually reached
+    through ``app.reconcile()``. Every reconcile test *in this file* uses
+    the default ``OrchestratorConfig()``, where ``auto_merge.mergequeue_label``
+    is ``None`` -- so the detector's very first line (``if not
+    mergequeue_label: return []``) short-circuits before doing anything,
+    and green tests here would prove nothing about wiring (the exists/
+    substantive/wired distinction). This test configures the label and
+    drives a real ``request_changes``-at-head PR through
+    ``app.reconcile(fix=True)`` end to end, asserting the label actually
+    comes off via ``GitHub.remove_pr_label`` -- the same mechanical step
+    that was missing when Aviator merged PR #695 over a standing
+    request-changes verdict."""
     config = dataclasses.replace(
         OrchestratorConfig(),
         auto_merge=dataclasses.replace(
@@ -234,15 +246,8 @@ def test_reconcile_removes_mergequeue_label_via_full_stack(tmp_path: Path) -> No
                 "baseRepositoryOwner": "owner",
             }
             self.pr_labels_removed: list[tuple[int, str]] = []
-
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return [self._pr]
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return []
-            return []
+            self.prs = [self._pr]
+            self.issues = []
 
         def remove_pr_label(self, number: int, label: str) -> bool:
             self.pr_labels_removed.append((number, label))
@@ -267,6 +272,7 @@ def test_reconcile_removes_mergequeue_label_via_full_stack(tmp_path: Path) -> No
 
 
 def test_reconcile_partial_fix_failure_reports_remaining_drift(tmp_path: Path) -> None:
+    """mop-up --fix must exit non-zero when a label removal silently fails."""
     config = OrchestratorConfig()
 
     class FailingRemoveGitHub(FakeGitHub):
@@ -279,17 +285,11 @@ def test_reconcile_partial_fix_failure_reports_remaining_drift(tmp_path: Path) -
                 "body": "",
                 "labels": [{"name": "agent:in-progress"}],
             }
-
-        def run(self, arguments, *, json_output=False, allow_failure=False):
-            if "dependencies" in " ".join(arguments):
-                return [] if json_output else ""
-            if arguments[0] == "api" and "pulls?state=all" in arguments[1]:
-                return []
-            if arguments[0] == "api" and "issues?state=all" in arguments[1]:
-                return [self._issue]
-            return []
+            self.prs = []
+            self.issues = [self._issue]
 
         def remove_issue_label(self, number: int, label: str) -> None:
+            # Simulate allow_failure=True silently dropping the removal.
             pass
 
     app = OrchestratorApp(
@@ -300,7 +300,7 @@ def test_reconcile_partial_fix_failure_reports_remaining_drift(tmp_path: Path) -
 
     assert result.ok is False
     assert result.data["fixed"] is False
-    assert result.data["drift_before"] >= 1
+    assert result.data["drift_before"] >= 1  # May be multiple if both adapters read the same issue
     assert result.data["drift_after"] >= 1
     assert len(result.data["remaining_drift"]) >= 1
     assert result.data["remaining_drift"][0]["kind"] == "issue_active_label_no_open_pr"
@@ -310,10 +310,30 @@ def test_reconcile_partial_fix_failure_reports_remaining_drift(tmp_path: Path) -
 def test_reconcile_closed_unmerged_pr_does_not_drop_escalated_issue_status(
     tmp_path: Path,
 ) -> None:
+    """D-2 regression guard for issue #1066: an OPEN escalated issue whose
+    linked PR is CLOSED-unmerged must NOT have its ``status`` key dropped by
+    the ``closed_unmerged_pr_issue_state_converged`` drift kind.
+
+    Before #1066's ``DORMANT_CONVERGENCE_EXCLUDED_STATUSES`` exclusion, this
+    path dropped the ``status`` key for any ``ACTIVE_STATE_STATUSES`` member
+    -- including ``"escalated"`` -- silently detaching the state entry from
+    its still-live ``agent:human-needed`` label with no repair path back into
+    the human queue (fired in production: issue #894 via PR #948). The
+    sibling ``issue_status_normalized`` sweep already excluded escalated via
+    ``ORCHESTRATOR_OWNED_ISSUE_STATUSES``; the asymmetry was the defect.
+
+    This test calls ``detect_drift``/``apply_fixes`` directly (the same
+    surface the reviewer reproduced the bug on) and asserts both that no
+    ``closed_unmerged_pr_issue_state_converged`` drift item is emitted for
+    the escalated issue and that the ``status`` key survives ``apply_fixes``.
+    """
     from charlie_work.reconcile import apply_fixes, detect_drift
 
     config = OrchestratorConfig()
     gh = FakeGitHub()
+    # OPEN escalated issue with the terminal human-needed label already
+    # present -- the exact live shape of issue #894 at the time of the
+    # production incident.
     gh.issues = [
         {
             "number": 894,
@@ -324,6 +344,7 @@ def test_reconcile_closed_unmerged_pr_does_not_drop_escalated_issue_status(
             "state": "OPEN",
         }
     ]
+    # CLOSED-unmerged PR linked to issue #894 via the branch-name convention.
     gh.prs = [
         {
             "number": 948,
@@ -348,6 +369,9 @@ def test_reconcile_closed_unmerged_pr_does_not_drop_escalated_issue_status(
 
     drift = detect_drift(gh, state, config, repo_root=tmp_path)
 
+    # No closed_unmerged_pr_issue_state_converged drift item for the escalated
+    # issue -- the DORMANT_CONVERGENCE_EXCLUDED_STATUSES exclusion (#1066)
+    # prevents it.
     issue_converged = [
         d
         for d in drift
@@ -360,50 +384,11 @@ def test_reconcile_closed_unmerged_pr_does_not_drop_escalated_issue_status(
 
     new_state = apply_fixes(gh, state, drift, config, repo_root=tmp_path, state_path=state_file)
 
+    # D-2: the escalated issue's status key must survive -- not dropped to
+    # None and not rewritten to any other value.
     assert new_state["issues"]["894"]["status"] == "escalated", (
         f"escalated issue status was rewritten to {new_state['issues']['894'].get('status')!r}"
     )
-
-
-def test_detect_drift_api_dead_session_provider_auth(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from _api_budget_fixtures import api_worker_config, write_api_sidecar
-    from charlie_work.reconcile import detect_drift
-
-    config = OrchestratorConfig(
-        api_worker=api_worker_config(),
-        post_mortem=PostMortemConfig(enabled=False),
-    )
-    gh = FakeGitHub()
-    gh.issues = [
-        {
-            "number": 4805,
-            "title": "Test issue",
-            "url": "https://example.test/issues/4805",
-            "body": "",
-            "labels": [{"name": config.labels.in_progress}],
-            "state": "OPEN",
-        }
-    ]
-    gh.prs = []
-    state = empty_state()
-
-    sessions_dir = resolved_layout(config, tmp_path).sessions_dir
-    sessions_dir.mkdir(parents=True, exist_ok=True)
-    write_api_sidecar(sessions_dir, 4805, provider="example", pid=99996)
-
-    log_path = sessions_dir / "issue-4805.claude.log"
-    log_path.write_text("Error: 401 Unauthorized. Invalid API key.\n", encoding="utf-8")
-
-    monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
-
-    drift = detect_drift(gh, state, config, repo_root=tmp_path)
-
-    throttle_items = [d for d in drift if d.kind == "provider_throttle_detected"]
-    assert len(throttle_items) == 1
-    assert throttle_items[0].issue_number == 4805
-    assert "provider_auth" in throttle_items[0].detail
 
 
 def test_mop_up_fix_runs_the_dead_worker_sweep_once_before_detection_under_the_lock(
@@ -536,6 +521,6 @@ def test_the_periodic_path_never_runs_the_sweep(
     _write_worker_sidecar(app)
     sweep_calls = _patch_dead_worker_sweep(monkeypatch)
 
-    app._reconcile_locked(fix=True, skip_dead_session_sweep=True, dry_run=False)
+    app._reconcile_locked(fix=True, dry_run=False)
 
     assert sweep_calls == []

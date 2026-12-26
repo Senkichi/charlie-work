@@ -1,3 +1,11 @@
+"""Environment sanitization and ``worker_env`` injection: VIRTUAL_ENV
+drop/set, override precedence, and the pytest-xdist cap passthrough.
+
+Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
+Track 1) -- bodies are verbatim relocations; shared helpers live in
+``tests/_claude_adapter_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -25,6 +33,7 @@ def test_launch_claude_worker_injects_worker_env(
     sessions_dir = tmp_path / "sessions"
     _install_fake_create_worktree(monkeypatch, tmp_path)
 
+    # An inherited var must survive the merge; the injected var must appear.
     monkeypatch.setenv("CHARLIE_INHERITED", "inherited-value")
 
     script_path = tmp_path / "env_probe.py"
@@ -57,17 +66,30 @@ def test_launch_claude_worker_injects_worker_env(
 
     assert record.ok
     probe_path = Path(record.worktree_path) / "env-probe.txt"
+    # Injected var present AND orchestrator env inherited (merge, not replace).
     read_worker_marker(probe_path, expected="2|inherited-value")
 
 
 def test_launch_claude_worker_worker_env_overrides_sanitize_env(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """worker_env overrides sanitize_env: operator-provided VIRTUAL_ENV wins.
+
+    This is a mutation gate for the merge order in launch_claude_worker:
+    the current order is {**sanitize_env(...), **worker_env}, so worker_env
+    clobbers sanitized keys. If the order is inverted (worker_env first,
+    sanitize_env clobbering it), this test fails.
+
+    The fixture uses with_venv=True so sanitize_env actively SETS VIRTUAL_ENV
+    (instead of POP-ing it), making the merge order sensitive.
+    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
     _install_fake_create_worktree(monkeypatch, tmp_path, with_venv=True)
 
+    # Set a VIRTUAL_ENV in the orchestrator's environment (which sanitize_env
+    # would normally strip). Then provide an explicit override via worker_env.
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/venv")
 
     script_path = tmp_path / "env_probe.py"
@@ -98,12 +120,14 @@ def test_launch_claude_worker_worker_env_overrides_sanitize_env(
 
     assert record.ok
     probe_path = Path(record.worktree_path) / "env-probe.txt"
+    # worker_env VIRTUAL_ENV override wins over sanitize_env's stripping
     read_worker_marker(probe_path, expected="/custom/override/venv")
 
 
 def test_launch_claude_worker_worker_env_pytest_cap_override_wins(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Issue #646: an explicit worker_env cap must win over the ambient env and default."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -125,12 +149,19 @@ def test_launch_claude_worker_worker_env_pytest_cap_override_wins(
     assert record.uv_no_sync == "0"
 
 
+# ---------------------------------------------------------------------------
+# Regression: VIRTUAL_ENV sanitization
+# ---------------------------------------------------------------------------
+
+
 def test_sanitize_env_drops_virtual_env_when_no_worktree_venv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """When worktree has no .venv, VIRTUAL_ENV and UV_PROJECT_ENVIRONMENT must be dropped."""
     worktree_path = tmp_path / "worktree"
     worktree_path.mkdir()
 
+    # Set parent env variables (simulating orchestrator leak)
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
@@ -145,11 +176,13 @@ def test_sanitize_env_drops_virtual_env_when_no_worktree_venv(
 def test_sanitize_env_sets_worktree_venv_when_present(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """When worktree has a real .venv, VIRTUAL_ENV must be set and UV_PROJECT_ENVIRONMENT dropped."""
     worktree_path = tmp_path / "worktree"
     worktree_path.mkdir()
     worktree_venv = worktree_path / ".venv"
     worktree_venv.mkdir()
 
+    # Set parent env variables (simulating orchestrator leak)
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
@@ -166,6 +199,7 @@ def test_sanitize_env_sets_worktree_venv_when_present(
 def test_sanitize_env_preserves_other_env_vars(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Other environment variables must be preserved."""
     worktree_path = tmp_path / "worktree"
     worktree_path.mkdir()
 
@@ -181,14 +215,17 @@ def test_sanitize_env_preserves_other_env_vars(
 
 
 def test_launch_sanitizes_environment(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """launch_claude_worker must sanitize the environment before spawning the worker (stdin-fed path)."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
     _install_fake_create_worktree(monkeypatch, tmp_path)
 
+    # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
+    # Script that writes the actual env it received to a file
     script_path = tmp_path / "env_probe.py"
     script_path.write_text(
         textwrap.dedent(
@@ -224,10 +261,12 @@ def test_launch_sanitizes_environment(tmp_path: Path, monkeypatch: pytest.Monkey
 def test_launch_sanitizes_with_worktree_venv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """When worktree has .venv, VIRTUAL_ENV must be set to that path."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
 
+    # Create a fake worktree with .venv
     worktree_path = tmp_path / "worktrees" / "agent-issue-117-venv"
     worktree_path.mkdir(parents=True)
     worktree_venv = worktree_path / ".venv"
@@ -238,9 +277,11 @@ def test_launch_sanitizes_with_worktree_venv(
 
     monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
+    # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
+    # Script that writes the actual env it received to a file
     script_path = tmp_path / "env_probe.py"
     script_path.write_text(
         textwrap.dedent(
@@ -283,14 +324,17 @@ def test_launch_sanitizes_with_worktree_venv(
 def test_launch_preserves_worker_env_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Explicit worker_env VIRTUAL_ENV override must survive sanitization (no worktree .venv)."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
     _install_fake_create_worktree(monkeypatch, tmp_path)
 
+    # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
+    # Script that writes the actual env it received to a file
     script_path = tmp_path / "env_probe.py"
     script_path.write_text(
         textwrap.dedent(
@@ -333,10 +377,12 @@ def test_launch_preserves_worker_env_override(
 def test_launch_override_precedence_with_worktree_venv(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """User-provided VIRTUAL_ENV override must win over worktree .venv (merge order test)."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
 
+    # Create a fake worktree with .venv
     worktree_path = tmp_path / "worktrees" / "agent-issue-117-override-venv"
     worktree_path.mkdir(parents=True)
     worktree_venv = worktree_path / ".venv"
@@ -349,9 +395,11 @@ def test_launch_override_precedence_with_worktree_venv(
 
     monkeypatch.setattr(launch_checkout, "create_worktree", fake_create_worktree)
 
+    # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
+    # Script that writes the actual env it received to a file
     script_path = tmp_path / "env_probe.py"
     script_path.write_text(
         textwrap.dedent(
@@ -398,14 +446,17 @@ def test_launch_override_precedence_with_worktree_venv(
 def test_launch_sanitizes_environment_with_prompt_path(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """launch_claude_worker must sanitize the environment before spawning the worker (argv path with {prompt_path})."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
     _install_fake_create_worktree(monkeypatch, tmp_path)
 
+    # Seed parent env with leak variables
     monkeypatch.setenv("VIRTUAL_ENV", "/orchestrator/.venv")
     monkeypatch.setenv("UV_PROJECT_ENVIRONMENT", "/orchestrator/.venv")
 
+    # Script that reads prompt from argv and writes the actual env it received to a file
     script_path = tmp_path / "env_probe_argv.py"
     script_path.write_text(
         textwrap.dedent(

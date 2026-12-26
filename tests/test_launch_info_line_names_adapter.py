@@ -1,3 +1,5 @@
+"""The issue 646 launch INFO line must name the Adapter that launched the Worker."""
+
 from __future__ import annotations
 
 import logging

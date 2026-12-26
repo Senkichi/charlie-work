@@ -1,3 +1,11 @@
+"""Tripwire tests for the shared sessions.db fixture helper.
+
+These tests keep the helper's schema pinned to the real queries in
+``src/charlie_work/post_mortem.py``. If the production queries change, the
+helper must change too — and the failure is localized here instead of a
+scattered drift incident across the test suite.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -13,6 +21,13 @@ from _src_ast import parsed, source_files
 
 
 def test_make_sessions_db_schema_satisfies_post_mortem_queries(tmp_path: Path) -> None:
+    """The helper-created schema must let every production query run without error.
+
+    Exercises ``_find_matching_session`` and ``_extract_last_n_nodes`` (via
+    ``classify_and_record``) and the ``message_nodes`` lookup in
+    ``real_activity_for_worker``. A future schema drift in production that is
+    not mirrored into the helper will fail here first.
+    """
     db_path = tmp_path / "sessions.db"
     worktree_path = "C:/repo/.var/worktrees/issue-42"
     now = datetime(2026, 7, 11, 12, 0, 0, tzinfo=UTC)
@@ -51,9 +66,11 @@ def test_make_sessions_db_schema_satisfies_post_mortem_queries(tmp_path: Path) -
     )
     sessions_dir = tmp_path / "sessions"
 
+    # classify_and_record must find the session and parse the message node.
     result = classify_and_record(sessions_dir, config, worker, now=now)
     assert result == "worker_blocked"
 
+    # real_activity_for_worker must read the latest message node created_at.
     probe = real_activity_for_worker(
         config.post_mortem,
         worktree_path,
@@ -65,6 +82,11 @@ def test_make_sessions_db_schema_satisfies_post_mortem_queries(tmp_path: Path) -
     assert probe.latest_timestamp == datetime(2026, 7, 11, 11, 56, 0, tzinfo=UTC)
 
 
+# Match the SQL used to create a message_nodes table, including the
+# IF NOT EXISTS variant. `\s+` already spans newlines, so this catches DDL
+# wrapped across multiple lines inside a single string literal (a case a
+# per-line scan misses entirely). The trailing `\b` avoids false positives
+# on names like `message_nodes_archive`.
 _MESSAGE_NODES_DDL_PATTERN = re.compile(
     r"CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?\s+message_nodes\b",
     re.IGNORECASE,
@@ -72,6 +94,14 @@ _MESSAGE_NODES_DDL_PATTERN = re.compile(
 
 
 class _StringLiteralCollector(ast.NodeVisitor):
+    """Collects every string constant in a module.
+
+    A plain tree walk over ``ast.Constant`` nodes already reaches f-string
+    literal segments (the non-interpolated parts of an ``ast.JoinedStr``)
+    and docstrings, since both are represented as ``Constant`` nodes in the
+    tree — no special-casing required beyond visiting ``Constant``.
+    """
+
     def __init__(self) -> None:
         self.string_nodes: list[ast.Constant] = []
 
@@ -82,6 +112,20 @@ class _StringLiteralCollector(ast.NodeVisitor):
 
 
 def test_no_hand_rolled_message_nodes_ddl_in_tests() -> None:
+    """Every DDL that creates the ``message_nodes`` table in tests must live
+    in ``_sessions_db_fixtures.py``.
+
+    Hand-rolled SQL that creates a ``message_nodes`` table in test fixtures is
+    the drift class that broke main in incident #316. Use the shared
+    ``make_sessions_db`` helper (or add behavior there) instead of reintroducing
+    a one-off table definition.
+
+    This walks the AST of every test file and matches the DDL pattern against
+    each string literal's *full* value (per the AST-based precedent in
+    ``test_load_state_locked.py``), rather than scanning line-by-line — a
+    per-line scan cannot see DDL that a literal wraps across multiple lines,
+    e.g. ``"CREATE TABLE IF NOT EXISTS\\nmessage_nodes ("``.
+    """
     tests_dir = Path(__file__).resolve().parent
 
     offenders: list[str] = []

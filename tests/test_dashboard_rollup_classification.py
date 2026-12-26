@@ -1,4 +1,5 @@
 # ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
+"""Rollup classification: a level file is enough to ignore a kind (issue #3093)."""
 
 from __future__ import annotations
 
@@ -31,6 +32,7 @@ _NEW_KIND = "brand_new_leveled_kind"
 def test_level_file_kind_without_handler_is_classified_with_no_dashboard_edit(
     fleet, tmp_path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Acceptance: adding only ``<kind>.level`` classifies the kind in the rollup."""
     assert _NEW_KIND not in HANDLERS and _NEW_KIND not in KNOWN_IGNORED
     fleet.emit(fleet.alpha, "2026-10-01T10:30:00Z", _NEW_KIND, {"x": 1})
     before = rollup.run_rollup(fleet.sources(), NOW)
@@ -57,6 +59,7 @@ def test_kind_with_no_level_file_handler_or_residual_entry_stays_unclassified() 
 
 
 def test_sweep_of_a_handled_kind_does_not_inherit_classification() -> None:
+    """A handled kind has a level file too, but its ``_sweep`` needs its own handler."""
     for kind in HANDLERS:
         if kind.endswith(SWEEP_SUFFIX):
             continue

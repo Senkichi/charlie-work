@@ -1,3 +1,22 @@
+"""Issue #2763 part (a): the fleet only drives a PR it OWNS.
+
+``issue_linking.linked_issue_number`` binds ANY same-repo PR that names an issue
+with a closing keyword. Before this fix that binding was licence enough for the
+merge lane to repair labels, run a fleet review and hand the PR to the merge
+queue -- on 2026-10-19 it did so for a session-authored PR over an outstanding
+human review. ``fleet_owns_pr`` is the single act-site gate; this module covers
+
+1. the pure predicate, including the self-legitimising control (the labels and
+   state entry adoption itself writes must NOT confer ownership);
+2. the shared shell ``fleet_ownership.pr_fleet_owned`` (label source, fail-closed);
+3. the ``reason`` carried by the ``pr_unlinked_skipped`` edge detector;
+4. the act-sites: ``_loop_body``, ``review_queue`` and ``review()``.
+
+Every negative has a positive control on the byte-identical fixture, so an
+empty result cannot be a fixture that never armed the rule. ``detect_drift`` is
+covered in ``test_reconcile_fleet_ownership_2763.py``.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -37,6 +56,7 @@ def _pr(
     cross_repo: bool | None = False,
     head_sha: str | None = None,
 ) -> dict[str, Any]:
+    """A same-repo PR that names ``issue`` with a closing keyword."""
     return {
         "number": number,
         "title": f"Fix #{issue}",
@@ -81,7 +101,13 @@ def _without_gate(config: OrchestratorConfig = CONFIG) -> OrchestratorConfig:
     )
 
 
+# ---------------------------------------------------------------------------
+# 1. The pure predicate
+# ---------------------------------------------------------------------------
+
+
 def test_keyword_only_pr_is_not_owned() -> None:
+    """The headline shape: same-repo, off-prefix, issue not ready, no provenance."""
     assert (
         linked_issue_number(_pr(), is_cross_repository=False, branch_prefix="agent/issue-")
         == ISSUE
@@ -101,6 +127,7 @@ def test_keyword_only_pr_is_not_owned() -> None:
 def test_each_ownership_signal_alone_is_enough(
     pr: dict[str, Any], labels: tuple[str, ...], entry: dict[str, Any] | None
 ) -> None:
+    """Positive control for ``test_keyword_only_pr_is_not_owned``."""
     assert fleet_owns_pr(pr, labels, entry, CONFIG) is True
 
 
@@ -125,14 +152,21 @@ def test_branch_prefix_comes_from_config_not_a_literal() -> None:
     ],
 )
 def test_adoption_artifacts_do_not_make_a_pr_owned(entry: dict[str, Any]) -> None:
+    """Self-legitimising control: reconcile writes ``agent:pr-open`` and an
+    ``open_passive`` state entry for whatever PR it adopts. If either counted,
+    the first adoption would legitimise every later one."""
     labels = (CONFIG.labels.pr_open, CONFIG.labels.reviewing, CONFIG.labels.needs_rework)
     assert fleet_owns_pr(_pr(), labels, entry, CONFIG) is False
 
 
 @pytest.mark.parametrize("cross_repo", [True, None])
 def test_fork_or_unknown_provenance_is_never_owned(cross_repo: bool | None) -> None:
+    """Even with every other signal present: a fork PR (or one whose provenance
+    is unknown) is never the fleet's -- the same fail-closed rule as
+    ``linked_issue_number``."""
     pr = _pr(branch="agent/issue-123-x", cross_repo=cross_repo)
     assert fleet_owns_pr(pr, (READY,), {"dispatched_at": "x"}, CONFIG) is False
+    # Control: the same PR as a same-repo PR is owned.
     assert fleet_owns_pr(_pr(branch="agent/issue-123-x"), (READY,), {"dispatched_at": "x"}, CONFIG)
 
 
@@ -143,6 +177,11 @@ def test_kill_switch_treats_every_pr_as_owned() -> None:
 
 def test_require_fleet_ownership_defaults_on() -> None:
     assert CONFIG.review.require_fleet_ownership is True
+
+
+# ---------------------------------------------------------------------------
+# 2. The shell: labels from the open-issue list, state from the snapshot
+# ---------------------------------------------------------------------------
 
 
 def _gh(issues: list[dict[str, Any]]) -> FakeGitHub:
@@ -158,6 +197,8 @@ def test_shell_reads_the_ready_label_from_the_open_issue_list() -> None:
 
 
 def test_shell_issue_missing_from_the_open_list_contributes_no_labels() -> None:
+    """Fail closed: an issue the list does not show (closed, past the limit, an
+    unreadable list) can never ADOPT a PR through a label it was not seen with."""
     assert pr_fleet_owned(_gh([]), CONFIG, _pr(), ISSUE, {"issues": {}}) is False
 
 
@@ -170,6 +211,8 @@ def test_shell_reads_dispatch_provenance_from_the_state_snapshot() -> None:
 
 
 def test_shell_makes_no_issue_list_call_when_the_branch_already_decides() -> None:
+    """Labels are consulted last: a dispatch-branch PR costs no extra read."""
+
     class ExplodingGh:
         def issue_list(self, *args: Any, **kwargs: Any) -> list[dict[str, Any]]:
             raise AssertionError("issue_list must not be called")
@@ -179,6 +222,10 @@ def test_shell_makes_no_issue_list_call_when_the_branch_already_decides() -> Non
     )
 
 
+# ---------------------------------------------------------------------------
+# 3. The edge detector carries the reason
+# ---------------------------------------------------------------------------
+
 _FP = UnlinkedPrFingerprint(mergeable="MERGEABLE", merge_state_status="CLEAN", head_sha="sha-1")
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 
@@ -186,7 +233,9 @@ _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 def test_transition_reason_change_re_emits_on_an_unchanged_fingerprint() -> None:
     marker, event = compute_unlinked_pr_transition(None, _FP, now=_NOW)
     assert event is not None
+    # Same fingerprint, same (absent) reason: no event -- the pre-#2763 contract.
     assert compute_unlinked_pr_transition(marker, _FP, now=_NOW)[1] is None
+    # Same fingerprint, NEW reason: announced once, then quiet again.
     marker, event = compute_unlinked_pr_transition(
         marker, _FP, now=_NOW, reason=NOT_FLEET_OWNED_REASON
     )
@@ -206,6 +255,11 @@ def test_transition_legacy_marker_without_a_reason_stays_quiet_for_the_old_case(
 
 def test_not_fleet_owned_event_level_is_registered_as_warning() -> None:
     assert _LEVEL_BY_KIND["review_refused_not_fleet_owned"] == "warning"
+
+
+# ---------------------------------------------------------------------------
+# 4a. _loop_body: an un-owned keyword-linked PR goes to the unlinked path
+# ---------------------------------------------------------------------------
 
 
 def _loop_fixture(
@@ -236,6 +290,7 @@ def test_loop_routes_an_unowned_keyword_pr_to_pr_unlinked_skipped(tmp_path: Path
     assert [e["payload"]["pr_number"] for e in events] == [456]
     assert events[0]["payload"]["reason"] == NOT_FLEET_OWNED_REASON
     assert events[0]["level"] == "warning"
+    # Nothing downstream of the gate ran for it.
     assert reviewed == []
     assert gh.labels_added == []
     assert gh.pr_labels_added == []
@@ -255,6 +310,8 @@ def test_loop_unowned_pr_is_announced_once_not_every_pass(tmp_path: Path) -> Non
 
 
 def test_loop_owned_pr_is_unchanged(tmp_path: Path) -> None:
+    """Positive control on the byte-identical fixture: with the ready label the
+    PR is driven as before -- it reaches ``review()`` and gets no skip event."""
     app, _gh, reviewed = _loop_fixture(tmp_path, issue_labels=[READY])
 
     assert app.loop(limit=0).ok is True
@@ -302,6 +359,8 @@ def test_loop_dry_run_persists_no_ownership_marker(tmp_path: Path) -> None:
 
 
 def test_ownership_resolving_later_evicts_the_not_fleet_owned_marker(tmp_path: Path) -> None:
+    """Falling edge (#1781) still works for the new reason: once the issue
+    becomes ready the PR is linked AND owned, so its marker is evicted."""
     app, gh, _reviewed = _loop_fixture(tmp_path, issue_labels=[])
     app.loop(limit=0)
     assert UNLINKED_PR_NOTICE_KEY in load_state(app.paths.state_file)["prs"]["456"]
@@ -314,9 +373,11 @@ def test_ownership_resolving_later_evicts_the_not_fleet_owned_marker(tmp_path: P
 
 
 def test_loop_issueless_pr_event_still_says_no_linked_issue(tmp_path: Path) -> None:
+    """The pre-existing case keeps its meaning under the new ``reason`` field."""
     gh = FakeGitHub()
     gh.issues = []
     pr = _pr()
+    # The title ("Fix #123") also binds an issue, so clear both.
     pr["title"], pr["body"] = "Dependency bump", "no closing keyword"
     gh.prs = [pr]
     app = _make_app(tmp_path, gh)
@@ -325,6 +386,11 @@ def test_loop_issueless_pr_event_still_says_no_linked_issue(tmp_path: Path) -> N
 
     events = query_events(app.paths.state_file, kind="pr_unlinked_skipped")
     assert [e["payload"]["reason"] for e in events] == [NO_LINKED_ISSUE_REASON]
+
+
+# ---------------------------------------------------------------------------
+# 4b. review_queue
+# ---------------------------------------------------------------------------
 
 
 def _queue_app(tmp_path: Path, *, issue_labels: list[str], **kwargs: Any) -> OrchestratorApp:
@@ -344,6 +410,7 @@ def test_review_queue_skips_an_unowned_pr_and_keeps_the_owned_one(tmp_path: Path
 
 
 def test_review_queue_lists_the_pr_once_the_issue_is_ready(tmp_path: Path) -> None:
+    """Positive control: the same two PRs, both owned."""
     app = _queue_app(tmp_path, issue_labels=[READY])
 
     assert sorted(entry["pr"] for entry in app.review_queue().data["queue"]) == [100, 200]
@@ -369,6 +436,11 @@ def test_review_queue_kill_switch(tmp_path: Path) -> None:
     assert [entry["pr"] for entry in app.review_queue().data["queue"]] == [100]
 
 
+# ---------------------------------------------------------------------------
+# 4c. review(): the defence-in-depth refusal
+# ---------------------------------------------------------------------------
+
+
 def _review_app(
     tmp_path: Path, *, issue_labels: list[str], dry_run: bool = False
 ) -> OrchestratorApp:
@@ -392,6 +464,8 @@ def test_review_refuses_an_unowned_pr_before_any_write(tmp_path: Path) -> None:
 
 
 def test_review_proceeds_for_an_owned_pr(tmp_path: Path) -> None:
+    """Positive control: same PR, ready issue -- not refused (it may still fail
+    later for unrelated fixture reasons, which is not what this pins)."""
     app = _review_app(tmp_path, issue_labels=[READY])
 
     result = app.review(7)
@@ -420,6 +494,7 @@ def test_review_kill_switch_restores_the_old_behaviour(tmp_path: Path) -> None:
 
 
 def test_review_of_a_pr_with_no_linked_issue_is_out_of_scope(tmp_path: Path) -> None:
+    """Ownership needs an issue to own it; an issue-less PR keeps its behaviour."""
     pr = _pr(7)
     pr["title"], pr["body"] = "Dependency bump", "no keyword"
     app = _review_queue_app(tmp_path, prs=[pr], dry_run=False)

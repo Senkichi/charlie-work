@@ -1,3 +1,9 @@
+"""Issue #2440: a PR already handed to the merge queue is not fully re-checked each pass.
+
+The safety property under test: a hold label added to the PR or to its linked
+issue is honoured on the very next pass -- the skip never outlives a change.
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -59,14 +65,14 @@ def test_decide_skips_unchanged_queued_pr() -> None:
 @pytest.mark.parametrize(
     "over",
     [
-        {"pr_labels": frozenset()},
-        {"pr_labels": frozenset({"mergequeue", HOLD})},
-        {"issue_labels": frozenset({HOLD})},
-        {"issue_labels": frozenset({"priority:critical"})},
-        {"issue_labels": None},
-        {"pr_head_sha": "sha-2"},
+        {"pr_labels": frozenset()},  # label removed (Aviator reverted / human)
+        {"pr_labels": frozenset({"mergequeue", HOLD})},  # hold on the PR
+        {"issue_labels": frozenset({HOLD})},  # hold on the issue
+        {"issue_labels": frozenset({"priority:critical"})},  # late critical
+        {"issue_labels": None},  # issue not in the cached list: unproven
+        {"pr_head_sha": "sha-2"},  # head moved since hand-off
         {"pr_head_sha": None},
-        {"persisted": _persisted(mergequeue_checked_at=None)},
+        {"persisted": _persisted(mergequeue_checked_at=None)},  # never checked
         {"persisted": _persisted(status="pr_open")},
         {"persisted": _persisted(mergequeue_revoked_reason="x")},
         {"mergequeue_label": None},
@@ -79,6 +85,7 @@ def test_decide_rechecks_on_any_change(over: dict[str, Any]) -> None:
 def test_decide_forces_recheck_after_interval() -> None:
     stale = _persisted(mergequeue_checked_at=(NOW - RECHECK_INTERVAL).isoformat())
     assert decide(_facts(persisted=stale)) is False
+    # A checked_at in the future (clock skew) is not trusted either.
     future = _persisted(mergequeue_checked_at=(NOW + timedelta(minutes=1)).isoformat())
     assert decide(_facts(persisted=future)) is False
 
@@ -88,6 +95,8 @@ def test_decide_unbound_pr_needs_no_issue_labels() -> None:
 
 
 class _CountingGitHub(FakeGitHub):
+    """Records every GitHub read/write ``merge_ready`` would make."""
+
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[str] = []
@@ -121,10 +130,11 @@ def _queued_app(tmp_path: Path) -> tuple[OrchestratorApp, _CountingGitHub, dict[
     assert result.data["mergequeue_label_applied"] is True
     state = load_state(paths.state_file)["prs"]["456"]
     assert state["status"] == "mergequeue"
-    assert state["mergequeue_head_sha"] == "sha-abc123"
+    assert state["mergequeue_head_sha"] == "sha-abc123"  # the hand-off SHA
     assert state["mergequeue_checked_at"]
     gh.calls.clear()
     gh.pr_labels_posted.clear()
+    # The per-pass PR snapshot (pr_list row) after Aviator's label landed.
     snapshot = {**gh.prs[0], "labels": [{"name": "mergequeue"}]}
     return app, gh, snapshot
 
@@ -150,7 +160,7 @@ def test_issue_hold_added_after_hand_off_is_honoured_next_pass(tmp_path: Path) -
     gh.issues[0]["labels"].append({"name": HOLD})
 
     assert _run(app, snapshot) is False
-    assert "pr_view" in gh.calls
+    assert "pr_view" in gh.calls  # the full merge_ready ran
 
 
 def test_pr_hold_added_after_hand_off_is_honoured_next_pass(tmp_path: Path) -> None:
@@ -187,12 +197,13 @@ def test_full_check_of_already_labelled_pr_does_not_repost_label(tmp_path: Path)
 
     assert result.data["mergequeue_label_applied"] is True
     assert "add_pr_label" not in gh.calls
+    # ...and the full check re-stamps the freshness clock for the next skip window.
     assert load_state(app.paths.state_file)["prs"]["456"]["mergequeue_checked_at"]
 
 
 def test_full_check_reads_issue_labels_from_cached_list_not_issue_view(tmp_path: Path) -> None:
     app, gh, _ = _queued_app(tmp_path)
-    gh.prs[0]["labels"] = []
+    gh.prs[0]["labels"] = []  # label absent: the hand-off path runs and needs the hold read
 
     app.merge_ready(456, merge=True)
 
@@ -203,13 +214,13 @@ def test_late_critical_issue_gets_skip_line_label_without_reposting_queue_label(
     tmp_path: Path,
 ) -> None:
     app, gh, _ = _queued_app(tmp_path)
-    gh.prs[0]["labels"] = [{"name": "mergequeue"}]
-    gh.issues[0]["labels"].append({"name": "priority:critical"})
+    gh.prs[0]["labels"] = [{"name": "mergequeue"}]  # already queued
+    gh.issues[0]["labels"].append({"name": "priority:critical"})  # promoted after hand-off
 
     app.merge_ready(456, merge=True)
 
     skip_line = app.config.auto_merge.mergequeue_skip_line_label
-    assert gh.pr_labels_posted == [skip_line]
+    assert gh.pr_labels_posted == [skip_line]  # skip-line added, mergequeue not re-POSTed
 
 
 def test_skip_line_label_already_on_pr_is_not_re_added(tmp_path: Path) -> None:

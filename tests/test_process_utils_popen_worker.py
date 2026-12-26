@@ -11,6 +11,7 @@ from charlie_work.process_utils import CpuPriority, popen_worker
 
 
 def _capture_popen_call(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
+    """Replace subprocess.Popen with a MagicMock and return the mock."""
     mock = MagicMock()
     monkeypatch.setattr(subprocess, "Popen", mock)
     return mock
@@ -19,6 +20,7 @@ def _capture_popen_call(monkeypatch: pytest.MonkeyPatch) -> MagicMock:
 def test_popen_worker_routes_creationflags_through_hidden_console_kwargs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """`popen_worker` is the single chokepoint for creationflags/process-group composition."""
     mock = _capture_popen_call(monkeypatch)
     sentinel_kwargs = {"creationflags": 0xDEADBEEF}
 
@@ -40,6 +42,7 @@ def test_popen_worker_routes_creationflags_through_hidden_console_kwargs(
 def test_popen_worker_combines_existing_creationflags(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Existing creationflags from the caller are merged with the process-group flag."""
     monkeypatch.setattr(subprocess, "Popen", MagicMock())
 
     with patch("charlie_work.worker_launch.hidden_console_kwargs") as mock_helper:
@@ -61,8 +64,10 @@ def test_popen_worker_combines_existing_creationflags(
 def test_popen_worker_defaults_start_new_session_on_posix(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """`popen_worker` defaults POSIX workers to a new session."""
     mock = _capture_popen_call(monkeypatch)
 
+    # Bound to the call, not the test (issue #3010): see tests/_os_name_guard.py.
     with monkeypatch.context() as patched:
         patched.setattr(os, "name", "posix")
         popen_worker(
@@ -75,6 +80,7 @@ def test_popen_worker_defaults_start_new_session_on_posix(
 def test_popen_worker_omits_start_new_session_on_windows(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """`popen_worker` does not inject start_new_session on Windows by default."""
     monkeypatch.setattr(os, "name", "nt")
     mock = _capture_popen_call(monkeypatch)
 
@@ -88,6 +94,7 @@ def test_popen_worker_omits_start_new_session_on_windows(
 def test_popen_worker_respects_explicit_start_new_session(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Callers can override the default start_new_session behavior."""
     monkeypatch.setattr(os, "name", "nt")
     mock = _capture_popen_call(monkeypatch)
 
@@ -105,6 +112,7 @@ def test_popen_worker_respects_explicit_start_new_session(
 def test_popen_worker_composes_hidden_console_for_worker_spawns(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Worker spawns inherit a hidden console via CREATE_NEW_CONSOLE + SW_HIDE."""
     mock = _capture_popen_call(monkeypatch)
 
     popen_worker(
@@ -124,6 +132,7 @@ def test_popen_worker_composes_hidden_console_for_worker_spawns(
 
 
 def test_popen_worker_requires_an_explicit_priority() -> None:
+    """No default: a launch site cannot silently inherit either class."""
     with pytest.raises(TypeError, match="priority"):
         popen_worker([sys.executable, "-c", "pass"])  # type: ignore[call-arg]
 
@@ -131,6 +140,8 @@ def test_popen_worker_requires_an_explicit_priority() -> None:
 def test_popen_worker_below_normal_composes_priority_class(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    """Each class composes its own explicit priority flag (NORMAL too: no flag
+    would inherit the launcher's class instead)."""
     below = getattr(subprocess, "BELOW_NORMAL_PRIORITY_CLASS", 0)
     normal = getattr(subprocess, "NORMAL_PRIORITY_CLASS", 0)
     group = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
@@ -164,6 +175,9 @@ print(subprocess.run([sys.executable, "-c", code], capture_output=True, text=Tru
 def test_popen_worker_priority_is_inherited_by_grandchildren(
     priority: CpuPriority, expected_flag: int
 ) -> None:
+    """The real mechanism: an agent's pytest is a grandchild, so the class must
+    reach it through an unflagged intermediate spawn (Windows inherits
+    BELOW_NORMAL by default; this pins that the design relies on it)."""
     proc = popen_worker(
         [sys.executable, "-c", _REPORT_CHILD_PRIORITY],
         priority=priority,

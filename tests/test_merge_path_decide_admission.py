@@ -1,3 +1,5 @@
+"""Decision table for ``decide_admission`` (merge-path stage 1), via its public interface."""
+
 from __future__ import annotations
 
 from typing import Any
@@ -122,6 +124,7 @@ def test_moved_head_with_carry_forward_asks_shell_then_proceeds_on_observation()
 
 
 def test_observed_carry_forward_does_not_recheck_the_head() -> None:
+    # Today's behaviour on a refetch race: no second head-moved check after a carry-forward.
     f = mf.admission_facts(live_head_sha=mf.NEW_HEAD, carry_forward=None)
     assert decide_admission(f, observed_carry_forward=True).kind == StageKind.PROCEED
 
@@ -140,6 +143,8 @@ def test_moved_head_with_unread_carry_fact_fails_loudly() -> None:
     ],
 )
 def test_moved_head_with_unknown_live_head(preview_flag: bool, kind: object) -> None:
+    # Known divergence: the legacy dry-run skips the carry-forward check and proceeds
+    # when the live head is unknown; the live path re-reviews.
     f = mf.admission_facts(live_head_sha=None, carry_forward=None)
     adm = decide_admission(f, preview_unknown_live_head_proceeds=preview_flag)
     assert adm.kind == kind

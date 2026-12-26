@@ -1,3 +1,7 @@
+"""History's per-metric facts (``history_model``) and what the page does with them: the
+wrong-way flag (threshold x polarity), card order, the tab dot, chart type per kind, and
+escaping in the drawers."""
+
 from __future__ import annotations
 
 import json
@@ -56,11 +60,11 @@ def test_nearest_rank_is_an_observed_sample() -> None:
 
 
 def test_change_is_the_takeaways_own_comparison() -> None:
-    assert change_of(None) is None
+    assert change_of(None) is None  # the takeaway claims no comparison: neither does the card
     assert change_of((12.0, 10.0)) == pytest.approx(0.2)
-    assert change_of((10.0, 10.2)) == 0.0
+    assert change_of((10.0, 10.2)) == 0.0  # inside takeaways.FLAT_BELOW: flat
     assert change_of((0.0, 0.0)) == 0.0
-    assert math.isinf(change_of((3.0, 0.0)))
+    assert math.isinf(change_of((3.0, 0.0)))  # up from a real zero
     assert [delta_text(c) for c in (None, 0.0, math.inf, 0.25, -0.5, 6.86)] == [
         "no comparable prior",
         "flat vs prior",
@@ -74,16 +78,39 @@ def test_change_is_the_takeaways_own_comparison() -> None:
 @pytest.mark.parametrize(
     ("polarity", "change", "bad"),
     [
+        # Issue #3317 ci-fleet dedupe: the report scored six rows "equal" to
+        # the [-1--0.9-False] leaf because every row past the early return
+        # runs the same return expression of wrong_way -- coverage-equal is
+        # not assertion-equal. Per the issue each flagged row is kept with a
+        # comment naming what it asserts that the kept leaf -- which only
+        # sees a big right-way move refused -- does not. The merge/remove
+        # disposition was not taken: removing a parametrize leaf fails the
+        # collect-only gate (#1538), whose only waiver is the
+        # operator-applied collect-gate-exempt label.
+        # Exactly WRONG_WAY the wrong way flags: the >= edge is inclusive and
+        # the kept leaf never produces a True result.
         (DOWN_GOOD, WRONG_WAY, True),
+        # Just under WRONG_WAY the wrong way does not flag: pins the
+        # exclusive side of the threshold -- the kept leaf's refusal comes
+        # from the direction check, not the magnitude check.
         (DOWN_GOOD, WRONG_WAY - 0.001, False),
+        # kept leaf: a big move the RIGHT way is never flagged
         (DOWN_GOOD, -0.9, False),
+        # The UP_GOOD mirror of the threshold row: an exactly-threshold
+        # wrong-way move flags on the opposite-signed polarity.
         (UP_GOOD, -WRONG_WAY, True),
+        # The UP_GOOD mirror of the just-under row: a sub-threshold wrong-way
+        # move stays unflagged on the opposite-signed polarity.
         (UP_GOOD, -0.19, False),
+        # The UP_GOOD mirror of the kept leaf: a big right-way move is never
+        # flagged whichever direction is good.
         (UP_GOOD, 3.0, False),
-        (NEUTRAL, 5.0, False),
+        (NEUTRAL, 5.0, False),  # no good direction: never flagged, however big
         (NEUTRAL, -5.0, False),
+        # change == inf ("up from 0") still flags for a down-is-good metric:
+        # it clears the early return and satisfies abs(change) >= WRONG_WAY.
         (DOWN_GOOD, math.inf, True),
-        (DOWN_GOOD, None, False),
+        (DOWN_GOOD, None, False),  # no comparison: no claim
         (DOWN_GOOD, 0.0, False),
     ],
 )
@@ -97,11 +124,11 @@ def test_wrong_way_movers_sort_first_and_registry_order_is_kept_otherwise() -> N
         "7d",
         Q,
         (
-            _metric("loop_pass_errors", (5.0, 5.0)),
-            _metric("self_deploys", (50.0, 1.0)),
-            _metric("launch_failures", (10.0, 5.0)),
-            _metric("throttles", (6.0, 5.0)),
-            _metric("loop_pass_duration", (1.0, 5.0)),
+            _metric("loop_pass_errors", (5.0, 5.0)),  # flat
+            _metric("self_deploys", (50.0, 1.0)),  # neutral: never first
+            _metric("launch_failures", (10.0, 5.0)),  # down-good, +100%: flagged
+            _metric("throttles", (6.0, 5.0)),  # +20%: flagged, at the threshold
+            _metric("loop_pass_duration", (1.0, 5.0)),  # better: not flagged
         ),
         END,
     )
@@ -117,8 +144,10 @@ def test_wrong_way_movers_sort_first_and_registry_order_is_kept_otherwise() -> N
     cards = re.findall(
         r'<button type="button" class="card" id="card-[^"]+" data-k="([^"]+)"', html
     )
-    assert cards == [mid for mid, _ in order]
-    assert html.count("data-bad=") >= 2 and "worth your attention" in html
+    assert cards == [mid for mid, _ in order]  # the page keeps the model's order
+    assert (
+        html.count("data-bad=") >= 2 and "worth your attention" in html
+    )  # said, not only coloured
 
 
 def test_the_tab_dot_marks_exactly_the_tabs_holding_a_wrong_way_mover() -> None:
@@ -130,7 +159,7 @@ def test_the_tab_dot_marks_exactly_the_tabs_holding_a_wrong_way_mover() -> None:
     quality = html[
         html.index('id="tab-quality"') : html.index("</button>", html.index('id="tab-quality"'))
     ]
-    assert 'class="flag"' in quality and "moved the wrong way" in quality
+    assert 'class="flag"' in quality and "moved the wrong way" in quality  # words for readers
 
 
 @pytest.mark.parametrize(
@@ -147,14 +176,14 @@ def test_counts_are_bars_and_levels_are_lines(kind: str, chart: str) -> None:
 
 def test_summary_follows_the_registry() -> None:
     gauge = card_of(_metric("queue_depth", None, kind="gauge"))
-    assert (gauge.summary, gauge.value) == ("last", 4.0)
+    assert (gauge.summary, gauge.value) == ("last", 4.0)  # a level's window value is its latest
     count = card_of(_metric("merges_per_day", None))
     assert (count.summary, count.value) == ("sum", 6.0)
     mean = card_of(_metric("wip", None, kind="gauge"))
     assert (mean.summary, mean.value) == ("mean", 3.0)
     dur = card_of(_metric("lead_time", None, kind="duration", unit="hours",
                           samples={"o/a": (1.0, 2.0, 30.0)}))  # fmt: skip
-    assert (dur.summary, dur.value) == ("median", 2.0)
+    assert (dur.summary, dur.value) == ("median", 2.0)  # the raw samples, not bucket values
     assert [
         fmt_value(v, u)
         for v, u in (
@@ -187,5 +216,7 @@ def test_drawers_escape_hostile_repo_and_reason_names() -> None:
     for html in (lower, render_head(card, "7d"), page):
         assert "<img" not in html and 'onerror="' not in html
     assert "&lt;img src=x onerror=&quot;alert(1)&quot;&gt;" in lower
+    # the bucket drawers are built by history.js from the payload with text nodes; the
+    # payload itself is an attribute value, so it must be attribute-escaped too
     attr = re.search(r'data-hist="([^"]*)"', page).group(1)
     assert "<" not in attr and json.loads(unescape(attr))["metrics"]["escalations"]["repo"]

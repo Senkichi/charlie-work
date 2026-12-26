@@ -1,3 +1,5 @@
+"""The Now page's progress chart: the data payload, the headline words and the fallbacks."""
+
 from __future__ import annotations
 
 import html
@@ -32,6 +34,13 @@ from charlie_work.dashboard.read_model import ModelState
 
 @pytest.fixture(scope="module")
 def db_path(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """The rolled-up dashboard.db, built once for the module.
+
+    Every consumer only reads the db (``load_progress``/``open_dashboard_ro``/
+    ``ProgressCache``), so the Fleet + ``build_base``/``build_quality`` +
+    ``run_rollup`` chain runs once in module setup instead of per test
+    (ledger #3381 flagged the shard carrying this file).
+    """
     tmp = tmp_path_factory.mktemp("now-progress")
     mp = pytest.MonkeyPatch()
     mp.setenv("CHARLIE_WORK_FLEET_DIR", str(tmp / "fleet"))
@@ -71,6 +80,28 @@ def _fake(metric: str = "merged", range_key: str = "7d", delta: float | None = N
     return ProgressSeries(metric, range_key, _ints(*pts), {}, delta, False, False)
 
 
+# ---- the payload: both metrics across all four ranges ---------------------------------
+
+
+# Issue #3939 ci-fleet dedupe: the report scored five generated rows "equal" to
+# [escalated-30d] because each one renders the same payload shape. Coverage-equal is
+# not assertion-equal: every row asserts the presence and shape of a different
+# (metric, range) entry. The flagged rows stay because each asserts something the
+# kept row does not:
+# - [escalated-7d]: six-hour escalation buckets; the fixture's two escalations are
+#   16 hours apart, so this width always validates two separate per-repo point
+#   indexes rather than the kept row's daily aggregation.
+# - [escalated-90d]: the escalation payload under the long-window key and its
+#   90-bucket upper bound, over a fixture whose coverage reaches only part of it.
+# - [merged-30d]: the merge metric rather than escalations, with a per-repo split
+#   spanning both repos in the fixture.
+# - [merged-7d]: that two-repo merge series at six-hour granularity, validating
+#   per-repo indexes at a bucketing width the daily ranges do not exercise.
+# - [merged-90d]: the merge payload under the long-window key and its 90-bucket
+#   upper bound, including a two-repo split over a partially covered window.
+# The parameter matrices stay derived from METRICS and RANGES so a new metric or
+# range joins the enumeration automatically. Removing leaf ids would fail the
+# collect-only gate (#1538) without the operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize("range_key", list(RANGES))
 @pytest.mark.parametrize("metric", list(METRICS))
 def test_every_metric_and_range_is_in_the_payload(
@@ -79,13 +110,36 @@ def test_every_metric_and_range_is_in_the_payload(
     page = render_progress(_data(db_path))
     plain = _embedded(page)["metrics"][metric]["ranges"][range_key]
     span, bucket, _, _ = RANGES[range_key]
-    assert 0 < len(plain["points"]) <= span // bucket
+    assert 0 < len(plain["points"]) <= span // bucket  # populated buckets inside the window
     assert plain["head"].startswith(tuple("0123456789")) and "in the last" in plain["head"]
     assert plain["sub"] and plain["bucket"] and plain["phrase"]
     for repo, pairs in plain["repo"].items():
         assert repo and all(0 <= i < len(plain["points"]) and v > 0 for i, v in pairs)
 
 
+# Issue #3939 ci-fleet dedupe: the report scored seven generated rows "equal" to
+# [escalated-Quality-escalations-24h] because each one performs the same equality
+# comparison. Coverage-equal is not assertion-equal: in this fixture the kept row
+# compares a zero-only hourly escalation slice. The flagged rows stay because each
+# compares a series shape or window that row never reaches:
+# - [escalated-Quality-escalations-7d]: six-hour escalation buckets. The fixture's
+#   two escalations are 16 hours apart, so the exact comparison always includes
+#   two nonzero buckets.
+# - [escalated-Quality-escalations-30d]: a 30-day daily-bucket escalation window,
+#   comparing the exact daily aggregation of those nonzero escalation events.
+# - [escalated-Quality-escalations-90d]: the escalation comparison under the
+#   long-window 90-day span rather than the kept row's 24-hour span.
+# - [merged-Flow-merges_per_day-24h]: the non-tuple Series return path for the merge
+#   metric; the escalated rows take the tuple-returning path instead.
+# - [merged-Flow-merges_per_day-7d]: that non-tuple Series path over nonzero
+#   multi-repo merge buckets at six-hour granularity.
+# - [merged-Flow-merges_per_day-30d]: the non-tuple Series path over nonzero
+#   multi-repo merge buckets in a 30-day daily-bucket window.
+# - [merged-Flow-merges_per_day-90d]: the non-tuple Series path over nonzero
+#   multi-repo merge buckets in the long-window 90-day span.
+# The ranges stay derived from RANGES so a new range joins the enumeration
+# automatically. Removing leaf ids would fail the collect-only gate (#1538)
+# without the operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize("range_key", list(RANGES))
 @pytest.mark.parametrize(
     ("metric", "tab", "metric_id"),
@@ -94,6 +148,7 @@ def test_every_metric_and_range_is_in_the_payload(
 def test_points_equal_the_history_metric_over_the_same_window(
     db_path: Path, metric: str, tab: str, metric_id: str, range_key: str
 ) -> None:
+    """Not re-derived: the chart's points are what History's own metric returns."""
     span, bucket, _, _ = RANGES[range_key]
     end = bucket_end(NOW, bucket)
     conn, err = open_dashboard_ro(db_path)
@@ -133,7 +188,10 @@ def test_page_default_headline_matches_the_payload(db_path: Path) -> None:
     page = render_progress(_data(db_path))
     default = _embedded(page)["metrics"]["merged"]["ranges"]["7d"]
     assert f'<span id="prog-head">{html.escape(default["head"])}</span>' in page
-    assert page.count('aria-pressed="true"') == 2
+    assert page.count('aria-pressed="true"') == 2  # one metric, one range
+
+
+# ---- headline words ------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -162,6 +220,9 @@ def test_subtitle_keeps_the_approximate_caveat_and_says_not_instrumented() -> No
     assert "Approximate" not in subtitle(_fake())
     missing = ProgressSeries("escalated", "7d", (), {}, None, False, True)
     assert "Not instrumented" in subtitle(missing)
+
+
+# ---- fallbacks: dashboard.db unavailable ---------------------------------------------
 
 
 def test_no_db_configured_is_one_line_not_a_failure() -> None:
@@ -197,6 +258,9 @@ def test_page_survives_unavailable_progress_and_escapes_the_reason() -> None:
     assert "History is unavailable" in render_fragment(ModelState(model=_model()), 15)
 
 
+# ---- the cache -----------------------------------------------------------------------
+
+
 def test_cache_serves_a_hit_without_a_second_load_and_retries_errors_sooner(
     db_path: Path, tmp_path: Path
 ) -> None:
@@ -211,12 +275,13 @@ def test_cache_serves_a_hit_without_a_second_load_and_retries_errors_sooner(
     assert cache.misses == 2
     failing = ProgressCache(tmp_path / "nope.db", 120.0, lambda: NOW, lambda: tick[0])
     failing.get()
-    tick[0] += 16.0
+    tick[0] += 16.0  # past the 15s error TTL, far inside the 120s success TTL
     failing.get()
     assert failing.misses == 2
 
 
 def test_windows_end_on_whole_buckets(db_path: Path) -> None:
+    """A 30d chart ends at the last whole day, so a partial day never reads as a collapse."""
     s = _series(db_path, "merged", "30d")
     last = s.points[-1][0]
     assert last.endswith(("T00:00:00Z", ":00:00Z"))

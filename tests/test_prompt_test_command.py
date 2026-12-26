@@ -1,3 +1,19 @@
+"""Tests for ``prompt_test_command``: the test command a worker prompt carries.
+
+The worker/rework templates used to hardcode ``uv run --extra dev pytest`` for every
+consumer, which fails before pytest starts for a consumer whose dev tools live in a
+PEP 735 ``[dependency-groups]`` group. The runner is now resolved once, with a fixed
+precedence -- ``dispatch.test_command``, then what the consumer's own ``pyproject.toml``
+declares, then nothing (no command is invented) -- and spliced into the templates
+through ``$targeted_test_command`` / ``$full_suite_command``.
+
+``derive_pytest_runner`` is table-driven over tmp ``pyproject.toml`` files. The
+positive controls are shaped like the two real consumer layouts (a ``dev`` extra that
+also lists ``pytest-cov`` / ``pytest-xdist``; a ``dev`` dependency group) so the
+name matcher and the group logic are exercised against realistic input, and the
+``pytest-cov``-alone case is the negative control proving the matcher is exact.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -14,6 +30,7 @@ def _write_pyproject(root: Path, body: str, *, header: str = _HEADER) -> Path:
     return root
 
 
+# (id, pyproject body after the [project] header, expected runner)
 _DERIVATION_CASES: list[tuple[str, str, str | None]] = [
     (
         "dev-extra",
@@ -31,6 +48,7 @@ _DERIVATION_CASES: list[tuple[str, str, str | None]] = [
         "uv run --extra dev pytest",
     ),
     (
+        # ``ci`` sorts before ``dev``: the preference for dev is not an artefact of order.
         "dev-preferred-over-alphabetically-earlier-extra",
         '[project.optional-dependencies]\nci = ["pytest>=8"]\ndev = ["pytest>=8"]\n',
         "uv run --extra dev pytest",
@@ -203,9 +221,15 @@ def test_derive_pytest_runner_table(tmp_path: Path, body: str, expected: str | N
 
 
 def test_pyproject_without_a_project_table_still_reads_dependency_groups(tmp_path: Path) -> None:
+    """PEP 735 does not require ``[project]``; the group must still be found."""
     _write_pyproject(tmp_path, '[dependency-groups]\ndev = ["pytest"]\n', header="")
 
     assert derive_pytest_runner(tmp_path) == "uv run pytest"
+
+
+# ---------------------------------------------------------------------------
+# The name matcher: negative control and its paired positive control
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -213,12 +237,15 @@ def test_pyproject_without_a_project_table_still_reads_dependency_groups(tmp_pat
     ["pytest-cov", "pytest-xdist", "pytest_cov>=5", "pytest-asyncio", "pytester", "pytestx"],
 )
 def test_pytest_lookalike_does_not_count_as_pytest(tmp_path: Path, lookalike: str) -> None:
+    """Negative control: a plugin alone must not conjure a ``pytest`` runner."""
     _write_pyproject(tmp_path, f'[project.optional-dependencies]\ndev = ["{lookalike}"]\n')
 
     assert derive_pytest_runner(tmp_path) is None
 
 
 def test_pytest_plugins_alone_are_none_but_adding_pytest_flips_it(tmp_path: Path) -> None:
+    """The paired control: the same table with ``pytest`` added *is* found, so the
+    ``None`` above is the matcher's verdict and not a broken read of the file."""
     plugins = '"pytest-cov>=5", "pytest-xdist>=3"'
     _write_pyproject(tmp_path, f"[project.optional-dependencies]\ndev = [{plugins}]\n")
     assert derive_pytest_runner(tmp_path) is None
@@ -233,7 +260,14 @@ def test_lookalike_group_entry_does_not_count(tmp_path: Path) -> None:
     assert derive_pytest_runner(tmp_path) is None
 
 
+# ---------------------------------------------------------------------------
+# Positive controls shaped like the real consumer layouts
+# ---------------------------------------------------------------------------
+
+
 def test_extra_style_consumer_positive_control(tmp_path: Path) -> None:
+    """A ``dev`` extra listing pytest next to its plugins: the layout charlie-work
+    itself uses. Must resolve to ``--extra dev`` (what the old hardcoded string was)."""
     _write_pyproject(
         tmp_path,
         "[project.optional-dependencies]\n"
@@ -252,6 +286,8 @@ def test_extra_style_consumer_positive_control(tmp_path: Path) -> None:
 
 
 def test_group_style_consumer_positive_control(tmp_path: Path) -> None:
+    """A PEP 735 ``dev`` group (no extra at all): ``--extra dev`` would fail before
+    pytest starts here, so the runner must be a bare ``uv run pytest``."""
     _write_pyproject(tmp_path, '[dependency-groups]\ndev = ["pytest>=8"]\n')
 
     assert derive_pytest_runner(tmp_path) == "uv run pytest"

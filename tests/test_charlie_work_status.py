@@ -1,3 +1,9 @@
+"""``fleet status`` aggregation: counts, blocked section, batched-GraphQL blocker prefetch, and stalled section.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1553,
+Track-1 wave 7/8).
+"""
+
 from __future__ import annotations
 
 import json
@@ -35,14 +41,17 @@ def test_status_aggregates_counts(tmp_path: Path) -> None:
 
 
 def test_status_includes_blocked_section(tmp_path: Path) -> None:
+    """Issue #108: status (roll-call) should include blocked section."""
     config = OrchestratorConfig(
         devin=DevinConfig(),
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Create a fake GitHub with a blocked issue
     class FakeGitHubWithBlockers(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
+            # Override with only the test issues
             self.issues = [
                 {
                     "number": 752,
@@ -57,14 +66,16 @@ def test_status_includes_blocked_section(tmp_path: Path) -> None:
                     "title": "Blocker issue",
                     "url": "https://example.test/issues/743",
                     "body": "Foundation work",
-                    "labels": [],
+                    "labels": [],  # Not ready
                     "state": "OPEN",
                 },
             ]
 
         def issue_list(self, labels=None, state=None):
+            # Support both old and new signature
             if isinstance(labels, str):
                 ready_label = labels
+                # Only return issue 752 (the dependent one)
                 return [
                     issue
                     for issue in self.issues
@@ -89,18 +100,38 @@ def test_status_includes_blocked_section(tmp_path: Path) -> None:
 
     result = app.status()
 
+    # Check that blocked section is present
     assert "blocked" in result.data
     assert len(result.data["blocked"]) == 1
     assert result.data["blocked"][0]["issue"] == 752
     assert result.data["blocked"][0]["blockers"] == [743]
 
+    # available_issue_count should exclude blocked issues
     assert result.data["available_issue_count"] == 0
 
 
 def test_status_prefetch_uses_batched_graphql_for_blocker_data(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """Issue #923: `fleet status --json` spawned 86 `gh` subprocesses, mostly
+    one `gh api .../dependencies/blocked_by` per ready issue plus one `gh issue
+    view` per unique blocker. That is replaced by a single batched GraphQL
+    query per repo that fetches both the native blockedBy relationships and the
+    blockers' open/closed states in one request.
+
+    This uses a real GitHub (not the hand-rolled FakeGitHub used elsewhere in
+    this file) over a scripted fake transport, so every request status()
+    actually makes is visible and countable.
+
+    Two ready issues (887, 888) both declare the same open blocker (886) via
+    GitHub-native dependencies. Before this fix: 2 dependency-REST calls x2
+    consumers = 4, plus 886's issue-view fetched twice per consumer = 4. After
+    the batching fix: one GraphQL query fetches dependencies and blocker states
+    for the whole set; no further requests are needed.
+    """
+
     def make_issue(number: int) -> dict[str, Any]:
+        # A GraphQL ``Issue`` node (the shape ``gh issue list --json`` is built from).
         return {
             "number": number,
             "title": f"Issue {number}",
@@ -121,9 +152,14 @@ def test_status_prefetch_uses_batched_graphql_for_blocker_data(
 
     def handler(request: Request) -> Response:
         if isinstance(request, RestRequest):
+            # Issue #1337: status() now calls merged_pr_list() to compute the
+            # merged-PR coverage exclusion set for the reachability classifier.
+            # No merged PRs in this test -> empty page breaks pagination.
+            # (The startup field-list probes also list labels and workflow runs.)
             if request.route.endswith("/actions/runs"):
                 return ok({"workflow_runs": []})
             if request.route.endswith("/issues"):
+                # Issue #2443: open issues are one REST read, filtered locally.
                 return ok(
                     [
                         {
@@ -156,6 +192,8 @@ def test_status_prefetch_uses_batched_graphql_for_blocker_data(
             return connection_page("issues", ready_issues)
         if "pullRequests(" in document:
             return connection_page("pullRequests", [])
+        # OrchestratorApp.__init__'s validate_field_lists() startup probe: the
+        # schema accepts the selection and the probed object does not exist.
         return graphql_failure("Could not resolve to a node")
 
     transport = FakeAdapter("http", handler=handler)
@@ -182,6 +220,7 @@ def test_status_prefetch_uses_batched_graphql_for_blocker_data(
     rest_dependency_calls = [
         r for r in requests if isinstance(r, RestRequest) and "dependencies/blocked_by" in r.route
     ]
+    # (The startup field-list probe views issue number 0; any other view is a fetch.)
     issue_view_calls = [
         r
         for r in requests
@@ -190,12 +229,15 @@ def test_status_prefetch_uses_batched_graphql_for_blocker_data(
         and graphql_variables(r)["number"] != 0
     ]
 
+    # The whole dependency + blocker-state lookup is now one batched GraphQL
+    # query for the two ready issues, not N per-issue REST calls + M issue views.
     assert len(dependency_queries) == 1
     assert len(rest_dependency_calls) == 0
     assert len(issue_view_calls) == 0
 
 
 def test_status_includes_stalled_section(tmp_path: Path) -> None:
+    """Issue #109: status (roll-call) should include stalled section."""
     from datetime import UTC, datetime, timedelta
     import os
     from unittest.mock import patch
@@ -206,6 +248,7 @@ def test_status_includes_stalled_section(tmp_path: Path) -> None:
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Create a fake GitHub with a ready issue
     class FakeGitHubWithStalled(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
@@ -221,6 +264,7 @@ def test_status_includes_stalled_section(tmp_path: Path) -> None:
             ]
 
         def issue_list(self, labels=None, state=None):
+            # Support both old and new signature
             return self.issues
 
         def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
@@ -229,15 +273,18 @@ def test_status_includes_stalled_section(tmp_path: Path) -> None:
     fake_gh = FakeGitHubWithStalled()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
+    # Create a fake stalled session sidecar
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
+    # Create a log file with old mtime (stalled by time)
     log_file = sessions_dir / "issue-109.log"
     log_file.write_text("working on issue\n", encoding="utf-8")
     old_time = datetime.now(UTC) - timedelta(minutes=25)
     timestamp = old_time.timestamp()
     os.utime(log_file, (timestamp, timestamp))
 
+    # Create a sidecar with a fake PID
     sidecar = sessions_dir / "issue-109.json"
     sidecar.write_text(
         json.dumps(
@@ -247,7 +294,7 @@ def test_status_includes_stalled_section(tmp_path: Path) -> None:
                 "worktree_path": "/fake/path",
                 "prompt_path": "/fake/prompt",
                 "command": ["devin", "--print"],
-                "pid": 99999,
+                "pid": 99999,  # Fake PID that won't exist
                 "started_at": datetime.now(UTC).isoformat(),
                 "log_path": str(log_file),
                 "error": None,
@@ -256,9 +303,11 @@ def test_status_includes_stalled_section(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Mock worker_fate.is_alive to return True for PID 99999 so detection runs
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         result = app.status()
 
+    # Check that stalled section contains the issue number and pid
     assert "stalled" in result.data
     assert isinstance(result.data["stalled"], list)
     assert any(entry["issue"] == 109 for entry in result.data["stalled"])
@@ -266,6 +315,13 @@ def test_status_includes_stalled_section(tmp_path: Path) -> None:
 
 
 def test_status_stalled_section_unchanged(tmp_path: Path) -> None:
+    """Issue #167: stalled section keeps its base {issue, pid} shape. Issue #261
+    intentionally extends each entry with a "health" field (STALLED vs DEAD) so
+    digest callers can surface dead-worker terminal cause instead of collapsing
+    everything to "STALLED"; terminal_tool/terminal_reason are added only for
+    DEAD entries with a matching post-mortem. This test now pins that extended
+    shape rather than the original byte-for-byte one.
+    """
     from datetime import UTC, datetime, timedelta
     import os
     from unittest.mock import patch
@@ -276,6 +332,7 @@ def test_status_stalled_section_unchanged(tmp_path: Path) -> None:
     )
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
 
+    # Create a fake GitHub with a ready issue
     class FakeGitHubWithStalled(FakeGitHub):
         def __init__(self) -> None:
             super().__init__()
@@ -299,15 +356,18 @@ def test_status_stalled_section_unchanged(tmp_path: Path) -> None:
     fake_gh = FakeGitHubWithStalled()
     app = OrchestratorApp(tmp_path, paths, config, fake_gh)
 
+    # Create a fake stalled session sidecar
     sessions_dir = tmp_path / ".var" / "charlie-work" / "dispatches" / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
+    # Create a log file with old mtime (stalled by time)
     log_file = sessions_dir / "issue-109.log"
     log_file.write_text("working on issue\n", encoding="utf-8")
     old_time = datetime.now(UTC) - timedelta(minutes=25)
     timestamp = old_time.timestamp()
     os.utime(log_file, (timestamp, timestamp))
 
+    # Create a sidecar with a fake PID
     sidecar = sessions_dir / "issue-109.json"
     sidecar.write_text(
         json.dumps(
@@ -326,9 +386,15 @@ def test_status_stalled_section_unchanged(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Mock worker_fate.is_alive to return True for PID 99999 so detection runs
     with patch("charlie_work.worker_fate.is_alive", return_value=True):
         result = app.status()
 
+    # Check that the stalled section keeps its base shape plus the issue #261
+    # "health" field. This fixture is live (mocked) with a stale log, so it
+    # classifies as STALLED (not DEAD), which means no terminal_tool/
+    # terminal_reason keys are added (those are DEAD-only, per
+    # _detect_stalled_sessions).
     assert "stalled" in result.data
     assert isinstance(result.data["stalled"], list)
     assert any(entry["issue"] == 109 for entry in result.data["stalled"])

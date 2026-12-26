@@ -1,3 +1,5 @@
+"""``charlie gang new|list|show`` (issue #3117)."""
+
 from __future__ import annotations
 
 import argparse
@@ -57,6 +59,7 @@ def test_gang_new_from_copies_documents(tmp_path: Path) -> None:
     root = tmp_path / "foremen" / "g1"
     assert (root / "charter.yaml").read_text() == "name: g1\noutcome: seed\nrepos: []\n"
     assert (root / "instructions.md").read_text() == "seeded\n"
+    # --from with missing documents is a clean failure.
     empty = tmp_path / "empty"
     empty.mkdir()
     result = run_gang_command(_args(tmp_path, "new", "g2", from_dir=str(empty)))
@@ -64,6 +67,9 @@ def test_gang_new_from_copies_documents(tmp_path: Path) -> None:
 
 
 def test_gang_new_from_undecodable_seed_is_a_clean_error(tmp_path: Path) -> None:
+    """A UTF-16 seed decodes BEFORE any mkdir — an undecodable charter comes
+    back as an error naming the file, not a traceback, and leaves no
+    charterless ``foremen/<name>/`` behind to block retry."""
     source = tmp_path / "seed"
     source.mkdir()
     (source / "charter.yaml").write_bytes("name: g1\noutcome: seed\n".encode("utf-16"))
@@ -99,6 +105,8 @@ def test_gang_list_shows_state_and_bounds(tmp_path: Path) -> None:
 
 def test_gang_list_surfaces_invalid_charter_without_crashing(tmp_path: Path) -> None:
     assert scaffold_foreman(tmp_path, "g1").ok
+    # The scaffold charter's placeholder repo is not registered — the foreman
+    # still lists, with the charter error attached.
     result = run_gang_command(_args(tmp_path, "list"))
     assert result.ok
     entry = result.data["foremen"][0]
@@ -119,6 +127,8 @@ def test_gang_list_degraded_displays_as_cricket(tmp_path: Path) -> None:
 
 
 def test_gang_list_survives_non_utf8_charter(tmp_path: Path) -> None:
+    """A non-UTF-8 ``charter.yaml`` surfaces as a per-foreman error — it cannot
+    raise out of the list and hide the healthy foremen beside it."""
     assert scaffold_foreman(tmp_path, "bad").ok
     (tmp_path / "foremen" / "bad" / "charter.yaml").write_bytes("name: bad\n".encode("utf-16"))
     (tmp_path / "foremen" / "bad" / "state.json").write_bytes(
@@ -138,6 +148,9 @@ def test_gang_list_survives_non_utf8_charter(tmp_path: Path) -> None:
 
 
 def test_gang_list_survives_overflowing_snoozed_until(tmp_path: Path) -> None:
+    """A stored ``snoozed_until`` that parses but overflows UTC normalization
+    cannot raise ``OverflowError`` out of ``open_items`` — the poisoned
+    foreman's item resurfaces and the healthy neighbour still lists."""
     assert scaffold_foreman(tmp_path, "bad").ok
     (tmp_path / "foremen" / "bad" / "items.json").write_text(
         json.dumps(
@@ -166,6 +179,8 @@ def test_gang_list_survives_overflowing_snoozed_until(tmp_path: Path) -> None:
 
 
 def test_main_dispatches_gang_list(tmp_path: Path, capsys) -> None:
+    """``charlie --fleet-dir <tmp> gang list`` reaches run_gang_command through
+    ``cli.main`` — deleting the GANG_COMMAND dispatch branch fails this test."""
     from charlie_work import cli
 
     assert scaffold_foreman(tmp_path, "g1").ok

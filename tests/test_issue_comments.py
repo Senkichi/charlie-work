@@ -1,3 +1,15 @@
+"""Issue #872: worker prompts must carry the issue's comments.
+
+One test per acceptance criterion, plus the two hazards the criteria imply but
+do not name (fence escaping, and the frozen-config tuple invariant).
+
+The byte-identity test is the load-bearing one and is deliberately not written
+as "assert the string does not contain 'Issue comments'" -- a structural check
+like that passes while a stray newline ships. It reconstructs the *pre-change*
+template (the shipped one minus the placeholder token), renders both through
+the real writer, and compares the full strings.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -46,6 +58,9 @@ def _app(tmp_path: Path, config: OrchestratorConfig | None = None) -> Orchestrat
     return OrchestratorApp(tmp_path, paths, config, gh=None)
 
 
+# --- criterion 1: comments appear, attributed ------------------------------
+
+
 def test_comments_reach_the_worker_prompt_with_attribution(tmp_path: Path) -> None:
     issue = _issue(comments=[_comment(body="Use approach B, not approach A.")])
 
@@ -57,7 +72,15 @@ def test_comments_reach_the_worker_prompt_with_attribution(tmp_path: Path) -> No
     assert "OWNER" in rendered
 
 
+# --- criterion 2: no comments => byte-identical ----------------------------
+
+
 def _render_via_pre_change_template(tmp_path: Path, issue: dict, template: str) -> str:
+    """Render *issue* through the real writer using the pre-#872 template.
+
+    The pre-change template is the shipped one with the ``$issue_comments``
+    token removed -- i.e. exactly what was on disk before this change.
+    """
     prompts_dir = tmp_path / "pre-change-prompts"
     prompts_dir.mkdir(parents=True, exist_ok=True)
     shipped = (TEMPLATE_DIR / template).read_text(encoding="utf-8")
@@ -93,6 +116,7 @@ def test_issue_without_comments_renders_byte_identical_prompt(
 def test_issue_whose_comments_are_all_filtered_renders_byte_identical_prompt(
     tmp_path: Path, template: str
 ) -> None:
+    """Distinct path from "no comments": the list is non-empty but nothing survives."""
     issue = _issue(comments=[_comment(login="aviator-app", association="NONE")])
 
     after = (
@@ -103,6 +127,9 @@ def test_issue_whose_comments_are_all_filtered_renders_byte_identical_prompt(
     before = _render_via_pre_change_template(tmp_path, issue, template)
 
     assert after == before
+
+
+# --- criterion 3: bounded, and truncation is announced ---------------------
 
 
 def test_truncation_is_announced_and_keeps_the_newest() -> None:
@@ -125,9 +152,13 @@ def test_char_budget_also_announces_and_keeps_the_newest() -> None:
 
 
 def test_a_single_oversized_comment_is_kept_rather_than_dropped() -> None:
+    """An empty section would be a worse failure than an oversized one."""
     rendered = render_issue_comments([_comment(body="y" * 5000)], max_chars=100)
 
     assert "yyyy" in rendered
+
+
+# --- criterion 4: sanitised on the way in ----------------------------------
 
 
 def test_closing_keywords_are_defanged() -> None:
@@ -142,6 +173,9 @@ def test_closing_keywords_are_defanged() -> None:
     assert "4321" in rendered, "defanging must preserve the reference, not delete it"
 
 
+# --- criterion 5: precedence is stated -------------------------------------
+
+
 def test_prompt_states_comments_take_precedence_over_the_body(tmp_path: Path) -> None:
     issue = _issue(comments=[_comment()])
 
@@ -149,6 +183,9 @@ def test_prompt_states_comments_take_precedence_over_the_body(tmp_path: Path) ->
 
     assert "the comment wins" in rendered
     assert "latest comment wins" in rendered
+
+
+# --- criterion 6: explicit author filter -----------------------------------
 
 
 def test_bots_are_excluded_by_association_not_by_assuming_none_exist() -> None:
@@ -184,9 +221,17 @@ def test_minimized_comments_are_dropped() -> None:
 
 
 def test_viewer_authored_comments_are_kept() -> None:
+    """The orchestrator authenticates as the operator's own account, so
+    ``viewerDidAuthor`` is true for exactly the human corrections this feature
+    exists to deliver. Using it as a self-filter would invert the intent -- this
+    test pins that it is not used that way.
+    """
     comments = [_comment(body="operator correction", viewerDidAuthor=True)]
 
     assert "operator correction" in render_issue_comments(comments)
+
+
+# --- hazards the criteria imply --------------------------------------------
 
 
 def test_nested_code_fence_cannot_break_out_of_the_comment_block() -> None:
@@ -208,12 +253,14 @@ def test_fence_width_grows_with_the_longest_backtick_run() -> None:
 
 
 def test_comment_config_sequences_are_coerced_to_tuples() -> None:
+    """The frozen-dataclass invariant: a list would make the instance unhashable."""
     config = DispatchConfig(
         worker_prompt_comment_associations=["OWNER"],
         worker_prompt_excluded_comment_authors="solo-bot",
     )
 
     assert config.worker_prompt_comment_associations == ("OWNER",)
+    # A bare string must be wrapped, not iterated into single characters.
     assert config.worker_prompt_excluded_comment_authors == ("solo-bot",)
     assert hash(config) is not None
 
@@ -233,6 +280,13 @@ def test_malformed_comments_are_skipped_not_crashed_on() -> None:
 
 
 def test_placeholders_inside_a_comment_are_not_expanded(tmp_path: Path) -> None:
+    """Comments are a second attacker-controlled value reaching the prompt.
+
+    ``render_prompt`` resolves partials first and then substitutes once, so a
+    ``$section_*`` token inside a comment must survive as literal text rather
+    than being expanded in a second pass -- the issue #8 guarantee, extended to
+    the channel this change opens.
+    """
     issue = _issue(comments=[_comment(body="Try $section_scope_contract and $issue_number")])
 
     rendered = _app(tmp_path)._write_worker_prompt(issue).read_text(encoding="utf-8")

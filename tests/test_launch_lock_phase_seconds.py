@@ -1,3 +1,14 @@
+"""Issue #3139: a dispatch lane whose lock-free scan finds nothing to launch
+must never realize the fleet launch lock -- the pending handle reports an
+exact ``0`` hold and an empty phase map -- and the aggregate
+``dispatch``/``dispatch_rework`` events carry ``launch_lock_phase_seconds``,
+the per-phase split (``governor``/``selection``/``launch``/``post_launch``)
+of the hold.
+
+Helpers are reinlined per file -- the zero cross-test-import guard forbids
+``from test_* import``.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -51,12 +62,14 @@ def _app(
     fake_gh = FakeGitHub()
     if lane == REWORK:
         if candidate:
+            # FakeGitHub's open PR 456 links issue 123; seed it rework_requested.
             with state_lock(paths.state_file):
                 state = load_state(paths.state_file)
                 state["issues"]["123"] = {"number": 123, "status": "rework_requested"}
                 state["prs"]["456"] = {"number": 456, "issue_number": 123}
                 save_state(paths.state_file, state)
     else:
+        # No open PR covers the ready issue, so fresh dispatch selects it.
         fake_gh.prs[0]["state"] = "CLOSED"
         if not candidate:
             fake_gh.issues = []
@@ -79,7 +92,7 @@ def _install_hosts(fake_host: Any) -> FakeClock:
     clock = FakeClock(start=datetime(2026, 1, 1, tzinfo=UTC))
 
     def _launch(_repo_root, _manifest, _results, settings, requests):
-        clock.advance(LAUNCH_SECONDS)
+        clock.advance(LAUNCH_SECONDS)  # time passes inside the locked window
         return [
             SessionDispatchResult(
                 issue_number=r.issue_number,
@@ -126,10 +139,15 @@ def _throttle(app: OrchestratorApp) -> None:
         save_state(app.paths.state_file, state)
 
 
+# --- empty pass: never realized --------------------------------------------
+
+
 @LANES
 def test_empty_pass_never_realizes_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
+    """The 183s-hold starvation bug: an empty pass must not ask the acquirer
+    for the OS lock at all."""
     _install_hosts(fake_host)
     app = _app(tmp_path, lane, candidate=False)
     acquire_calls = _counting_acquire(monkeypatch, lane)
@@ -142,6 +160,9 @@ def test_empty_pass_never_realizes_the_lock(
 
 
 def test_empty_fresh_pass_records_a_zero_hold(tmp_path: Path, fake_host) -> None:
+    """The fresh lane's ``dispatch`` event is unconditional; on an empty
+    pass it records an exact ``0`` hold and an empty phase map, with the
+    governor-only fields at their pre-governor-deferral values."""
     _install_hosts(fake_host)
     app = _app(tmp_path, FRESH, candidate=False)
 
@@ -153,6 +174,8 @@ def test_empty_fresh_pass_records_a_zero_hold(tmp_path: Path, fake_host) -> None
     (event,) = _events(app, FRESH)
     assert event["payload"][HELD] == 0.0
     assert event["payload"][PHASES] == {}
+    # `clamped` false and `dispatch_limit` unclamped -- none of the
+    # report_fields() keys a governor that never ran could produce.
     assert event["payload"]["concurrency_governor"] == {
         "clamped": False,
         "dispatch_limit": 5,
@@ -160,6 +183,8 @@ def test_empty_fresh_pass_records_a_zero_hold(tmp_path: Path, fake_host) -> None
 
 
 def test_empty_rework_pass_mirrors_the_no_candidates_tail(tmp_path: Path, fake_host) -> None:
+    """Mirrors the lane's ``not selected`` tail: "no rework candidates
+    found" and no ``dispatch_rework`` event (that path emits none either)."""
     _install_hosts(fake_host)
     app = _app(tmp_path, REWORK, candidate=False)
 
@@ -173,6 +198,9 @@ def test_empty_rework_pass_mirrors_the_no_candidates_tail(tmp_path: Path, fake_h
 def test_throttled_empty_pass_still_defers(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
+    """The empty-pass early return runs the same lock-free gates the permit
+    would have: a throttled repo reports provider_throttled, not a clean
+    nothing-to-dispatch -- and still never contends for the lock."""
     _install_hosts(fake_host)
     app = _app(tmp_path, lane, candidate=False)
     acquire_calls = _counting_acquire(monkeypatch, lane)
@@ -185,11 +213,18 @@ def test_throttled_empty_pass_still_defers(
     assert acquire_calls == []
 
 
+# --- empty pass that is NOT empty: closed issue owes bookkeeping ------------
+
+
 def test_closed_ready_issue_bound_to_merged_pr_still_realizes_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
+    """A pass holding only a CLOSED ready issue is not automatically empty:
+    the merged-PR finalization bookkeeping (issue #427) is real
+    under-the-lock work, so a bound issue still takes the permit."""
     _install_hosts(fake_host)
     app = _app(tmp_path, FRESH)
+    # Aviator merged the PR; GitHub auto-closed the issue.
     app.gh.prs[0]["state"] = "MERGED"
     app.gh.issues[0]["state"] = "CLOSED"
     acquire_calls = _counting_acquire(monkeypatch, FRESH)
@@ -207,8 +242,16 @@ def test_closed_ready_issue_bound_to_merged_pr_still_realizes_the_lock(
 def test_closed_ready_issue_mentioned_by_merged_pr_still_realizes_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_host
 ) -> None:
+    """The mention arm of the guard: a CLOSED ready issue only *mentioned*
+    (never bound -- no branch-prefix, no closing keyword) by a merged PR owes
+    issue #203's mention-flag bookkeeping, which is under-the-lock work. If
+    ``merged_pr_bookkeeping_pending`` regressed to ``bool(bound_probe)`` the
+    pass would early-return without the permit and the flag would never
+    land."""
     _install_hosts(fake_host)
     app = _app(tmp_path, FRESH)
+    # Merged PR mentions issue #123 in free text only; GitHub auto-closed the
+    # issue (e.g. an external merge flow closed it without a bound PR).
     app.gh.prs[0]["state"] = "MERGED"
     app.gh.prs[0]["headRefName"] = "cleanup-unrelated-branch"
     app.gh.prs[0]["title"] = "chore: unrelated cleanup"
@@ -226,10 +269,16 @@ def test_closed_ready_issue_mentioned_by_merged_pr_still_realizes_the_lock(
     assert state["issues"]["123"].get("merged_pr_mention_flagged_at") is not None
 
 
+# --- phase map on a pass that holds the lock --------------------------------
+
+
 @LANES
 def test_phase_map_partitions_the_hold(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
+    """A pass that launches reports all four phases, non-negative, summing
+    to ``launch_lock_held_seconds`` -- each phase runs to the next phase's
+    boundary."""
     _install_hosts(fake_host)
     app = _app(tmp_path, lane)
     acquire_calls = _counting_acquire(monkeypatch, lane)
@@ -251,8 +300,14 @@ def test_phase_map_partitions_the_hold(
 def test_post_governor_deferral_reports_only_the_governor_phase(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
+    """The authoritative throttle read runs after the governor under the
+    lock; a deferral there never reaches selection, so its whole hold is
+    the single ``governor`` phase."""
     _install_hosts(fake_host)
     app = _app(tmp_path, lane)
+    # Hide the throttle from the lock-free pre-check (which reads state via
+    # worker_launch_gates' own binding) so the lane realizes the lock and
+    # runs the governor before the locked read sees it.
     monkeypatch.setattr(
         "charlie_work.worker_launch_gates.read_state_snapshot", lambda *a, **kw: {}
     )
@@ -266,10 +321,15 @@ def test_post_governor_deferral_reports_only_the_governor_phase(
     assert phases["governor"] == pytest.approx(result.data[HELD])
 
 
+# --- dry run: unchanged ------------------------------------------------------
+
+
 @LANES
 def test_dry_run_empty_pass_still_realizes_the_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, lane: str, fake_host
 ) -> None:
+    """Dry-run is unchanged: the early return is skipped, the permit still
+    realizes the lock, and the planning scan releases it as before."""
     _install_hosts(fake_host)
     app = _app(tmp_path, lane, dry_run=True, candidate=False)
     acquire_calls = _counting_acquire(monkeypatch, lane)

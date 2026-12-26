@@ -1,3 +1,5 @@
+"""Plaintext devin logs concatenate messages with no separator (issue #2143)."""
+
 from __future__ import annotations
 
 import json
@@ -103,6 +105,13 @@ def test_final_block_wins_over_example_with_nested_approved_and_unbalanced_fence
 
 
 def test_invalid_trailing_block_falls_back_to_whole_text_scan(tmp_path: Path) -> None:
+    """A malformed trailing block yields no trailing verdict; the whole-text scan decides.
+
+    The trailing path returns ``None`` (its body is not JSON), so extraction
+    falls through to the origin/main whole-text scan, which skips the
+    undecodable block and selects the only valid verdict present -- the earlier
+    ``approved`` one. Pinned so a change to that fallback is a visible decision.
+    """
     text = f"```json\n{_VERDICT}\n```\nprose\n```json\n{{not json}}\n```\n"
     verdict = _parse_review_verdict_from_log(_log(tmp_path, text))
     assert verdict is not None
@@ -112,6 +121,13 @@ def test_invalid_trailing_block_falls_back_to_whole_text_scan(tmp_path: Path) ->
 def test_confirmed_glued_request_changes_suppresses_raw_disagreement(
     tmp_path: Path, disagreements: list[markdown_guard.Disagreement]
 ) -> None:
+    """Raw legacy finds a glued verdict that scan refuses; the normalized text confirms it.
+
+    The raw pass records a legacy/scan disagreement (legacy=request_changes,
+    scan=none). Because the boundary-restored text yields the same decision with
+    no disagreement, the disagreement was an artifact of the lost boundary and
+    is suppressed -- the verdict is still returned.
+    """
     text = f"Done reviewing.```json\n{_REJECT}\n```\n"
     raw_events: list[markdown_guard.Disagreement] = []
     assert _extract_verdict_from_text(text, on_disagreement=raw_events.append) is not None
@@ -125,7 +141,9 @@ def test_confirmed_glued_request_changes_suppresses_raw_disagreement(
 @pytest.mark.parametrize(
     "text",
     [
+        # Normalizing makes a glued approved block visible, so the decision differs.
         f"```json\n{_REJECT}\n```\np.```json\n{_VERDICT}\n```\n",
+        # Normalized text still has a legacy/scan disagreement of its own.
         f"```text\nstray\n```text\nstray\np.```json\n{_REJECT}\n```\n",
     ],
     ids=["normalized-decision-differs", "normalized-still-disagrees"],
@@ -133,6 +151,7 @@ def test_confirmed_glued_request_changes_suppresses_raw_disagreement(
 def test_unconfirmed_raw_disagreement_is_still_emitted(
     tmp_path: Path, disagreements: list[markdown_guard.Disagreement], text: str
 ) -> None:
+    """When the normalized pass does not cleanly confirm, the raw disagreement is emitted."""
     raw_events: list[markdown_guard.Disagreement] = []
     assert _extract_verdict_from_text(text, on_disagreement=raw_events.append) is not None
     assert raw_events, "premise: the raw pass must record a disagreement"

@@ -33,7 +33,7 @@ TRANSPORT_MOVED_MEMBERS = (
     "validate_field_lists",
 )
 
-GITHUB_STAYING_MEMBERS = ("__post_init__", "run", "ci_fleet_client")
+GITHUB_STAYING_MEMBERS = ("__post_init__", "ci_fleet_client")
 
 
 def test_github_isinstance_githublike(tmp_path: Path) -> None:
@@ -133,15 +133,11 @@ def test_retry_constants_read_through_run(monkeypatch: pytest.MonkeyPatch, tmp_p
         http=FakeAdapter("http", [ok("Bad Gateway", status=502)]),
         runtime=RuntimeConfig(gh_max_retries=2, gh_retry_base_seconds=0.01),
     )
-    with pytest.raises(_github_module.GitHubError):
-        gh.run(["api", "repos/{owner}/{repo}/issues"])
 
+    result = gh.issue_blocked_by(9)
+
+    assert result.ok is False
     assert len(http.api_requests) == 3
-
-
-def test_run_stays_lexical_not_a_delegate() -> None:
-    assert "run" in GitHub.__dict__
-    assert not hasattr(GitHub.__dict__["run"], "__wrapped__")
 
 
 def test_normalize_rest_pr_delegate_reachable(tmp_path: Path) -> None:

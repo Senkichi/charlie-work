@@ -1,3 +1,5 @@
+"""main_sync_git against real temporary repositories."""
+
 from __future__ import annotations
 
 import sys
@@ -136,10 +138,10 @@ def test_fast_forward_update_ref_and_reset_keep(tmp_path: Path) -> None:
     assert repos.head() == seed
 
     git(repos.clone, "checkout", "-q", "-b", "feature")
-    assert not msg.update_ref(repos.clone, "main", tip, "0" * 40).ok
+    assert not msg.update_ref(repos.clone, "main", tip, "0" * 40).ok  # stale old: CAS refuses
     assert msg.update_ref(repos.clone, "main", tip, seed).ok
     assert git(repos.clone, "rev-parse", "refs/heads/main") == tip
-    assert repos.head() == seed
+    assert repos.head() == seed  # working tree untouched
 
 
 def test_reset_keep_refuses_to_discard_local_edits(tmp_path: Path) -> None:

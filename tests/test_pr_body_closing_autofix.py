@@ -1,3 +1,11 @@
+"""Issue #2108: a PR-body-only closing-keyword gate failure is orchestrator-fixable.
+
+The CI-red short-circuit in ``review()`` must repair a Lint failure whose only
+failing step is the closing-keyword gate ``via pr body`` (body edit + Lint
+re-run, no rework), while ``via commit message`` findings and mixed failures
+keep routing to worker rework.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -51,6 +59,7 @@ class _GateFake(FakeGitHubWithRerunCapture):
         self.pr_view_error: Exception | None = None
 
     def pr_view(self, number: int, **kwargs: Any) -> dict[str, Any]:
+        # only the autofix scan passes ``fields=``; review()'s own fetch must succeed
         if self.pr_view_error is not None and "fields" in kwargs:
             raise self.pr_view_error
         return super().pr_view(number, **kwargs)
@@ -74,6 +83,8 @@ def _review(tmp_path: Path, fake: _GateFake, *, passes: int = 1) -> tuple[Any, A
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake.diffs[456] = "diff --git a/f b/f\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-a\n+b"
     app = OrchestratorApp(tmp_path, paths, config, fake)
+    # passes=2 lets the pre-existing one-shot flake rerun (#391) fire first, so the
+    # second pass reaches the rework routing under test.
     for _ in range(passes):
         result = app.review(456)
     return result, paths, config
@@ -113,7 +124,7 @@ def test_commit_message_closing_keyword_failure_still_routes_to_rework(tmp_path:
 
     assert result.ok is True
     assert fake.pr_edits == []
-    assert len(fake.rerun_calls) == 1
+    assert len(fake.rerun_calls) == 1  # only the pre-existing flake debounce
     assert "pr_body_closing_keyword_autofixed" not in _kinds(paths)
     assert load_state(paths.state_file)["prs"]["456"]["decision"] == "request_changes"
     assert (123, config.labels.needs_rework) in fake.labels_added
@@ -126,7 +137,7 @@ def test_mixed_closing_keyword_and_real_failure_still_routes_to_rework(tmp_path:
 
     assert result.ok is True
     assert fake.pr_edits == []
-    assert len(fake.rerun_calls) == 1
+    assert len(fake.rerun_calls) == 1  # only the pre-existing flake debounce
     assert "pr_body_closing_keyword_autofixed" not in _kinds(paths)
     assert (123, config.labels.needs_rework) in fake.labels_added
 
@@ -166,6 +177,9 @@ def test_rerun_refused_while_running_holds_without_escalation(tmp_path: Path) ->
 def test_stale_branch_target_mismatch_escalates_without_defanging_bound_reference(
     tmp_path: Path,
 ) -> None:
+    """The gate resolves its target without the open-issue validator (branch -> 999,
+    not an open issue); review() binds the PR to 123 via the body's ``Closes #123``.
+    Defanging that keyword would unlink the PR from its real lane, so escalate."""
     fake = _GateFake(failed_steps=[_GATE_STEP], body="Closes #123\n\nTests: added.")
     fake.prs[0]["headRefName"] = "agent/issue-999-stale-branch"
 
@@ -189,6 +203,13 @@ def test_rewrite_keeps_declared_target_and_negated_references() -> None:
 
 
 def test_defang_and_rewrite_leave_word_merely_ending_in_keyword_unchanged() -> None:
+    """Issue #3181: `prefix #N` merely ends in a keyword -- nothing to rewrite.
+
+    Before the leading word boundary, both halves of the fix surface rewrote
+    `prefix #60`: ``defang_closing_keywords`` produced ``prefix issue 60``
+    (rewriting the ``fix #60`` suffix), and the autofix's per-match rewrite did
+    the same to a body that listed the lint's test-case words.
+    """
     assert defang_closing_keywords("prefix #60") == "prefix #60"
     assert defang_closing_keywords("prefixes #60") == "prefixes #60"
 
@@ -207,7 +228,7 @@ def _assert_held_and_retries(tmp_path: Path, fake: _GateFake, recover: Any) -> N
     assert state["issues"].get("123", {}).get("status") != "escalated"
     assert "pr_body_closing_keyword_autofix_failed" not in _kinds(paths)
 
-    recover()
+    recover()  # the transient fetch failure clears; the next pass repairs the body
     config = _required_checks_config()
     app = OrchestratorApp(tmp_path, paths, config, fake)
     again = app.review(456)
@@ -236,7 +257,7 @@ def test_scan_pr_view_error_holds_then_retries(tmp_path: Path) -> None:
 
 def test_persistent_scan_failure_escalates_at_attempt_cap(tmp_path: Path) -> None:
     fake = _GateFake(failed_steps=[_GATE_STEP])
-    fake.commits_unavailable = True
+    fake.commits_unavailable = True  # never clears
 
     for _ in range(MAX_AUTOFIX_ATTEMPTS_PER_HEAD):
         held, paths, _config = _review(tmp_path, fake)
@@ -269,6 +290,7 @@ def test_attempt_cap_per_head_escalates(tmp_path: Path) -> None:
 
 
 def test_rearm_resets_closing_keyword_autofix_attempts() -> None:
+    """A re-arm (operator or mechanical clear) must grant a fresh per-head budget (#2108)."""
     assert "closing_keyword_autofix_attempts" in UNESCALATE_PR_RESET_FIELDS
     counters, _companions = REWORK_BUDGET_RESET_BY_ESCALATION_REASON[
         "pr_body_closing_keyword_autofix_failed"
@@ -279,6 +301,7 @@ def test_rearm_resets_closing_keyword_autofix_attempts() -> None:
 def test_zeroed_attempts_counter_from_mechanical_clear_reads_as_no_attempts(
     tmp_path: Path,
 ) -> None:
+    """The sweep writes ``0`` into counter fields; the reader must not choke on a non-dict."""
     fake = _GateFake(failed_steps=[_GATE_STEP])
     config = _required_checks_config()
     paths = runtime_paths(tmp_path, config.runtime.state_dir)

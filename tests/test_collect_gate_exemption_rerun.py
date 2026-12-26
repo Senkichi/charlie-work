@@ -1,3 +1,5 @@
+"""Collect-only gate exemption rerun handling at the janitor CI-failure gate."""
+
 from __future__ import annotations
 
 import json

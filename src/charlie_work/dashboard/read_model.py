@@ -1,3 +1,11 @@
+"""Thread-safe holder for the dashboard's current read model plus its collector threads.
+
+The holder swaps a whole frozen ``ModelState`` under a lock and never mutates one.
+The collector keeps the previous model when a refresh raises and records the error and
+the time it started failing on the state, so the page can say "collector failing since"
+instead of going blank. Both loops return errors as values and never kill their thread.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -14,7 +22,7 @@ from .now_types import FindingLike, NowModel, SourcesRead
 log = logging.getLogger("charlie_work.dashboard")
 
 Collect = Callable[[datetime], "tuple[SourcesRead, Sequence[FindingLike]]"]
-RollupRun = Callable[[datetime], Sequence[str]]
+RollupRun = Callable[[datetime], Sequence[str]]  # returns error strings (empty = ok)
 Clock = Callable[[], datetime]
 
 
@@ -26,8 +34,13 @@ class ModelState:
     collector_failing_since: datetime | None = None
     rollup_errors: tuple[str, ...] = ()
     rolled_up_at: datetime | None = None
+    # Watchdog inputs: when the collector last STARTED a tick, and why its thread died
+    # (a BaseException that escaped the per-tick ``Exception`` boundary), if it did.
     last_attempt_at: datetime | None = None
     collector_dead: str | None = None
+    # The read the model was built from, kept so a drill-down (stage list, an issue's current
+    # state) shows the same snapshot tick as the Now number that links to it. Not part of
+    # ``/api/now.json`` (``to_plain`` skips fields marked ``plain=False``).
     sources: SourcesRead | None = field(default=None, metadata={"plain": False})
 
 
@@ -35,6 +48,11 @@ STALL_MULTIPLIER = 3.0
 
 
 def collector_stall(state: ModelState, now: datetime, interval: float) -> str | None:
+    """Why the collector is not making progress (dead or silent for 3x its interval).
+
+    A tick that raises ``Exception`` is *progress* (it is shown by the failing banner);
+    this catches the cases that banner cannot: a dead thread and a tick that never ends.
+    """
     if state.collector_dead:
         return f"collector thread died: {state.collector_dead}"
     if state.last_attempt_at is None:
@@ -48,6 +66,8 @@ def collector_stall(state: ModelState, now: datetime, interval: float) -> str | 
 
 
 class ReadModel:
+    """Swap-whole-immutable-object holder."""
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._state = ModelState()
@@ -63,12 +83,13 @@ class ReadModel:
 
 
 def refresh_model(holder: ReadModel, collect: Collect, clock: Clock) -> None:
+    """One collector pass; on failure keep the previous model and record the error."""
     now = clock()
     holder.update(last_attempt_at=now)
     try:
         sources_read, findings = collect(now)
         model = build_now_model(sources_read, now, findings)
-    except Exception as exc:
+    except Exception as exc:  # collector boundary: any failure becomes a value on the state
         log.warning("dashboard collector failed: %s: %s", type(exc).__name__, exc)
         prior = holder.get()
         holder.update(
@@ -89,7 +110,7 @@ def refresh_rollup(holder: ReadModel, rollup: RollupRun, clock: Clock) -> None:
     now = clock()
     try:
         errors = tuple(rollup(now))
-    except Exception as exc:
+    except Exception as exc:  # errors as values
         log.warning("dashboard rollup failed: %s: %s", type(exc).__name__, exc)
         errors = (f"{type(exc).__name__}: {exc}",)
     holder.update(rollup_errors=errors, rolled_up_at=now)
@@ -122,6 +143,8 @@ def start_workers(
     rollup_interval: float,
     clock: Clock,
 ) -> tuple[threading.Thread, ...]:
+    """Start the ONE collector thread and (if given) the rollup thread (daemon)."""
+
     def collector_died(exc: BaseException) -> None:
         holder.update(collector_dead=f"{type(exc).__name__}: {exc}")
 
@@ -152,6 +175,7 @@ def start_workers(
 
 
 def to_plain(value: Any) -> Any:
+    """Dataclass tree -> JSON-ready structure (datetimes become ISO strings)."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {
             f.name: to_plain(getattr(value, f.name))

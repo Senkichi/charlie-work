@@ -24,6 +24,7 @@ from charlie_work.worker import WorkerView, iter_workers
 
 
 def test_iter_workers_empty_dir(tmp_path: Path) -> None:
+    """iter_workers on an empty sessions_dir returns []."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
     workers = iter_workers(sessions_dir)
@@ -31,9 +32,11 @@ def test_iter_workers_empty_dir(tmp_path: Path) -> None:
 
 
 def test_iter_workers_mixed_adapters(tmp_path: Path) -> None:
+    """iter_workers on a mix of devin-shell and claude-code sidecars returns two WorkerViews with correct adapter_kind tagging."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
+    # Write a devin-shell sidecar
     devin_sidecar = sessions_dir / "issue-1.json"
     devin_sidecar.write_text(
         json.dumps(
@@ -55,6 +58,7 @@ def test_iter_workers_mixed_adapters(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Write a claude-code sidecar
     claude_sidecar = sessions_dir / "issue-2.claude.json"
     claude_sidecar.write_text(
         json.dumps(
@@ -79,11 +83,13 @@ def test_iter_workers_mixed_adapters(tmp_path: Path) -> None:
     workers = iter_workers(sessions_dir)
     assert len(workers) == 2
 
+    # Find devin worker
     devin_worker = next(w for w in workers if w.adapter_kind == "devin")
     assert devin_worker.issue_number == 1
     assert devin_worker.pid == 12345
     assert devin_worker.adapter_kind == "devin"
 
+    # Find claude-code worker
     claude_worker = next(w for w in workers if w.adapter_kind == "claude-code")
     assert claude_worker.issue_number == 2
     assert claude_worker.pid == 67890
@@ -91,9 +97,11 @@ def test_iter_workers_mixed_adapters(tmp_path: Path) -> None:
 
 
 def test_iter_workers_skips_malformed_sidecar(tmp_path: Path) -> None:
+    """iter_workers skips a malformed/corrupt sidecar file without raising (matches read_session_records/read_worker_records' existing skip-on-OSError/JSONDecodeError behavior)."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
+    # Write a valid devin-shell sidecar
     devin_sidecar = sessions_dir / "issue-1.json"
     devin_sidecar.write_text(
         json.dumps(
@@ -115,9 +123,11 @@ def test_iter_workers_skips_malformed_sidecar(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Write a malformed sidecar (invalid JSON)
     malformed_sidecar = sessions_dir / "issue-2.json"
     malformed_sidecar.write_text("{ invalid json", encoding="utf-8")
 
+    # Write a valid claude-code sidecar
     claude_sidecar = sessions_dir / "issue-3.claude.json"
     claude_sidecar.write_text(
         json.dumps(
@@ -140,11 +150,12 @@ def test_iter_workers_skips_malformed_sidecar(tmp_path: Path) -> None:
     )
 
     workers = iter_workers(sessions_dir)
-    assert len(workers) == 2
+    assert len(workers) == 2  # Only the two valid sidecars
     assert all(w.issue_number in (1, 3) for w in workers)
 
 
 def test_worker_view_is_alive_devin(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WorkerView.is_alive() for a devin-kind view delegates to worker_fate.is_alive logic (mock the underlying PID probe)."""
     worker = WorkerView(
         adapter_kind="devin",
         issue_number=1,
@@ -159,14 +170,17 @@ def test_worker_view_is_alive_devin(monkeypatch: pytest.MonkeyPatch) -> None:
         reclaimed=None,
     )
 
+    # Mock worker_fate.is_alive (the single liveness seam)
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: True)
     assert worker.is_alive() is True
 
+    # Mock worker_fate.is_alive to return False
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
     assert worker.is_alive() is False
 
 
 def test_worker_view_is_alive_claude(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WorkerView.is_alive() for a claude-code kind view delegates to worker_fate.is_alive logic (mock the underlying PID probe)."""
     worker = WorkerView(
         adapter_kind="claude-code",
         issue_number=2,
@@ -181,14 +195,17 @@ def test_worker_view_is_alive_claude(monkeypatch: pytest.MonkeyPatch) -> None:
         reclaimed=None,
     )
 
+    # Mock worker_fate.is_alive (the single liveness seam)
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: True)
     assert worker.is_alive() is True
 
+    # Mock worker_fate.is_alive to return False
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
     assert worker.is_alive() is False
 
 
 def test_worker_view_is_alive_unknown_adapter() -> None:
+    """WorkerView.is_alive() for an unknown adapter kind conservatively returns False."""
     worker = WorkerView(
         adapter_kind="unknown-adapter",
         issue_number=1,
@@ -206,6 +223,7 @@ def test_worker_view_is_alive_unknown_adapter() -> None:
 
 
 def test_worker_view_log_stat(tmp_path: Path) -> None:
+    """WorkerView.log_stat() stats the log_path and returns the result, or None if the file doesn't exist."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
@@ -230,6 +248,7 @@ def test_worker_view_log_stat(tmp_path: Path) -> None:
     assert stat_result is not None
     assert stat_result.st_size > 0
 
+    # Test with non-existent file
     worker_missing_log = WorkerView(
         adapter_kind="devin",
         issue_number=2,
@@ -248,6 +267,7 @@ def test_worker_view_log_stat(tmp_path: Path) -> None:
 
 
 def test_claude_worker_record_from_dict_roundtrip() -> None:
+    """ClaudeWorkerRecord.from_dict(): round-trip a to_dict() payload back through from_dict() and assert equality."""
     original = ClaudeWorkerRecord(
         issue_number=1,
         branch="agent/issue-1",
@@ -271,6 +291,7 @@ def test_claude_worker_record_from_dict_roundtrip() -> None:
 
 
 def test_claude_worker_record_from_dict_missing_optional_fields() -> None:
+    """A payload missing optional fields (reclaimed, process_start_time, last_activity_at, log_bytes) still constructs with the documented defaults."""
     payload = {
         "issue_number": 1,
         "branch": "agent/issue-1",
@@ -280,6 +301,7 @@ def test_claude_worker_record_from_dict_missing_optional_fields() -> None:
         "pid": 12345,
         "started_at": "2026-07-06T00:00:00Z",
         "log_path": "/tmp/issue-1.claude.log",
+        # error, failure_kind, process_start_time, reclaimed, last_activity_at, log_bytes omitted
     }
 
     record = ClaudeWorkerRecord.from_dict(payload)
@@ -293,6 +315,7 @@ def test_claude_worker_record_from_dict_missing_optional_fields() -> None:
 
 
 def test_claude_worker_record_log_stat_fields_roundtrip() -> None:
+    """ClaudeWorkerRecord with last_activity_at and log_bytes fields round-trips through to_dict/from_dict."""
     original = ClaudeWorkerRecord(
         issue_number=1,
         branch="agent/issue-1",
@@ -322,6 +345,7 @@ def test_claude_worker_record_log_stat_fields_roundtrip() -> None:
 
 
 def test_session_record_started_at_canonical_at_construction() -> None:
+    """Issue #354: SessionRecord normalizes a non-canonical started_at to UTC/Z/no-microseconds."""
     record = SessionRecord(
         issue_number=1,
         branch="agent/issue-1",
@@ -336,6 +360,7 @@ def test_session_record_started_at_canonical_at_construction() -> None:
 
 
 def test_claude_worker_record_started_at_canonical_at_construction() -> None:
+    """Issue #354: ClaudeWorkerRecord normalizes a non-canonical started_at to UTC/Z/no-microseconds."""
     record = ClaudeWorkerRecord(
         issue_number=1,
         branch="agent/issue-1",
@@ -350,6 +375,8 @@ def test_claude_worker_record_started_at_canonical_at_construction() -> None:
 
 
 def test_session_record_from_dict_rejects_missing_started_at() -> None:
+    """Issue #354: a foreign payload (e.g. a post-mortem sidecar) lacks started_at;
+    from_dict must raise instead of producing an unparseable empty string."""
     payload = {
         "issue_number": 203,
         "generated_at": "2026-07-13T19:52:10.811933+00:00",
@@ -361,6 +388,7 @@ def test_session_record_from_dict_rejects_missing_started_at() -> None:
 
 
 def test_claude_worker_record_from_dict_rejects_missing_started_at() -> None:
+    """Issue #354: a foreign payload lacks started_at; from_dict must raise."""
     payload = {
         "issue_number": 203,
         "generated_at": "2026-07-13T19:52:10.811933+00:00",
@@ -371,6 +399,7 @@ def test_claude_worker_record_from_dict_rejects_missing_started_at() -> None:
 
 
 def test_session_record_from_dict_derives_started_at_from_process_start_time() -> None:
+    """Issue #354: if started_at is missing but process_start_time is present, recover the canonical start timestamp."""
     payload = {
         "issue_number": 1,
         "branch": "agent/issue-1",
@@ -387,6 +416,7 @@ def test_session_record_from_dict_derives_started_at_from_process_start_time() -
 
 
 def test_claude_worker_record_from_dict_derives_started_at_from_process_start_time() -> None:
+    """Issue #354: if started_at is missing but process_start_time is present, recover the canonical start timestamp."""
     payload = {
         "issue_number": 1,
         "branch": "agent/issue-1",
@@ -403,6 +433,7 @@ def test_claude_worker_record_from_dict_derives_started_at_from_process_start_ti
 
 
 def test_canonical_started_at_normalizes_non_utc_offsets_to_utc() -> None:
+    """Issue #354: _canonical_started_at must normalize non-UTC offsets to UTC/Z."""
     from charlie_work.state import _canonical_started_at
 
     assert _canonical_started_at("2026-07-13T16:04:45+02:00") == "2026-07-13T14:04:45Z"
@@ -411,11 +442,13 @@ def test_canonical_started_at_normalizes_non_utc_offsets_to_utc() -> None:
 
 
 def test_worker_view_reap_sidecar_devin(tmp_path: Path) -> None:
+    """WorkerView.reap_sidecar() deletes the devin-shell sidecar file for a dead session (issue #113)."""
     from charlie_work.devin_shell import _sidecar_path as devin_sidecar_path
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
+    # Write a devin-shell sidecar
     issue_number = 1
     sidecar_path = devin_sidecar_path(sessions_dir, issue_number)
     sidecar_path.write_text(
@@ -438,8 +471,10 @@ def test_worker_view_reap_sidecar_devin(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Verify the sidecar exists
     assert sidecar_path.exists()
 
+    # Create a WorkerView and reap the sidecar
     worker = WorkerView(
         adapter_kind="devin",
         issue_number=issue_number,
@@ -456,12 +491,20 @@ def test_worker_view_reap_sidecar_devin(tmp_path: Path) -> None:
 
     worker.reap_sidecar(sessions_dir)
 
+    # Verify the sidecar was deleted
     assert not sidecar_path.exists()
 
 
 def test_devin_sidecars_never_populate_claude_progress_fields(tmp_path: Path) -> None:
+    """Devin SessionRecord instances never have ClaudeProgress fields (issue #160).
+
+    ClaudeProgress is specific to Claude Code workers (from events.jsonl).
+    Devin sidecars should never populate these fields, and downstream code
+    should treat their absence as "no signal," not "unhealthy."
+    """
     from charlie_work.devin_shell import SessionRecord
 
+    # Create a devin SessionRecord with all fields populated
     devin_record = SessionRecord(
         issue_number=1,
         branch="agent/issue-1",
@@ -479,11 +522,13 @@ def test_devin_sidecars_never_populate_claude_progress_fields(tmp_path: Path) ->
         log_bytes=2048,
     )
 
+    # Verify SessionRecord has no ClaudeProgress-related fields
     assert not hasattr(devin_record, "tool_call_count")
     assert not hasattr(devin_record, "turn_count")
     assert not hasattr(devin_record, "tokens")
     assert not hasattr(devin_record, "cost_usd")
 
+    # Verify the same when round-tripping through to_dict/from_dict
     payload = devin_record.to_dict()
     assert "tool_call_count" not in payload
     assert "turn_count" not in payload
@@ -498,11 +543,13 @@ def test_devin_sidecars_never_populate_claude_progress_fields(tmp_path: Path) ->
 
 
 def test_worker_view_reap_sidecar_claude(tmp_path: Path) -> None:
+    """WorkerView.reap_sidecar() deletes the claude-code sidecar file for a dead session (issue #113)."""
     from charlie_work.claude_code import _sidecar_path as claude_sidecar_path
 
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
+    # Write a claude-code sidecar
     issue_number = 2
     sidecar_path = claude_sidecar_path(sessions_dir, issue_number)
     sidecar_path.write_text(
@@ -525,8 +572,10 @@ def test_worker_view_reap_sidecar_claude(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Verify the sidecar exists
     assert sidecar_path.exists()
 
+    # Create a WorkerView and reap the sidecar
     worker = WorkerView(
         adapter_kind="claude-code",
         issue_number=issue_number,
@@ -543,13 +592,16 @@ def test_worker_view_reap_sidecar_claude(tmp_path: Path) -> None:
 
     worker.reap_sidecar(sessions_dir)
 
+    # Verify the sidecar was deleted
     assert not sidecar_path.exists()
 
 
 def test_worker_view_reap_sidecar_unknown_adapter(tmp_path: Path) -> None:
+    """WorkerView.reap_sidecar() for an unknown adapter kind does nothing (no-op)."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
+    # Create a WorkerView with an unknown adapter kind
     worker = WorkerView(
         adapter_kind="unknown-adapter",
         issue_number=1,
@@ -564,10 +616,13 @@ def test_worker_view_reap_sidecar_unknown_adapter(tmp_path: Path) -> None:
         reclaimed=None,
     )
 
+    # Should not raise, just do nothing
     worker.reap_sidecar(sessions_dir)
 
 
 def test_worker_view_is_alive_api(monkeypatch: pytest.MonkeyPatch) -> None:
+    """WorkerView.is_alive() for an api-kind view delegates to worker_fate.is_alive
+    (api workers are Claude Code CLI processes with provider env injected)."""
     worker = WorkerView(
         adapter_kind="api",
         issue_number=3,
@@ -590,6 +645,8 @@ def test_worker_view_is_alive_api(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_worker_view_reap_sidecar_api(tmp_path: Path) -> None:
+    """WorkerView.reap_sidecar() deletes the issue-<n>.api.json sidecar file
+    for a dead api worker session (issue #478 third-arm)."""
     from charlie_work.claude_code import _sidecar_path as claude_sidecar_path
 
     sessions_dir = tmp_path / "sessions"
@@ -641,6 +698,8 @@ def test_worker_view_reap_sidecar_api(tmp_path: Path) -> None:
 
 
 def test_iter_workers_surfaces_api_sidecars(tmp_path: Path) -> None:
+    """iter_workers reads issue-<n>.api.json sidecars and tags them
+    adapter_kind='api' (issue #478 third-arm)."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
@@ -675,6 +734,8 @@ def test_iter_workers_surfaces_api_sidecars(tmp_path: Path) -> None:
 
 
 def test_update_worker_log_stat_api_writes_api_sidecar(tmp_path: Path) -> None:
+    """update_worker_log_stat for an api-kind worker writes back to the
+    issue-<n>.api.json sidecar (not the .claude.json sidecar)."""
     from charlie_work.claude_code import _sidecar_path as claude_sidecar_path
     from charlie_work.worker import update_worker_log_stat
 
@@ -726,6 +787,7 @@ def test_update_worker_log_stat_api_writes_api_sidecar(tmp_path: Path) -> None:
 
     update_worker_log_stat(sessions_dir, worker)
 
+    # The .api.json sidecar was updated; no .claude.json sidecar was created.
     payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
     assert payload["last_activity_at"] is not None
     assert payload["log_bytes"] is not None
@@ -733,6 +795,7 @@ def test_update_worker_log_stat_api_writes_api_sidecar(tmp_path: Path) -> None:
 
 
 def test_workflow_classify_dead_sessions_reaps_sidecar(tmp_path: Path) -> None:
+    """Integration test: _classify_dead_sessions_and_update_throttle_state reaps sidecars for dead sessions (issue #113)."""
     from charlie_work.config import (
         AutoMergeConfig,
         DevinConfig,
@@ -745,6 +808,7 @@ def test_workflow_classify_dead_sessions_reaps_sidecar(tmp_path: Path) -> None:
     from datetime import UTC, datetime
     import sys
 
+    # Use command adapter to avoid needing real devin binary
     config = OrchestratorConfig(
         auto_merge=AutoMergeConfig(
             required_checks=("Tests passed", "Lint & Format", "Pre-commit")
@@ -754,12 +818,15 @@ def test_workflow_classify_dead_sessions_reaps_sidecar(tmp_path: Path) -> None:
         worker=WorkerRoleConfig(harness="command"),
     )
 
+    # Create a sessions directory with a dead session
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir(parents=True, exist_ok=True)
 
+    # Write a session log (empty is fine for this test)
     log_path = sessions_dir / "issue-123.log"
     log_path.write_text("Session log\n", encoding="utf-8")
 
+    # Write a session record for a dead session (non-existent PID)
     issue_number = 123
     from charlie_work.devin_shell import _sidecar_path as devin_sidecar_path
 
@@ -770,15 +837,17 @@ def test_workflow_classify_dead_sessions_reaps_sidecar(tmp_path: Path) -> None:
         worktree_path="/tmp/worktree",
         prompt_path="/tmp/prompt.md",
         command=("devin", "--prompt-file", "/tmp/prompt.md"),
-        pid=99999,
+        pid=99999,  # Non-existent PID
         started_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         log_path=str(log_path),
-        error=None,
+        error=None,  # No launch error - exited normally
     )
     sidecar_path.write_text(json.dumps(record.to_dict()), encoding="utf-8")
 
+    # Verify the sidecar exists before the test
     assert sidecar_path.exists()
 
+    # Create a fake GitHub instance (no PRs for this issue)
     class FakeGitHub:
         def __init__(self) -> None:
             self.issues = [
@@ -816,19 +885,26 @@ def test_workflow_classify_dead_sessions_reaps_sidecar(tmp_path: Path) -> None:
 
     fake_gh = FakeGitHub()
 
+    # Create a state file
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps({"events": []}), encoding="utf-8")
 
+    # Run the production function that should reap the sidecar
     _classify_dead_sessions_and_update_throttle_state(
         sessions_dir, state_file, fake_gh, config, write_gate=_wg(state_file)
     )
 
+    # Verify the sidecar was deleted as a side effect
     assert not sidecar_path.exists(), "Sidecar should be reaped after dead session classification"
 
 
 def test_workflow_classify_dead_sessions_reaps_probe_error_sidecar(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Issue #426: a dead-pid sidecar with a stale ``probe_error``/``live_worker_redispatch_averted``
+    record is not invisible to the confirmed-dead lane. It is deferred up to
+    ``max_inconclusive_probe_deferrals`` and then reaped/relabeled.
+    """
     from charlie_work.workflow import _classify_dead_sessions_and_update_throttle_state
     from charlie_work.post_mortem import ActivitySource, RealActivityProbe
     import sys
@@ -856,7 +932,7 @@ def test_workflow_classify_dead_sessions_reaps_probe_error_sidecar(
         worktree_path="/tmp/worktree",
         prompt_path="/tmp/prompt.md",
         command=("devin", "--prompt-file", "/tmp/prompt.md"),
-        pid=99999,
+        pid=99999,  # Dead PID
         started_at=datetime.now(UTC).isoformat().replace("+00:00", "Z"),
         log_path=str(log_path),
         error="probe_error",
@@ -904,6 +980,8 @@ def test_workflow_classify_dead_sessions_reaps_probe_error_sidecar(
     state_file = tmp_path / "state.json"
     state_file.write_text(json.dumps({"events": []}), encoding="utf-8")
 
+    # Force an all-errored (inconclusive) real-activity probe so the test is
+    # deterministic and exercises the deferral cap.
     def _inconclusive_probe(*_args: object, **_kwargs: object) -> RealActivityProbe:
         return RealActivityProbe(
             sources=(
@@ -925,6 +1003,7 @@ def test_workflow_classify_dead_sessions_reaps_probe_error_sidecar(
     monkeypatch.setattr("charlie_work.worker.real_activity_probe_for", _inconclusive_probe)
     monkeypatch.setattr("charlie_work.worker_fate.is_alive", lambda *_: False)
 
+    # First pass: defer and advance the counter.
     _classify_dead_sessions_and_update_throttle_state(
         sessions_dir, state_file, fake_gh, config, write_gate=_wg(state_file)
     )
@@ -934,6 +1013,7 @@ def test_workflow_classify_dead_sessions_reaps_probe_error_sidecar(
     assert fake_gh.labels_removed == []
     assert fake_gh.labels_added == []
 
+    # Second pass: deferral cap reached, sidecar reaped and issue relabeled.
     _classify_dead_sessions_and_update_throttle_state(
         sessions_dir, state_file, fake_gh, config, write_gate=_wg(state_file)
     )
@@ -942,6 +1022,17 @@ def test_workflow_classify_dead_sessions_reaps_probe_error_sidecar(
     assert (123, config.labels.ready) in fake_gh.labels_added
 
 
+# --- helpers for issue #656 workflow call-site regression coverage ----------
+#
+# The bare remote + clone and the completed worktree come from the shared
+# ``_worktree_fixtures`` builders. ``_init_bare_remote_and_clone`` is a per-process
+# git-template copy (no git process once warm, ``_git_templates``); the module used
+# to hand-run its own nine-spawn copy (issue #3019). Process count is what the test
+# ledger's call-phase time tracks on the Windows runners (same lever as #2569, #3008
+# and #3014).
+
+
+# Adapter-kind -> sidecar filename suffix (mirrors claude_code sidecar naming).
 _WF_ADAPTER_SIDECAR_SUFFIX = {"devin": "", "claude-code": ".claude", "api": ".api"}
 
 
@@ -953,6 +1044,7 @@ def _wf_write_dead_session_sidecar(
     adapter_kind: str,
     log_text: str,
 ) -> Path:
+    """Write a dead-session sidecar (pid=None) for any adapter kind + its log."""
     sessions_dir.mkdir(parents=True, exist_ok=True)
     log_path = sessions_dir / f"issue-{issue_number}.log"
     log_path.write_text(log_text, encoding="utf-8")
@@ -972,6 +1064,8 @@ def _wf_write_dead_session_sidecar(
         )
         sidecar_path.write_text(json.dumps(record.to_dict()), encoding="utf-8")
     else:
+        # claude-code / api share the ClaudeWorkerRecord on-disk shape; the
+        # ``adapter_kind`` field disambiguates api from claude-code.
         sidecar_path.write_text(
             json.dumps(
                 {
@@ -993,6 +1087,15 @@ def _wf_write_dead_session_sidecar(
 
 
 class _NoOpGitHub:
+    """Minimal GitHub stub for the dead-session lane.
+
+    Returns no open PRs and an issue carrying only a non-active label, so the
+    post-classification relabel/salvage block hits ``if not active_labels:
+    continue`` and the test's concern -- the throttle-state write -- is
+    exercised in isolation. ``repo_root`` is deliberately NOT set so the
+    salvage path (which needs push/PR creation) is skipped.
+    """
+
     def __init__(self, issue_number: int, label: str) -> None:
         self._issue = {
             "number": issue_number,
@@ -1026,6 +1129,25 @@ class _NoOpGitHub:
 def test_workflow_classify_dead_sessions_completed_skips_log_tail_throttle(
     tmp_path: Path, adapter_kind: str
 ) -> None:
+    """Issue #656 regression: a completed worktree's log-tail throttle markers
+    must NOT set ``throttled_until`` in state.json.
+
+    Guards the three ``session_completed=True`` call sites in
+    ``workflow._classify_dead_sessions_and_update_throttle_state`` (one per
+    adapter kind, including the claude-code branch that caused the live #651
+    incident). The log file is seeded with ``"usage limit"`` -- a
+    ``match_quota_tail`` / ``quota_error_markers`` substring that, if log-tail
+    classification ran, would return ``quota_exhausted`` plus a 24h
+    ``throttled_until`` and
+    write it into state.json. The worktree inspection is ground truth the
+    session completed, so ``session_completed=True`` must skip log-tail
+    matching entirely and leave ``failure_kind="unpublished_work"``.
+
+    If ``session_completed=True`` is silently dropped from any of the three
+    call sites, this test fails on both assertions: ``failure_kind`` becomes
+    ``quota_exhausted`` and ``state["throttled_until"]`` is set to a 24h
+    future timestamp.
+    """
     import sys
 
     from charlie_work.state import load_state
@@ -1057,6 +1179,8 @@ def test_workflow_classify_dead_sessions_completed_skips_log_tail_throttle(
         ),
     )
 
+    # Issue carries only a non-active label so the relabel/salvage block
+    # short-circuits and the throttle-state write is the only side effect.
     gh = _NoOpGitHub(issue_number, config.labels.ready)
 
     state_file = tmp_path / "state.json"
@@ -1066,14 +1190,20 @@ def test_workflow_classify_dead_sessions_completed_skips_log_tail_throttle(
         sessions_dir, state_file, gh, config, write_gate=_wg(state_file)
     )
 
+    # The dead lane ran and reaped the sidecar.
     assert len(reaped) == 1
     assert reaped[0]["adapter_kind"] == adapter_kind
+    # The is_completed lane was taken: failure_kind is the caller's
+    # "unpublished_work" fallback, NOT log-tail-derived "quota_exhausted".
     assert reaped[0]["failure_kind"] == "unpublished_work", (
         f"completed {adapter_kind} session was reclassified from log tail "
         f"(issue #656 regression): {reaped[0]['failure_kind']}"
     )
     assert not sidecar_path.exists()
 
+    # The throttle must NOT fire despite the "usage limit" marker in the log --
+    # session_completed=True skipped log-tail classification entirely, so no
+    # throttled_until window was written into state.json.
     final_state = load_state(state_file)
     assert final_state.get("throttled_until") is None, (
         f"completed {adapter_kind} session set a fleet-wide throttle despite "
@@ -1083,9 +1213,11 @@ def test_workflow_classify_dead_sessions_completed_skips_log_tail_throttle(
 
 
 def test_iter_workers_backward_compatibility(tmp_path: Path) -> None:
+    """A fixture sidecar JSON written in the pre-refactor on-disk shape (captured from current to_dict() output) still loads via iter_workers — locks backward compatibility."""
     sessions_dir = tmp_path / "sessions"
     sessions_dir.mkdir()
 
+    # Write a devin-shell sidecar in the exact on-disk shape
     devin_sidecar = sessions_dir / "issue-1.json"
     devin_sidecar.write_text(
         json.dumps(
@@ -1107,6 +1239,7 @@ def test_iter_workers_backward_compatibility(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Write a claude-code sidecar in the exact on-disk shape
     claude_sidecar = sessions_dir / "issue-2.claude.json"
     claude_sidecar.write_text(
         json.dumps(
@@ -1128,6 +1261,7 @@ def test_iter_workers_backward_compatibility(tmp_path: Path) -> None:
         encoding="utf-8",
     )
 
+    # Write a sidecar missing an optional field (reclaimed) to test legacy compatibility
     legacy_sidecar = sessions_dir / "issue-3.json"
     legacy_sidecar.write_text(
         json.dumps(
@@ -1143,6 +1277,7 @@ def test_iter_workers_backward_compatibility(tmp_path: Path) -> None:
                 "error": None,
                 "failure_kind": None,
                 "process_start_time": 1710000000.0,
+                # reclaimed omitted (legacy field)
             }
         ),
         encoding="utf-8",
@@ -1151,6 +1286,7 @@ def test_iter_workers_backward_compatibility(tmp_path: Path) -> None:
     workers = iter_workers(sessions_dir)
     assert len(workers) == 3
 
+    # Verify all workers loaded correctly
     devin_worker = next(w for w in workers if w.issue_number == 1)
     assert devin_worker.adapter_kind == "devin"
     assert devin_worker.reclaimed is None
@@ -1161,4 +1297,4 @@ def test_iter_workers_backward_compatibility(tmp_path: Path) -> None:
 
     legacy_worker = next(w for w in workers if w.issue_number == 3)
     assert legacy_worker.adapter_kind == "devin"
-    assert legacy_worker.reclaimed is None
+    assert legacy_worker.reclaimed is None  # Should default to None for missing field

@@ -1,3 +1,9 @@
+"""Loop-pass drill-down page (``/pass/<repo>/<correlation id>``): one dense event table.
+
+Rows are in insertion order. Level is a glyph plus the word (never colour alone); the payload
+is the model's compact, control-stripped preview, escaped here like every other value.
+"""
+
 from __future__ import annotations
 
 from datetime import tzinfo
@@ -8,6 +14,7 @@ from ..read_model import ModelState
 from .drill_shell import page, section, table, ts_tag
 from .now_fmt import age, esc, issue_url, link, pr_url, repo_url, short_repo
 
+# level -> (row tone, glyph). The word is printed beside the glyph.
 _LEVEL = {"error": ("danger", "✕"), "warning": ("warn", "▲"), "info": ("plain", "·")}
 
 

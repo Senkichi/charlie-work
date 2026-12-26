@@ -1,3 +1,5 @@
+"""Fleet-scoped provider throttle + staggered resume (issue #1993)."""
+
 from __future__ import annotations
 
 import json
@@ -141,6 +143,7 @@ def test_expired_window_admits_one_then_staggers_until_probe_survives(tmp_path: 
     )
     assert later.action == "open"
 
+    # The probe dies of the limit: a newer window re-arms probe mode.
     _throttle(paths_a, until=now + timedelta(minutes=10))
     rearmed = fpt.decide_launch(
         [paths_a.state_file], "devin", now=now + timedelta(minutes=11), **kw
@@ -163,6 +166,7 @@ def test_probe_in_flight_defers_rework_in_other_repo(tmp_path: Path) -> None:
 
 
 def _chained_selection(now: datetime):
+    """Selection over [primary, fallback] where the fallback is ledger-restricted."""
     from charlie_work import role_selection
     from charlie_work.role_chain import RoleEntry
 
@@ -180,6 +184,10 @@ def _chained_selection(now: datetime):
 
 
 def test_stamped_window_covered_by_ledger_does_not_gate(tmp_path: Path) -> None:
+    """Issue #2279 meets #1993: a window stamped with the role-chain entry
+    whose quota death produced it is a per-entry hold the ledger already
+    covers -- not an account hold. A launch the selection routed to the
+    recovered primary must not defer on it."""
     now = datetime.now(UTC)
     _, paths_a, _ = _repo(tmp_path, "a", "devin-shell")
     _primary, fallback, selection = _chained_selection(now)
@@ -193,12 +201,14 @@ def test_stamped_window_covered_by_ledger_does_not_gate(tmp_path: Path) -> None:
         source="test",
     )
     save_state(paths_a.state_file, state)
-    assert selection.entry == _primary
+    assert selection.entry == _primary  # primary recovered; fallback restricted
 
     assert fpt.latest_fleet_throttle([paths_a.state_file], "devin", selection=selection) is None
 
 
 def test_unstamped_window_still_gates_the_selected_adapter(tmp_path: Path) -> None:
+    """Counter-case: an unstamped window (operator hold, pre-ledger session)
+    attributes to no chain entry, so the fleet gate still honours it."""
     now = datetime.now(UTC)
     _, paths_a, _ = _repo(tmp_path, "a", "devin-shell")
     _primary, _fallback, selection = _chained_selection(now)
@@ -212,6 +222,8 @@ def test_unstamped_window_still_gates_the_selected_adapter(tmp_path: Path) -> No
 
 
 def test_window_stamped_with_the_selected_entry_still_gates(tmp_path: Path) -> None:
+    """Counter-case: a stamp naming the selected entry itself is that entry's
+    own death window -- never covered, still gates."""
     now = datetime.now(UTC)
     _, paths_a, _ = _repo(tmp_path, "a", "devin-shell")
     primary, _fallback, selection = _chained_selection(now)

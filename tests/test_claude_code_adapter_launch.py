@@ -1,3 +1,11 @@
+"""Core ``launch_claude_worker`` mechanics: prompt/sidecar writes,
+worktree handling, rework/recovery modes, and sidecar naming.
+
+Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
+Track 1) -- bodies are verbatim relocations; shared helpers live in
+``tests/_claude_adapter_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -51,9 +59,11 @@ def test_launch_claude_worker_writes_prompt_and_sidecar(
     assert prompt_path.read_text(encoding="utf-8") == "Do the thing."
     assert record.prompt_path == str(prompt_path)
 
+    # create_worktree got the right args, including venv_source/worktrees_dir passthrough.
     assert calls[0]["branch"] == "agent/issue-42-fix"
     assert calls[0]["repo_root"] == repo_root
 
+    # Sidecar JSON is present and matches the returned record.
     sidecar_path = sessions_dir / "issue-42.claude.json"
     assert sidecar_path.exists()
     payload = json.loads(sidecar_path.read_text(encoding="utf-8"))
@@ -85,6 +95,7 @@ def test_launch_claude_worker_process_receives_prompt_via_stdin(
     assert record.ok
     worktree_path = Path(record.worktree_path)
 
+    # Wait for the fake claude subprocess (very fast: reads stdin, writes, exits).
     marker_path = worktree_path / "worker-ran.txt"
     read_worker_marker(marker_path, expected="prompt payload for stdin")
 
@@ -92,6 +103,7 @@ def test_launch_claude_worker_process_receives_prompt_via_stdin(
 def test_launch_claude_worker_records_default_xdist_cap(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Issue #646: with no ambient/config cap, the sidecar records the safe default."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -110,7 +122,7 @@ def test_launch_claude_worker_records_default_xdist_cap(
 
     assert record.ok
     assert record.xdist_cap == "2"
-    assert record.uv_no_sync is None
+    assert record.uv_no_sync is None  # no .venv in this fake worktree
 
     payload = json.loads((sessions_dir / "issue-141.claude.json").read_text(encoding="utf-8"))
     assert payload["xdist_cap"] == "2"
@@ -160,6 +172,13 @@ def test_launch_claude_worker_prompt_path_placeholder_skips_stdin(
 def test_launch_claude_worker_resolves_argv0_through_resolve_cli_binary(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Issue #487: a bare ``"claude"`` on Windows is an npm ``.CMD`` shim that
+    ``Popen(shell=False)`` cannot find (WinError 2). ``launch_claude_worker``
+    must resolve argv[0] through ``resolve_cli_binary`` before spawning —
+    exercised here by stubbing the resolver to swap in a real Python script
+    standing in for the resolved ``.exe``, and asserting the recorded
+    ``command`` reflects the resolved binary, not the original template
+    token."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -193,14 +212,17 @@ def test_launch_claude_worker_resolves_argv0_through_resolve_cli_binary(
 def test_launch_claude_worker_with_venv_source_junction(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """When venv_source is configured, the junction is copied into the worktree."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
 
+    # Create a fake venv source
     venv_source = tmp_path / "shared_venv"
     venv_source.mkdir()
     (venv_source / "pyvenv.cfg").write_text("home = /usr\n", encoding="utf-8")
 
+    # Track the venv_source argument passed to create_worktree
     calls: list[dict] = []
 
     def tracking_create_worktree(
@@ -254,11 +276,13 @@ def test_launch_claude_worker_with_venv_source_junction(
 def test_launch_claude_worker_with_custom_worktrees_dir(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """When worktrees_dir is configured, it's passed to create_worktree."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
     custom_worktrees_dir = tmp_path / "custom_worktrees"
 
+    # Track the worktrees_dir argument passed to create_worktree
     calls: list[dict] = []
 
     def tracking_create_worktree(
@@ -312,6 +336,7 @@ def test_launch_claude_worker_with_custom_worktrees_dir(
 def test_launch_claude_worker_rework_mode_reuses_existing_worktree(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """In rework mode, create_worktree is called with rework=True."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -369,6 +394,7 @@ def test_launch_claude_worker_rework_mode_reuses_existing_worktree(
 def test_launch_claude_worker_recovery_mode_passes_recovery_dict(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """In recovery mode, the recovery dict is passed to create_worktree."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -435,6 +461,7 @@ def test_launch_claude_worker_recovery_mode_passes_recovery_dict(
 def test_launch_claude_worker_rework_log_suffix(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """In rework mode, the log file uses the -rework suffix."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -457,6 +484,7 @@ def test_launch_claude_worker_rework_log_suffix(
 def test_launch_claude_worker_api_kind_sidecar_naming(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """An api-kind launch writes ``issue-<n>.api.json`` and records the kind/provider."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -483,8 +511,10 @@ def test_launch_claude_worker_api_kind_sidecar_naming(
     assert payload["adapter_kind"] == "api"
     assert payload["provider"] == "openai"
 
+    # Default read_worker_records filters to claude-code and must not return api records.
     assert read_worker_records(sessions_dir) == []
 
+    # Reading with the api kind filter returns the record and preserves identity.
     api_records = read_worker_records(sessions_dir, adapter_kind="api")
     assert len(api_records) == 1
     assert api_records[0].adapter_kind == "api"

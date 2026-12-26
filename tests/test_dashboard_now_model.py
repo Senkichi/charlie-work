@@ -1,4 +1,10 @@
 # ruff: noqa: F811  (the imported ``fleet`` fixture is re-bound as a test parameter)
+"""Tests for the dashboard Now model (``dashboard/now_model.py``).
+
+Fixtures (``_dashboard_now_fixtures``) go through the real writers: ``touch_repo``
+(registry), ``status_snapshot.write_status_snapshot`` (snapshot envelope; clock stamp
+pinned) and ``instrumentation.log_event`` (global ``runner_allocation`` event).
+"""
 
 from __future__ import annotations
 
@@ -35,6 +41,7 @@ from _dashboard_now_fixtures import (  # noqa: F401  (fleet is a pytest fixture)
 def test_freshness_and_threshold(fleet) -> None:
     model = now_model.build_now_model(_read(fleet), NOW)
 
+    # No heartbeat, no observed cadence: pass interval (300s) + max pass runtime (1800s).
     assert model.stale_threshold_seconds == 2100.0
     alpha, beta = model.freshness
     assert (alpha.repo, alpha.age_seconds, alpha.stale) == ("owner/alpha", 150.0, False)
@@ -51,12 +58,15 @@ def test_threshold_follows_heartbeat_pass_interval(fleet, tmp_path: Path) -> Non
         fleet, supervisor_heartbeat=sources.read_json_file(hb), collector_interval_seconds=10
     )
 
+    # Interval 60s, no max_pass_runtime in the heartbeat: 60 + default 1800.
     assert now_model.build_now_model(read, NOW).stale_threshold_seconds == 1860.0
 
 
 def test_threshold_follows_observed_cadence_p90(fleet) -> None:
+    # Real fleet p90 of completed-pass gaps is 1078s: threshold is 2x that, not 630s.
     read = _read(fleet, snapshot_gap_p90_seconds=1078.0)
     assert now_model.build_now_model(read, NOW).stale_threshold_seconds == 2156.0
+    # A fast fleet still gets the 3x-interval floor (3*300 + 30).
     read = _read(fleet, snapshot_gap_p90_seconds=100.0)
     assert now_model.build_now_model(read, NOW).stale_threshold_seconds == 930.0
 
@@ -113,7 +123,7 @@ def test_every_command_is_a_real_cli_invocation(fleet) -> None:
     pause = {"paused": True, "paused_at": "2026-10-01T11:00:00Z", "reason": "ops"}
     items = now_model.build_now_model(_read(fleet, pause=pause), NOW).needs_me
     commands = [c for i in items for c in (i.command, i.secondary_command) if c]
-    assert len(commands) == 4
+    assert len(commands) == 4  # operator_queue, human_needed (primary + secondary), resume
     parser = cli.build_parser()
     parsed = []
     for command in commands:
@@ -122,6 +132,7 @@ def test_every_command_is_a_real_cli_invocation(fleet) -> None:
         parsed.append(parser.parse_args(parts[1:]))
     verdict = next(p for p in parsed if p.command == "verdict")
     assert (verdict.pr, verdict.decision) == (50, "approved")
+    # The placeholder is not a valid decision: the operator must choose one.
     with pytest.raises(SystemExit):
         bad = next(i.command for i in items if i.kind == "human_needed")
         parser.parse_args(shlex.split(bad)[1:])
@@ -158,8 +169,9 @@ def test_supervisor_and_stale_runner_rows(fleet, tmp_path: Path) -> None:
 
 
 def test_healthy_supervisor_is_not_flagged_at_the_heartbeat_check_bound(fleet, tmp_path) -> None:
+    """A beat 1h old is healthy under ``2 x max_pass_runtime`` (3600s), as heartbeat_check."""
     hb = tmp_path / "hb.json"
-    beat = "2026-10-01T11:00:01Z"
+    beat = "2026-10-01T11:00:01Z"  # 3599s before NOW
     hb.write_text(
         json.dumps({"max_pass_runtime_seconds": 1800, "last_beat_at": beat}), encoding="utf-8"
     )
@@ -206,6 +218,8 @@ def test_flow_stages_use_label_config_and_breakdown(fleet) -> None:
     ]
     assert all(s.as_of_snapshot for s in flow.stages)
     assert flow.done_24h == 9
+    # missing_ready (1) and parked_unready (3) are not Ready, so neither is
+    # "Ready but not dispatchable" (issue #2314 split the no-ready bin).
     assert [(r.reason, r.count, r.examples) for r in flow.not_dispatchable] == [
         ("terminal_label", 2, ("owner/alpha#4", "owner/alpha#5")),
         ("active_label", 3, ()),
@@ -234,7 +248,7 @@ def test_capacity_workers_reviewers_runners_and_capped_demand(fleet) -> None:
     assert (cap.workers_live, cap.workers_cap) == (3, 3)
     assert [(w.repo, w.live, w.cap) for w in cap.workers_by_repo] == [
         ("owner/alpha", 2, 2),
-        ("owner/beta", 1, 0),
+        ("owner/beta", 1, 0),  # no per-repo cap configured: 0 = no cap, not unknown
     ]
     assert (cap.reviewers_live, cap.reviewers_cap) == (1, 6)
     assert [(w.repo, w.live, w.cap) for w in cap.reviewers_by_repo] == [
@@ -253,6 +267,7 @@ def test_capacity_workers_reviewers_runners_and_capped_demand(fleet) -> None:
 def test_capped_demand_follows_repo_cap_then_clears(fleet) -> None:
     read = _read(fleet, global_worker_cap=10)
     cap = now_model.build_now_model(read, NOW).capacity
+    # Fleet budget has room, but alpha's own cap (2) is full with Dispatchable work waiting.
     assert (cap.capped_demand_now, cap.capped_repos) == (True, ("owner/alpha",))
 
     repos = tuple(replace(r, worker_cap=0) for r in read.repos)
@@ -272,6 +287,13 @@ def test_totals_sum_snapshot_counters(fleet) -> None:
 
 
 def test_counts_match_fleet_status_aggregation(fleet, monkeypatch) -> None:
+    """Model counts equal ``run_fleet_status`` over the same cached snapshots.
+
+    ``run_fleet_status`` serves ``status(use_cache=True)`` from a fresh snapshot
+    without GitHub; the GitHub client factory and sockets are blocked here so a cache
+    miss would fail the test rather than reach the network. Snapshots are rewritten
+    with the current clock so they sit inside the cache TTL.
+    """
     now = datetime.now(UTC)
     stamp = now.strftime("%Y-%m-%dT%H:%M:%SZ")
     for repo, data in zip(sources.enumerate_repos(str(fleet)), (ALPHA, BETA), strict=True):
@@ -296,6 +318,7 @@ def test_counts_match_fleet_status_aggregation(fleet, monkeypatch) -> None:
     assert model.totals.open_linked_prs == sum(d["open_linked_pr_count"] for d in per) == 3
     assert model.totals.unlinked_prs == sum(d["unlinked_pr_count"] for d in per) == 1
     assert model.capacity.workers_live == sum(len(d["workers"]) for d in per) == 3
+    # Stage counts reconcile with the aggregate's own active counter (no double label here).
     stage = {s.name: s.count for s in model.flow.stages}
     active = ("Queued", "In progress", "PR open", "Reviewing", "Needs rework")
     assert sum(stage[name] for name in active) == sum(d["active_issue_count"] for d in per)
@@ -351,7 +374,7 @@ def test_per_repo_stage_counts_and_need_you(fleet) -> None:
                 ("Reviewing", 0),
                 ("Needs rework", 0),
             ],
-            2,
+            2,  # operator_queue #4 + human_needed PR #50
         ),
         "owner/beta": (
             [
@@ -362,9 +385,10 @@ def test_per_repo_stage_counts_and_need_you(fleet) -> None:
                 ("Reviewing", 1),
                 ("Needs rework", 1),
             ],
-            1,
+            1,  # stale snapshot
         ),
     }
+    # Per-repo counts sum to the fleet stages.
     for idx, stage in enumerate(model.flow.stages):
         assert sum(r.stages[idx].count for r in model.repos) == stage.count
 

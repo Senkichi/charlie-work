@@ -1,3 +1,15 @@
+"""One-shot verification of events.db health.
+
+Usage:
+    python scripts/verify_events.py [path/to/state.json]
+
+The state.json path is optional. When omitted, it is resolved from the
+current repo's layered config (``runtime.state_dir``, default
+``.var/charlie-work``) via ``charlie_work.global_config.load_layered_config``,
+so this script targets the right tree on any repo that overrides
+``runtime.state_dir`` instead of silently assuming the default.
+"""
+
 import sys
 from pathlib import Path
 from charlie_work.instrumentation import (
@@ -18,6 +30,18 @@ else:
     config = load_layered_config(repo_root)
     sp = runtime_paths(repo_root, config.runtime.state_dir).state_file
 
+# A verifier must not manufacture the artifact it is verifying. Every read
+# helper below (read_event_log, event_counts_by_kind, and the explicit
+# _get_db call further down) resolves its connection through
+# instrumentation._get_db, which creates a brand-new empty events.db --
+# plus any missing parent directories -- the instant it is pointed at a
+# path that doesn't exist yet. That behaviour is correct and load-bearing
+# for the live orchestrator (first-run provisioning); it is wrong here,
+# because it means simply pointing this script at the wrong tree would
+# silently fabricate the very evidence it's supposed to check for and then
+# report a clean pass against it. So confirm both the state path and its
+# events.db genuinely pre-exist BEFORE touching anything that can create
+# them.
 if not sp.exists():
     print(
         f"ERROR: state.json not found at {sp}\n"
@@ -64,6 +88,10 @@ print()
 
 conn = _get_db(sp)
 if conn is None:
+    # _get_db is best-effort and returns None when the database cannot be
+    # opened. Without this guard the next line raises a bare AttributeError on
+    # NoneType -- an unreadable failure in the one tool an operator reaches for
+    # *because* the database is suspect. Fail loudly on stderr instead.
     print(
         f"ERROR: could not open events database for {sp}\n"
         f"  expected at: {_db_path(sp)}\n"
@@ -81,10 +109,15 @@ for r in rows:
     print(
         f"  cid={r[0]} started={r[1]} completed={r[2]} ok={r[3]} elapsed={r[4]}s errors={r[5]} merges={r[6]} reviews={r[7]}"
     )
+    # Issue #1083: the agent:human-needed sink metric. Appended columns
+    # (indices 8-10) are absent on pre-#1083 databases, so guard by length.
     if len(r) > 10:
         print(f"    sink: population={r[8]} arrivals={r[9]} clears={r[10]}")
 print()
 
+# Reuse the path confirmed to exist above rather than re-deriving it again:
+# a second spelling of this path is how it drifts out of agreement with the
+# module that actually opens it.
 db_path = expected_db_path
 wal_path = db_path.with_name(db_path.name + "-wal")
 print(f"DB file: {db_path}")
@@ -94,6 +127,15 @@ if wal_path.exists():
     print(f"WAL size: {wal_path.stat().st_size} bytes")
 print()
 
+# The existence checks above only prove the file isn't fresh -- they don't
+# prove it has ever recorded anything. A database that pre-exists but holds
+# zero events AND zero loop passes is indistinguishable, from an operator's
+# point of view, from the exact false positive this script was fixed to
+# stop reporting: after a state-dir rename or repo-root mixup, an operator
+# could easily be pointed at some other real-but-unrelated empty database.
+# The one case this does NOT fail is a genuinely mixed reading (events
+# logged but no loop pass yet, or vice versa) -- that reflects a real
+# partial run, not an all-zero non-signal, so it still prints PASSED.
 if len(evts) == 0 and lp_count == 0:
     print(
         f"ERROR: {sp} has a pre-existing events.db, but it contains zero "

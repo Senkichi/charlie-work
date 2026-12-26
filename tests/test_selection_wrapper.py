@@ -1,3 +1,13 @@
+"""``selection_wrapper``: the worker loop's ``ci-fleet test`` wiring.
+
+charlie-work never selects tests itself; it wraps the repo's runner in ``ci-fleet
+test``. These tests pin how the wrapper's executable, slug and base are derived, the
+fail-soft fallbacks and their events, the prompt values in both modes, the
+execution-contract guard, and the kill switch's path into worker environments. The
+executable is always a stand-in file: ``tests/conftest.py`` keeps every other test
+on today's commands.
+"""
+
 from __future__ import annotations
 
 import json
@@ -43,6 +53,7 @@ from charlie_work.selection_wrapper import (
 from charlie_work.subprocess_runner import RunResult
 from charlie_work.workflow import OrchestratorApp
 
+# Captured at import, before tests/conftest.py's autouse stub replaces it.
 _REAL_EXECUTABLE = selection_wrapper.ci_fleet_executable
 
 RUNNER = "uv run --extra dev pytest"
@@ -101,6 +112,11 @@ def _target(exe: Path = Path("/venv/bin/ci-fleet")) -> SelectionTarget:
     return SelectionTarget(exe=exe, repo="owner/repo-a", base="origin/main")
 
 
+# ---------------------------------------------------------------------------
+# The executable, the kill switch, enabled = false
+# ---------------------------------------------------------------------------
+
+
 def test_executable_is_the_console_script_beside_the_interpreter(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -114,6 +130,7 @@ def test_executable_is_the_console_script_beside_the_interpreter(
 def test_the_kill_switch_reaches_worker_environments(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """``CI_FLEET_SELECT=off`` is honoured by the wrapper, so it must survive sanitizing."""
     monkeypatch.setenv("CI_FLEET_SELECT", "off")
     assert sanitize_env(tmp_path)["CI_FLEET_SELECT"] == "off"
 
@@ -133,9 +150,15 @@ def test_the_kill_switch_reaches_worker_environments(
 def test_only_an_explicit_enabled_false_disables(
     tmp_path: Path, text: str | None, disabled: bool
 ) -> None:
+    """A missing or malformed file is ci-fleet's to judge (it runs full and says why)."""
     if text is not None:
         (tmp_path / "ci-fleet.toml").write_text(text, encoding="utf-8")
     assert selection_wrapper.selection_disabled(tmp_path) is disabled
+
+
+# ---------------------------------------------------------------------------
+# Slug and base
+# ---------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -171,6 +194,11 @@ def test_a_clone_bases_on_origins_default_branch(tmp_path: Path) -> None:
     _git(upstream, "commit", "-q", "--allow-empty", "-m", "c")
     _git(tmp_path, "clone", "-q", str(upstream), "clone")
     assert selection_wrapper.selection_base(tmp_path / "clone", "") == "origin/main"
+
+
+# ---------------------------------------------------------------------------
+# resolve_selection and worker_selection
+# ---------------------------------------------------------------------------
 
 
 def test_missing_executable_is_unavailable(tmp_path: Path) -> None:
@@ -247,9 +275,15 @@ def test_a_disabled_repo_is_an_info_event(tmp_path: Path, fake_exe: Path) -> Non
 
 
 def test_no_repo_root_is_silent(tmp_path: Path) -> None:
+    """Only test callers render without a repo root; production always passes one."""
     state_file = _state_file(tmp_path)
     assert selection_wrapper.worker_selection(None, "", state_file=state_file, payload={}) is None
     assert _events(state_file, UNAVAILABLE) == []
+
+
+# ---------------------------------------------------------------------------
+# Command shapes and the shadow-window probe
+# ---------------------------------------------------------------------------
 
 
 def test_worker_command_wraps_the_runner_and_splits_back_exactly() -> None:
@@ -359,6 +393,10 @@ def test_gate_selection_follows_the_shadow_window(
     assert selection.argv == tuple(expected)
 
 
+# ---------------------------------------------------------------------------
+# Prompt values and the execution-contract guard
+# ---------------------------------------------------------------------------
+
 SELECTED_VALUES = prompt_test_command_values(RUNNER, None, selection=_target())
 
 
@@ -410,6 +448,11 @@ def test_the_guard_needs_one_marker_set_in_full() -> None:
         assert_execution_contract(SELECTION_CONTRACT_MARKERS[0] + EXECUTION_CONTRACT_MARKERS[1])
     assert_execution_contract("".join(SELECTION_CONTRACT_MARKERS))
     assert_execution_contract("".join(EXECUTION_CONTRACT_MARKERS))
+
+
+# ---------------------------------------------------------------------------
+# Wiring: the real worker writer and rework renderer
+# ---------------------------------------------------------------------------
 
 
 def _app(tmp_path: Path) -> OrchestratorApp:

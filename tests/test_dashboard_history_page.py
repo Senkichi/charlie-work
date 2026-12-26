@@ -1,3 +1,9 @@
+"""The History page on a synthetic dashboard.db built by the REAL rollup from synthetic events.
+
+Takeaways are re-derived here straight from ``metrics.tab_series`` + ``takeaways.takeaway``
+(not from the page's own data object) and must appear verbatim in the rendered card.
+"""
+
 from __future__ import annotations
 
 import json
@@ -54,6 +60,12 @@ def db_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 @pytest.fixture(scope="module")
 def db_path_shared(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
+    """Module-scoped twin of ``db_path`` for read-only History-page consumers.
+
+    Tests that write into the db (the malformed-row test) still take
+    ``db_path``; the fleet + four builders + rollup previously rebuilt per
+    reader (ledger #3381 flagged the shard carrying this file).
+    """
     mp = pytest.MonkeyPatch()
     try:
         yield _rolled(
@@ -66,6 +78,7 @@ def db_path_shared(tmp_path_factory: pytest.TempPathFactory) -> Iterator[Path]:
 
 
 def _page(path: Path | None, tab: str, range_key: str = "7d") -> str:
+    """The full page as the server renders it: one range, every tab."""
     results = {k: load_tab(path, k, range_key, NOW) for k in history_data.TAB_KEYS}
     return render_history(results, range_key, tab)
 
@@ -80,6 +93,8 @@ def _block(page: str, ident: str, end: str) -> str:
 
 
 def _card(page: str, metric_id: str) -> str:
+    """Everything the page says about one metric: its card button, its headline and its
+    window drawers (one block each, shown by history.js when the card is selected)."""
     slug = card_id(metric_id)[len("card-") :]
     lower_start = page.index(f'id="lower-{slug}"')
     ends = (
@@ -123,6 +138,7 @@ def test_tabs_and_shared_range_are_keyboard_links(db_path_shared: Path) -> None:
     )
     assert [r[0] for r in ranges] == ["24h", "7d", "30d", "90d"]
     assert [r[0] for r in ranges if r[1] == "true"] == ["30d"]
+    # every tab's cards are on the page; only the selected tab's list shows without JS
     lists = re.findall(r'<div class="cardlist" data-tab="(\w+)"([^>]*)>', page)
     assert [(k, " hidden" in rest) for k, rest in lists] == [
         ("flow", True),
@@ -130,7 +146,9 @@ def test_tabs_and_shared_range_are_keyboard_links(db_path_shared: Path) -> None:
         ("capacity", True),
         ("reliability", True),
     ]
+    # the refresh re-fetches this range's region, so the range survives an htmx swap
     assert 'hx-get="/history/fragment?range=30d"' in page and 'data-range="30d"' in page
+    # g h / g n: the header nav carries the data-go links; History is the current view
     assert '<a href="/history" aria-current="page" data-go="h">History</a>' in page
     assert '<a href="/now" data-go="n">Now</a>' in page
     assert "<style" not in page and " style=" not in page and "<script>" not in page
@@ -172,6 +190,16 @@ def test_coverage_note_names_each_source_start_in_local_time(db_path_shared: Pat
 def test_unclassified_event_kinds_are_named_on_the_page(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """#2269: kinds the rollup does not interpret show up in the page coverage caveat,
+    named, so a new writer kind can never drop silently again.
+
+    #2525: one events.db with one event. ``_rolled``'s registry-plus-``build_base``
+    fleet pays two ``touch_repo`` writes, ~45 WAL inserts and four closeable
+    database files for an assertion that only needs the real
+    ``log_event`` -> ``run_rollup`` -> ``load_tab`` chain to run once -- and the
+    ledger flagged exactly that host-bound cost (0.17 s -> 1.07 s median).
+    The multi-source shape is still covered by the ``db_path_shared`` fixture's tests.
+    """
     state = tmp_path / "orch" / ".var" / "charlie-work" / "state.json"
     monkeypatch.setattr(instrumentation, "_now_iso", lambda: "2026-10-01T10:30:00Z")
     instrumentation.log_event(state, "brand_new_unclassified_kind", {})
@@ -193,10 +221,11 @@ def test_unclassified_event_kinds_are_named_on_the_page(
 def test_approx_series_is_dashed_and_says_why(db_path_shared: Path) -> None:
     page = _page(db_path_shared, "flow")
     card = _card(page, "lead_time")
-    assert "Approx. until lifecycle instrumentation (#2226)" in card
-    assert "median · approx." in card
+    assert "Approx. until lifecycle instrumentation (#2226)" in card  # the headline, in words
+    assert "median · approx." in card  # and on the card itself: not colour alone
     entry = _payload(page)["metrics"]["lead_time"]
     assert entry["chart"] == "line" and entry["approx"] is True
+    # history-chart.js marks an approx line, and history.css dashes exactly that class
     from charlie_work.dashboard.theme import static_asset
 
     assert '"cline" + (entry.approx ? " approx" : "")' in static_asset(
@@ -209,6 +238,9 @@ def test_approx_series_is_dashed_and_says_why(db_path_shared: Path) -> None:
 
 
 def test_not_instrumented_card_is_honest(tmp_path: Path) -> None:
+    # #2526: the card only needs a live fleet source that never wrote
+    # runner_allocation — a 3-repo Fleet + build_base's full history made this
+    # test a ledger hot spot for no extra coverage.
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir()
     heartbeat = fleet_dir / sources.HEARTBEAT_FILENAME
@@ -216,13 +248,13 @@ def test_not_instrumented_card_is_honest(tmp_path: Path) -> None:
     instrumentation.close_db(heartbeat)
     resolved = rollup.rollup_sources(str(fleet_dir))
     assert rollup.run_rollup(resolved, NOW).errors == ()
-    path = resolved.db_path
+    path = resolved.db_path  # no runner_allocation anywhere
     view = load_tab(path, "capacity", "7d", NOW)
     assert isinstance(view, HistoryView) and view.get("runners_running").headline.not_instrumented
     page = _view_page(view, "capacity")
     card = _card(page, "runners_running")
     assert "not instrumented yet" in card and "<svg" not in card
-    assert f'id="{card_id("runners_capacity")}"' in page
+    assert f'id="{card_id("runners_capacity")}"' in page  # not overlaid: keeps its own card
 
 
 def test_missing_db_is_rollup_not_available_never_zeros(tmp_path: Path) -> None:
@@ -244,6 +276,8 @@ def test_locked_db_is_a_value_not_a_500(db_path_shared: Path, monkeypatch) -> No
 
 
 def test_a_malformed_row_degrades_only_its_own_card(db_path: Path, caplog) -> None:
+    # A TEXT value in a numeric column: SQLite stores it happily, and only the metric
+    # reading that column (wip -> pass_samples.live_sessions) may fail — not its neighbours.
     conn = sqlite3.connect(db_path)
     conn.execute(
         "INSERT INTO pass_samples (source, src_id, seq, ts, repo, live_sessions)"
@@ -256,19 +290,22 @@ def test_a_malformed_row_degrades_only_its_own_card(db_path: Path, caplog) -> No
         view = load_tab(db_path, "flow", "7d", NOW)
     assert isinstance(view, HistoryView)
     assert view.get("wip").error is not None
-    assert view.get("wip").error_kind == "data"
+    assert view.get("wip").error_kind == "data"  # float("not-a-number") raised ValueError
+    # the degraded metric's swallowed exception is logged with its traceback
     logged = [r for r in caplog.records if "wip" in r.getMessage()]
     assert logged and all(r.exc_info for r in logged)
     page = _view_page(view, "flow")
     card = _card(page, "wip")
     assert "could not be drawn" in card and "malformed" in card and "<svg" not in card
-    assert "<svg" in _card(page, "merges_per_day")
-    assert "<svg" in _card(page, "queue_depth")
+    assert "<svg" in _card(page, "merges_per_day")  # the row takes down only its own card
+    assert "<svg" in _card(page, "queue_depth")  # same table, other column: unaffected
 
 
 def test_a_metric_code_fault_does_not_claim_a_malformed_row(
     db_path_shared: Path, monkeypatch, caplog
 ) -> None:
+    # A bug inside the metric function (TypeError here — KeyError behaves the same) is
+    # not a malformed stored row, and the degraded card must not claim one.
     def boom(db, q):
         raise TypeError("bug in the metric")
 
@@ -283,7 +320,7 @@ def test_a_metric_code_fault_does_not_claim_a_malformed_row(
     card = _card(page, "wip")
     assert "could not be drawn" in card and "an internal error" in card
     assert "a stored row" not in card and "malformed" not in card
-    assert "<svg" in _card(page, "merges_per_day")
+    assert "<svg" in _card(page, "merges_per_day")  # only its own card degrades
 
 
 def test_a_takeaway_fault_is_logged_and_degrades_its_card(
@@ -303,6 +340,7 @@ def test_a_takeaway_fault_is_logged_and_degrades_its_card(
     )
     page = _view_page(view, "flow")
     card = _card(page, "wip")
+    # a fault in the takeaway code is not a malformed stored row: the card says so
     assert "could not be drawn" in card and "its takeaway could not be computed" in card
     assert "a stored row" not in card and "malformed" not in card
 
@@ -320,7 +358,7 @@ def test_every_duration_card_states_median_and_p90(db_path_shared: Path) -> None
             checked += 1
             card = _card(page, m.metric_id)
             assert re.search(r"Median \S+ · p90 \S+ · n \d+", card), m.metric_id
-            assert charts[m.metric_id]["chart"] == "line", m.metric_id
+            assert charts[m.metric_id]["chart"] == "line", m.metric_id  # a level: a line
     assert checked > 0, "no duration card carried samples — the assertions above ran zero times"
 
 
@@ -334,7 +372,7 @@ def test_cache_keys_load_independently() -> None:
     def load(tab, rng, now):
         calls.append(f"{tab}:{rng}")
         if tab == "quality":
-            entered.set()
+            entered.set()  # a cold quality load blocks mid-flight ...
             assert release.wait(5), "loader never released"
         return HistoryView(tab, rng, range_query(rng, now), (), now)
 
@@ -343,7 +381,7 @@ def test_cache_keys_load_independently() -> None:
     fast = threading.Thread(target=lambda: cache.get("flow", "7d"))
     slow.start()
     assert entered.wait(5), "the quality load never started"
-    fast.start()
+    fast.start()  # ... while a different key's load must NOT wait on it
     fast.join(5)
     assert not fast.is_alive(), "flow load serialised behind the quality load"
     release.set()
@@ -363,9 +401,9 @@ def test_cache_hits_until_ttl_and_retries_errors_sooner() -> None:
 
     cache = HistoryCache(load, ttl=120, clock=lambda: NOW, monotonic=lambda: clock["t"])
     first = cache.get("flow", "7d")
-    assert cache.get("FLOW", "7d") is first and cache.misses == 1
+    assert cache.get("FLOW", "7d") is first and cache.misses == 1  # hit: no query
     cache.get("flow", "30d")
-    assert cache.misses == 2
+    assert cache.misses == 2  # the range is part of the key
     cache.get("quality", "7d")
     clock["t"] = history_data.ERROR_TTL_SECONDS + 1
     cache.get("quality", "7d")
@@ -388,6 +426,8 @@ def test_history_css_uses_only_tokens() -> None:
     from charlie_work.dashboard.theme import generate_css, static_asset
 
     css = static_asset("history.css").read_text(encoding="utf-8")
+    # --lj-* tokens, plus the fluid --n-* scale now-page.css defines on body.now (History
+    # is <body class="now hist">, so it shares that scale)
     shared = static_asset("now-page.css").read_text(encoding="utf-8")
     defined = set(re.findall(r"(--[\w-]+)\s*:", generate_css() + shared))
     used = set(re.findall(r"var\((--[\w-]+)", css))

@@ -1,3 +1,12 @@
+"""Checkout launch phase shared by the adapter launch functions.
+
+The phase creates either a worker worktree or a Review checkout, classifies a
+checkout failure into the fields both Sidecar records already carry, and knows
+which teardown rule applies to the checkout it created. It never emits an
+Event, writes a Sidecar, starts a Terminal record, or touches a Writer marker:
+those adapter-specific decisions stay in the launch functions.
+"""
+
 from __future__ import annotations
 
 import json
@@ -48,8 +57,8 @@ class ReviewCheckout:
 @dataclass(frozen=True)
 class CheckoutPlan:
     repo_root: Path
-    number: int
-    sessions_dir: Path
+    number: int  # issue number, or PR number for a Reviewer
+    sessions_dir: Path  # the reviews dir for a Reviewer
     spec: WorkerCheckout | ReviewCheckout
 
 
@@ -86,9 +95,17 @@ class CheckoutOps:
 
 
 def checkout_failure_from(exc: BaseException) -> CheckoutFailed:
+    """Map one checkout exception to the Sidecar failure fields it carries."""
     if isinstance(exc, WorktreeProbeFailedError):
+        # Transient probe contention (e.g. index lock), not a confirmed-dirty
+        # worktree. Must stay off DETERMINISTIC_ESCALATION_FAILURE_KINDS so it
+        # takes the ordinary redispatch-cap path (issue #288 follow-up, PR #314).
         failure_kind = "worktree_probe_failed"
     elif isinstance(exc, WorktreeUnsafeError):
+        # Issue #807: the discriminator (shim dirt vs local commits) is
+        # computed at detection time and carried on the exception, so the
+        # launch shim emits a distinct failure_kind without classifying
+        # after the fact.
         failure_kind = exc.kind
     elif isinstance(exc, ReworkBranchConflictError):
         failure_kind = "rework_branch_conflict"
@@ -103,6 +120,10 @@ def checkout_failure_from(exc: BaseException) -> CheckoutFailed:
         if isinstance(exc, (LiveWorkerRedispatchError, WorktreeForeignWriterError))
         else f"worktree creation failed: {exc}",
         failure_kind=failure_kind,
+        # str() is load-bearing: the exception stores a Path, and an
+        # unserializable field here destroys this whole failure record
+        # mid-json.dump, downgrading the diagnosis to a generic launch
+        # failure that burns the rework cap (issue #1184).
         worktree_path=str(getattr(exc, "worktree_path", ""))
         if isinstance(exc, WorktreeForeignWriterError)
         else "",
@@ -117,9 +138,12 @@ def checkout_failure_from(exc: BaseException) -> CheckoutFailed:
 
 
 def decide_teardown(spec: WorkerCheckout | ReviewCheckout, *, foreign_adopted: bool) -> Teardown:
+    """Choose the one teardown rule a successful checkout will need later."""
     if isinstance(spec, ReviewCheckout):
         return Teardown.REMOVE_REVIEW_CHECKOUT
     if foreign_adopted:
+        # Issue #1476: the checkout belongs to whoever created it — a launch
+        # failure must never delete a borrowed worktree.
         return Teardown.LEAVE_FOREIGN
     if spec.rework:
         return Teardown.REMOVE_WORKTREE_KEEP_BRANCH
@@ -127,6 +151,7 @@ def decide_teardown(spec: WorkerCheckout | ReviewCheckout, *, foreign_adopted: b
 
 
 def _prior_inconclusive_count(path: Path) -> int:
+    """Read a prior Sidecar's Signal-1 deferral counter, defaulting to zero."""
     try:
         with path.open("r", encoding="utf-8") as handle:
             payload = json.load(handle)
@@ -152,6 +177,7 @@ def _module_ops() -> CheckoutOps:
 def prepare_checkout(
     plan: CheckoutPlan, ops: CheckoutOps | None = None
 ) -> CheckoutReady | CheckoutFailed:
+    """Create the planned checkout, returning failure fields instead of raising."""
     if ops is None:
         ops = _module_ops()
     spec = plan.spec
@@ -196,6 +222,10 @@ def prepare_checkout(
     except (OSError, subprocess.SubprocessError, ValueError, RuntimeError) as exc:
         return checkout_failure_from(exc)
 
+    # A redispatch may have just preserved the prior attempt's branch tip
+    # (issue #261) — fold that into whatever post-mortem sidecar already
+    # exists for this issue so the ref is discoverable alongside the block
+    # diagnosis it belongs to. Best-effort: never blocks or fails dispatch.
     if worktree.attempt_snapshot is not None and worktree.attempt_snapshot.ref_name is not None:
         merge_attempt_snapshot(plan.sessions_dir, plan.number, worktree.attempt_snapshot)
 
@@ -207,6 +237,7 @@ def prepare_checkout(
 
 
 def teardown_checkout(ready: CheckoutReady, ops: CheckoutOps | None = None) -> None:
+    """Run the one removal action decided when the checkout was prepared."""
     if ops is None:
         ops = _module_ops()
     plan = ready.plan

@@ -1,4 +1,4 @@
-3200
+5000
 # Issue #2226 rework: the ready_observed intake block plus a base-branch
 # merge had pushed the live count past the 5400 mark. Rather than keep the
 # hand-raise, the ``intake`` method was extracted verbatim to

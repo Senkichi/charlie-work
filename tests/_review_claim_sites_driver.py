@@ -1,3 +1,11 @@
+"""Arrange-and-drive helpers for the Review claim characterization cases.
+
+A Review claim (CONTEXT.md) is the cluster of dispatch fields on a PR record.
+These helpers drive each PR-path and Local-path write site through its real
+entry point and return normalized claim projections plus the Events emitted
+during the drive, so ``test_review_claim_sites.py`` can pin today's behaviour.
+"""
+
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -59,6 +67,8 @@ PLAIN_LAUNCH_ERROR = "synthetic launch failure"
 
 @dataclass(frozen=True)
 class ClaimSiteResult:
+    """The normalized observation of one arranged write-site drive."""
+
     claims: dict[str, dict[str, Any]]
     events: list[tuple[str, dict[str, Any]]]
     context: dict[str, Any] = field(default_factory=dict)
@@ -75,6 +85,7 @@ def _iso_instant(value: str) -> bool:
 
 
 def normalize_instants(value: Any, seeded_instants: Iterable[str] = ()) -> Any:
+    """Normalize unseeded ISO-8601 instants recursively to ``<now>``."""
     seeded = set(seeded_instants)
     if isinstance(value, str):
         return NOW if value not in seeded and _iso_instant(value) else value
@@ -90,6 +101,7 @@ def normalize_instants(value: Any, seeded_instants: Iterable[str] = ()) -> Any:
 def claim_projection(
     record: dict[str, Any], *, seeded_instants: Iterable[str] = ()
 ) -> dict[str, Any]:
+    """The record restricted to CLAIM_KEYS; a missing key is ``<absent>``."""
     return {
         key: normalize_instants(record.get(key, ABSENT), seeded_instants) for key in CLAIM_KEYS
     }
@@ -98,6 +110,7 @@ def claim_projection(
 def events_during(
     app: OrchestratorApp, drive: Callable[[], Any]
 ) -> list[tuple[str, dict[str, Any]]]:
+    """Run ``drive()`` and return the ``(kind, payload)`` Events it appended."""
     before = len(load_state(app.paths.state_file).get("events", []))
     drive()
     events = load_state(app.paths.state_file).get("events", [])[before:]
@@ -264,20 +277,24 @@ def _run_remote_dispatch(
 
 
 def pr_pending_claim(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the PR path's pending Review claim and observe it inside launch."""
     return _run_remote_dispatch(
         tmp_path, fake_host, [None], ("review_dispatch_claim",), observe_inside=True
     )
 
 
 def pr_dispatched(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the PR path's dispatched settle."""
     return _run_remote_dispatch(tmp_path, fake_host, [_successful_launch], ("review_dispatch",))
 
 
 def pr_failed(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the PR path's plain launch-failure settle."""
     return _run_remote_dispatch(tmp_path, fake_host, [PLAIN_LAUNCH_ERROR], ("review_dispatch",))
 
 
 def pr_quota_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the PR path's quota-hit rollback/refund of both pending claims."""
     return _run_remote_dispatch(
         tmp_path,
         fake_host,
@@ -303,14 +320,17 @@ def _run_remote_cap(
 
 
 def pr_cap_attempts(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the PR path's max-attempts cap Escalation write."""
     return _run_remote_cap(tmp_path, fake_host, {"review_dispatch_attempt_count": 3})
 
 
 def pr_cap_turn_limit(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the PR path's consecutive-turn-limit-miss cap Escalation write."""
     return _run_remote_cap(tmp_path, fake_host, {"review_turn_limit_miss_streak": 3})
 
 
 def run_review_packet(tmp_path: Path, *, same_head: bool) -> ClaimSiteResult:
+    """Drive ``review()``'s issue-1351 same-head/new-head Review claim writes."""
     app = _dispatch_reviews_app(tmp_path, prs=None)
     app.gh.issues = [
         {
@@ -371,6 +391,7 @@ def _local_app(
 
 
 def run_local_packet(tmp_path: Path, *, same_head: bool) -> ClaimSiteResult:
+    """Drive the Local packet builder's issue-1351 Review claim writes."""
     app, heads = _local_app(tmp_path)
     head = heads[7]
     _seed_remote_pr(
@@ -386,6 +407,8 @@ def run_local_packet(tmp_path: Path, *, same_head: bool) -> ClaimSiteResult:
         review_log_unreadable_streak=2,
         review_api_error_streak=2,
     )
+    # Remove the packet prompt so the second pass rebuilds this same head;
+    # otherwise the packet-current skip never reaches the write site.
     (app.paths.prs / "pr-7" / "review-prompt.md").unlink()
     events = events_during(app, app._local_review_packets)
     return _finish(app, (7,), events, (), SEED_CLAIM_INSTANTS, context={"head": head})
@@ -440,20 +463,24 @@ def _run_local_dispatch(
 
 
 def local_pending_claim(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the Local path's pending Review claim and observe it inside launch."""
     return _run_local_dispatch(
         tmp_path, fake_host, [None], ("review_dispatch_claim",), observe_inside=True
     )
 
 
 def local_dispatched(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the Local path's dispatched settle."""
     return _run_local_dispatch(tmp_path, fake_host, [_successful_launch], ("review_dispatch",))
 
 
 def local_failed(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the Local path's plain launch-failure settle."""
     return _run_local_dispatch(tmp_path, fake_host, [PLAIN_LAUNCH_ERROR], ("review_dispatch",))
 
 
 def local_quota_refund(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the Local path's quota-hit rollback/refund after one launch."""
     return _run_local_dispatch(
         tmp_path,
         fake_host,
@@ -477,8 +504,10 @@ def _run_local_cap(
 
 
 def local_cap_attempts(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the Local path's max-attempts cap Escalation write."""
     return _run_local_cap(tmp_path, fake_host, {"review_dispatch_attempt_count": 3})
 
 
 def local_cap_turn_limit(tmp_path: Path, fake_host: Callable[..., Any]) -> ClaimSiteResult:
+    """Drive the Local path's consecutive-turn-limit-miss cap Escalation write."""
     return _run_local_cap(tmp_path, fake_host, {"review_turn_limit_miss_streak": 3})

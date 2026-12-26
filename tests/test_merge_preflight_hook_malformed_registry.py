@@ -1,3 +1,14 @@
+"""The merge preflight hook denies when fleet.json is present but malformed.
+
+``_load_fleet_roots`` returned ``None`` (deny every merge-shaped call) only
+for an unreadable file or a non-object top level. A ``repos`` value that is
+not an object, an entry that is not an object, or an entry whose
+``repo_root`` is not a non-empty string were dropped silently, so a damaged
+registry read as a smaller fleet and merges into the dropped repos passed as
+out of scope. These pins hold the fail-closed reading for each shape, and the
+unchanged ``{}`` reading for a registry that simply lists no repos.
+"""
+
 from __future__ import annotations
 
 import json

@@ -1,3 +1,5 @@
+"""Pure-decision tests for ``charlie_work.review_claim.decide``."""
+
 from __future__ import annotations
 
 import ast
@@ -767,6 +769,8 @@ def test_cap_reached_reasons_are_visible_to_the_escalation_reason_scan() -> None
 
 
 def test_decide_imports_only_model_and_state() -> None:
+    """Name pinned for the collect-only gate (#1538); asserts decide.py's exact import set."""
+
     decide_path = (
         Path(__file__).resolve().parents[1] / "src" / "charlie_work" / "review_claim" / "decide.py"
     )

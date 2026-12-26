@@ -1,3 +1,11 @@
+"""``doctor``'s LABEL_LIST_FIELDS probe on a real ``GitHub`` over fake adapters.
+
+``label list`` has no ``gh ... --json`` argv row (the legacy-argv table only
+shrinks), so the probe must read through ``label_list()``; routing it through
+``GitHub.run`` raised "unsupported argv" and failed it for every healthy repo
+([gt-fix-r1] B4).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -43,6 +51,7 @@ def test_the_label_field_probe_passes_on_a_healthy_repo(tmp_path: Path) -> None:
 
 
 def test_the_label_field_probe_still_fails_when_the_label_read_fails(tmp_path: Path) -> None:
+    # Control: the probe is not vacuously green; an unreadable label list fails it.
     gh, _, _ = make_github(
         tmp_path, http=_http(failure(FailureKind.SENT_NO_RESPONSE, "reset by peer"))
     )

@@ -1,3 +1,9 @@
+"""Orphaned-worker salvage push: stranded-commit recovery before classification, dry-run threading, failure preserving classification, up-to-date no-event, and cross-repository PR skip.
+
+Split out of ``tests/test_charlie_work.py`` (issue #1551, Track-1
+wave 5/8).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -24,6 +30,13 @@ from charlie_work.state import (
 def test_orphaned_worker_salvage_push_recovers_stranded_commits_before_classification(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """A successful pre-lock salvage push refreshes the PR snapshot's
+    headRefOid before classification runs. A dead worker whose
+    request_changes review matched the PRE-push head must NOT be
+    misclassified as a no-op crash (reason=dead_worker_with_request_changes,
+    which also burns a worker_death_at entry) -- it takes the head-changed
+    path instead, and the salvage push itself is recorded.
+    """
     import charlie_work.workflow as workflow_module
     from charlie_work.worktree import SalvagePushResult
 
@@ -53,7 +66,7 @@ def test_orphaned_worker_salvage_push_recovers_stranded_commits_before_classific
             return [
                 {
                     "number": 500,
-                    "headRefOid": "abc123",
+                    "headRefOid": "abc123",  # pre-push: unchanged since review
                     "isCrossRepository": False,
                     "headRepository": {"owner": {"login": "test"}, "name": "repo"},
                     "headRefName": "agent/issue-1248",
@@ -102,6 +115,7 @@ def test_orphaned_worker_salvage_push_recovers_stranded_commits_before_classific
     state = load_state(paths.state_file)
     entry = state["issues"]["1248"]
 
+    # NOT the no-op-crash death path: no worker_death_at entry was recorded.
     assert not entry.get("worker_death_at")
 
     events = state.get("events", [])
@@ -113,6 +127,9 @@ def test_orphaned_worker_salvage_push_recovers_stranded_commits_before_classific
     ]
     assert recovered_events == []
 
+    # Instead, the head-changed drift path fired (no review_callback wired
+    # into this call, so it surfaces as orphaned_worker_drift rather than a
+    # review route).
     drift_events = [
         e
         for e in events
@@ -123,6 +140,7 @@ def test_orphaned_worker_salvage_push_recovers_stranded_commits_before_classific
     assert drift_events[0]["payload"]["live_head_sha"] == "newsha123"
     assert drift_events[0]["payload"]["reviewed_head_sha"] == "abc123"
 
+    # The salvage push itself is recorded in the same event stream.
     salvage_events = [e for e in events if e.get("kind") == "salvage_pushed_stranded_commits"]
     assert len(salvage_events) == 1
     assert salvage_events[0]["payload"]["issue_number"] == 1248
@@ -133,6 +151,14 @@ def test_orphaned_worker_salvage_push_recovers_stranded_commits_before_classific
 def test_orphaned_worker_salvage_push_threads_dry_run_to_salvage_push_stranded_commits(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """Issue #1326 regression: ``_detect_and_handle_orphaned_workers`` must
+    thread ``write_gate.dry_run`` into ``salvage_push_stranded_commits`` (the
+    higher-traffic call site at workflow.py:2218-2224). Under a dry-run
+    WriteGate the salvage stand-in must receive ``dry_run=True`` -- the
+    existing ``fake_salvage`` stand-ins in this file were only patched for
+    signature compatibility and never asserted the value, so a regression
+    that drops the kwarg would pass silently. This test pins the value.
+    """
     import charlie_work.workflow as workflow_module
     from charlie_work.worktree import SalvagePushResult
 
@@ -165,6 +191,10 @@ def test_orphaned_worker_salvage_push_threads_dry_run_to_salvage_push_stranded_c
             ]
 
     fake_gh = FakeGitHubForSalvage(repo_root=tmp_path)
+    # Issue #1229: the branch-issue validator in _detect_and_handle_orphaned_workers
+    # rejects branch-name bindings to issues absent from the open-issue list, so
+    # #1326 must be seeded as an OPEN issue for the pr_by_issue binding to survive
+    # and the salvage loop to fire.
     fake_gh.issues.append(
         {
             "number": 1326,
@@ -212,6 +242,8 @@ def test_orphaned_worker_salvage_push_threads_dry_run_to_salvage_push_stranded_c
             write_gate=_wg(paths.state_file, dry_run=True),
         )
 
+    # The salvage stand-in must have been called exactly once for the orphaned
+    # issue's branch, and -- the point of this test -- dry_run must be True.
     assert len(salvage_calls) == 1
     assert salvage_calls[0]["branch"] == "agent/issue-1326"
     assert salvage_calls[0]["dry_run"] is True
@@ -220,6 +252,12 @@ def test_orphaned_worker_salvage_push_threads_dry_run_to_salvage_push_stranded_c
 def test_orphaned_worker_salvage_push_failure_preserves_existing_classification(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """A failed salvage push must not change downstream classification: the
+    PR snapshot's headRefOid is left untouched (push never succeeded), so the
+    pre-existing dead_worker_with_request_changes -> rework_requested reset
+    (with its worker_death_at counter) fires exactly as it would without the
+    feature. The failure itself is recorded as a separate event.
+    """
     import charlie_work.workflow as workflow_module
     from charlie_work.worktree import SalvagePushResult
 
@@ -292,6 +330,8 @@ def test_orphaned_worker_salvage_push_failure_preserves_existing_classification(
     state = load_state(paths.state_file)
     entry = state["issues"]["1248"]
 
+    # Same classification as without the feature: head unchanged since
+    # review -> reset to rework_requested, counted as a worker death.
     assert entry.get("status") == "rework_requested"
     assert entry.get("dispatched_at") is None
     assert len(entry.get("worker_death_at") or []) == 1
@@ -305,12 +345,17 @@ def test_orphaned_worker_salvage_push_failure_preserves_existing_classification(
     assert len(salvage_events) == 1
     assert salvage_events[0]["payload"]["issue_number"] == 1248
     assert salvage_events[0]["payload"]["error"] == "push_failed: network timeout"
+    # No success event was also recorded.
     assert [e for e in events if e.get("kind") == "salvage_pushed_stranded_commits"] == []
 
 
 def test_orphaned_worker_salvage_push_up_to_date_emits_no_event(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """skip_reason="up_to_date" is silent by design (issue #1248 docstring):
+    no salvage event is recorded and classification is identical to running
+    without the feature at all.
+    """
     import charlie_work.workflow as workflow_module
     from charlie_work.worktree import SalvagePushResult
 
@@ -378,6 +423,7 @@ def test_orphaned_worker_salvage_push_up_to_date_emits_no_event(
     state = load_state(paths.state_file)
     entry = state["issues"]["1248"]
 
+    # Identical behavior to pre-feature: head unchanged -> rework_requested.
     assert entry.get("status") == "rework_requested"
     assert len(entry.get("worker_death_at") or []) == 1
 
@@ -393,6 +439,10 @@ def test_orphaned_worker_salvage_push_up_to_date_emits_no_event(
 def test_orphaned_worker_salvage_push_skips_cross_repository_pr(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """A fork PR (isCrossRepository=True) must never have its branch pushed
+    to from this checkout -- the pre-lock salvage loop must skip calling
+    salvage_push_stranded_commits entirely for that issue.
+    """
     import charlie_work.workflow as workflow_module
     from charlie_work.worktree import SalvagePushResult
 

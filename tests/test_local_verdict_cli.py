@@ -1,3 +1,11 @@
+"""``charlie verdict`` on a no-remote (local-file) repo (issue #2095).
+
+``record_review`` reads the PR through ``gh.pr_view``; ``LocalFileGitHub``
+returned ``{}``, so ``_write_rework_prompt`` raised ``KeyError: 'number'``.
+The fix routes ``record_review`` to ``record_local_review`` on a backend that
+publishes no pull requests (the #1844 pattern), so it never reads ``pr_view``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -84,7 +92,7 @@ def test_verdict_on_merged_local_record_is_refused(repo: Path, tmp_path: Path) -
     summary_file.write_text("Add a test.\n", encoding="utf-8")
 
     decision_path = app.paths.prs / "pr-7" / "review-decision.json"
-    before = decision_path.read_bytes()
+    before = decision_path.read_bytes()  # the pending decision the packet pass wrote
 
     result = cli.run_command(app, _verdict_args(7, head, summary_file))
 
@@ -98,7 +106,7 @@ def test_verdict_without_lane_record_does_not_mint_pr_record(repo: Path, tmp_pat
     issues_dir = repo / "docs" / "issues"
     head = _make_branch(repo, "agent/issue-7-x", "a.py", "a = 1\n")
     app = _app(repo, issues_dir)
-    _parked_issue(app, issues_dir, 7, "agent/issue-7-x")
+    _parked_issue(app, issues_dir, 7, "agent/issue-7-x")  # parked, no lane record yet
     summary_file = tmp_path / "f.md"
     summary_file.write_text("Add a test.\n", encoding="utf-8")
 

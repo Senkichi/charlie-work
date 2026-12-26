@@ -1,10 +1,44 @@
+"""The experiment's stopping rule, evaluated against one report window
+(issue #1701).
+
+Extracted from ``experiment_report.py`` under the repo's 800-line module
+cap.  The rule is documented in docs/review-effort-experiment.md; this
+module is its only implementation.
+
+The rule must never report ``met`` on absent evidence.  Two guards make
+that structural rather than a matter of wording:
+
+* **A stated equivalence margin.**  ``no_detectable_difference`` requires
+  every pairwise outcome-difference interval to lie entirely inside
+  ``[-EQUIVALENCE_MARGIN, +EQUIVALENCE_MARGIN]`` -- a positive claim that
+  any remaining gap is too small to matter, not merely "the interval
+  spans 0" (a wide interval spans 0 and proves nothing).
+* **A minimum observed-outcome floor.**  Every arm must have produced at
+  least ``MIN_EQUIVALENCE_EVENTS_PER_ARM`` outcome events.  With zero
+  outcome events the interval math cannot distinguish "the arms are
+  equivalent" from "the outcome channel never fires in this pipeline" --
+  ending the experiment there would declare victory for an instrument
+  that may simply be dead.  Below the floor the rule reports ``not_met``
+  (underpowered), never equivalence.
+"""
+
 from __future__ import annotations
 
 from typing import Any
 
+# Stopping-rule defaults.  These match docs/review-effort-experiment.md;
+# --min-prs-per-arm overrides the minimum for ad-hoc analysis, not the rule.
 DEFAULT_MIN_PRS_PER_ARM = 100
+# Every arm must reach this multiple of the minimum assigned-PR count before
+# equivalence can be declared at all.
 EQUIVALENCE_MULTIPLE = 2
+# Stated equivalence margin: a pairwise outcome-difference interval must lie
+# entirely inside +/- this absolute rate difference for the "no detectable
+# difference" verdict -- otherwise the data cannot rule out a gap that size.
 EQUIVALENCE_MARGIN = 0.05
+# Minimum observed outcome events per arm for equivalence.  Zero observed
+# events cannot distinguish equivalent arms from a dead outcome channel;
+# the floor also keeps the interval math honest at boundary counts.
 MIN_EQUIVALENCE_EVENTS_PER_ARM = 1
 
 
@@ -15,6 +49,34 @@ def evaluate_stopping_rule(
     min_prs_per_arm: int,
     z: float,
 ) -> dict[str, Any]:
+    """The experiment's stopping rule, evaluated against this window's data.
+
+    The rule (docs/review-effort-experiment.md):
+    * every arm needs >= ``min_prs_per_arm`` assigned PRs before anything is
+      decided;
+    * once that holds, the observed outcome-event count per arm is reported
+      on the rule (``outcome_events_per_arm``) -- the channel's liveness is
+      visible immediately, not only at the equivalence bound;
+    * an outcome-difference interval that excludes 0 ends the experiment in
+      favour of the lower-defect arm;
+    * any arm at zero observed outcome events makes the rule ``not_met``
+      with an explicit "cannot conclude" detail -- zero events cannot
+      distinguish equivalent arms from a dead outcome channel, so this is
+      reported as a channel-liveness problem, not as "keep running" toward
+      a bound the rule cannot conclude at;
+    * every arm at >= ``EQUIVALENCE_MULTIPLE`` x the minimum ends it as
+      "no detectable difference" only when every pairwise difference
+      interval sits entirely inside +/- ``EQUIVALENCE_MARGIN`` AND every
+      arm observed at least ``MIN_EQUIVALENCE_EVENTS_PER_ARM`` outcome
+      events;
+    * anything else -- including a one-arm or zero-arm report, or a window
+      with no derivable outcome metric -- is ``"not_met"``.
+
+    ``outcome_metric`` is the report's outcome metric dict (the one built
+    by ``build_report`` for ``post_approval_defect_rate``), or ``None``
+    when no outcome metric is derivable from the recorded events -- in
+    which case the rule can never be met on activity metrics alone.
+    """
     equivalence_min = EQUIVALENCE_MULTIPLE * min_prs_per_arm
     rule: dict[str, Any] = {
         "min_prs_per_arm": min_prs_per_arm,
@@ -42,6 +104,11 @@ def evaluate_stopping_rule(
         detail = ", ".join(f'arm "{a}" has {n} assigned PRs' for a, n in sorted(short.items()))
         rule["detail"] = f"minimum {min_prs_per_arm} assigned PRs per arm not reached: {detail}"
         return rule
+    # From here the minimum PR count holds: surface the outcome channel's
+    # liveness immediately (counts of observed outcome events per arm), not
+    # only once the equivalence bound is reached.  observed_events_per_arm
+    # carries raw event counts when build_report supplies them; the metric's
+    # per-arm k (PRs flagged) is the fallback for hand-built metrics.
     per_arm_entries = outcome_metric.get("per_arm") or {}
     observed = outcome_metric.get("observed_events_per_arm") or {}
     events_per_arm: dict[str, int] = {}
@@ -60,6 +127,7 @@ def evaluate_stopping_rule(
     if decided:
         best = decided[0]
         a, b = best["pair"]
+        # diff = rate_a - rate_b; a strictly positive interval means a is worse.
         better = b if best["diff"] > 0 else a
         worse = a if best["diff"] > 0 else b
         rule.update(

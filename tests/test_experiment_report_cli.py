@@ -1,3 +1,13 @@
+"""CLI-layer tests for ``charlie experiment-report`` (issue #1701).
+
+Split out of ``test_experiment_report.py`` under the repo's 800-line
+file-size cap (issue #1442).  Covers the command layer's contract: the
+subparser's own help text, the read-only gates (missing events.db,
+unmigrated events.jsonl, cold-open byte-identical state dir), the window
+flags plumbage, argument error paths, ``--json`` output, and the
+state.json merge-coverage handoff into ``build_report``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -16,6 +26,10 @@ from charlie_work import cli, instrumentation
 
 
 def test_help_describes_read_only() -> None:
+    """The experiment-report subparser's OWN help and description must
+    state the read-only contract -- a top-level ``--help`` assertion is
+    satisfied by unrelated commands' help text and cannot fail on the
+    regression it claims to guard."""
     import argparse
 
     parser = cli.build_parser()
@@ -31,6 +45,8 @@ def test_help_describes_read_only() -> None:
 def test_missing_events_db_fails_without_creating_files(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Read-only means: a missing events.db must not be created by the
+    report (instrumentation._get_db would create+schema it on open)."""
     monkeypatch.setattr(cli, "GitHub", _FakeGitHub)
     repo = _make_repo(tmp_path)
     state_path = _state_path(repo)
@@ -46,6 +62,14 @@ def test_missing_events_db_fails_without_creating_files(
 def test_report_performs_no_writes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """events.db, state.json, and every sibling file are byte-identical
+    before and after a run on the COLD-OPEN path. Two subtleties make the
+    comparison honest: (1) close_db BEFORE snapshotting so _get_db really
+    re-opens the database inside the command -- a warm-cache run could
+    mask a write on reopen; (2) close_db AFTER the run so any write that
+    landed in the events.db-wal sidecar (WAL mode: a row write does not
+    touch the main db file until a checkpoint) is folded back in before
+    the byte comparison."""
     repo, state_path = _repo_with_db(tmp_path, monkeypatch)
     instrumentation.close_db(state_path)
     before = _state_dir_snapshot(state_path)
@@ -63,6 +87,9 @@ def test_report_performs_no_writes(
 def test_command_reads_state_prs_for_merge_coverage(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """End-to-end: a PR that state.json marks merged but that has no merge
+    event (the Aviator case) must count in merge_rate when run through the
+    CLI -- and the run stays read-only (state dir byte-identical)."""
     monkeypatch.setattr(cli, "GitHub", _FakeGitHub)
     repo = _make_repo(tmp_path)
     state_path = _state_path(repo)
@@ -98,6 +125,9 @@ def test_command_reads_state_prs_for_merge_coverage(
 def test_unmigrated_events_jsonl_is_refused(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """An unmigrated events.jsonl beside events.db must be refused (rc=1):
+    reading through query_events would auto-migrate it -- a write. Both
+    files must come out byte-identical."""
     repo, state_path = _repo_with_db(tmp_path, monkeypatch)
     instrumentation.close_db(state_path)
     jsonl = state_path.parent / "events.jsonl"
@@ -119,6 +149,9 @@ def test_unmigrated_events_jsonl_is_refused(
 def test_exclude_window_flag_reaches_the_report(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
+    """--exclude-window START END plumbs through argparse into the report:
+    an exclusion covering now drops every event (NO DATA), one covering
+    only ancient history changes nothing."""
     repo, state_path = _repo_with_db(tmp_path, monkeypatch)
     instrumentation.close_db(state_path)
 
@@ -181,6 +214,8 @@ def test_cli_window_and_min_prs_errors(
     extra_args: list[str],
     needle: str,
 ) -> None:
+    """Every user-facing argument error is a CommandResult(False) -- rc=1
+    with a named reason, never a traceback."""
     repo, state_path = _repo_with_db(tmp_path, monkeypatch)
     instrumentation.close_db(state_path)
 

@@ -1,3 +1,5 @@
+"""``main_sync:`` config section (docs/specs/main-sync.md, "post_sync contract")."""
+
 from __future__ import annotations
 
 import pytest
@@ -37,7 +39,7 @@ def test_yaml_lists_become_tuples() -> None:
 @pytest.mark.parametrize(
     ("key", "value"),
     [
-        ("post_sync_command", "uv sync --locked"),
+        ("post_sync_command", "uv sync --locked"),  # a shell string, not argv
         ("post_sync_command", ["uv", 3]),
         ("post_sync_command", None),
         ("post_sync_when_paths", "uv.lock"),

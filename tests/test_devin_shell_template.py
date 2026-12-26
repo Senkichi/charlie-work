@@ -1,3 +1,12 @@
+"""Command-template tests for the devin-shell adapter.
+
+Split out of ``tests/test_devin_shell.py`` (issue #1542, Track-1 pilot):
+these tests pin ``DEFAULT_COMMAND_TEMPLATE``'s shape (``--permission-mode
+dangerous``, ``--respect-workspace-trust false``, flag adjacency) and the
+issue/branch placeholder + worker-model injection rendering of the launch
+command.
+"""
+
 from __future__ import annotations
 
 import sys
@@ -14,6 +23,9 @@ from charlie_work.devin_shell import DEFAULT_COMMAND_TEMPLATE, launch_devin_sess
 
 
 def test_default_command_template_contains_permission_mode_dangerous() -> None:
+    """Devin CLI defaults to --permission-mode auto (read-only); headless
+    workers stall the moment they need git/uv/gh. The default template must
+    explicitly pass --permission-mode dangerous."""
     template = DEFAULT_COMMAND_TEMPLATE
     template_str = " ".join(template)
     assert "--permission-mode" in template_str, (
@@ -28,6 +40,10 @@ def test_default_command_template_contains_permission_mode_dangerous() -> None:
 
 
 def test_default_command_template_disables_workspace_trust() -> None:
+    """The 2026-08 Devin CLI enforces workspace trust in --print mode and
+    fails hard in untrusted directories (worker worktrees always are, being
+    created fresh per issue). The template must pass the CLI's documented
+    escape hatch for non-interactive runs, as consecutive argv tokens."""
     template = DEFAULT_COMMAND_TEMPLATE
     assert "--respect-workspace-trust" in template, (
         "DEFAULT_COMMAND_TEMPLATE must contain '--respect-workspace-trust'"
@@ -39,6 +55,9 @@ def test_default_command_template_disables_workspace_trust() -> None:
 
 
 def test_default_command_template_permission_mode_flag_is_adjacent() -> None:
+    """--permission-mode and dangerous must be consecutive argv tokens."""
+    # After rendering with an empty worker_model, {model_args} becomes an empty
+    # string and is filtered out, so --permission-mode and dangerous are adjacent.
     from charlie_work.devin_shell import _render_command
 
     rendered = _render_command(
@@ -94,12 +113,14 @@ def test_command_template_renders_issue_and_branch_placeholders(
         "--prompt-file",
         str(prompt_path),
     )
+    # Regression guard: empty strings should not appear in the rendered command
     assert "" not in record.command
 
 
 def test_command_template_injects_model_when_worker_model_set(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """When worker_model is set, the rendered command must include --model <value>."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -119,17 +140,21 @@ def test_command_template_injects_model_when_worker_model_set(
         worker_model="claude-sonnet-4-5",
     )
 
+    # The rendered command must include --model claude-sonnet-4-5 as separate tokens
     assert "--model" in record.command
     model_idx = record.command.index("--model")
     assert record.command[model_idx + 1] == "claude-sonnet-4-5"
+    # Verify the custom template structure
     assert record.command[0] == sys.executable
     assert str(script) in record.command
+    # Regression guard: empty strings should not appear in the rendered command
     assert "" not in record.command
 
 
 def test_command_template_omits_model_when_worker_model_empty(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """When worker_model is empty, the rendered command must omit --model."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     sessions_dir = tmp_path / "sessions"
@@ -149,7 +174,10 @@ def test_command_template_omits_model_when_worker_model_empty(
         worker_model="",
     )
 
+    # The rendered command must NOT include --model
     assert "--model" not in record.command
+    # Verify the custom template structure
     assert record.command[0] == sys.executable
     assert str(script) in record.command
+    # Regression guard: empty strings should not appear in the rendered command
     assert "" not in record.command

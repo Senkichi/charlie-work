@@ -1,3 +1,13 @@
+"""``charlie dashboard serve`` runtime: bind, serve, and stop on orchestrator HEAD drift.
+
+The dashboard is long-lived, so a pull of the orchestrator checkout would leave it
+running stale code. A watcher thread polls the checkout HEAD and, on a change, stops the
+server cleanly and reports ``restart_requested`` -- ``cli.main`` turns that into
+``supervise_loop.EXIT_RESTART_REQUESTED`` (the wrapper's cross-version wire contract; the
+number is never re-declared here). This module never calls ``self_deploy``, never writes
+fleet state and never calls GitHub.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -25,6 +35,7 @@ def _default_head_reader() -> str | None:
 
 
 def _log_theme_drift(fleet_dir_override: str | None) -> None:
+    """Log (only) whether the vendored theme tokens differ from the swole checkout."""
     try:
         from ..fleet_registry import read_fleet_registry
 
@@ -55,6 +66,13 @@ def watch_head_drift(
     interval_seconds: float,
     baseline: str | None = None,
 ) -> None:
+    """Set ``drifted`` and ``stop`` once ``read_head`` reports a SHA unlike the baseline.
+
+    ``baseline`` is the HEAD read when the process started, before any lazy import, so a
+    pull landing during startup is still a drift. ``None`` reads (git hiccup) carry no
+    information and are skipped; with no ``baseline`` the first non-``None`` read becomes
+    it, so a transient startup failure cannot fake a drift.
+    """
     while not stop.is_set():
         sha = read_head()
         if sha is not None:
@@ -75,9 +93,12 @@ def serve_dashboard(
     read_head: HeadReader | None = None,
     drift_interval_seconds: float | None = None,
 ) -> CommandResult:
+    """Serve until interrupted or HEAD drift; bind/config problems return as values."""
     if not config.enabled:
         return CommandResult(True, DISABLED_MESSAGE, {})
     reader = read_head or _default_head_reader
+    # Earliest reliable point: before default_sources lazily imports the collector modules
+    # and before binding, i.e. as close to "the HEAD this code was loaded at" as we can get.
     baseline = reader()
     server = make_server(
         config, default_sources(fleet_dir_override, config.collector_interval_seconds)

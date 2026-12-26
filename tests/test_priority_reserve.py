@@ -1,3 +1,12 @@
+"""Issue #2917: a ready ``priority:critical`` issue is not queued behind the rework backlog.
+
+``loop()`` runs rework first and gives fresh dispatch what is left of the wave.
+``critical_fresh_reserve`` is the one comparison between the lanes: the rework
+lane is handed ``wave - reserve``. The first three tests drive the real
+``loop()`` (the issue's acceptance cases); the rest pin each bound and fallback
+of the reserve itself.
+"""
+
 from __future__ import annotations
 
 from dataclasses import replace
@@ -28,6 +37,7 @@ def _config(*, prefix: str = "priority:", limit: int = 2, max_open_prs: int = 0)
             default_limit=limit,
             max_concurrent_sessions=limit,
             max_open_agent_prs=max_open_prs,
+            # The host-load brake reads live pytest processes; keep it out of slot arithmetic.
             host_load_max_pytest_processes=0,
             host_load_max_pytest_trees=0,
         ),
@@ -48,6 +58,8 @@ def _ready(number: int, *labels: str, body: str = "work") -> dict[str, Any]:
 
 
 class _Backlog(FakeGitHub):
+    """Three issues awaiting rework (each with an open PR) plus the given ready issues."""
+
     def __init__(self, *ready: dict[str, Any]) -> None:
         super().__init__()
         rework = [
@@ -104,6 +116,9 @@ def _reserve_events(app: OrchestratorApp) -> list[dict[str, Any]]:
     return query_events(app.paths.state_file, kind=EVENT_KIND)
 
 
+# --- the issue's acceptance cases, through the real loop() --------------------
+
+
 def test_a_critical_issue_gets_a_slot_ahead_of_the_rework_queue(tmp_path: Path) -> None:
     app = _app(tmp_path, _Backlog(_ready(FRESH_ISSUE, "priority:critical")), _config())
     result = app.loop(limit=2)
@@ -133,6 +148,9 @@ def test_an_empty_priority_prefix_matches_the_behaviour_before_the_reserve(
     assert _reserve_events(app) == []
 
 
+# --- the reserve ---------------------------------------------------------------
+
+
 def test_the_reserve_is_one_slot_per_ready_critical_issue_and_is_recorded(tmp_path: Path) -> None:
     gh = _Backlog(_ready(FRESH_ISSUE, "priority:critical"), _ready(201, "priority:high"))
     app = _app(tmp_path, gh, _config())
@@ -158,6 +176,7 @@ def test_two_critical_issues_take_the_whole_wave_from_rework(tmp_path: Path) -> 
     result = app.loop(limit=2)
     assert result.ok, result.message
     assert _launched(result, "dispatch") == [200, 201]
+    # The rework lane still ran its pass; it launched nothing and reported why.
     rework = result.data["dispatch_rework"]
     assert rework["selected_count"] == 0
     assert rework["deferred_by_concurrency"] == list(REWORK_ISSUES)
@@ -212,6 +231,12 @@ def test_an_operator_claimed_critical_issue_reserves_nothing(tmp_path: Path) -> 
 
 
 def test_the_reserve_is_bounded_by_the_fresh_lanes_own_headroom(tmp_path: Path) -> None:
+    """Open-PR backpressure binds fresh dispatch only; reserving past it would starve rework.
+
+    The three rework PRs are open agent PRs, so ``max_open_agent_prs=3`` leaves
+    fresh dispatch no headroom. Reserving a slot rework could never get back
+    from fresh would pause the lane that drains those PRs.
+    """
     gh = _Backlog(_ready(FRESH_ISSUE, "priority:critical"))
     app = _app(tmp_path, gh, _config(max_open_prs=3))
     assert critical_fresh_reserve(app, 2) == 0
@@ -235,6 +260,8 @@ def test_a_github_failure_reserves_nothing(
 def test_a_busy_state_lock_reserves_nothing_and_does_not_fail_the_pass(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """The reserve runs before ``dispatch_rework`` is entered, so nothing downstream absorbs this."""
+
     def _busy(_path: Path) -> dict[str, Any]:
         raise StateLockBusy("held")
 

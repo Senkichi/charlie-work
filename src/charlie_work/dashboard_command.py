@@ -1,3 +1,11 @@
+"""``charlie dashboard`` subcommands (ADR-0008): read-only views over fleet sources.
+
+``rollup`` runs one derived-table pass into ``dashboard.db`` (the only write, and
+only to that derived file); ``now`` prints the Now model built from local sources
+with no alarm findings. Both honour the ``dashboard.enabled`` kill switch and
+return ``CommandResult`` values -- failures never raise.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -19,6 +27,7 @@ DASHBOARD_COMMAND = "dashboard"
 
 
 def register_dashboard_subparsers(subparsers: Any) -> None:
+    """Add ``dashboard {rollup,now}`` to the top-level subparsers."""
     dashboard = subparsers.add_parser(
         DASHBOARD_COMMAND, help="Read-only fleet dashboard data (ADR-0008)"
     )
@@ -32,6 +41,7 @@ def register_dashboard_subparsers(subparsers: Any) -> None:
 
 
 def _load_dashboard_config(fleet_dir_override: str | None) -> DashboardConfig:
+    """Read just the host-wide ``dashboard:`` section of the global fleet config."""
     path = fleet_dir(override=fleet_dir_override) / GLOBAL_CONFIG_FILENAME
     if not path.exists():
         return DashboardConfig()
@@ -40,11 +50,14 @@ def _load_dashboard_config(fleet_dir_override: str | None) -> DashboardConfig:
     if section is None:
         return DashboardConfig()
     if not isinstance(section, dict):
+        # `dashboard: false` must not silently mean "enabled" (build_config_from_data
+        # coerces a non-mapping section to defaults), so a malformed kill switch fails closed.
         raise ConfigError(f"{DASHBOARD_SECTION}: expected a mapping, got {type(section).__name__}")
     return build_config_from_data({DASHBOARD_SECTION: section}).dashboard
 
 
 def _plain(value: Any) -> Any:
+    """Dataclass tree -> JSON-ready dict (datetimes become ISO strings)."""
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
         return {f.name: _plain(getattr(value, f.name)) for f in dataclasses.fields(value)}
     if isinstance(value, dict):
@@ -57,6 +70,7 @@ def _plain(value: Any) -> Any:
 
 
 def _local_buckets(series: Any) -> dict[str, Any]:
+    """Bucket starts in the host's local time, parallel to the UTC ``points`` (same order)."""
     return {
         "points_local": [[local_iso(ts), v] for ts, v in series.points],
         "per_repo_local": {
@@ -68,6 +82,7 @@ def _local_buckets(series: Any) -> dict[str, Any]:
 def _run_history(
     days: int, bucket_hours: int, now: datetime, fleet_dir_override: str | None
 ) -> CommandResult:
+    """Every History series over the last ``days`` plus its takeaway vs the prior window."""
     from . import layout
     from .dashboard.metrics import MetricQuery, all_series, open_dashboard_ro
     from .dashboard.takeaways import paired_takeaways
@@ -98,12 +113,14 @@ def _run_history(
 
 
 def run_dashboard_command(args: argparse.Namespace) -> CommandResult:
+    """Dispatch ``charlie dashboard <sub>``; config/IO failures come back as values."""
     override = args.fleet_dir
     try:
         config = _load_dashboard_config(override)
     except (ConfigError, ValueError, OSError, yaml.YAMLError) as exc:
         return CommandResult(False, f"dashboard config error: {exc}", {})
     if args.dashboard_command == "serve":
+        # Owns its kill switch: disabled is a clean rc-0 no-op, not a failure.
         from .dashboard.serve import serve_dashboard
 
         return serve_dashboard(config, override)
@@ -129,7 +146,7 @@ def run_dashboard_command(args: argparse.Namespace) -> CommandResult:
         from .dashboard.sources import load_repos
 
         registry_error = load_repos(override)[1]
-        if registry_error:
+        if registry_error:  # an unreadable registry is not "no repos"
             return CommandResult(False, registry_error, {})
         sources_read = collect_sources_read(
             now, override, collector_interval_seconds=float(config.collector_interval_seconds)

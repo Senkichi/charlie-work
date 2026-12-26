@@ -1,3 +1,11 @@
+"""Tests for the issue-body contract lint (issue #3115).
+
+``charlie_work.issue_contract_lint.lint_issue_body`` is the in-tree home of the
+dispatchable-issue-body rules, delegating every check to the parser the
+dispatcher already runs; ``charlie lint-issue`` is its CLI surface (exit 0 all
+clean, 1 a body fails, 2 the repo's fleet config cannot be loaded).
+"""
+
 from __future__ import annotations
 
 import json
@@ -14,6 +22,9 @@ def _fake_repo(tmp_path: Path) -> Path:
     repo_root.mkdir()
     (repo_root / ".git").mkdir()
     return repo_root
+
+
+# --- lint_issue_body: blocker-set rule ----------------------------------------
 
 
 def test_lint_issue_body_clean_with_matching_blockers() -> None:
@@ -46,6 +57,9 @@ def test_lint_issue_body_unexpected_blocker_fails() -> None:
     assert "[12]" in problems[0] and "[]" in problems[0]
 
 
+# --- lint_issue_body: prose-only dependency rule -------------------------------
+
+
 def test_lint_issue_body_prose_only_dependency_fails() -> None:
     body = "Do not dispatch before P2-T2/P2-T3 have landed."
     (problem,) = lint_issue_body(body, frozenset())
@@ -59,6 +73,9 @@ def test_lint_issue_body_prose_ordering_ref_fails() -> None:
     assert "prose" in problems[0]
 
 
+# --- lint_issue_body: path-and-line citation rule ------------------------------
+
+
 def test_lint_issue_body_path_and_line_citation_fails() -> None:
     body = "The bug is in workflow.py:123 and also config.py:40-45."
     problems = lint_issue_body(body, frozenset())
@@ -70,6 +87,9 @@ def test_lint_issue_body_path_and_line_citation_fails() -> None:
 def test_lint_issue_body_symbol_citation_is_clean() -> None:
     body = "The bug is in `parse_blockers` in github_body_scan.py."
     assert lint_issue_body(body, frozenset()) == ()
+
+
+# --- lint_issue_body: closing-keyword rule --------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -88,10 +108,15 @@ def test_lint_issue_body_symbol_citation_is_clean() -> None:
         "Closes:#5",
         "fixes:  #5",
         "This body ends with resolves #42.",
+        # Qualified owner/repo#N forms — closing_reference.py's _CLOSING_LINE_RE
+        # treats these as closing refs, and GitHub's auto-close honors them.
         "Fixes Senkichi/charlie-work#12",
         "Closes: owner/repo#3",
         "Closes owner/repo#3",
         "resolves some-org/some.repo#9",
+        # Hard-wrapped forms — the dispatcher's _CLOSING_KEYWORD_REF binds these
+        # through `\s+`, so the lint must flag them too: it may never be
+        # narrower than the dispatcher on what counts as a closing ref.
         "this fixes\n#5 as well",
         "fixes\n#5",
         "fix\n\n#5",
@@ -107,6 +132,12 @@ def test_lint_issue_body_closing_keyword_fails(body: str) -> None:
 
 
 def test_lint_issue_body_closing_keyword_never_narrower_than_dispatcher() -> None:
+    """Dispatcher parity: every whitespace shape ``issue_linking.
+    _CLOSING_KEYWORD_REF`` binds — including the hard-wrapped forms its ``\\s+``
+    spans across newlines — must also be flagged by the lint. The lint may
+    forbid MORE than the dispatcher binds (colon forms, qualified refs, negated
+    phrasing) but never less; a ``[ \\t]``-style class that drops ``\\n``
+    silently lets a dispatcher-bound body lint clean."""
     for body in (
         "Closes #5",
         "Closes\t#5",
@@ -124,9 +155,14 @@ def test_lint_issue_body_closing_keyword_never_narrower_than_dispatcher() -> Non
 @pytest.mark.parametrize(
     "body",
     [
+        # `\b`-boundary negatives: a keyword occurring only as a word-internal
+        # substring ("prefix" contains "fix", "prefixes" contains "fixes")
+        # must not trip the rule — no word boundary precedes it.
         "prefix #5",
         "prefixes #5",
         "prefix issue 5",
+        # A qualifier that never reaches a #N reference is not a closing ref
+        # (mirrors _CLOSING_LINE_RE, which requires the qualifier adjacent to #).
         "Fixes owner/repo ordering.",
     ],
 )
@@ -135,6 +171,9 @@ def test_lint_issue_body_closing_keyword_boundary_stays_clean(body: str) -> None
 
 
 def test_lint_issue_body_closing_keyword_negated_still_fails() -> None:
+    """The contract forbids the syntax entirely: GitHub's auto-close-on-merge
+    has no negation awareness (issue #790), so even a negated closing keyword
+    is a violation."""
     problems = lint_issue_body("This does not fix #649.", frozenset())
     assert len(problems) == 1
 
@@ -144,10 +183,18 @@ def test_lint_issue_body_keyword_without_issue_ref_is_clean() -> None:
     assert lint_issue_body(body, frozenset()) == ()
 
 
+# --- issue reference in ordinary prose (acceptance criterion) -------------------
+
+
 def test_lint_issue_body_issue_ref_in_prose() -> None:
+    """An issue reference in ordinary prose with no blocker section fails when
+    blockers were expected and passes when none were."""
     body = "See issue #5 for the motivation behind this change."
     assert lint_issue_body(body, frozenset({5})) != ()
     assert lint_issue_body(body, frozenset()) == ()
+
+
+# --- render_blocker_section -----------------------------------------------------
 
 
 def test_render_blocker_section_none() -> None:
@@ -161,6 +208,8 @@ def test_render_blocker_section_orders_ascending_one_per_line() -> None:
 
 
 def test_render_blocker_section_round_trips_clean() -> None:
+    """The rendered section appended to a clean body lints clean against the
+    same blocker set (and the dispatcher parses exactly that set)."""
     body = "Add the in-tree lint module.\n\n"
     for blockers in (frozenset(), frozenset({3112}), frozenset({3, 1, 2})):
         rendered = body + render_blocker_section(blockers)
@@ -168,6 +217,9 @@ def test_render_blocker_section_round_trips_clean() -> None:
         from charlie_work.github_body_scan import parse_blockers
 
         assert parse_blockers(rendered) == sorted(blockers)
+
+
+# --- CLI: charlie lint-issue -----------------------------------------------------
 
 
 def _lint_issue_args(repo: Path, *pairs: tuple[str, str]) -> list[str]:
@@ -211,6 +263,13 @@ def test_lint_issue_cli_failing_body_exits_1(tmp_path: Path, capsys) -> None:
 
 
 def test_lint_issue_cli_pairs_blockers_positionally(tmp_path: Path, capsys) -> None:
+    """The Nth --blockers spec must bind to the Nth --body, not any other.
+
+    Two bodies with DIFFERENT declared blocker sets: A declares #7, B declares
+    none. Correct pairing exits 0; swapping the specs must fail BOTH bodies,
+    each failure attributed to the correct body. A "first-spec-for-all" or
+    "swapped-zip" mutant fails the first invocation.
+    """
     repo = _fake_repo(tmp_path)
     body_a = tmp_path / "a.md"
     body_a.write_text("Body A.\n\n## Blocked by\n\nBlocked by #7\n", encoding="utf-8")

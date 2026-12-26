@@ -1,3 +1,5 @@
+"""Checkout-failure matrix for the claude-code and devin-shell launch functions."""
+
 from __future__ import annotations
 
 import json
@@ -116,6 +118,7 @@ FAILURE_CASES = [
 
 
 def _checkout_row(row_id: str, tmp_path: Path) -> tuple[BaseException, dict[str, Any]]:
+    """Build one table-A exception and the record fields it must produce."""
     base: dict[str, Any] = {
         "failure_kind": None,
         "pid": None,

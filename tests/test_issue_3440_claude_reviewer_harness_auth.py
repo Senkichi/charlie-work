@@ -1,3 +1,12 @@
+"""Issue #3440: Claude Code reviewer authentication failures are harness faults.
+
+The incident stream has one synthetic ``authentication_failed`` assistant event
+and an erroring terminal result whose placeholder subtype is ``success``. These
+tests pin that the structured shape is a harness-auth launch failure, never a
+mid-session review attempt, and that the reviewer role chain moves past the dead
+credential.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -59,6 +68,9 @@ def test_nearby_error_shapes_are_not_harness_auth_evidence() -> None:
     }
     assert claude_harness_auth_evidence(json.dumps(generic_result)) is None
 
+    # A synthetic authentication event after real turns is not a launch-time
+    # dead credential: the session had already done work, so it must remain a
+    # PR-level death rather than a harness-auth launch failure.
     lines = [
         json.dumps(
             {

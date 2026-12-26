@@ -314,4 +314,4 @@ def test_github_direct_def_count_is_two() -> None:
         for child in github_cls.body
         if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef))
     }
-    assert all_defs == {"__post_init__", "run", "ci_fleet_client"}, all_defs
+    assert all_defs == {"__post_init__", "ci_fleet_client"}, all_defs

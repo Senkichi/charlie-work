@@ -1,3 +1,11 @@
+"""The foreman Decide launch: role-chain resolution, read-only pins, deferred deaths (issue #3120).
+
+Every test drives the host ``decide_launch`` port through ``FakeDecideLauncher``
+-- nothing here starts a model. The single opt-in live test sits behind the
+``live_decide`` marker plus ``CHARLIE_WORK_LIVE_DECIDE`` so it is never
+selected in CI.
+"""
+
 from __future__ import annotations
 
 import json
@@ -85,7 +93,7 @@ def test_decide_returns_parsed_output_and_metadata(tmp_path: Path, fake_host) ->
     assert result.cost_usd == pytest.approx(0.0123)
 
     argv, cwd, _env, timeout, stdin = _call(launcher)
-    assert cwd == foreman.root / "tree"
+    assert cwd == foreman.root / "tree"  # the tree/ worktree, never a registered checkout
     assert stdin == _BRIEFING
     assert timeout == foreman.config.foreman.decide_timeout_seconds
     assert "-p" in argv and "--output-format" in argv
@@ -127,7 +135,7 @@ def test_decide_is_error_envelope_is_a_turn_failure_not_deferred(
     result = decide(foreman, _BRIEFING, SCHEMA, _turn_dir(foreman))
 
     assert not result.ok and result.output is None
-    assert not result.deferred
+    assert not result.deferred  # a schema rejection is a fault, not a back-off
     assert "is_error" in (result.error or "")
 
 
@@ -163,6 +171,7 @@ def test_decide_timeout_is_a_turn_failure_not_deferred(tmp_path: Path, fake_host
 
     assert not result.ok and not result.deferred
     assert "timed out" in (result.error or "")
+    # A timed-out launch still leaves its transcript for post-mortem.
     assert (_turn_dir(foreman) / "decide.log").is_file()
 
 
@@ -203,6 +212,7 @@ def test_decide_quota_death_is_deferred_and_restricts_the_entry(tmp_path: Path, 
 
     assert not result.ok and result.deferred
     assert result.failure_kind == "quota_exhausted"
+    # The same ledger entry a reviewer death would have written.
     restrictions = role_quota_ledger.load_restrictions()
     assert ("claude-code", FOREMAN_DEFAULT_MODEL) in restrictions
 
@@ -222,6 +232,7 @@ def test_decide_rate_limit_death_is_deferred(tmp_path: Path, fake_host) -> None:
 
 
 def test_decide_selection_skips_a_restricted_primary(tmp_path: Path, fake_host) -> None:
+    """A ledger restriction on the primary pushes Decide onto the fallback."""
     fallback_model = "claude-opus-4-7"
     config = OrchestratorConfig(
         foreman=ForemanConfig(fallbacks=(RoleEntry(harness="claude-code", model=fallback_model),))
@@ -272,10 +283,12 @@ def test_decide_exhausted_chain_is_deferred_without_launching(tmp_path: Path, fa
 
     assert not result.ok and result.deferred
     assert "exhausted" in (result.error or "")
-    assert launcher.calls == []
+    assert launcher.calls == []  # nothing launched
 
 
 def test_decide_unsupported_harness_is_a_config_error(tmp_path: Path, fake_host) -> None:
+    """foreman.harness validates against REVIEWER_HARNESSES, which is wider
+    than Decide's claude-code support -- so the check lives here."""
     config = OrchestratorConfig(foreman=ForemanConfig(harness="opencode"))
     launcher = FakeDecideLauncher()
     fake_host(decide_launch=launcher)
@@ -289,6 +302,10 @@ def test_decide_unsupported_harness_is_a_config_error(tmp_path: Path, fake_host)
 
 
 def test_decide_strips_the_schema_dialect_key_from_the_argv(tmp_path: Path, fake_host) -> None:
+    """Issue #3233: the CLI's --json-schema validator knows no 2020-12
+    meta-schema and exits 1 on a top-level ``$schema``. decide() strips it
+    at the argv seam, so the launched value is TURN_OUTPUT_SCHEMA minus
+    that one key."""
     launcher = FakeDecideLauncher([RunResult(returncode=0, stdout=_envelope(), stderr="")])
     fake_host(decide_launch=launcher)
     foreman = _foreman(tmp_path)
@@ -304,12 +321,18 @@ def test_decide_strips_the_schema_dialect_key_from_the_argv(tmp_path: Path, fake
 
 
 def test_turn_output_schema_keeps_its_dialect_declaration() -> None:
+    """The strip is at the decide() seam, not in the constant (issue #3233):
+    the in-process validator and the schema's readers keep the dialect
+    declaration."""
     assert TURN_OUTPUT_SCHEMA["$schema"] == "https://json-schema.org/draft/2020-12/schema"
 
 
 def test_decide_failed_exit_error_is_short_and_names_the_stderr_tail(
     tmp_path: Path, fake_host
 ) -> None:
+    """Issue #3233: a non-zero exit's error names the binary, the exit
+    status, and the last stderr line -- never the full argv (the ~3.5k-char
+    schema stays in decide.log, which already records it)."""
     launcher = FakeDecideLauncher(
         [
             RunResult(
@@ -327,14 +350,14 @@ def test_decide_failed_exit_error_is_short_and_names_the_stderr_tail(
     assert not result.ok
     error = result.error or ""
     assert "Error: model backend unreachable" in error
-    assert "early noise" not in error
+    assert "early noise" not in error  # only the last non-empty line
     assert len(error) < 500
     assert "--json-schema" not in error
 
 
 def test_decide_missing_tree_is_an_error_value(tmp_path: Path, fake_host) -> None:
     fdir = paths.foreman_dir(tmp_path, "g1")
-    (fdir / "turns" / "t1").mkdir(parents=True)
+    (fdir / "turns" / "t1").mkdir(parents=True)  # no tree/
     launcher = FakeDecideLauncher()
     fake_host(decide_launch=launcher)
     foreman = DecideForeman(root=fdir, config=OrchestratorConfig())
@@ -346,6 +369,8 @@ def test_decide_missing_tree_is_an_error_value(tmp_path: Path, fake_host) -> Non
 
 
 def test_configured_template_cannot_widen_the_decide_contract(tmp_path: Path, fake_host) -> None:
+    """Every Decide pin is strip-then-append: a command template carrying
+    widened flags keeps the base argv but loses the widening."""
     config = OrchestratorConfig(
         claude_code=ClaudeCodeConfig(
             command=(
@@ -385,18 +410,30 @@ def test_configured_template_cannot_widen_the_decide_contract(tmp_path: Path, fa
 
     assert argv[0] == resolve_cli_binary("claude")
     assert "-p" in argv
+    # Read-only posture -- the one authoritative pin.
     assert values("--permission-mode") == ["plan"] and "bypassPermissions" not in argv
+    # The foreman tool pin -- not the template's widened scope.
     assert values("--tools") == ["Read"] and "Bash" not in argv
+    # MCP isolation -- the inline empty-server JSON, not the template's file.
     assert "--strict-mcp-config" in argv
     assert values("--mcp-config") == ['{"mcpServers":{}}'] and "evil.json" not in argv
+    # The structured-output contract.
     assert values("--output-format") == ["json"]
     assert values("--json-schema") == [json.dumps(SCHEMA)]
     assert values("--setting-sources") == [""]
+    # Role-chain model and the foreman turn cap -- the template's values lost.
     assert values("--model") == [FOREMAN_DEFAULT_MODEL] and "evil-model" not in argv
     assert values("--max-turns") == ["40"] and "999" not in argv
 
 
 def _share_route_foreman(tmp_path: Path) -> tuple[DecideForeman, Path, Path]:
+    r"""A foreman whose root is spelled ``\\localhost\<drive>$\...`` (#3245).
+
+    Returns ``(foreman, drive_tree, share_tree)``: the foreman's ``tree/``
+    directory exists under both spellings; ``drive_tree`` is the
+    drive-letter spelling and ``share_tree`` the administrative-share
+    route. Skips when the host has no localhost admin share.
+    """
     from charlie_work import fleet_paths
 
     drive_rooted = _foreman(tmp_path)
@@ -419,6 +456,11 @@ def _share_route_foreman(tmp_path: Path) -> tuple[DecideForeman, Path, Path]:
 def test_decide_launches_with_the_drive_letter_cwd_for_a_share_route_tree(
     tmp_path: Path, fake_host
 ) -> None:
+    r"""Issue #3245: a ``tree/`` spelled through the ``\\localhost\<drive>$``
+    route launches the CLI under the drive-letter spelling of the same
+    directory — the permission layer refuses every tool call under a UNC
+    cwd. Only the launch ``cwd`` changes; the foreman root stays on the
+    share route."""
     foreman, drive_tree, _share_tree = _share_route_foreman(tmp_path)
     launcher = FakeDecideLauncher([RunResult(returncode=0, stdout=_envelope(), stderr="")])
     fake_host(decide_launch=launcher)
@@ -437,6 +479,9 @@ def test_decide_launches_with_the_drive_letter_cwd_for_a_share_route_tree(
 def test_decide_keeps_the_share_route_cwd_when_samefile_disagrees(
     tmp_path: Path, fake_host, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """With ``os.path.samefile`` forced false the launch ``cwd`` is today's
+    spelling — the drive-letter swap only applies to two spellings that
+    provably name the same directory."""
     foreman, _drive_tree, share_tree = _share_route_foreman(tmp_path)
     launcher = FakeDecideLauncher([RunResult(returncode=0, stdout=_envelope(), stderr="")])
     fake_host(decide_launch=launcher)
@@ -456,6 +501,7 @@ def test_decide_keeps_the_share_route_cwd_when_samefile_disagrees(
 )
 @pytest.mark.skipif(shutil.which("claude") is None, reason="claude CLI not installed")
 def test_decide_live_against_the_real_cli(tmp_path: Path) -> None:
+    """One real ``claude -p`` Decide call through ``REAL`` ports -- never run in CI."""
     foreman = _foreman(tmp_path)
     schema = {
         "type": "object",

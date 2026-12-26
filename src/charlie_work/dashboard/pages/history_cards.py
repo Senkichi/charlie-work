@@ -1,3 +1,13 @@
+"""The History metric cards: one button per metric, wrong-way movers first.
+
+A card says the metric's plain name, its window summary (total, median, mean or latest,
+from the registry), the change vs the prior window in words, and a sparkline. A card
+whose metric moved the wrong way by ``history_model.WRONG_WAY`` or more carries
+``data-bad`` (the page's only accent colour) and says so to screen readers too; an
+uninstrumented or failed metric shows "—" and says why, never a zero. Every dynamic value
+is escaped (``now_fmt.esc``); the sparkline is SVG attributes only (CSP: no inline style).
+"""
+
 from __future__ import annotations
 
 from ..history_data import MetricData
@@ -10,6 +20,8 @@ def card_id(metric_id: str) -> str:
 
 
 def spark(values: list[float | None]) -> str:
+    """A 100x30 sparkline over the bucket grid; gaps where a bucket has no value and a
+    dot for an isolated value. Empty when nothing was observed."""
     seen = [v for v in values if v is not None]
     if not seen:
         return ""
@@ -44,9 +56,11 @@ def _stat_words(card: Card) -> str:
 
 
 def render_card(card: Card, metric: MetricData, grid: tuple[str, ...]) -> str:
+    """One card button. ``grid`` is the window's bucket starts (the sparkline's x)."""
     if card.state == "ok":
         value = fmt_value(card.value, card.unit)
         if card.prs is not None:
+            # "<prs> PRs (<value> attempts)": the distinct-PR count leads (issue #2476).
             value = f"{fmt_value(card.prs, card.unit)} PRs ({value} attempts)"
         delta = delta_text(card.change)
         stat = _stat_words(card)

@@ -1,3 +1,16 @@
+"""AST-extraction machinery for the event-kind consumer scanner.
+
+The AST literal resolver, emit-site scanner, marker parser and consumer
+detector that ``tests/test_event_kind_consumers.py``'s assertions run on live
+here, under the ``tests/_*.py`` hoisted-helper convention (the sanctioned
+way for test modules to share code; the zero-cross-test-import guard bans
+one ``test_*.py`` module importing another). The machinery moved out of the
+guard's monolith when it grew past its file-size ratchet high-water mark, so
+the guarding assertions could keep pace without growing the module. No
+pytest dependency, and no assertions: the assertions all live in the test
+module.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -17,10 +30,33 @@ from _event_kind_resolve import (
     _resolve_literal,
 )
 
+# The caller module this scan machinery serves: its own docstrings/assertions
+# name the kinds it discusses, so `_analyze` excludes its literals from the
+# test-consumed set it feeds report consumers.
 _THIS_FILE_NAME = "test_event_kind_consumers.py"
 
 
+# The god-object paydown (Track 2 Phase B) relocates OrchestratorApp method
+# bodies -- event emitters among them -- into the ``orchestration/`` delegate
+# subpackage, and nothing stops the next ``src/charlie_work/`` subdirectory
+# from doing the same. The scanned set is therefore DERIVED from the package
+# tree -- the top level plus every directory beneath it that is a package
+# (contains ``__init__.py``), recursively -- never declared: a new subpackage's
+# emit sites enter ``emitted_kinds`` automatically, so an unscanned file cannot
+# sit silently outside every assertion below (the #1671 blind spot, generalized
+# by #1687). Everything downstream keys files by path relative to ``src_root``
+# (POSIX form), not by basename: ``checks.py``/``labels.py``/``__main__.py``
+# collide across subpackages, and a basename key would misattribute a marker or
+# an emit site to the wrong file with no error -- the reason the scan could not
+# widen until the key changed.
 def _src_py_files(src_root: Path) -> list[Path]:
+    """Every ``*.py`` in the package tree under ``src_root``, sorted.
+
+    ``src_root`` itself always contributes its top-level ``*.py`` (it IS the
+    ``charlie_work`` package); a descendant directory contributes only when it
+    is a package (``__init__.py`` present), which is also the only kind of
+    directory worth descending into.
+    """
     files = list(src_root.glob("*.py"))
     pending = [src_root]
     while pending:
@@ -32,27 +68,58 @@ def _src_py_files(src_root: Path) -> list[Path]:
     return sorted(files)
 
 
+# ---------------------------------------------------------------------------
+# The three sanctioned emitters (per the issue) plus the shapes that share
+# their exact forwarding signature in practice: ``WriteGate`` mirrors all
+# three under the same method names (``append_event``, ``log_event``, and
+# ``record_event`` for the ``_record_event`` shape) so a call site that has
+# migrated onto the dry-run gate is still scanned; ``_route_to_rework`` is a
+# named wrapper with its own (different) signature, forwarding through its
+# 5th positional argument / ``event_kind`` keyword.
+# ---------------------------------------------------------------------------
 EMIT_FUNC_NAMES: frozenset[str] = frozenset(
     {"append_event", "log_event", "_record_event", "record_event"}
 )
-KIND_ARG_SPEC = (1, "kind")
+KIND_ARG_SPEC = (1, "kind")  # (positional index, keyword name) for the four names above
 WRAPPER_FUNC_SPECS: dict[str, tuple[int, str]] = {
     "_route_to_rework": (4, "event_kind"),
 }
 ALL_EMIT_LIKE_NAMES: frozenset[str] = EMIT_FUNC_NAMES | frozenset(WRAPPER_FUNC_SPECS)
 
+# The batching path in stalled_review_reap.py builds a list of
+# ``(literal_kind, payload)`` tuples via ``sweep_events.append(...)`` and only
+# later flushes them through ``write_gate.append_event`` inside
+# ``_append_sweep_events`` -- by the time that call fires, ``kind`` is a loop
+# variable, not a literal. The literal information lives at the *build* site,
+# so it is harvested there directly rather than lost. This is scoped to the
+# exact receiver name the codebase uses for this pattern (not a per-kind
+# enumeration), so a new kind added the same way is picked up automatically.
 SWEEP_APPEND_RECEIVER = "sweep_events"
 
 MARKER_PREFIX = "# event-consumer:"
 _MARKER_RE = re.compile(re.escape(MARKER_PREFIX) + r"\s*(?P<body>.+?)\s*$")
 _PENDING_RE = re.compile(r"^pending(?:\s+#(?P<num>\d+))?\b")
 
+# Issue #2886: the per-file emit walk is the scanner's dominant cost -- it visits
+# every AST node of every package file and re-walks each function body it
+# enters. A file whose text cannot contain a flagged site skips the walk:
+# every site the walk can report names one of the tokens below in its own
+# source (a flagged call's func name, the sweep receiver, or an
+# ``# event-consumer:`` marker), so an absence yields zero sites.
+# Over-matching is free -- the walk merely runs on the file. The name tokens
+# are derived from the scanner's own flag tables so a future form added there
+# enters this prefilter automatically; the marker token keeps every
+# marker-bearing file in the walked set so the orphan check in ``_analyze``
+# sees the same file set it always did; and decide modules are always walked
+# because their keyword forms (``event_kind=``, ``event=(kind, payload)``)
+# are not cheaply reducible to a token.
 _PRESENCE_TOKENS: frozenset[str] = frozenset(
     [*ALL_EMIT_LIKE_NAMES, SWEEP_APPEND_RECEIVER, MARKER_PREFIX]
 )
 
 
 def needs_emit_walk(rel_path: str, text: str) -> bool:
+    """Whether ``_scan_emit_sites_in_tree`` can find a site in a file this shape."""
     if is_decide_module(rel_path):
         return True
     return any(token in text for token in _PRESENCE_TOKENS)
@@ -75,20 +142,37 @@ def _call_func_name(call: ast.Call) -> str | None:
     return None
 
 
+# ---------------------------------------------------------------------------
+# Emission-site scanning
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class EmitSite:
-    path: str
-    scope: str
+    path: str  # POSIX-relative path within the scanned root
+    scope: str  # enclosing function/method name, or "<module>"
     lineno: int
     end_lineno: int
     func_name: str
-    kind_literal: frozenset[str] | None
-    kind_source: str
+    kind_literal: frozenset[str] | None  # None => dynamic (unresolved)
+    kind_source: str  # ast.unparse() of the kind expression, for messages
 
 
 def _is_structural_forwarding(
     kind_node: ast.expr, local_params: frozenset[str], scope_name: str
 ) -> bool:
+    """True for a call site that only forwards its OWN kind-shaped parameter.
+
+    This is the exact shape ``state.append_event`` -> ``log_event``,
+    ``OrchestratorApp._record_event`` -> ``append_event``, ``_route_to_rework``
+    -> ``self._record_event``, and every ``WriteGate`` method -> its
+    underlying primitive share: the enclosing function IS itself one of the
+    sanctioned emitter/wrapper names, and the "dynamic" kind argument is
+    nothing but that function's own parameter. The real literal is chosen at
+    every *caller* of this function, which is separately scanned (this
+    function's own name is itself in ``ALL_EMIT_LIKE_NAMES``/
+    ``WRAPPER_FUNC_SPECS``) -- so this site needs no marker of its own.
+    """
     return (
         isinstance(kind_node, ast.Name)
         and kind_node.id in local_params
@@ -127,6 +211,7 @@ def _scan_emit_sites_in_tree(
     ) -> None:
         sweep_site = sweep_emit_kind(node, rel_path.rpartition("/")[2]) if in_decide else None
         if sweep_site is not None:
+            # The literal kind is chosen here; the apply shell only forwards it.
             _record_site(
                 node,
                 sweep_site[0],
@@ -234,6 +319,10 @@ def _record_site(
         )
         return
     if _is_structural_forwarding(kind_node, local_params, scope_name):
+        # Not a real per-kind emission site -- see _is_structural_forwarding.
+        # Deliberately NOT added to `sites` at all: it needs neither a
+        # literal resolution nor a marker, since every real caller of this
+        # function is itself scanned.
         return
     literal = _resolve_literal(
         kind_node, local_assigns, module_constants, local_params, module_funcs
@@ -266,9 +355,14 @@ def _scan_emit_sites(root: Path) -> list[EmitSite]:
     return sites
 
 
+# ---------------------------------------------------------------------------
+# Marker parsing
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class Marker:
-    kind: str
+    kind: str  # "audit-only" | "pending" | "pointer"
     lineno: int
     raw: str
     pending_issue: int | None = None
@@ -277,6 +371,13 @@ class Marker:
 
 
 def _parse_marker(line: str, lineno: int) -> Marker | None:
+    """Parse a single source line for an ``# event-consumer:`` marker.
+
+    Returns ``None`` if the line carries no marker at all. An invalid marker
+    (bare ``pending`` with no issue number, or a blank ``audit-only`` with no
+    justification clause) is still returned, with ``valid=False`` -- callers
+    surface ``error`` rather than silently ignoring it.
+    """
     m = _MARKER_RE.search(line)
     if m is None:
         return None
@@ -303,6 +404,7 @@ def _parse_marker(line: str, lineno: int) -> Marker | None:
                 error="`pending` marker has no issue number (use `pending #NNNN`)",
             )
         return Marker(kind="pending", lineno=lineno, raw=body, pending_issue=int(pm.group("num")))
+    # Anything else is a pointer to an external/unseen consumer.
     return Marker(kind="pointer", lineno=lineno, raw=body)
 
 
@@ -328,10 +430,16 @@ def _marker_for_site(markers: FileMarkers, site: EmitSite) -> Marker | None:
 
 
 def _orphan_markers(markers: FileMarkers, sites: list[EmitSite]) -> list[int]:
+    """Marker line numbers that decorate no real emission site in this file."""
     covered: set[int] = set()
     for site in sites:
         covered.update(range(site.lineno, site.end_lineno + 1))
     return [lineno for lineno in markers.by_line if lineno not in covered]
+
+
+# ---------------------------------------------------------------------------
+# Consumer detection
+# ---------------------------------------------------------------------------
 
 
 @dataclass(frozen=True)
@@ -339,7 +447,7 @@ class ConsumerSite:
     kind: str
     path: str
     scope: str
-    category: str
+    category: str  # "src" | "heartbeat" | "test"
 
 
 def _collect_src_consumer_sites(tree: ast.Module, rel_path: str) -> list[ConsumerSite]:
@@ -403,6 +511,11 @@ def _collect_literal_strings(tree: ast.Module) -> set[str]:
     }
 
 
+# ---------------------------------------------------------------------------
+# The assembled analysis
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
 class UnaccountedKind:
     kind: str
@@ -424,10 +537,10 @@ class PendingEntry:
 class Report:
     emitted_kinds: frozenset[str]
     emit_sites: tuple[EmitSite, ...]
-    unaccounted: tuple[UnaccountedKind, ...]
-    unmarked_dynamic: tuple[UnmarkedDynamicSite, ...]
-    orphan_markers: tuple[tuple[str, int], ...]
-    invalid_markers: tuple[tuple[str, int, str], ...]
+    unaccounted: tuple[UnaccountedKind, ...]  # literal kind, no consumer, no marker anywhere
+    unmarked_dynamic: tuple[UnmarkedDynamicSite, ...]  # dynamic kind, no marker on that site
+    orphan_markers: tuple[tuple[str, int], ...]  # (path, lineno) marker decorating nothing
+    invalid_markers: tuple[tuple[str, int, str], ...]  # (path, lineno, error)
     pending: tuple[PendingEntry, ...]
     test_only_consumed: frozenset[str]
     heartbeat_literals: frozenset[str]
@@ -450,6 +563,9 @@ def _analyze(
         if needs_emit_walk(rel_path, source_text(path)):
             sites, _, _ = _scan_emit_sites_in_tree(tree, rel_path)
         else:
+            # No flagged form in the text, so no site can hide here (see
+            # ``needs_emit_walk``); the marker scan below still runs so the
+            # orphan-marker accounting behaves exactly as before.
             sites = []
         emit_sites.extend(sites)
         file_sites[rel_path] = sites
@@ -466,6 +582,7 @@ def _analyze(
         else:
             dynamic_sites.append(site)
 
+    # Consumer collection.
     consumer_sites: list[ConsumerSite] = []
     for path in _src_py_files(src_root):
         rel_path = path.relative_to(src_root).as_posix()
@@ -492,6 +609,12 @@ def _analyze(
     if tests_root is not None and tests_root.is_dir():
         for path in sorted(tests_root.glob("test_*.py")):
             if path.name == _THIS_FILE_NAME:
+                # This module's own docstrings/assert-messages necessarily
+                # name the very kinds it discusses (see the module docstring
+                # and the assertions below) -- counting THAT as "a test
+                # consumes this kind" is exactly the false-signal bug this
+                # issue exists to prevent, just turned on itself. Every other
+                # test file is fair game (a real assertion elsewhere).
                 continue
             try:
                 tree = parsed(path)
@@ -508,6 +631,9 @@ def _analyze(
             return True
         candidates = consumer_scope_by_kind.get(kind, set())
         self_sites = emit_scope_by_kind.get(kind, set())
+        # Self-match guard: a "consumer" occurrence in the exact same
+        # (file, function) as the kind's own emission proves nothing --
+        # it's the emission's own bookkeeping, not a downstream reader.
         remaining = candidates - self_sites
         return bool(remaining)
 

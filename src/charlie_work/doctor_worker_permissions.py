@@ -1,3 +1,15 @@
+"""Doctor check: a claude-code worker that cannot run Bash headless (issue #2010).
+
+A headless ``claude -p`` session cannot answer a permission prompt, so under a
+prompting ``--permission-mode`` (``acceptEdits``/``default``/``plan``) every
+Bash call not pre-allowed is denied: the worker edits but never tests,
+commits or pushes. The repo's tracked ``.claude/settings.json`` is the only
+other source of permissions.
+
+Lives outside ``doctor`` because ``doctor.py`` is over the module cap and
+pinned by the file-size ratchet (see ``doctor_local_backend``).
+"""
+
 from __future__ import annotations
 
 import json
@@ -10,6 +22,7 @@ from .tool_scope import _apply_tool_scope
 
 
 def effective_permission_mode(command: tuple[str, ...]) -> str | None:
+    """Last ``--permission-mode`` value in ``command`` (``None`` if absent)."""
     mode: str | None = None
     for index, token in enumerate(command):
         if token == "--permission-mode" and index + 1 < len(command):
@@ -38,6 +51,7 @@ def _check_claude_worker_permissions(
     command = config.claude_code.command or _WORKER_COMMAND_TEMPLATE
     _check_claude_worker_tool_scope(add, command, config)
     mode = effective_permission_mode(command)
+    # No flag at all means the CLI's own default mode, which prompts.
     prompts = mode is None or mode in PROMPTING_PERMISSION_MODES
     if not prompts or _has_bash_allow_rule(repo_root):
         add(
@@ -57,6 +71,24 @@ def _check_claude_worker_permissions(
 
 
 def effective_tool_scope(command: tuple[str, ...], config: OrchestratorConfig) -> tuple[str, bool]:
+    """Resolve the effective tool allowlist and MCP isolation for a
+    claude-code worker launch (issue #2836).
+
+    Derived from the same logic the launch uses, not from reading
+    ``command`` directly: a ``--tools`` (or ``--mcp-config``/
+    ``--strict-mcp-config``) token carried in ``claude_code.command`` is
+    *stripped* by ``tool_scope._apply_tool_scope`` at launch before the
+    configured scope is re-pinned, so it must not be reported as effective
+    here either. Running the pin over the command with the config's
+    ``worker_tools``/``isolate_mcp`` reproduces the launch argv-side scope
+    exactly — including the kill-switch behavior: ``worker_tools: ""`` with
+    a command-carried ``--tools`` still yields ``("", …)`` (CLI default),
+    which the check reports as a warning.
+
+    Returns ``(tools, isolate_mcp)``: ``tools`` is the effective
+    comma-separated allowlist, empty when the CLI default applies;
+    ``isolate_mcp`` is whether the strict-MCP flags are appended.
+    """
     pinned = _apply_tool_scope(
         command, config.claude_code.worker_tools, config.claude_code.isolate_mcp
     )
@@ -72,6 +104,8 @@ def effective_tool_scope(command: tuple[str, ...], config: OrchestratorConfig) -
 def _check_claude_worker_tool_scope(
     add: Any, command: tuple[str, ...], config: OrchestratorConfig
 ) -> None:
+    """Report the effective tool scope / MCP isolation and warn when an
+    operator has turned either kill switch back on (issue #2836)."""
     tools, isolate_mcp = effective_tool_scope(command, config)
     findings: list[str] = []
     if not tools:

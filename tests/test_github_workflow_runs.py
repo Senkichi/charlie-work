@@ -1,3 +1,5 @@
+"""Contract tests for the WorkflowRuns capability."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -5,7 +7,7 @@ from pathlib import Path
 import pytest
 from _fake_transport import FakeAdapter, make_github, ok, sent
 from _fakes_github import FakeGitHub
-from _fakes_github_ops import op_failed
+from _fakes_github_ops import op_failed, op_ok
 
 from charlie_work.github import GitHubError
 from charlie_work.github_transport.capability import current_capability
@@ -31,6 +33,7 @@ def _capability_script(script: list[Outcome]) -> tuple[FakeAdapter, list[str | N
 
 
 def test_shim_serves_run_list_over_rest(tmp_path: Path) -> None:
+    """A workflow name is resolved, then its own runs route is read with the filters."""
     workflows = {
         "workflows": [{"id": 5, "name": "CI", "state": "active"}, {"id": 6, "name": "Other"}]
     }
@@ -166,47 +169,20 @@ def test_fake_workflow_run_reads_answer_from_fake_state() -> None:
 
 def test_fake_workflow_run_reads_replay_a_run_override() -> None:
     row = {"databaseId": 1, "status": "queued"}
-    replayed: list[tuple[list[str], bool, bool]] = []
+    fake = FakeGitHub()
+    listed = op_ok([row])
+    fake.ops.answer("workflow_runs_on_branch", listed)
+    fake.ops.answer("workflow_run", {"status": "queued"})
+    fake.ops.answer("actions_job_log", "override log")
 
-    class ReplayFake(FakeGitHub):
-        def run(self, args, *, json_output=False, allow_failure=False):  # noqa: ANN001, ANN202
-            replayed.append((list(args), json_output, allow_failure))
-            joined = " ".join(args)
-            if "run" in args and "list" in args:
-                return [row]
-            if "/actions/runs/" in joined:
-                return {"status": "queued"}
-            if "/actions/jobs/" in joined:
-                return "override log"
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
-
-    fake = ReplayFake()
-
-    assert fake.workflow_runs_on_branch("CI", "main", status="queued", limit=100).value == [row]
+    assert fake.workflow_runs_on_branch("CI", "main", status="queued", limit=100) is listed
     assert fake.workflow_run(7) == {"status": "queued"}
     assert fake.actions_job_log(9) == "override log"
-    assert replayed == [
-        (
-            [
-                "run",
-                "list",
-                "--workflow",
-                "CI",
-                "--branch",
-                "main",
-                "--status",
-                "queued",
-                "--limit",
-                "100",
-                "--json",
-                "databaseId,status,createdAt,headBranch,headSha",
-            ],
-            True,
-            True,
-        ),
-        (["api", "repos/{owner}/{repo}/actions/runs/7"], True, True),
-        (["api", "repos/{owner}/{repo}/actions/jobs/9/logs"], False, True),
+    assert fake.ops.calls_to("workflow_runs_on_branch") == [
+        (("CI", "main"), {"status": "queued", "event": None, "limit": 100})
     ]
+    assert fake.ops.calls_to("workflow_run") == [((7,), {})]
+    assert fake.ops.calls_to("actions_job_log") == [((9,), {})]
 
 
 @pytest.mark.parametrize(
@@ -280,47 +256,17 @@ def test_workflow_run_command_books_the_workflow_runs_label(tmp_path: Path) -> N
     assert capabilities == ["workflow_runs"]
 
 
-@pytest.mark.parametrize(
-    "argv",
-    [
-        ["run", "cancel", "7"],
-        ["run", "rerun", "7"],
-        ["run", "rerun", "7", "--failed"],
-    ],
-    ids=["cancel", "rerun", "rerun_failed"],
-)
-def test_github_run_refuses_the_retired_run_argv(tmp_path: Path, argv: list[str]) -> None:
-    github, http, gh_adapter = make_github(tmp_path)
-
-    with pytest.raises(GitHubError, match="unsupported argv"):
-        github.run(argv, allow_failure=True)
-
-    assert http.calls == []
-    assert gh_adapter.calls == []
-
-
 def test_fake_workflow_run_command_replays_a_run_override() -> None:
-    class CancelledFake(FakeGitHub):
-        def run(self, args, *, json_output=False, allow_failure=False):  # noqa: ANN001, ANN202
-            if args == ["run", "cancel", "5"]:
-                return "Cancelled"
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
+    cancelled = op_ok("Cancelled")
+    fake = FakeGitHub()
+    fake.ops.answer("workflow_run_command", cancelled)
 
-    assert CancelledFake().workflow_run_command(5, "cancel").ok is True
+    assert fake.workflow_run_command(5, "cancel") is cancelled
+    assert fake.ops.calls_to("workflow_run_command") == [((5, "cancel"), {})]
 
-    class NoneFake(FakeGitHub):
-        def run(self, args, *, json_output=False, allow_failure=False):  # noqa: ANN001, ANN202
-            if args == ["run", "cancel", "5"]:
-                return None
-            return super().run(args, json_output=json_output, allow_failure=allow_failure)
-
-    none_result = NoneFake().workflow_run_command(5, "cancel")
-    assert none_result.ok is False
-    assert none_result.error == "unexpected result from gh run cancel 5: None"
-
-    scripted = CancelledFake()
-    scripted.ops.answer("workflow_run_command", op_failed("x"))
-    scripted_result = scripted.workflow_run_command(5, "cancel")
+    failing = FakeGitHub()
+    failing.ops.answer("workflow_run_command", op_failed("x"))
+    scripted_result = failing.workflow_run_command(5, "cancel")
     assert scripted_result.ok is False
     assert scripted_result.error == "x"
 

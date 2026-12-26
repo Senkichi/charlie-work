@@ -1,3 +1,12 @@
+"""Tests for the fleet-dir virtualization probe and its write-side warnings.
+
+Issue #624: MSIX/container redirection makes the literal fleet-dir path string
+identical in both the container and the host while naming different files. The
+probe keys on the literal path disagreeing with its resolved form -- never on a
+hardcoded package moniker. Per the issue's test guidance, the divergence is
+injected by patching the resolution step, not by building a real MSIX redirect.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -16,6 +25,13 @@ from charlie_work.fleet_paths import (
 
 @pytest.fixture(autouse=True)
 def _fresh_fleet_route_cache() -> Iterator[None]:
+    """Start and end every test with an empty route cache / warn set.
+
+    ``_route_around_fork`` caches its per-file probe per literal dir for a TTL
+    and its warning once per process; without this reset, one test's decision
+    would leak into another test built on a different fixture for the same
+    default-dir spelling.
+    """
     from charlie_work import fleet_paths
 
     fleet_paths._FLEET_PROBE_CACHE.clear()
@@ -26,6 +42,7 @@ def _fresh_fleet_route_cache() -> Iterator[None]:
 
 
 def _patch_resolve_to_diverge(monkeypatch: Any, literal: Path, redirected: Path) -> None:
+    """Make ``Path.resolve()`` return ``redirected`` for ``literal`` only."""
     real_resolve = pathlib.Path.resolve
 
     def fake_resolve(self, *args, **kwargs):
@@ -35,6 +52,11 @@ def _patch_resolve_to_diverge(monkeypatch: Any, literal: Path, redirected: Path)
         return result
 
     monkeypatch.setattr(pathlib.Path, "resolve", fake_resolve)
+
+
+# ---------------------------------------------------------------------------
+# detection helper
+# ---------------------------------------------------------------------------
 
 
 def test_detect_path_virtualization_returns_none_when_equal(tmp_path: Path) -> None:
@@ -59,9 +81,16 @@ def test_detect_path_virtualization_returns_pair_when_diverged(
 def test_detect_path_virtualization_treats_case_only_difference_as_equal(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """A case-only spelling difference is the same file, not virtualization.
+
+    ``PurePath.__eq__`` is case-sensitive even on Windows; the probe must use
+    the OS's own normalization so ``C:\\Foo`` and ``c:\\foo`` do not falsely
+    fire. On a case-sensitive filesystem this is a no-op equality check.
+    """
     literal = tmp_path / "fleet"
     literal.mkdir(parents=True, exist_ok=True)
     upper = Path(os.path.normcase(os.fspath(literal)).upper())
+    # Forge resolve() to return a case-only variant of the same path.
     real_resolve = pathlib.Path.resolve
 
     def fake_resolve(self, *args, **kwargs):
@@ -73,6 +102,11 @@ def test_detect_path_virtualization_treats_case_only_difference_as_equal(
     monkeypatch.setattr(pathlib.Path, "resolve", fake_resolve)
 
     assert detect_path_virtualization(literal) is None
+
+
+# ---------------------------------------------------------------------------
+# write-side warning helper
+# ---------------------------------------------------------------------------
 
 
 def test_warn_on_write_logs_when_diverged(tmp_path: Path, monkeypatch: Any, caplog: Any) -> None:
@@ -88,6 +122,7 @@ def test_warn_on_write_logs_when_diverged(tmp_path: Path, monkeypatch: Any, capl
         and "writing test-state.json" in record.message
         for record in caplog.records
     )
+    # Both paths and the issue reference must appear in the warning text.
     joined = " ".join(record.message for record in caplog.records)
     assert str(literal) in joined
     assert str(redirected) in joined
@@ -105,6 +140,7 @@ def test_warn_on_write_is_silent_when_equal(tmp_path: Path, caplog: Any) -> None
 
 
 def test_warn_on_write_never_raises_on_resolve_error(tmp_path: Path, monkeypatch: Any) -> None:
+    """A resolve() failure must not crash the writer (probe is best-effort)."""
     literal = tmp_path / "fleet"
 
     def raising_resolve(self, *args, **kwargs):
@@ -112,12 +148,32 @@ def test_warn_on_write_never_raises_on_resolve_error(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(pathlib.Path, "resolve", raising_resolve)
 
+    # Must not raise.
     warn_fleet_dir_virtualization_on_write(literal, context="writing test-state.json")
+
+
+# Note: this file used to also carry a "save_idle_streaks" integration pair
+# here (the #590 "I deployed it" case), exercising charlie_work's own
+# runner_slots.save_idle_streaks against charlie_work.fleet_paths. Issue #921
+# deleted charlie_work.runner_slots -- the live save_idle_streaks is now
+# ci_fleet.runner_slots.save_idle_streaks, which calls ci_fleet's own vendored
+# _vendor.fleet_paths, not this module's warn_fleet_dir_virtualization_on_write.
+# Repointing the import would silently start asserting on a different logger
+# ("ci_fleet._vendor.fleet_paths") under a docstring about *this* probe, and
+# the integration is already covered where the live code lives: ci_runners'
+# own tests/test_fleet_dir_virtualization.py exercises the same save_idle_streaks
+# x vendored-warn pairing (confirmed present, not assumed).
+
+
+# ---------------------------------------------------------------------------
+# write-side integration: touch_repo (fleet.json registration)
+# ---------------------------------------------------------------------------
 
 
 def test_touch_repo_warns_when_fleet_dir_is_virtualized(
     tmp_path: Path, monkeypatch: Any, caplog: Any
 ) -> None:
+    """Registering a repo must warn when fleet.json would land in a copy."""
     from charlie_work.fleet_registry import touch_repo
     from charlie_work.paths import runtime_paths
 
@@ -162,9 +218,23 @@ def test_touch_repo_is_silent_when_not_virtualized(tmp_path: Path, caplog: Any) 
     assert not any("Fleet dir virtualization" in record.message for record in caplog.records)
 
 
+# ---------------------------------------------------------------------------
+# write-side integration: _run_fleet_allocation_prologue (fleet allocation events)
+# ---------------------------------------------------------------------------
+
+
 def test_allocation_prologue_warns_when_fleet_dir_is_virtualized(
     tmp_path: Path, monkeypatch: Any, caplog: Any
 ) -> None:
+    """The allocation prologue must warn when fleet events would land in a copy.
+
+    Mirrors ``test_touch_repo_warns_when_fleet_dir_is_virtualized``: the guard
+    fires through the real ``warn_fleet_dir_virtualization_on_write``, proving
+    ``_run_fleet_allocation_prologue`` is wired to the guard with
+    ``resolved_fleet_dir`` (the ``fleet_dir()`` path, not a per-repo
+    ``state_dir``). Issue #603 added the call site; this test pins that wiring
+    so a future refactor that drops the call or passes the wrong path is caught.
+    """
     import json
     from types import SimpleNamespace
     from unittest.mock import MagicMock, patch
@@ -182,6 +252,9 @@ def test_allocation_prologue_warns_when_fleet_dir_is_virtualized(
     repo_root = tmp_path / "repo"
     repo_root.mkdir(parents=True, exist_ok=True)
 
+    # Minimal fleet.json registry with one valid repo root so the prologue
+    # reaches the warn_fleet_dir_virtualization_on_write call site (it only
+    # fires after the anchor-root check passes).
     (fleet / "fleet.json").write_text(
         json.dumps(
             {"version": 1, "repos": {"owner/repo": {"repo_root": str(repo_root)}}},
@@ -199,6 +272,9 @@ def test_allocation_prologue_warns_when_fleet_dir_is_virtualized(
         runner_scaling=SimpleNamespace(managed_root="C:/test-root"),
     )
 
+    # Mock run_allocation_pass so no real CI fleet work runs; the skipped
+    # result exercises the same state_path routing the fix changes without
+    # needing a real runner pool.
     result = MagicMock(
         ok=True,
         skipped=True,
@@ -227,7 +303,10 @@ def test_allocation_prologue_warns_when_fleet_dir_is_virtualized(
         with caplog.at_level(logging.WARNING, logger="charlie_work.fleet_paths"):
             _run_fleet_allocation_prologue(str(fleet), config, dry_run=False)
 
+    # The guard was invoked with resolved_fleet_dir (the fleet_dir() path) and
+    # the allocation-events context — proving the call site is wired.
     warn_spy.assert_called_once_with(fleet, context="writing fleet allocation events")
+    # The real guard fired (via wraps), so the warning reached the logger.
     assert any(
         "Fleet dir virtualization" in record.message
         and "writing fleet allocation events" in record.message
@@ -235,31 +314,60 @@ def test_allocation_prologue_warns_when_fleet_dir_is_virtualized(
     )
 
 
+# --- _paths_equal semantics (#899) -------------------------------------------
+# The helper's docstring claimed PurePath.__eq__ was case-sensitive on Windows.
+# It is not, and nothing here covered the claim, so it rotted undetected until a
+# mutation in ci_fleet's vendored copy (body -> `a == b`) left that suite green.
+# These pin the behaviour the corrected rationale actually rests on.
+
+
 def test_purepath_equality_already_folds_case_per_flavour() -> None:
+    """The premise the old docstring got backwards -- pinned, not asserted in prose."""
     from pathlib import PurePosixPath, PureWindowsPath
 
     assert PureWindowsPath("C:/Foo/Bar") == PureWindowsPath("c:/foo/bar")
     assert PurePosixPath("/Foo/Bar") != PurePosixPath("/foo/bar")
+    # Separators, too -- so for two Path inputs the helper adds nothing.
     assert PureWindowsPath("C:/Foo") == PureWindowsPath(r"C:\Foo")
 
 
 def test_paths_equal_collapses_str_and_path_operands(tmp_path: Path) -> None:
+    """The real reason the helper exists: a str operand makes ``==`` fail outright.
+
+    This is the mutation-killer. Replacing the body with ``a == b`` fails here,
+    because ``str`` and ``Path`` are never equal regardless of spelling -- and
+    the probe would read that inequality as a literal-vs-resolved divergence and
+    report virtualization that is not happening.
+    """
     from charlie_work.fleet_paths import _paths_equal
 
-    assert str(tmp_path) != tmp_path
+    assert str(tmp_path) != tmp_path  # plain == is not sufficient across types
     assert _paths_equal(str(tmp_path), tmp_path)  # type: ignore[arg-type]
     assert _paths_equal(tmp_path, str(tmp_path))  # type: ignore[arg-type]
 
 
 def test_paths_equal_still_reports_genuine_divergence(tmp_path: Path) -> None:
+    """The guard must not collapse paths that really do differ."""
     from charlie_work.fleet_paths import _paths_equal
 
     assert not _paths_equal(tmp_path / "literal", tmp_path / "redirected")
 
 
+# ---------------------------------------------------------------------------
+# per-file probe (#2806): MSIX redirection forks files, never the directory
+# ---------------------------------------------------------------------------
+
+
 def test_fleet_dir_virtualization_reports_virtualized_fleet_json(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """A forked file inside the (self-resolving) dir is reported.
+
+    The #2806 fixture: the directory resolves to itself (MSIX never
+    redirects directories), while ``fleet.json`` inside it resolves to the
+    package's private copy -- exactly how a packaged session reads a stale
+    registry while ``detect_path_virtualization(dir)`` says all is well.
+    """
     from charlie_work.fleet_paths import fleet_dir_virtualization
 
     fleet = tmp_path / "charlie-work"
@@ -280,6 +388,7 @@ def test_fleet_dir_virtualization_reports_virtualized_fleet_json(
 def test_fleet_dir_virtualization_no_findings_without_diverging_file(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """Planted control: every file resolving to itself -> no findings."""
     from charlie_work.fleet_paths import fleet_dir_virtualization
 
     fleet = tmp_path / "charlie-work"
@@ -287,12 +396,19 @@ def test_fleet_dir_virtualization_no_findings_without_diverging_file(
     (fleet / "fleet.json").write_text("{}", encoding="utf-8")
     (fleet / "config.yaml").write_text("b: 1", encoding="utf-8")
 
+    # No divergence patch: every path resolves to itself.
     assert fleet_dir_virtualization(override=str(fleet)) is None
 
 
 def test_warn_on_write_reports_virtualized_file_inside_directory(
     tmp_path: Path, monkeypatch: Any, caplog: Any
 ) -> None:
+    """A directory-level write guard must still catch an already-forked file.
+
+    MSIX forks the file the first packaged write creates; from then on the
+    probe-on-the-directory the #624 writers originally used reports nothing
+    even though every subsequent write of ``fleet.json`` lands in the fork.
+    """
     fleet = tmp_path / "charlie-work"
     fleet.mkdir(parents=True)
     fleet_json = fleet / "fleet.json"
@@ -311,9 +427,20 @@ def test_warn_on_write_reports_virtualized_file_inside_directory(
     assert str(redirected) in joined
 
 
+# ---------------------------------------------------------------------------
+# charlie doctor check (#2806): state-file divergence is an error
+# ---------------------------------------------------------------------------
+
+
 def test_doctor_virtualization_check_is_error_for_forked_state_file(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """The check names ``fleet.json`` and fails as an error.
+
+    The merge-preflight hook and the config layering depend on ``fleet.json``
+    being the daemon-visible copy; a forked one is not a "your writes are
+    private" caveat but a silently wrong read, hence error severity.
+    """
     from charlie_work import doctor
 
     fleet = tmp_path / "charlie-work"
@@ -342,6 +469,7 @@ def test_doctor_virtualization_check_is_error_for_forked_state_file(
 def test_doctor_virtualization_check_stays_warning_for_dir_divergence(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """The #624 directory-level case keeps its warning severity."""
     from charlie_work import doctor
 
     fleet = tmp_path / "fleet"
@@ -361,6 +489,7 @@ def test_doctor_virtualization_check_stays_warning_for_dir_divergence(
 
 
 def _assert_severity(tmp_path: Path, monkeypatch: Any, filename: str, expected: str) -> str:
+    """Run the doctor check with one forked file named *filename*; return detail."""
     from charlie_work import doctor
 
     fleet = tmp_path / "charlie-work"
@@ -387,6 +516,7 @@ def _assert_severity(tmp_path: Path, monkeypatch: Any, filename: str, expected: 
 def test_doctor_fleet_dir_check_is_error_for_forked_config_yaml(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """config.yaml (the global config layering) is a state file: error."""
     detail = _assert_severity(tmp_path, monkeypatch, "config.yaml", "error")
     assert "fleet file" in detail
 
@@ -394,4 +524,5 @@ def test_doctor_fleet_dir_check_is_error_for_forked_config_yaml(
 def test_doctor_fleet_dir_check_is_warning_for_forked_non_state_file(
     tmp_path: Path, monkeypatch: Any
 ) -> None:
+    """A forked file the fleet machinery does not read as state stays warning."""
     _assert_severity(tmp_path, monkeypatch, "notes.txt", "warning")

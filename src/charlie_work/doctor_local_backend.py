@@ -1,3 +1,15 @@
+"""Doctor checks for a backend that does not publish pull requests
+(issue #1706).
+
+``run_doctor`` calls ``_check_local_issue_backend`` in place of the gh-shaped
+checks when ``publishes_pull_requests(gh)`` is False.
+
+Lives outside ``doctor`` on purpose: ``doctor.py`` is over the 800-line
+module cap and pinned by the file-size high-water-mark ratchet
+(``tests/test_file_size_ratchet.py``), which never allows an over-cap file to
+grow past its recorded mark -- new code lands in a domain module instead.
+"""
+
 from __future__ import annotations
 
 import json
@@ -15,8 +27,15 @@ from .local_lane import disabled_lane_switches, kill_switch_stall_payloads
 from .paths import RuntimePaths
 from .subprocess_runner import run_captured
 
+# How far back the deferred-flush events doctor counts belong (issue #2434):
+# the pass-end flush runs every pass, so two -- or more -- recorded deferrals
+# inside this window mean the consumer's issues dir has stayed dirty across
+# more than one pass, which is exactly the accumulation the tracker-write
+# commits exist to prevent.
 _DEFERRAL_LOOKBACK_HOURS = 24.0
 
+# Doctor warns once the deferral has been observed on this many passes within
+# the lookback window -- the issue text's "non-empty for more than one pass".
 _DEFERRAL_WARN_THRESHOLD = 2
 
 
@@ -27,6 +46,40 @@ def _check_local_issue_backend(
     paths: RuntimePaths,
     config: OrchestratorConfig,
 ) -> None:
+    """Health checks specific to a backend that does not publish pull requests
+    (issue #1706).
+
+    Runs only when ``publishes_pull_requests(gh)`` is False, in place of the
+    gh-shaped checks that cannot apply. Surfaces the failure modes that ARE
+    load-bearing on a file-backed issue source:
+
+    * ``issues_dir`` must exist -- a missing one makes every loop pass defer
+      on ``GitHubError`` (``LocalFileGitHub._handle_scan_problems`` raises on
+      the missing-directory sentinel), so it is a blocking finding here, the
+      same as a ``gh`` outage would be.
+    * Per-file scan problems (bad frontmatter, duplicate numbers) drop the
+      file from the dispatch set entirely; the backend warns-and-continues,
+      so doctor mirrors that severity: a warning, not a block.
+    * The orchestrator state dir must be gitignored inside the consumer repo,
+      or every pass leaves ``git status`` noise and a worker ``git add -A``
+      can commit orchestrator bookkeeping into the consumer's history.
+      ``git check-ignore`` is the authoritative answer -- it honours nested
+      ``.gitignore`` files, negations, and ``.git/info/exclude``, which a
+      hand-rolled ``.gitignore`` text search would not. The probe targets
+      ``paths.state_file`` (a file INSIDE the state dir), not the bare dir
+      path: check-ignore cannot classify a path that does not exist yet as a
+      directory, so a dir-only pattern like ``.var/charlie-work/`` matches the
+      state file but not the state dir itself -- probing the dir would
+      false-positive a healthy fresh repo whose state dir has not been
+      created.
+
+    ``local_merge_queue`` does not exist as a config section yet; the getattr
+    guard lets this light up with the section rather than needing a follow-up
+    doctor patch. When it lands and is enabled, the merge side runs in the
+    main checkout -- a detached HEAD gives it no branch to land worker
+    branches on, and each verify command's binary must resolve on PATH before
+    the queue tries to run it.
+    """
     issues_dir = getattr(gh, "issues_dir", None)
     if isinstance(issues_dir, Path):
         scan = scan_issues(issues_dir)
@@ -38,6 +91,8 @@ def _check_local_issue_backend(
             else f"local_issues.issues_dir does not exist: {issues_dir} — "
             "every loop pass defers on this",
         )
+        # The missing-dir sentinel problem (path == issues_dir itself) is
+        # already reported by the check above; the rest are per-file problems.
         problems = [p for p in scan.problems if p.path != issues_dir]
         if problems:
             detail = "; ".join(f"{p.path.name}: {p.reason}" for p in problems)
@@ -138,6 +193,22 @@ def _check_local_tracker_writes(
     paths: RuntimePaths,
     config: OrchestratorConfig,
 ) -> None:
+    """Warn when tracker writes accumulate uncommitted across passes (#2434).
+
+    The backend's tracker writes are committed once per loop pass
+    (``orchestration.local_tracker_flush``), so the tracked issue files under
+    ``issues_dir`` are normally clean at any doctor run. Dirt at check time is
+    one of: the flush being repeatedly skipped (HEAD detached, a merge/rebase
+    in progress, a missing committer identity) -- each skip leaves a
+    ``local_tracker_writes_deferred`` event -- or the ``commit_writes`` kill
+    switch, which is configuration and only worth a note.
+
+    The warning is deliberately threshold-gated: ``>= 2`` recorded deferrals
+    within the lookback window means the directory stayed dirty across more
+    than one pass. A single deferral (typically yesterday's mid-merge, since
+    committed by the next pass's flush) gets an informational note instead,
+    because the accumulator's real failure mode is repetition, not a one-off.
+    """
     if not config.local_issues.enabled:
         return
     issues_dir = getattr(gh, "issues_dir", None)
@@ -200,6 +271,17 @@ def _check_local_lane_kill_switch(
     paths: RuntimePaths,
     config: OrchestratorConfig,
 ) -> None:
+    """Warn when a local-lane kill switch strands review-ready issues (#1968).
+
+    An explicit ``review_dispatch.enabled: false`` or
+    ``auto_merge.enabled: false`` on a ``local_issues`` repo is a deliberate
+    gate and stays honored -- but it dead-ends every finished ticket at
+    ``agent:review-ready`` with no signal. This is the same condition the
+    loop pass's ``local_lane_kill_switch_stalled`` event reports, evaluated
+    live (via ``kill_switch_stall_payloads``) so doctor shows the current
+    truth rather than the last emitted row. Warning severity: the config is
+    honored as written; the finding names the key to flip.
+    """
     if not config.local_issues.enabled:
         return
     stall_hours = config.local_lane.kill_switch_stall_hours

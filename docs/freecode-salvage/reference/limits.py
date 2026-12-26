@@ -1,3 +1,16 @@
+"""Planner limits loader (PLN-02b).
+
+Single source of truth for static capacity seed values. Runtime quota
+observations override seed values by exact 4-tuple key
+`(provider_id, model_id, dimension, window_semantics)` (D-12). The actual
+merge math lives in `freecode.planner.capacity.seed_capacity_from_quota_snapshot`
+(D-17 pure); this module is the bridge between the YAML/Pydantic surface and
+the capacity arithmetic.
+
+This module MUST NOT import from `freecode.state.*` — enforced by
+`tests/test_planner_limits.py::test_limits_does_not_import_state`.
+"""
+
 from __future__ import annotations
 
 from collections.abc import Iterable
@@ -64,6 +77,7 @@ class PlannerLimits(BaseModel):
 
 
 def load_planner_limit_seeds() -> PlannerLimits:
+    """Load and validate the bundled `freecode/planner/limits.yaml`."""
     root = resources.files("freecode.planner")
     path = root.joinpath("limits.yaml")
     with path.open("r", encoding="utf-8") as f:
@@ -75,7 +89,10 @@ def load_planner_limit_seeds() -> PlannerLimits:
     return PlannerLimits.model_validate(raw)
 
 
-def seeds_to_capacity_models(limits: PlannerLimits, *, now_iso: str) -> list[CapacityModel]:
+def seeds_to_capacity_models(
+    limits: PlannerLimits, *, now_iso: str
+) -> list[CapacityModel]:
+    """Flatten PlannerLimits -> CapacityModel rows, one per (seed x window)."""
     out: list[CapacityModel] = []
     for seed in limits.models:
         for w in seed.windows:
@@ -104,4 +121,5 @@ def merge_runtime_observations(
     *,
     now_iso: str,
 ) -> list[CapacityModel]:
+    """Override matching 4-tuple keys with runtime observations (D-12)."""
     return seed_capacity_from_quota_snapshot(snapshots, seeds, now_iso=now_iso)

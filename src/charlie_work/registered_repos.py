@@ -1,3 +1,5 @@
+"""The typed, read-only view of the fleet registry."""
+
 from __future__ import annotations
 
 import json
@@ -45,6 +47,7 @@ class RegisteredRepo:
     fleet_dir_override: str | None
 
     def load_config(self) -> OrchestratorConfig | Unresolved:
+        """Load this repo's layered config, or report why it cannot be loaded."""
         if self.repo_root is None:
             return Unresolved(UnresolvedReason.NO_REPO_ROOT, "repo_root not recorded")
         if not self.repo_root.is_dir():
@@ -63,6 +66,7 @@ class RegisteredRepo:
             )
 
     def read_retired(self) -> bool:
+        """Read retirement from the repo config, preserving the recorded fallback."""
         if self.repo_root is None:
             return False
         state = repo_retirement.repo_retirement_state(self.repo_root, self.config_path)
@@ -87,6 +91,7 @@ class FleetRegistry:
         path: Path,
         fleet_dir_override: str | None,
     ) -> FleetRegistry:
+        """Build the typed registry from one parsed JSON value."""
         if not isinstance(data, dict):
             return cls(path, RegistryLoad.UNREADABLE, "top level is not a mapping", ())
         if "repos" not in data:
@@ -130,12 +135,14 @@ class FleetRegistry:
         return cls(path, RegistryLoad.OK, "", tuple(repos), tuple(malformed_keys))
 
     def get(self, key: str) -> RegisteredRepo | None:
+        """Return the first repo registered under *key*, if one is present."""
         for repo in self.repos:
             if repo.key == key:
                 return repo
         return None
 
     def select(self, keys: tuple[str, ...] | None = None) -> tuple[RegisteredRepo, ...]:
+        """Select repos explicitly, or all repos oldest-last-seen first."""
         if keys:
             selected: list[RegisteredRepo] = []
             for key in keys:
@@ -153,6 +160,7 @@ def parse_registry(
     fleet_dir_override: str | None,
     read_error: str | None = None,
 ) -> FleetRegistry:
+    """Parse registry text into a typed registry without reading the filesystem."""
     if read_error is not None:
         return FleetRegistry(path, RegistryLoad.UNREADABLE, read_error, ())
     if text is None:
@@ -165,6 +173,7 @@ def parse_registry(
 
 
 def read_fleet_registry(fleet_dir_override: str | None = None) -> FleetRegistry:
+    """Read the fleet registry once, returning damage as a value."""
     path = layout.fleet_registry_path(override=fleet_dir_override)
     read_error: str | None = None
     text: str | None

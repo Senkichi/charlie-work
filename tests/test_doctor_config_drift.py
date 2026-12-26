@@ -1,3 +1,11 @@
+"""Tests for the config-drift doctor checks (issue #1849).
+
+Covers the two ``doctor_config_drift`` checks end-to-end: the triage-label
+map (``docs/agents/triage-labels.md`` vs ``LabelConfig.ready``) and the
+Aviator required-checks mirror (``.aviator/config.yml`` vs
+``auto_merge.required_checks``), plus their ``run_doctor`` wiring.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -46,6 +54,9 @@ def _write_aviator(repo_root: Path, required_checks: list[str]) -> None:
         f"merge_rules:\n  preconditions:\n    required_checks:\n{lines}\n",
         encoding="utf-8",
     )
+
+
+# -- triage-label map ---------------------------------------------------------
 
 
 def test_triage_label_map_absent_file_passes_not_adopted(tmp_path: Path) -> None:
@@ -101,6 +112,8 @@ def test_triage_label_map_backticks_optional_in_first_cell(tmp_path: Path) -> No
 
 
 def test_triage_label_map_reads_ready_from_config_not_literal(tmp_path: Path) -> None:
+    # The expected label comes from the loaded LabelConfig, never a
+    # hardcoded "automated-ready" string.
     config = _config(labels=LabelConfig(ready="custom-ready"))
     _write_triage_map(tmp_path, "| `ready-for-agent` | `custom-ready` | ready |")
 
@@ -122,6 +135,9 @@ def test_triage_label_map_invalid_utf8_is_error_not_exception(tmp_path: Path) ->
     assert ok is False
     assert severity == "error"
     assert "could not read" in detail
+
+
+# -- aviator required checks ---------------------------------------------------
 
 
 def test_aviator_required_checks_absent_file_passes(tmp_path: Path) -> None:
@@ -160,6 +176,7 @@ def test_aviator_required_checks_difference_is_warning_naming_both_sides(
     assert "Collect-only gate" in detail
     assert "auto_merge.required_checks" in detail
 
+    # And the mirror-image drift: a check only on the Aviator side.
     _write_aviator(tmp_path, ["Lint", "Tests", "Collect-only gate", "Aviator-only"])
     results = _collect(_check_aviator_required_checks, tmp_path, config)
 
@@ -174,6 +191,8 @@ def test_aviator_required_checks_no_list_passes(tmp_path: Path) -> None:
     target = tmp_path / ".aviator" / "config.yml"
     target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("merge_rules:\n  labels:\n    trigger: mergequeue\n", encoding="utf-8")
+    # Non-empty config side: if the absent Aviator list were silently read as
+    # an empty list, the set comparison would report a drift, not a pass.
     config = _config(auto_merge=AutoMergeConfig(required_checks=("Tests",)))
 
     results = _collect(_check_aviator_required_checks, tmp_path, config)
@@ -210,6 +229,9 @@ def test_aviator_required_checks_invalid_utf8_is_warning(tmp_path: Path) -> None
     assert "could not parse" in detail
 
 
+# -- run_doctor wiring ---------------------------------------------------------
+
+
 def test_run_doctor_reports_both_config_drift_checks(tmp_path: Path) -> None:
     _write_workflow(tmp_path, "jobs:\n  test:\n    name: Tests\n    runs-on: ubuntu-latest\n")
     _write_triage_map(tmp_path, "| `ready-for-agent` | `automated-ready` | ready |")
@@ -224,6 +246,8 @@ def test_run_doctor_reports_both_config_drift_checks(tmp_path: Path) -> None:
     triage = by_name["triage-label map"]
     aviator = by_name["aviator required checks"]
     assert triage.ok is True
+    # Only the adopted path emits the mapped label — the "not adopted"
+    # detail would name the file, never `automated-ready`.
     assert "automated-ready" in triage.detail
     assert aviator.ok is True
     assert "1 required check(s) match" in aviator.detail
@@ -238,6 +262,7 @@ def test_run_doctor_triage_drift_fails_overall_aviator_drift_does_not(
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     gh = FakeDoctorGitHub(labels=config.labels.all)
 
+    # A mismatched triage row is severity=error: it hard-fails the run.
     _write_triage_map(tmp_path, "| `ready-for-agent` | `agent:ready` | ready |")
     _write_aviator(tmp_path, ["Tests"])
     ok, checks = run_doctor(tmp_path, paths, config, tmp_path / "c.yaml", gh)
@@ -248,6 +273,7 @@ def test_run_doctor_triage_drift_fails_overall_aviator_drift_does_not(
     assert "agent:ready" in by_name["triage-label map"].detail
     assert ok is False
 
+    # Aviator drift alone is severity=warning: reported, never gating.
     _write_triage_map(tmp_path, "| `ready-for-agent` | `automated-ready` | ready |")
     _write_aviator(tmp_path, ["Tests", "Lint"])
     ok, checks = run_doctor(tmp_path, paths, config, tmp_path / "c.yaml", gh)

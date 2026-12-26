@@ -1,3 +1,10 @@
+"""Covered-push classifier in ci.yml's ``coverage`` job (DD-5).
+
+A push to main whose merge commit was made by the merge-queue bot already ran
+the full suite on the queue's draft PR, so the shards are skipped. The step
+body is executed with bash against a fake ``gh`` (``_ci_step_runner``).
+"""
+
 from __future__ import annotations
 
 from pathlib import Path

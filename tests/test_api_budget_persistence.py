@@ -1,3 +1,13 @@
+"""Ledger persistence: save/load roundtrip, quarantine, schema (issue #480).
+
+Also carries the frozen-dataclass value-type invariant that spans every
+persisted type.
+
+Split out of ``tests/test_api_budget.py`` (issue #1571, Track 1 shoulder) --
+bodies are verbatim relocations; shared helpers live in
+``tests/_api_budget_unit_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -45,9 +55,11 @@ def test_load_ledger_corrupt_file_preserves_original_and_recovers_empty(
     with caplog.at_level("ERROR", logger="charlie_work.api_budget"):
         ledger = load_ledger(path)
     assert ledger == Ledger()
+    # The corrupt original must be preserved on disk (moved aside, not destroyed).
     remaining = list(tmp_path.glob("api-budget.json.corrupt-*"))
     assert len(remaining) == 1
     assert remaining[0].read_text(encoding="utf-8") == "{not valid json"
+    # The original path no longer holds the corrupt content.
     assert not path.exists()
     assert any("unrecoverable" in rec.message for rec in caplog.records)
 
@@ -55,7 +67,7 @@ def test_load_ledger_corrupt_file_preserves_original_and_recovers_empty(
 def test_load_ledger_partial_json_preserves_original(tmp_path: Path) -> None:
     path = ledger_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{"days": {"2026-07-22": {', encoding="utf-8")
+    path.write_text('{"days": {"2026-07-22": {', encoding="utf-8")  # truncated
     ledger = load_ledger(path)
     assert ledger == Ledger()
     assert list(tmp_path.glob("api-budget.json.corrupt-*"))
@@ -64,6 +76,14 @@ def test_load_ledger_partial_json_preserves_original(tmp_path: Path) -> None:
 def test_load_ledger_wrong_typed_lifetime_usd_quarantines(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
+    """Valid JSON with a wrong-typed (non-numeric) ``lifetime_usd`` is structural
+    corruption: ``_ledger_from_dict``'s ``float()`` coercion raises, and the
+    file must go through the quarantine path (forensic log + preserved original)
+    rather than propagating uncaught and wedging every future settlement.
+
+    Regression guard for the review-#540 finding that ``load_ledger``'s guard
+    only wrapped ``json.load`` and left ``_ledger_from_dict`` outside it.
+    """
     path = ledger_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     original = '{"lifetime_usd": "not-a-number", "days": {}, "sessions": []}'
@@ -71,6 +91,7 @@ def test_load_ledger_wrong_typed_lifetime_usd_quarantines(
     with caplog.at_level("ERROR", logger="charlie_work.api_budget"):
         ledger = load_ledger(path)
     assert ledger == Ledger()
+    # Quarantined — original preserved on disk for forensics.
     remaining = list(tmp_path.glob("api-budget.json.corrupt-*"))
     assert len(remaining) == 1
     assert remaining[0].read_text(encoding="utf-8") == original
@@ -79,6 +100,8 @@ def test_load_ledger_wrong_typed_lifetime_usd_quarantines(
 
 
 def test_load_ledger_wrong_typed_day_bucket_usd_quarantines(tmp_path: Path) -> None:
+    """A wrong-typed ``usd`` inside a day bucket is the same structural
+    corruption class and must also quarantine (not wedge)."""
     path = ledger_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -91,6 +114,14 @@ def test_load_ledger_wrong_typed_day_bucket_usd_quarantines(tmp_path: Path) -> N
 
 
 def test_load_ledger_wrong_typed_session_usd_drops_entry_leniently(tmp_path: Path) -> None:
+    """A wrong-typed ``usd`` on a session entry is caught by the per-entry
+    try/except in ``_ledger_from_dict`` (which guards this exact failure class
+    by dropping the bad entry, per the review-#540 note) — so it does NOT
+    quarantine; the entry is dropped and the rest of the ledger loads.
+
+    This documents the intentional split: per-entry malformation = drop the
+    entry; structural (top-level / day-bucket) malformation = quarantine.
+    """
     path = ledger_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(
@@ -99,6 +130,7 @@ def test_load_ledger_wrong_typed_session_usd_drops_entry_leniently(tmp_path: Pat
         encoding="utf-8",
     )
     ledger = load_ledger(path)
+    # Bad entry dropped leniently; no quarantine (the file is otherwise valid).
     assert ledger == Ledger()
     assert not list(tmp_path.glob("api-budget.json.corrupt-*"))
 
@@ -106,15 +138,21 @@ def test_load_ledger_wrong_typed_session_usd_drops_entry_leniently(tmp_path: Pat
 def test_load_ledger_lenient_on_missing_keys(tmp_path: Path) -> None:
     path = ledger_path(tmp_path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text('{"version": 1}', encoding="utf-8")
+    path.write_text('{"version": 1}', encoding="utf-8")  # valid JSON, no ledger keys
     ledger = load_ledger(path)
     assert ledger == Ledger()
 
 
 def test_save_ledger_uses_atomic_temp_replace(tmp_path: Path) -> None:
+    """Atomicity: the write goes through temp + replace. After save, no .tmp
+    leftover remains and the file is valid JSON (a concurrent reader never
+    observes a half-written file)."""
     path = ledger_path(tmp_path)
     save_ledger(path, settle_session(Ledger(), _entry()))
+    # No leftover temp file (unique per-writer name, unlinked on failure —
+    # issue #2265; after a successful write the only artifact is the ledger).
     assert not list(tmp_path.glob("*.tmp"))
+    # The file is valid, parseable JSON.
     data = json.loads(path.read_text(encoding="utf-8"))
     assert "days" in data
     assert "lifetime_usd" in data
@@ -122,9 +160,18 @@ def test_save_ledger_uses_atomic_temp_replace(tmp_path: Path) -> None:
 
 
 def test_save_ledger_no_plain_open_write_on_ledger_path(tmp_path: Path) -> None:
+    """Invariant: the ledger path is never written with a plain open(path, 'w').
+
+    Inspect the module source to assert the atomic temp+replace pattern is used
+    and no bare ``open(<ledger path>, "w")`` exists for the ledger file itself.
+    """
     src = Path(api_budget.__file__).read_text(encoding="utf-8")
+    # The temp + replace write is delegated to the shared atomic_write helper
+    # (issue #2265: unique temp name + retry + orphan cleanup) — never the
+    # ledger path directly, and no hand-rolled fixed-name tmp file.
     assert "write_json_atomic" in src
     assert 'with_suffix(path.suffix + ".tmp")' not in src
+    # No plain open(path, "w") on the ledger path itself.
     assert 'open(path, "w")' not in src
     assert "open(path, 'w')" not in src
 
@@ -156,6 +203,8 @@ def test_ledger_to_dict_and_schema(tmp_path: Path) -> None:
 
 def test_value_types_are_frozen() -> None:
     for obj in (Usage(), DayBucket(), _entry(), Ledger()):
+        # Frozen dataclasses raise FrozenInstanceError (an AttributeError
+        # subclass) on attribute assignment.
         with pytest.raises(AttributeError):
             obj.input_tokens = 999  # type: ignore[misc]
             obj.usd = 999.0  # type: ignore[misc]

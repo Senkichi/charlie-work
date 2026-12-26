@@ -1,3 +1,5 @@
+"""Chart/drill stylesheet contracts: legible label contrast, no sub-11px text token."""
+
 from __future__ import annotations
 
 import re
@@ -35,7 +37,7 @@ def test_direct_label_text_meets_aa_on_the_card(theme: str) -> None:
     tokens = _themes()[theme]
     css = static_asset("charts.css").read_text(encoding="utf-8")
     fills = re.findall(r"svg text\.direct\.s\d \{ fill: var\((--lj-[\w-]+)\); \}", css)
-    assert len(fills) == 3
+    assert len(fills) == 3  # positive control: one rule per series style
     for tok in fills:
         assert _contrast(tokens[tok], tokens["--lj-card"]) >= 4.5, (theme, tok)
 
@@ -53,5 +55,5 @@ def test_charts_css_uses_only_tokens_and_px_text_at_least_11() -> None:
 @pytest.mark.parametrize("sheet", ["charts.css", "history.css", "drill.css"])
 def test_new_sheets_never_use_the_10px_text_token(sheet: str) -> None:
     css = static_asset(sheet).read_text(encoding="utf-8")
-    assert "var(--lj-" in css
+    assert "var(--lj-" in css  # positive control: the sheet does use tokens
     assert "--lj-text-1)" not in css

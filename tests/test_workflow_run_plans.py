@@ -1,3 +1,5 @@
+"""Tests for pure workflow-run planning decisions."""
+
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone

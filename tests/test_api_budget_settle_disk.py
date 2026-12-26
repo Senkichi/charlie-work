@@ -1,3 +1,13 @@
+"""settle_session_to_disk locked read-modify-write (issue #480, review #540).
+
+Also carries the ``advisory_file_lock`` / ``state_lock`` primitive
+regressions that pin the generic lock this settlement path routes through.
+
+Split out of ``tests/test_api_budget.py`` (issue #1571, Track 1 shoulder) --
+bodies are verbatim relocations; shared helpers live in
+``tests/_api_budget_unit_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from contextlib import contextmanager
@@ -11,6 +21,17 @@ from charlie_work.api_budget import SessionEntry, ledger_path, load_ledger
 from _api_budget_unit_fixtures import _entry
 
 
+# ---------------------------------------------------------------------------
+# settle_session_to_disk -- locked read-modify-write (review #540 rework)
+#
+# The blocking review finding: settle_session's load-modify-save cycle on
+# api-budget.json had no locking, unlike state_lock for state.json --
+# concurrent reaps of different api sessions could silently lose a
+# settlement (lost-update race). settle_session_to_disk wraps the RMW in
+# state.advisory_file_lock.
+# ---------------------------------------------------------------------------
+
+
 def test_settle_session_to_disk_writes_entry(tmp_path: Path) -> None:
     path = ledger_path(tmp_path)
     assert api_budget.settle_session_to_disk(path, _entry(usd=6.15)) is True
@@ -22,6 +43,7 @@ def test_settle_session_to_disk_writes_entry(tmp_path: Path) -> None:
 def test_settle_session_to_disk_idempotent(tmp_path: Path) -> None:
     path = ledger_path(tmp_path)
     api_budget.settle_session_to_disk(path, _entry(usd=3.0))
+    # Same identity → no-op, still returns True.
     assert api_budget.settle_session_to_disk(path, _entry(usd=3.0)) is True
     ledger = load_ledger(path)
     assert len(ledger.sessions) == 1
@@ -31,6 +53,11 @@ def test_settle_session_to_disk_idempotent(tmp_path: Path) -> None:
 def test_settle_session_to_disk_concurrent_distinct_sessions_no_lost_update(
     tmp_path: Path,
 ) -> None:
+    """Two threads settling DISTINCT sessions concurrently must both land in the
+    ledger — the per-path threading.Lock in advisory_file_lock serializes the
+    load→settle→save critical sections so no settlement is lost to a
+    read-modify-write race (the review's blocking finding).
+    """
     import threading
 
     path = ledger_path(tmp_path)
@@ -58,12 +85,16 @@ def test_settle_session_to_disk_concurrent_distinct_sessions_no_lost_update(
     ledger = load_ledger(path)
     settled_ids = {e.session_id for e in ledger.sessions}
     assert settled_ids == {"sess-a", "sess-b", "sess-c", "sess-d"}
+    # No lost update: all four settlements accumulated.
     assert ledger.lifetime_usd == pytest.approx(10.0)
 
 
 def test_settle_session_to_disk_skips_when_lock_busy(
     tmp_path: Path, caplog: pytest.LogCaptureFixture, monkeypatch
 ) -> None:
+    """Fail-as-a-value: if the advisory lock cannot be acquired
+    (StateLockBusy), settlement is SKIPPED and logged — never written unlocked.
+    """
     from charlie_work import state as state_module
     from charlie_work.state import StateLockBusy
 
@@ -78,6 +109,7 @@ def test_settle_session_to_disk_skips_when_lock_busy(
         result = api_budget.settle_session_to_disk(path, _entry(usd=5.0))
 
     assert result is False
+    # Ledger was never written.
     assert not path.exists()
     assert any("lock busy" in rec.message for rec in caplog.records)
 
@@ -85,6 +117,11 @@ def test_settle_session_to_disk_skips_when_lock_busy(
 def test_settle_session_to_disk_uses_advisory_lock_not_state_lock(
     tmp_path: Path, monkeypatch
 ) -> None:
+    """The locked RMW must go through state.advisory_file_lock (the generic
+    primitive), not the state.json-specific state_lock wrapper. Asserting the
+    generic primitive is the one exercised prevents a regression that re-routes
+    settlement through an unrelated lock path.
+    """
     from charlie_work import state as state_module
 
     path = ledger_path(tmp_path)
@@ -106,6 +143,12 @@ def test_settle_session_to_disk_uses_advisory_lock_not_state_lock(
 def test_advisory_file_lock_serializes_concurrent_threads_same_path(
     tmp_path: Path,
 ) -> None:
+    """advisory_file_lock (the generic primitive extracted from state_lock)
+    must serialize concurrent threads in this process on the same path — the
+    per-path threading.Lock is what closes the intra-process lost-update race
+    that file locks alone cannot (byte-range locks are owned by the process,
+    not the thread).
+    """
     import threading
 
     from charlie_work.state import advisory_file_lock
@@ -113,6 +156,8 @@ def test_advisory_file_lock_serializes_concurrent_threads_same_path(
     target = tmp_path / "target.json"
     target.write_text("0", encoding="utf-8")
 
+    # Each thread reads the int, increments, writes back — under the lock.
+    # Without intra-process serialization the increments would collide.
     def bump() -> None:
         for _ in range(50):
             with advisory_file_lock(target):
@@ -125,10 +170,15 @@ def test_advisory_file_lock_serializes_concurrent_threads_same_path(
     for t in threads:
         t.join()
 
-    assert target.read_text(encoding="utf-8") == "200"
+    assert target.read_text(encoding="utf-8") == "200"  # 4 threads * 50 increments
 
 
 def test_state_lock_delegates_to_advisory_file_lock(tmp_path: Path, monkeypatch) -> None:
+    """state_lock is now a thin wrapper over advisory_file_lock. Assert the
+    delegation directly: monkeypatching the generic primitive is observed by a
+    state_lock caller (regression for the extraction — keeps the two names
+    bound to one mechanism, not two divergent lock implementations).
+    """
     import charlie_work.state as state_module
     from charlie_work.state import state_lock
 

@@ -1,3 +1,11 @@
+"""Binary/quota probes: ``probe_claude`` resolution and
+``run_quota_probe`` green/nonzero/throttle-marker outcomes.
+
+Split out of ``tests/test_claude_code_adapter.py`` (issue #1560,
+Track 1) -- bodies are verbatim relocations; shared helpers live in
+``tests/_claude_adapter_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -20,6 +28,10 @@ from charlie_work.subprocess_runner import RunResult
 def test_probe_claude_resolves_argv0_through_resolve_cli_binary(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """The ``doctor --adapter-probe`` path (``probe_claude``) must resolve
+    the same way ``launch_claude_worker`` does, or `charlie doctor` would
+    report a healthy `claude` install failing to probe with WinError 2 on a
+    machine using the claude-code adapter (issue #487)."""
     captured: dict[str, Any] = {}
 
     def fake_resolve_cli_binary(name: str) -> str:
@@ -42,6 +54,10 @@ def test_probe_claude_resolves_argv0_through_resolve_cli_binary(
 def test_probe_claude_missing_binary_never_raises(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # Force resolve_cli_binary's lookup to fail regardless of whether this
+    # test machine happens to have a real `claude` on PATH (as this repo's
+    # own dev box does) -- the point of this test is the genuinely-missing
+    # case, not this machine's install state.
     monkeypatch.setattr(
         claude_code,
         "resolve_cli_binary",
@@ -63,6 +79,9 @@ def test_probe_claude_uses_run_captured(monkeypatch: pytest.MonkeyPatch, tmp_pat
 
         return RunResult(returncode=0, stdout="1.0.0", stderr="")
 
+    # Identity resolution: this test is about the run_captured plumbing, not
+    # binary resolution (covered separately by
+    # test_probe_claude_resolves_argv0_through_resolve_cli_binary).
     monkeypatch.setattr(claude_code, "resolve_cli_binary", lambda name: name)
     monkeypatch.setattr(claude_code, "run_captured", fake_run_captured)
 
@@ -99,6 +118,7 @@ def test_run_quota_probe_green_returns_true_and_pins_model(
     assert command[command.index("--model") + 1] == "claude-haiku-4-5"
     assert "--max-turns" in command
     assert command[command.index("--max-turns") + 1] == "1"
+    # No settings sources: user/project SessionStart hooks must not run in repo_root.
     assert command[command.index("--setting-sources") + 1] == ""
     assert cwd == tmp_path
     assert timeout_seconds == 42
@@ -123,6 +143,9 @@ def test_run_quota_probe_nonzero_exit_returns_false(
 def test_run_quota_probe_quota_exhausted_output_returns_false(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    # Issue: exit code 0 with an in-band throttle message must not be
+    # misread as a green probe (mirrors worker_fate.classify_for's log-tail
+    # handling for a real worker).
     monkeypatch.setattr(claude_code, "resolve_cli_binary", lambda name: name)
     monkeypatch.setattr(
         claude_code,

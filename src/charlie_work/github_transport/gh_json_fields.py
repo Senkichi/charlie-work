@@ -1,3 +1,23 @@
+"""The ``gh --json`` dialect, expressed as GraphQL documents (ADR-0006, G4).
+
+Every ``gh issue|pr list|view --json F`` read the orchestrator makes has a
+field list (``ISSUE_VIEW_FIELDS``, ``PR_LIST_FIELDS`` ...). This module turns
+such a list into one GraphQL document (one fragment per gh field name) and
+turns the response nodes back into the exact JSON shape ``gh`` printed, so no
+consumer of ``issue_list`` / ``pr_view`` / ``pr_checks`` changes.
+
+The mapping is pinned by recorded fixtures (``tests/fixtures/gh_json/``): each
+holds ``gh ... --json`` output and the GraphQL response for the same object,
+and ``tests/test_github_transport_gh_json_fields.py`` asserts the normalizer
+turns the second into the first.
+
+An unknown field name raises ``UnknownFieldError`` when the document is built,
+so a typo in a ``*_FIELDS`` constant fails at import-time tests, not in
+production (this replaces probing ``gh`` with an invalid field).
+
+Pure: no I/O, no transport. Imported by ``json_read`` (the executor).
+"""
+
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
@@ -6,18 +26,28 @@ from typing import Any, Literal
 
 Resource = Literal["issue", "pr"]
 
+# gh prints a zero time.Time for an absent check timestamp.
 _ZERO_TIME = "0001-01-01T00:00:00Z"
 _PAGE = 100
 
 
-class UnknownFieldError(ValueError): ...
+class UnknownFieldError(ValueError):
+    """A ``--json`` field name the dialect has no GraphQL fragment for."""
 
 
-class IncompletePageError(ValueError): ...
+class IncompletePageError(ValueError):
+    """A connection reports a next page the node cannot be followed to."""
 
 
 @dataclass(frozen=True)
 class FieldSpec:
+    """One gh field name: its GraphQL selection and the node -> gh value map.
+
+    ``paged`` marks a nested connection that gh itself walks to the end
+    (``comments``, ``closingIssuesReferences``, ``statusCheckRollup``): its
+    selection carries ``pageInfo`` and ``gh_json_pages`` fetches the rest.
+    """
+
     selection: str
     extract: Callable[[dict[str, Any]], Any]
     paged: bool = False
@@ -27,6 +57,7 @@ _PAGE_INFO = "pageInfo{hasNextPage endCursor}"
 
 
 def _first(after: bool) -> str:
+    """The connection arguments of the first page, or of a follow-up page."""
     return f"first:{_PAGE},after:$after" if after else f"first:{_PAGE}"
 
 
@@ -41,6 +72,7 @@ def _scalar(name: str) -> FieldSpec:
 
 
 def _string(name: str) -> FieldSpec:
+    """A GraphQL nullable that gh prints as ``""`` when absent."""
     return FieldSpec(name, lambda node: node.get(name) or "")
 
 
@@ -161,6 +193,7 @@ _CLOSING_ISSUES = FieldSpec(
     paged=True,
 )
 
+# CheckRun / StatusContext, the two members of a rollup context (gh's names).
 _CONTEXT_SELECTION = (
     "__typename "
     "... on CheckRun{name status conclusion detailsUrl startedAt completedAt "
@@ -256,10 +289,12 @@ _STATE_ENUMS = {
 
 
 def paged_fields(resource: str) -> tuple[str, ...]:
+    """The field names of *resource* whose connection gh pages to the end."""
     return tuple(name for name, spec in _REGISTRY.get(resource, {}).items() if spec.paged)
 
 
 def field_names(fields: str | Iterable[str]) -> tuple[str, ...]:
+    """Split a gh ``--json`` field list (``"a,b,c"``) into its names."""
     if isinstance(fields, str):
         parts = fields.split(",")
     else:
@@ -281,10 +316,11 @@ def _specs(resource: str, fields: str | Iterable[str]) -> list[tuple[str, FieldS
 
 
 def selection_for(resource: str, fields: str | Iterable[str]) -> str:
+    """The GraphQL selection set (without braces) for *fields*."""
     seen: list[str] = []
     specs = _specs(resource, fields)
     if any(spec.paged for _name, spec in specs):
-        seen.append("id")
+        seen.append("id")  # the node id a follow-up page is fetched by
     for _name, spec in specs:
         if spec.selection not in seen:
             seen.append(spec.selection)
@@ -294,6 +330,7 @@ def selection_for(resource: str, fields: str | Iterable[str]) -> str:
 def normalize_node(
     resource: str, node: dict[str, Any], fields: str | Iterable[str]
 ) -> dict[str, Any]:
+    """One GraphQL node -> the dict ``gh <resource> ... --json fields`` printed."""
     return {name: spec.extract(node) for name, spec in _specs(resource, fields)}
 
 
@@ -303,13 +340,25 @@ def normalize_nodes(
     return [normalize_node(resource, n, fields) for n in nodes if isinstance(n, dict)]
 
 
+# ---------------------------------------------------------------------------
+# documents
+# ---------------------------------------------------------------------------
+
 Shape = Literal["list", "view", "search"]
 
 
 def document_for(resource: str, fields: str | Iterable[str], shape: Shape) -> str:
+    """The GraphQL query for one read shape of *resource*.
+
+    ``list``: ``repository.issues|pullRequests`` (variables ``owner``, ``name``,
+    ``states``, ``first``, ``after``; issues add ``labels``, PRs add ``head``);
+    ``view``: one object by ``number``; ``search``: PRs matching ``q``.
+    Every list document selects ``pageInfo`` so ``paginate_graphql`` can walk it.
+    """
     sel = selection_for(resource, fields)
     if shape == "view":
         if resource == "issue":
+            # ``gh issue view`` accepts a pull request number too (a PR is an issue).
             body = f"issueOrPullRequest(number:$number){{... on Issue{{{sel}}} ... on PullRequest{{{sel}}}}}"
         else:
             body = f"pullRequest(number:$number){{{sel}}}"
@@ -343,6 +392,11 @@ def document_for(resource: str, fields: str | Iterable[str], shape: Shape) -> st
 
 
 def checks_document() -> str:
+    """The rollup query behind ``gh pr checks``: one page of a PR's check contexts.
+
+    ``gh pr checks`` walks every page of contexts, so this document takes
+    ``$after`` and selects ``pageInfo``; ``JsonRead._checks`` follows it.
+    """
     return (
         "query($owner:String!,$name:String!,$number:Int!,$after:String){"
         "repository(owner:$owner,name:$name){pullRequest(number:$number){"
@@ -351,6 +405,12 @@ def checks_document() -> str:
 
 
 def checks_next_cursor(pull_request: dict[str, Any]) -> str | None:
+    """``endCursor`` of the next contexts page, or ``None`` on the last page.
+
+    ``hasNextPage`` without a usable ``endCursor`` is a GitHub contract
+    violation: it raises ``IncompletePageError`` rather than ending the walk
+    as if the page were the last.
+    """
     rollup = pull_request.get("statusCheckRollup")
     contexts = rollup.get("contexts") if isinstance(rollup, dict) else None
     info = contexts.get("pageInfo") if isinstance(contexts, dict) else None
@@ -363,6 +423,7 @@ def checks_next_cursor(pull_request: dict[str, Any]) -> str | None:
 
 
 def states_for(resource: str, state: str) -> list[str] | None:
+    """gh's ``--state open|closed|merged|all`` as a GraphQL enum list (``None`` = all)."""
     value = state.strip().lower()
     if value == "all":
         return None
@@ -373,11 +434,16 @@ def states_for(resource: str, state: str) -> list[str] | None:
     return [wanted]
 
 
+# ---------------------------------------------------------------------------
+# `gh pr checks`
+# ---------------------------------------------------------------------------
+
 _FAIL_STATES = frozenset({"ERROR", "FAILURE", "TIMED_OUT", "ACTION_REQUIRED"})
 _SKIP_STATES = frozenset({"SKIPPED", "NEUTRAL"})
 
 
 def bucket_for(state: str) -> str:
+    """Port of gh's ``pr checks`` aggregation: state -> pass/fail/pending/skipping/cancel."""
     if state == "SUCCESS":
         return "pass"
     if state in _SKIP_STATES:
@@ -403,6 +469,15 @@ _CHECK_FIELDS = (
 
 
 def normalize_checks(contexts: Iterable[Any], fields: str | Iterable[str]) -> list[dict[str, Any]]:
+    """Rollup contexts -> ``gh pr checks --json fields``.
+
+    gh sorts newest-first by start time and keeps one entry per check run
+    (keyed by name, workflow and triggering event) or per status context
+    (keyed by its context, in a separate namespace), then derives ``state`` (a
+    CheckRun's conclusion once it is COMPLETED, else its status) and ``bucket``
+    from it.  Keying on the bare name would hide a failing run of one workflow
+    behind a newer passing run of another.
+    """
     names = field_names(fields)
     unknown = [name for name in names if name not in _CHECK_FIELDS]
     if unknown:
@@ -457,6 +532,7 @@ def _check_entry(context: dict[str, Any]) -> dict[str, Any]:
 
 
 def checks_contexts(pull_request: dict[str, Any]) -> list[dict[str, Any]]:
+    """The raw rollup contexts of a ``pullRequest`` node."""
     return _rollup_contexts(pull_request)
 
 

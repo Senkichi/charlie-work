@@ -1,3 +1,10 @@
+"""Loop mechanics for ``run_fleet_supervise``: cadence, locking, provenance, exit edges.
+
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1) --
+bodies are verbatim relocations; shared helpers and the autouse hermeticity
+fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -52,6 +59,7 @@ def test_run_fleet_supervise_ensures_labels_on_first_pass_only(
 
     assert mock_fleet_loop.call_count == 3
     ensure_flags = [call.kwargs.get("ensure_labels") for call in mock_fleet_loop.call_args_list]
+    # First pass ensures; subsequent passes do not.
     assert ensure_flags == [True, False, False], ensure_flags
 
 
@@ -169,7 +177,15 @@ def test_run_fleet_supervise_logs_global_config_provenance(
     tmp_path: Path,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """The supervisor must record whether its global config layer was readable."""
+    """The supervisor must record whether its global config layer was readable.
+
+    This is the half of the #590 diagnostic that has to survive at the default
+    log level: the loader's equivalent line is DEBUG, so on a real host this is
+    the only place the fact appears. A successfully-loaded config that reports
+    ``absent`` here is the silent-{} path in load_layered_config; one that
+    reports ``present`` means the section was lost downstream of the read. The
+    two demand opposite fixes, so neither reading may be missing.
+    """
     mock_load_config.return_value = OrchestratorConfig(
         supervisor=SupervisorConfig(
             poll_interval_seconds=5,
@@ -186,6 +202,7 @@ def test_run_fleet_supervise_logs_global_config_provenance(
             if "Fleet supervisor global config" in r.getMessage()
         )
 
+    # No global config on this fleet dir: reported as absent, at INFO.
     fc = FakeClock(auto_advance=1.0)
     with caplog.at_level(logging.INFO, logger="charlie_work.fleet_dispatch"):
         run_fleet_supervise(
@@ -196,6 +213,7 @@ def test_run_fleet_supervise_logs_global_config_provenance(
     assert str(tmp_path / "config.yaml") in absent, "the path must be named"
     assert "absent" in absent, f"an absent global layer was not reported: {absent!r}"
 
+    # Same call with the layer in place: distinguishable, with its size.
     caplog.clear()
     (tmp_path / "config.yaml").write_text("dispatch: {}\n", encoding="utf-8")
     fc = FakeClock(auto_advance=1.0)
@@ -210,6 +228,12 @@ def test_run_fleet_supervise_logs_global_config_provenance(
 
 
 def test_run_fleet_supervise_loop_distinguishes_a_cap_from_an_abort() -> None:
+    """The paired control for the test above -- ok=True must not mask a crash.
+
+    Both conditions stop the wrapper, and the whole argument for ok=True on cap
+    is that a crash keeps exit 1 to itself. If that ever stopped being true the
+    cap's ok=True would be hiding real failures rather than disambiguating them.
+    """
     capped_events: list[object] = []
     aborted_events: list[object] = []
     capped = run_fleet_supervise_loop(
@@ -227,6 +251,14 @@ def test_run_fleet_supervise_loop_distinguishes_a_cap_from_an_abort() -> None:
 
 
 def test_run_fleet_supervise_loop_does_not_touch_the_real_state_file() -> None:
+    """The cap callback must be injectable, not resolved from the live repo.
+
+    Its default writes through ``orchestrator_root()`` to the real ``events.db``
+    and ``state.json`` -- the ones the running supervisor owns. A cap test using
+    defaults therefore injects fake events into production and contends for the
+    live state lock. Asserting the parameter exists is what keeps the next cap
+    test from quietly reaching production again.
+    """
     import inspect
 
     signature = inspect.signature(run_fleet_supervise_loop)
@@ -234,6 +266,7 @@ def test_run_fleet_supervise_loop_does_not_touch_the_real_state_file() -> None:
 
 
 def test_run_fleet_supervise_loop_propagates_a_child_failure() -> None:
+    """An aborted supervisor stays non-ok rather than being masked by the wrapper."""
     result = run_fleet_supervise_loop(
         spawn=lambda _n: 1, max_relaunches=3, on_cap_reached=lambda _r: None
     )
@@ -244,6 +277,7 @@ def test_run_fleet_supervise_loop_propagates_a_child_failure() -> None:
 
 
 def test_run_fleet_supervise_loop_reports_ok_on_a_clean_child_exit() -> None:
+    """The wrapper is transparent when the supervisor stops deliberately."""
     result = run_fleet_supervise_loop(spawn=lambda _n: 0, max_relaunches=3)
 
     assert result.ok is True
@@ -252,6 +286,15 @@ def test_run_fleet_supervise_loop_reports_ok_on_a_clean_child_exit() -> None:
 
 
 def test_run_fleet_supervise_loop_reports_ok_when_the_cap_is_hit() -> None:
+    """Hitting the cap is a clean handoff, not a failure.
+
+    Stopping at the bound is the wrapper doing its job: it returns restart
+    authority to the 5-minute trigger instead of spinning. Reporting it as
+    ok=False would exit 1, which `except Exception` in `run_fleet_supervise`
+    already uses -- collapsing "self-deploy is not converging" and "supervisor
+    crashed" into one indistinguishable code. That is #862's own defect shape
+    one layer up, so the cap is signalled by the event and log instead.
+    """
     recorded: list[object] = []
     result = run_fleet_supervise_loop(
         spawn=lambda _n: EXIT_RESTART_REQUESTED,
@@ -263,7 +306,10 @@ def test_run_fleet_supervise_loop_reports_ok_when_the_cap_is_hit() -> None:
     assert result.data["cap_reached"] is True
     assert result.data["launches"] == 3
     assert result.data["relaunches"] == 2
+    # Never exit 3 upward: the wrapper is the thing that consumed the restart
+    # request, so re-signalling it would ask the launcher to relaunch too.
     assert "restart_requested" not in result.data
+    # ok=True is only defensible because the cap still announces itself.
     assert len(recorded) == 1
 
 
@@ -294,6 +340,9 @@ def test_run_fleet_supervise_loops_until_max_passes(
     assert result.data["passes"] == 3
     assert mock_fleet_loop.call_count == 3
     assert fc.sleep_calls == [5.0, 5.0, 5.0]
+    # #862 AC4: exhausting the pass budget is a deliberate stop. It shares
+    # ok=True with the restart-requesting exits, so the launcher distinguishes
+    # them on this field alone -- a regression here would relaunch forever.
     assert result.data["exit_reason"] == "max_passes"
     assert result.data["restart_requested"] is False
 
@@ -307,7 +356,23 @@ def test_run_fleet_supervise_loud_on_absent_global_layer(
     caplog: pytest.LogCaptureFixture,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    """An absent global layer must be loud, not silent, in the supervisor."""
+    """An absent global layer must be loud, not silent, in the supervisor.
+
+    Before #623, ``load_layered_config`` treated an unreachable global fleet
+    config as an empty mapping with no diagnostic, so a fleet supervisor whose
+    global layer was missing silently ran on pristine dataclass defaults --
+    ``runner_allocation`` off, ``notify`` off, ``labels`` back to built-ins --
+    while passes kept reporting success. ``run_fleet_supervise`` now loads with
+    ``require_global=True``, so the absent case raises ``ConfigError`` and the
+    supervisor's existing handler catches it, warns, and prints -- the same
+    loud path a malformed config already took.
+
+    This test drives the *real* ``load_layered_config`` (not a mock) against an
+    empty fleet dir so the ``require_global=True`` wiring is actually exercised
+    end-to-end. The provenance line below the handler still fires because it
+    uses ``describe_config_file`` directly, so the operator sees both the
+    warning and the cause.
+    """
     mock_fleet_loop.return_value = _drained_fleet_result()
 
     fc = FakeClock(auto_advance=1.0)
@@ -319,11 +384,17 @@ def test_run_fleet_supervise_loud_on_absent_global_layer(
             fleet_dir_override=str(tmp_path),
         )
 
+    # The supervisor continues (the daemon must not crash on a missing global
+    # layer) but it does so loudly: a WARNING was emitted naming the failure.
     warning_lines = [r.getMessage() for r in caplog.records if "could not load" in r.getMessage()]
     assert warning_lines, "an absent global layer must trigger the loud handler, not silence"
     assert "per-repo config only" in warning_lines[0], (
         f"the warning must name the fallback: {warning_lines[0]!r}"
     )
+    # The ConfigError raised by require_global carries the path and the
+    # describe_config_file cause, and the handler interpolates it into the
+    # warning -- so the operator sees *why* the layer was unreadable, not just
+    # that it was.
     assert str(tmp_path / "config.yaml") in warning_lines[0], (
         "the expected global config path must appear in the warning"
     )
@@ -331,11 +402,17 @@ def test_run_fleet_supervise_loud_on_absent_global_layer(
         f"an absent layer must read as absent in the warning: {warning_lines[0]!r}"
     )
 
+    # The handler also prints, so the failure is visible on stdout, not only in
+    # the log.
     captured = capsys.readouterr()
     assert "config load failed" in captured.out, (
         "the absent-global failure must be printed, not only logged"
     )
 
+    # The supervisor fell back to the per-repo config (NOT discarded to None or
+    # pristine defaults) and still ran the pass -- the daemon stays alive, but
+    # the operator has been told exactly why. Discarding the per-repo config
+    # with the global layer would regress the #623 silent-disable failure.
     assert result.ok is True
     assert mock_fleet_loop.call_count == 1
     assert mock_fleet_loop.call_args.kwargs.get("global_config") is not None, (
@@ -354,7 +431,16 @@ def test_run_fleet_supervise_records_ci_fleet_provenance(
     mock_fleet_loop: MagicMock,
     tmp_path: Path,
 ) -> None:
-    """Issue #954: the supervisor records ci_fleet's import location + sibling git state."""
+    """Issue #954: the supervisor records ci_fleet's import location + sibling git state.
+
+    The live supervisor imports ci_fleet from an editable working tree, not a
+    commit. This event makes that coupling attributable: it stamps
+    ``ci_fleet.__file__``, the sibling repo's HEAD/branch/dirty-state into the
+    fleet-level events.db at every supervisor start. The event is recorded
+    even when ``declared_ci_fleet_sibling_root`` abstains (no declared sibling
+    checkout -- e.g. the published-wheel deployment), so
+    the ``ci_fleet_file`` field is the one fact always present.
+    """
     mock_load_config.return_value = OrchestratorConfig(
         supervisor=SupervisorConfig(
             poll_interval_seconds=5,
@@ -369,12 +455,16 @@ def test_run_fleet_supervise_records_ci_fleet_provenance(
         max_passes=1, clock=fc.monotonic, sleep=fc.sleep, fleet_dir_override=str(tmp_path)
     )
 
+    # The event lands in the fleet-level events.db (sibling of the heartbeat).
     heartbeat = tmp_path / "supervisor-heartbeat.json"
     rows = query_events(heartbeat, kind="ci_fleet_provenance")
     assert rows is not None, "no events.db reader -- the event was not recorded"
     assert len(rows) == 1, f"expected exactly one ci_fleet_provenance event, got {len(rows)}"
     payload = rows[0]["payload"]
+    # ci_fleet is importable in this venv, so __file__ is always set.
     assert payload["ci_fleet_file"] is not None
+    # All fields are present (None is a valid value for the sibling fields
+    # when declared_ci_fleet_sibling_root abstains -- no declared checkout).
     for key in (
         "sibling_root",
         "sibling_head",
@@ -435,6 +525,9 @@ def test_run_fleet_supervise_respects_max_runtime(
     assert result.data["passes"] == 1
     assert mock_fleet_loop.call_count == 1
     assert fc.sleep_calls == [7.0]
+    # A runtime budget expiring is a deliberate stop, not a request to be
+    # replaced -- it shares ok=True with the restarting exits, so this field is
+    # the only thing keeping the wrapper from relaunching forever.
     assert result.data["exit_reason"] == "max_runtime"
     assert result.data["restart_requested"] is False
 
@@ -487,7 +580,7 @@ def test_run_fleet_supervise_throttles_idle_passes(
     result = run_fleet_supervise(clock=fc.monotonic, sleep=fc.sleep)
 
     assert result.ok is True
-    assert mock_fleet_loop.call_count == 1
+    assert mock_fleet_loop.call_count == 1  # only the initial fallback pass
     assert all(s == 5.0 for s in fc.sleep_calls)
     assert len(fc.sleep_calls) > 1
 
@@ -530,7 +623,13 @@ def test_a_mid_loop_crash_reports_aborted_and_does_not_relaunch(
     monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
-    """A crash with no restarting reason already set stays non-restarting."""
+    """A crash with no restarting reason already set stays non-restarting.
+
+    The control for
+    ``test_zero_pass_bookkeeping_failure_cannot_cancel_a_self_deploy_restart``:
+    that test proves an already-set reason survives the handler, and this one
+    proves the handler did not simply start relaunching on every exception.
+    """
     cfg = OrchestratorConfig(
         supervisor=SupervisorConfig(
             poll_interval_seconds=5,
@@ -559,7 +658,13 @@ def test_an_operator_interrupt_never_asks_to_be_relaunched(
     monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
-    """Ctrl-C means stop, and a wrapper that relaunched would defeat that."""
+    """Ctrl-C means stop, and a wrapper that relaunched would defeat that.
+
+    ``interrupted`` is a named reason rather than an unset default precisely so
+    this intent is stated and testable. Nothing verified it when the vocabulary
+    was introduced, which left the one exit an operator triggers by hand relying
+    on ``None`` happening to fall outside ``RESTART_EXIT_REASONS``.
+    """
     cfg = OrchestratorConfig(
         supervisor=SupervisorConfig(
             poll_interval_seconds=5,
@@ -589,7 +694,21 @@ def test_zero_pass_bookkeeping_failure_cannot_cancel_a_self_deploy_restart(
     monkeypatch: Any,
     tmp_path: Path,
 ) -> None:
-    """A failure in post-loop bookkeeping must not suppress the restart signal."""
+    """A failure in post-loop bookkeeping must not suppress the restart signal.
+
+    ``record_zero_pass_streak`` runs after the loop and does real file I/O
+    (mkdir, state_lock, log_event); its own docstring says it can raise. It used
+    to sit bare inside the outer ``try``, whose handler rewrote ``exit_reason``
+    to ``aborted`` and ``restart_requested`` to False unconditionally. So a
+    self-deploy that pulled new code, followed by a counter write failing on a
+    locked state file, produced an exit the wrapper read as "do not relaunch" --
+    the #862 outage, reachable through a secondary failure that has nothing to
+    do with whether new code is on disk.
+
+    The important assertion is ``restart_requested``, not ``ok``: the run really
+    did fail, so ok=False is correct. What must survive is the instruction to
+    replace this process.
+    """
     from charlie_work.fleet_dispatch import WatchdogProbe
 
     cfg = OrchestratorConfig(
@@ -601,6 +720,10 @@ def test_zero_pass_bookkeeping_failure_cannot_cancel_a_self_deploy_restart(
     )
     mock_load_config.return_value = cfg
     mock_fleet_loop.return_value = _drained_fleet_result()
+    # Issue #604: mock the watchdog probe so this test does not perform a real
+    # ``schtasks`` subprocess call. ``armed=None`` (unknown) does not trigger
+    # the alert path, keeping the test focused on the bookkeeping-failure
+    # invariant it exists to guard.
     mock_probe.return_value = WatchdogProbe(armed=None, detail="not probed (mocked)")
 
     deploy_mock = MagicMock(

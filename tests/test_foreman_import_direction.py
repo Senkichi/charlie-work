@@ -1,3 +1,17 @@
+"""Import-direction guard: the hub never imports ``charlie_work.foreman``.
+
+ADR-0010: the foreman is a *client* of the hub — no hub-side module may
+import the package. The sanctioned edges are the two CLI command modules —
+``charlie_work.gang_command`` and ``charlie_work.scheme_command`` (#3122) —
+whose handlers import the package *inside functions* so that ``import
+charlie_work.cli`` never loads it.
+
+The scan is AST-based (same approach as ``tests/test_no_path_literals.py``):
+comments and docstrings are invisible, each import carries whether it sits
+inside a function body, and the checker is exercised against synthetic
+sources so it cannot silently lose teeth.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -10,8 +24,22 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 SRC_ROOT = REPO_ROOT / "src" / "charlie_work"
 FOREMAN_PKG = SRC_ROOT / "foreman"
 
+#: The modules allowed to import ``charlie_work.foreman`` — and only
+#: inside a function body, so the package stays out of the CLI's import time.
+#: ``gang_command`` owns the operator commands; ``scheme_command`` (#3122)
+#: owns the foreman pass. The supervise loop is deliberately NOT here: it
+#: spawns ``charlie scheme`` by argv and never imports the package.
 _ALLOWED_IMPORTERS = frozenset({"gang_command.py", "scheme_command.py"})
 
+#: Text gate for ``_scan_src``: every edge ``find_foreman_edges`` can
+#: produce spells this token in the file's text -- import targets are
+#: identifiers, not string literals, so they cannot be escaped, split, or
+#: computed -- and a file without it holds no import the checker could flag.
+#: Skipping it before the parse is what keeps the shared ``_src_ast``
+#: cache's cold fill off this whole-tree scan under xdist (issue #3329; same
+#: filter shape as the emit-name prefilter in
+#: ``_instrumentation_kind_scanner``, #3221/#2751). Pinned spelling by
+#: spelling in ``test_foreman_prefilter_keeps_every_flaggable_spelling``.
 FOREMAN_TEXT_MARK = "foreman"
 
 
@@ -28,6 +56,7 @@ class Edge:
 
 
 def _function_scopes(tree: ast.AST) -> set[int]:
+    """``id()`` of every node inside a function body."""
     ids: set[int] = set()
     for node in ast.walk(tree):
         if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -37,11 +66,13 @@ def _function_scopes(tree: ast.AST) -> set[int]:
 
 
 def _package_parts(filename: str) -> list[str]:
+    """The containing package of ``filename`` under ``src/`` as dotted parts."""
     parts = list(Path(filename).parent.parts)
     return parts[1:] if parts and parts[0] == "src" else parts
 
 
 def _resolve_from(filename: str, level: int, module: str | None) -> str:
+    """Resolve a relative ``from ...`` to its absolute base module."""
     parts = _package_parts(filename)
     base = parts[: len(parts) - (level - 1)]
     return ".".join(base + (module.split(".") if module else []))
@@ -52,6 +83,7 @@ def _is_foreman_module(module: str) -> bool:
 
 
 def find_foreman_edges(source: str, filename: str) -> list[Edge]:
+    """Every import of ``charlie_work.foreman*`` in ``source``, with scope."""
     tree = parsed_source(source, filename)
     in_fn = _function_scopes(tree)
     edges: list[Edge] = []
@@ -66,6 +98,9 @@ def find_foreman_edges(source: str, filename: str) -> list[Edge]:
                 base = node.module or ""
             else:
                 base = _resolve_from(filename, node.level, node.module)
+            # The statement may reach the package directly (``from .foreman
+            # import store``) or via an alias (``from charlie_work import
+            # foreman``). One edge per statement, naming what was reached.
             if _is_foreman_module(base):
                 edges.append(Edge(filename, node.lineno, base, nested))
             else:
@@ -78,6 +113,7 @@ def find_foreman_edges(source: str, filename: str) -> list[Edge]:
 
 
 def find_violations(source: str, filename: str) -> list[Edge]:
+    """Edges that break the rule: everything except the CLI seams' lazy imports."""
     basename = Path(filename).name
     return [
         edge
@@ -87,6 +123,16 @@ def find_violations(source: str, filename: str) -> list[Edge]:
 
 
 def _import_scan_relevant(text: str) -> bool:
+    """Could ``text`` hold an import ``find_foreman_edges`` can flag?
+
+    Every spelling the checker resolves to ``charlie_work.foreman*`` writes
+    the mark into the file's text: the module path in ``import
+    charlie_work.foreman[.*]`` / ``from charlie_work.foreman[.*] import``
+    and ``from .[..]foreman import``, the imported name in ``from
+    charlie_work import foreman`` and ``from . import foreman``. A file
+    without it yields no edge and is skipped before ``parsed_source()`` --
+    the filter can only drop files, never edges.
+    """
     return FOREMAN_TEXT_MARK in text
 
 
@@ -94,7 +140,7 @@ def _scan_src() -> list[Edge]:
     violations: list[Edge] = []
     for path in sorted(SRC_ROOT.rglob("*.py")):
         if FOREMAN_PKG in path.parents or path.parent == FOREMAN_PKG:
-            continue
+            continue  # the package may import itself
         source = source_text(path)
         if not _import_scan_relevant(source):
             continue
@@ -113,6 +159,16 @@ def test_no_module_outside_foreman_imports_the_package() -> None:
 
 
 def test_foreman_prefilter_keeps_every_flaggable_spelling() -> None:
+    """Every import spelling ``find_foreman_edges`` can flag must survive the gate.
+
+    ``_import_scan_relevant`` decides which files the scan parses, so a
+    spelling it drops is a violation the guard can never flag. Each form the
+    checker resolves to ``charlie_work.foreman*`` writes the mark verbatim;
+    pin that spelling by spelling -- and that the scan really does flag each
+    form, so the pin cannot go green by the scan going blind (same shape as
+    ``test_edge_prefilter_keeps_every_flaggable_spelling`` and
+    ``test_spawn_prefilter_never_skips_a_flaggable_spelling``).
+    """
     flaggable = [
         ("import charlie_work.foreman", "src/charlie_work/anything.py"),
         ("import charlie_work.foreman.store", "src/charlie_work/anything.py"),
@@ -133,6 +189,7 @@ def test_foreman_prefilter_keeps_every_flaggable_spelling() -> None:
 
 
 def _assert_command_module_edge_is_present_and_lazy(importer: str) -> None:
+    """A sanctioned seam must exist — and stay function-local so cli import stays cheap."""
     source = (SRC_ROOT / importer).read_text(encoding="utf-8")
     edges = find_foreman_edges(source, f"src/charlie_work/{importer}")
     assert edges, f"{importer} lost its foreman edge — the CLI cannot reach the package"
@@ -142,6 +199,9 @@ def _assert_command_module_edge_is_present_and_lazy(importer: str) -> None:
     )
 
 
+# Named per seam rather than parametrized: the collect-only gate (#1538)
+# compares leaf names base-vs-head, and a rename or a parametrized leaf is a
+# removal it enforces — each allowed importer keeps its own stable test name.
 def test_gang_command_edge_is_present_and_lazy() -> None:
     _assert_command_module_edge_is_present_and_lazy("gang_command.py")
 
@@ -158,6 +218,7 @@ def test_find_violations_flags_top_level_import() -> None:
 
 
 def test_find_violations_flags_relative_import_outside_gang() -> None:
+    """A nested import is still a violation outside the one sanctioned seam."""
     dirty = "def f():\n    from .foreman import store\n"
     violations = find_violations(dirty, "src/charlie_work/state.py")
     assert len(violations) == 1

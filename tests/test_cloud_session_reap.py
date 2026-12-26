@@ -1,3 +1,11 @@
+"""Reaping a dead claude-cloud watcher hands its session to a detached release process.
+
+The reap only starts that process: the stop message and the branch removals run
+there, so a hung network call never holds up the fleet's dead-worker sweep. The
+launcher records the command the reap starts; the process itself is covered in
+``tests/test_cloud_session_release.py``.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -53,6 +61,8 @@ def _close_event_db(tmp_path: Path) -> Any:
 
 
 class SpawnRecorder:
+    """Stands in for ``subprocess.Popen``: records the call, starts nothing."""
+
     def __init__(self, error: OSError | None = None) -> None:
         self.calls: list[tuple[list[str], dict[str, Any]]] = []
         self._error = error
@@ -168,6 +178,7 @@ def test_reap_of_an_unfinished_session_starts_the_release_and_returns(
     assert event["payload"] == {"issue_number": ISSUE, "session_id": SESSION_ID}
     assert event["issue_number"] == ISSUE
     assert not sidecar.exists()
+    # Only the release process finishes the record.
     assert state.load(state.state_path(sessions_dir, ISSUE)) == session_record()
 
 
@@ -297,6 +308,7 @@ def test_a_write_gate_that_is_not_one_is_refused_before_anything_starts(
 
 
 def test_the_dead_worker_sweep_hands_its_write_gate_to_every_reap_that_names_a_state_dir() -> None:
+    """The sweep's two reap sites are the only ones that name a state dir, so they carry the event."""
     source = Path(charlie_work.__file__).parent / "dead_worker_sweep" / "dead_sessions.py"
     calls = [
         node
@@ -356,6 +368,20 @@ def test_a_worker_of_another_adapter_never_touches_the_cloud_state(
     assert not sidecar.exists()
 
 
+# Issue #3937 ci-fleet dedupe: the report scored the four flagged rows "equal"
+# to [a-non-string-part] because every rejection funnels into the same
+# `argv is None` warning path in `_stored_release_argv`. The shared assertions
+# are not interchangeable coverage: the kept row presents only a non-empty list
+# with a non-string member, while each flagged row presents a sidecar shape the
+# kept row never does.
+# - absent asserts the no-release reap behavior when no command was recorded.
+# - empty asserts it for an empty command, which must not become the executable
+#   argv prefix.
+# - a-string asserts it for a scalar string container; a string iterates as
+#   strings, so the element check alone cannot reject it.
+# - null asserts it for explicit JSON null rather than a recorded command.
+# Keep every leaf id: removing one fails the collect-only gate (#1538) without
+# the operator-applied collect-gate-exempt label.
 @pytest.mark.parametrize(
     "extra",
     [
@@ -437,6 +463,9 @@ def test_an_unexpected_failure_in_the_release_start_never_fails_the_reap(
     assert not sidecar.exists()
 
 
+# --- the launcher records the release command -------------------------------------
+
+
 @pytest.fixture
 def launched(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Any:
     def fake_create_worktree(repo_root, branch, **kwargs):
@@ -513,6 +542,7 @@ def test_the_release_command_carries_the_configured_cli_verbatim_and_no_secret(
     ]
     for secret_part in ("secret-wrapper", "trig_01Xyz", "--trigger-id"):
         assert secret_part not in argv
+    # The variable's name is not a secret; it is how the release drops the token.
     assert argv.count("FIRE_TOKEN") == 1
     assert argv[argv.index("FIRE_TOKEN") - 1] == "--fire-token-env"
 

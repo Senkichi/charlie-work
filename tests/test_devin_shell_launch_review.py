@@ -1,3 +1,13 @@
+"""Review-mode launch tests for ``devin_shell.launch_devin_session``.
+
+Direct unit coverage of the ``review=True`` branch (issue #1536, follow-up
+to the adversarial review of PR #1535 / issue #1513 role-harness symmetry):
+``create_review_checkout`` kwargs forwarding, the session sidecar a review
+launch leaves in the caller's ``reviews_dir`` (readable by
+``worker.iter_workers`` as ``adapter_kind == "devin"``), and
+``remove_review_checkout`` teardown on the spawn-failure path.
+"""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +27,25 @@ from charlie_work.worktree import WorktreeInfo
 def test_review_launch_uses_review_checkout_and_tears_down_on_spawn_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Direct unit test for ``launch_devin_session(review=True)`` (issue #1536).
+
+    Until this test existed, the review-checkout branch was only verified by
+    reading: ``test_devin_shell_template.py`` covers the command-template
+    sanitizer and ``test_reviewer_adapter_routing.py`` mocks
+    ``launch_devin_session`` away entirely. Here the real function runs with
+    ``create_review_checkout``/``remove_review_checkout``/``popen_worker``
+    (the adapter's Popen seam) patched, asserting:
+
+    - the checkout call receives ``repo_root``, the PR number, ``head_sha``,
+      and ``reviews_dir`` (the caller's ``sessions_dir``) -- never
+      ``create_worktree``;
+    - the review sidecar written under ``reviews_dir`` parses back through
+      ``read_session_records`` and surfaces via ``iter_workers`` with
+      ``adapter_kind == "devin"``;
+    - a spawn ``OSError`` invokes ``remove_review_checkout`` teardown
+      (never ``remove_worktree``) and still returns an error record rather
+      than raising.
+    """
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     reviews_dir = tmp_path / "reviews"
@@ -45,6 +74,8 @@ def test_review_launch_uses_review_checkout_and_tears_down_on_spawn_failure(
                 "reviews_dir": reviews_dir,
             }
         )
+        # Mirror the real path scheme (reviews_dir / "pr-<n>") so the launch
+        # path has a real directory for cwd/env/marker writes.
         checkout_path = reviews_dir / f"pr-{pr_number_arg}"
         checkout_path.mkdir(parents=True, exist_ok=True)
         return WorktreeInfo(path=checkout_path, branch=head_sha_arg, venv_junction=None)
@@ -104,11 +135,19 @@ def test_review_launch_uses_review_checkout_and_tears_down_on_spawn_failure(
     ]
     assert record.worktree_path == str(reviews_dir / f"pr-{pr_number}")
     assert popen_calls[0]["cwd"] == str(reviews_dir / f"pr-{pr_number}")
+    # No teardown on the success path.
     assert teardown_calls == []
 
+    # The review-mode sanitizer is applied regardless of the caller's
+    # template: the worker default's "--permission-mode dangerous" must be
+    # stripped from the rendered argv.
     assert "--permission-mode" not in record.command
     assert "dangerous" not in record.command
 
+    # The review sidecar is a devin-adapter session record under reviews_dir:
+    # readable by read_session_records and surfaced by iter_workers with
+    # adapter_kind == "devin" (HARNESS_REGISTRY["devin-shell"].adapter_kind),
+    # which is what REVIEWER_ADAPTER_KINDS-filtered reap logic keys on.
     sidecar_path = reviews_dir / f"issue-{pr_number}.json"
     assert sidecar_path.is_file()
     (persisted,) = read_session_records(reviews_dir)
@@ -118,6 +157,9 @@ def test_review_launch_uses_review_checkout_and_tears_down_on_spawn_failure(
     assert view.adapter_kind == "devin"
     assert view.issue_number == pr_number
 
+    # Failure path: a spawn OSError must tear the review checkout down via
+    # remove_review_checkout (never remove_worktree -- forbidden above) and
+    # still come back as an error record, not an exception.
     spawn_failure["enabled"] = True
 
     failed = launch_devin_session(

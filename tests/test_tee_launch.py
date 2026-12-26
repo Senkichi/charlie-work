@@ -1,3 +1,9 @@
+"""Issue #2814 rework round 4: the tee wiring extracted into
+``charlie_work.tee_launch`` — unit tests for the extracted module's contract
+that the end-to-end launch tests in
+``tests/test_claude_code_adapter_launch_process.py`` cannot see.
+"""
+
 from __future__ import annotations
 
 import subprocess
@@ -25,6 +31,9 @@ class _FakePopen:
 
 
 def _fake_popen_factory(record: list[tuple[tuple[str, ...], dict]], fail_on: int):
+    """A ``popen_worker`` double: records ``(argv, kwargs)`` per call, returns
+    a fake Popen, and raises ``OSError`` on call number ``fail_on`` (0=never)."""
+
     def fake_popen(argv: tuple[str, ...], **popen_kwargs: Any) -> Any:
         record.append((argv, popen_kwargs))
         if fail_on and len(record) == fail_on:
@@ -37,6 +46,10 @@ def _fake_popen_factory(record: list[tuple[tuple[str, ...], dict]], fail_on: int
 def test_tee_launch_devnull_splitter_output_and_stdin_handoff(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """Round 4: the splitter child's stdout/stderr are DEVNULL (it must not
+    inherit and hold the supervisor's output pipes for a worker's lifetime),
+    the worker's stdout is the splitter's stdin, and the launcher releases its
+    duplicate of the splitter stdin after the handoff."""
     log = tmp_path / "w.log"
     events = tmp_path / "w.events.jsonl"
     calls: list[tuple[tuple[str, ...], dict]] = []
@@ -61,12 +74,16 @@ def test_tee_launch_devnull_splitter_output_and_stdin_handoff(
 
     _worker_argv, worker_kwargs = calls[1]
     assert worker_kwargs["stdout"] is result.splitter.stdin
+    # The launcher released its duplicate of the splitter's stdin handle.
     assert result.splitter.stdin.closed
 
 
 def test_tee_launch_unopenable_destination_is_tee_launch_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """A destination that cannot be pre-created (the events path is inside a
+    missing directory) returns a TeeLaunchError with the same record message
+    the old inline block produced, and never spawns a process."""
     calls: list[tuple[tuple[str, ...], dict]] = []
     monkeypatch.setattr(claude_code, "popen_worker", _fake_popen_factory(calls, fail_on=0))
 
@@ -88,6 +105,8 @@ def test_tee_launch_unopenable_destination_is_tee_launch_error(
 def test_tee_launch_splitter_spawn_failure_is_tee_launch_error(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """An OSError from the SPLITTER spawn returns a TeeLaunchError naming the
+    splitter — exactly the message the old inline block recorded."""
     calls: list[tuple[tuple[str, ...], dict]] = []
     monkeypatch.setattr(claude_code, "popen_worker", _fake_popen_factory(calls, fail_on=1))
 
@@ -108,6 +127,9 @@ def test_tee_launch_splitter_spawn_failure_is_tee_launch_error(
 def test_tee_launch_worker_spawn_failure_releases_splitter_stdin(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
+    """An OSError from the WORKER spawn closes the splitter's stdin (EOF ->
+    the splitter exits) and re-raises; the caller's handler then produces the
+    'failed to launch claude' record."""
     calls: list[tuple[tuple[str, ...], dict]] = []
     monkeypatch.setattr(claude_code, "popen_worker", _fake_popen_factory(calls, fail_on=2))
 

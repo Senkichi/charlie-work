@@ -1,3 +1,42 @@
+"""Extraction-contract tests for ``scripts/heartbeat_event_alarms.py`` (issue #1895).
+
+The per-repo ``events.db`` kind/level anomaly checks
+(``check_error_events``, ``check_warning_events``,
+``check_infra_blocked_events``, ``check_draft_pr_blocked_events``,
+``check_ci_headroom_unavailable`` -- extracted verbatim out of
+``scripts/heartbeat_check.py`` under issue #1895 for file-size-ratchet
+headroom -- plus ``check_local_lane_kill_switch_stalled`` added under
+issue #1968) live in the sibling module
+``scripts/heartbeat_event_alarms.py``.
+``heartbeat_check`` loads the sibling via ``importlib`` from its own
+directory and re-exports all six names plus ``EXPECTED_OPERATIONAL_KINDS``.
+
+The behavioral coverage in ``tests/test_heartbeat_check_event_db_checks.py``
+and ``tests/test_heartbeat_event_consumers.py`` keeps exercising the moved
+functions through those re-exports unchanged. This file pins the extraction
+wiring itself -- the part no pre-existing test could see:
+
+* the sibling module loads standalone through the same importlib recipe
+  ``heartbeat_check`` uses (stdlib-only posture; the guarded
+  ``charlie_work.event_kinds`` leaf import moved here with
+  ``check_warning_events``),
+* each ``hb.check_*`` attribute IS the sibling's function object -- a local
+  ``def`` re-added in ``heartbeat_check.py`` would silently shadow the
+  re-export and split the tested object from the deployed one,
+* ``heartbeat_check``'s remaining ``parse_iso`` copy stays byte-identical to
+  the ``charlie_work.heartbeat_alarms`` leaf's (the single source)
+  (the ISO-vs-SQLite timestamp convention depends on the copies agreeing),
+* the sibling never back-imports ``heartbeat_check`` (that would cycle
+  through its loader block) and keeps its one sanctioned package import
+  behind ``try``/``except ImportError``,
+* the checks run end-to-end on duck-typed report/repo objects --
+  ``Report``/``RepoInfo`` are ``TYPE_CHECKING``-only names in the sibling,
+  so no ``heartbeat_check`` internals may be required at runtime,
+* ``check_ci_headroom_unavailable`` (issue #1770) gets its first direct
+  coverage: it had emitter-side tests only -- the payload ``reason``
+  bucketing in the reader was previously exercised by nothing.
+"""
+
 from __future__ import annotations
 
 import ast
@@ -19,6 +58,12 @@ _SCRIPTS_DIR = Path(__file__).parent.parent / "scripts"
 _HEARTBEAT_CHECK = _SCRIPTS_DIR / "heartbeat_check.py"
 _EVENT_ALARMS = _SCRIPTS_DIR / "heartbeat_event_alarms.py"
 
+# The five checks extracted verbatim under issue #1895 -- the set pinned by
+# ``test_sibling_module_loads_standalone_and_defines_all_five_checks`` below.
+# That leaf keeps its five-name name deliberately: the collect-only gate
+# (issue #1538) treats a test-function rename as a removal and fails the
+# required check, so the leaf is frozen and the newer sibling check is
+# pinned by its own functional block instead.
 _EXTRACTION_CHECK_NAMES = (
     "check_error_events",
     "check_warning_events",
@@ -27,9 +72,13 @@ _EXTRACTION_CHECK_NAMES = (
     "check_ci_headroom_unavailable",
 )
 
+# The full re-exported check surface: the #1895 extraction set plus
+# ``check_local_lane_kill_switch_stalled`` (issue #1968). The re-export
+# identity and no-shadowing sweeps below iterate this -- they must cover
+# every name ``heartbeat_check`` re-exports, not just the original five.
 _CHECK_NAMES = _EXTRACTION_CHECK_NAMES + (
     "check_local_lane_kill_switch_stalled",
-    "check_mergequeue_stalled",
+    "check_mergequeue_stalled",  # issue #2441
 )
 
 
@@ -40,12 +89,25 @@ def hb() -> ModuleType:
 
 @pytest.fixture(scope="module")
 def alarms() -> ModuleType:
+    """Load ``heartbeat_event_alarms.py`` the same way ``heartbeat_check``
+    does -- via ``importlib`` from the script path, never a bare ``import``
+    (``scripts/`` is not a package and stays off ``sys.path``)."""
     return load_script_module(_EVENT_ALARMS, "heartbeat_event_alarms")
+
+
+# ---------------------------------------------------------------------------
+# Loader wiring: the sibling loads standalone and heartbeat_check re-exports
+# its objects, not shadowing local definitions.
+# ---------------------------------------------------------------------------
 
 
 def test_sibling_module_loads_standalone_and_defines_all_five_checks(
     alarms: ModuleType,
 ) -> None:
+    """Pins the five-name #1895 extraction set. The leaf name is frozen by
+    the collect-only gate (renames fail it); the sixth sibling check added
+    under #1968 is covered by the ``check_local_lane_kill_switch_stalled``
+    block below and by the ``_CHECK_NAMES`` sweeps."""
     for name in _EXTRACTION_CHECK_NAMES:
         assert callable(getattr(alarms, name, None)), (
             f"heartbeat_event_alarms.py no longer defines {name} -- "
@@ -56,6 +118,12 @@ def test_sibling_module_loads_standalone_and_defines_all_five_checks(
 
 
 def test_heartbeat_check_reexports_are_the_sibling_objects(hb: ModuleType) -> None:
+    """``hb.check_*`` must BE the sibling's function, not merely an
+    equivalent-looking object. Identity is the only check that catches a
+    local ``def`` written after the re-export block (it would shadow the
+    re-export while the sibling's copy stayed tested-but-undeployed), so
+    ``__code__.co_filename`` is asserted too -- the tested code must
+    physically live in ``heartbeat_event_alarms.py``."""
     sibling = hb._event_alarms
     for name in _CHECK_NAMES:
         reexported = getattr(hb, name)
@@ -68,6 +136,9 @@ def test_heartbeat_check_reexports_are_the_sibling_objects(hb: ModuleType) -> No
 
 
 def test_heartbeat_check_has_no_local_check_defs_to_shadow_the_reexports() -> None:
+    """Source-level belt for the identity test above: the ``_CHECK_NAMES``
+    must not reappear as module-scope ``def``s in ``heartbeat_check.py`` --
+    the extraction moved them, it did not fork them."""
     tree = parsed(_HEARTBEAT_CHECK)
     local_defs = {
         node.name
@@ -83,6 +154,13 @@ def test_heartbeat_check_has_no_local_check_defs_to_shadow_the_reexports() -> No
     )
 
 
+# ---------------------------------------------------------------------------
+# parse_iso parity -- heartbeat_check keeps one copy (it must work with no
+# leaf at all); it must stay byte-identical to the leaf, the single source,
+# because the ISO-vs-SQLite comparison convention depends on them agreeing.
+# ---------------------------------------------------------------------------
+
+
 def test_parse_iso_is_byte_identical_to_heartbeat_checks(hb: ModuleType) -> None:
     assert inspect.getsource(leaf.parse_iso) == inspect.getsource(hb.parse_iso), (
         "heartbeat_check.parse_iso drifted from charlie_work.heartbeat_alarms.parse_iso "
@@ -90,6 +168,11 @@ def test_parse_iso_is_byte_identical_to_heartbeat_checks(hb: ModuleType) -> None
     )
 
 
+# The dynamic ``datetime.now()`` params carry explicit ids: without them the
+# param id embeds the per-worker wall clock and pytest-xdist's
+# collection-consistency check aborts the run ("Different tests were
+# collected between gw0 and gw1") -- the CI failure this comment prevents
+# recurring (PR #1908, run 36121055462).
 @pytest.mark.parametrize(
     "value",
     [
@@ -101,14 +184,32 @@ def test_parse_iso_is_byte_identical_to_heartbeat_checks(hb: ModuleType) -> None
             datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"), id="now-utc-z"
         ),
         pytest.param(datetime.now(timezone.utc).isoformat(), id="now-utc-offset"),
-        pytest.param(datetime.now().isoformat(), id="now-naive"),
+        pytest.param(datetime.now().isoformat(), id="now-naive"),  # no tzinfo
     ],
 )
 def test_parse_iso_copies_agree_on_inputs(hb: ModuleType, value: Any) -> None:
     assert leaf.parse_iso(value) == hb.parse_iso(value)
 
 
+# ---------------------------------------------------------------------------
+# Sibling import posture: no back-import into heartbeat_check (would cycle
+# through its loader block), and the one sanctioned package import
+# (charlie_work.event_kinds -- never charlie_work.instrumentation, which
+# reaches ci_fleet at module load) stays behind try/except ImportError so a
+# charlie_work-less venv degrades to the empty frozenset instead of
+# crashing the script that exists to report that failure.
+# ---------------------------------------------------------------------------
+
+
 def test_sibling_never_imports_heartbeat_check() -> None:
+    """A back-import would cycle through heartbeat_check's loader block --
+    back-imports are never legal. Checked
+    over the whole tree (``ast.walk``), not just module scope: even a
+    function-local back-import fails at call time (``scripts/`` is never on
+    ``sys.path``), so there is no legal place for one. The single permitted
+    exception is an ``if TYPE_CHECKING:`` block -- never executed at runtime,
+    so it cannot cycle; that is where the ``RepoInfo``/``Report`` annotation
+    imports legitimately live."""
     tree = parsed(_EVENT_ALARMS)
     type_checking_only: set[int] = set()
     for node in ast.walk(tree):
@@ -134,6 +235,13 @@ def test_sibling_never_imports_heartbeat_check() -> None:
 
 
 def test_sibling_event_kinds_import_stays_guarded() -> None:
+    """``from charlie_work.event_kinds import EXPECTED_OPERATIONAL_KINDS`` must
+    sit inside a ``try`` whose handlers cover ``ImportError`` -- the
+    subprocess guard in ``tests/test_heartbeat_check_ci_fleet_isolation.py``
+    proves the empty-frozenset degradation end-to-end through
+    ``heartbeat_check``; this pins the guard inside the sibling it moved to,
+    where a future edit could drop the ``try`` without that test's author
+    noticing."""
     tree = parsed(_EVENT_ALARMS)
 
     def _imports_event_kinds(node: ast.AST) -> bool:
@@ -170,7 +278,20 @@ def test_sibling_event_kinds_import_stays_guarded() -> None:
     )
 
 
+# ---------------------------------------------------------------------------
+# Standalone functional coverage: the checks run on the (report, repo,
+# baseline) duck-typed contract alone -- no heartbeat_check objects --
+# including the first direct coverage of check_ci_headroom_unavailable's
+# payload-reason bucketing (issue #1770 had emitter-side tests only).
+# ---------------------------------------------------------------------------
+
+
 class _RecordingReport:
+    """Duck-typed stand-in for ``heartbeat_check.Report`` with the same
+    line prefixes -- proves the sibling's checks need nothing from
+    ``heartbeat_check`` at runtime (``Report``/``RepoInfo`` are
+    ``TYPE_CHECKING``-only names there)."""
+
     def __init__(self) -> None:
         self.anomaly = False
         self.lines: list[str] = []
@@ -191,6 +312,9 @@ def _make_duck_repo(tmp_path: Path) -> Any:
 
 
 def _insert_event(state_dir: Path, ts: str, kind: str, level: str, payload: str) -> None:
+    """Append one row to an existing events.db with a real payload -- the
+    shared ``_write_events_db`` fixture always writes ``'{}'``, which cannot
+    reach ``check_ci_headroom_unavailable``'s ``reason`` bucketing."""
     conn = sqlite3.connect(str(state_dir / "events.db"))
     try:
         conn.execute(
@@ -215,6 +339,11 @@ def test_check_error_events_runs_on_duck_typed_report(alarms: ModuleType, tmp_pa
 def test_check_ci_headroom_unavailable_warns_and_buckets_payload_reasons(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """New ``ci_headroom_unavailable`` rows surface as WARN (never ANOMALY --
+    a fail-open headroom reading is a diagnosability gap, not a fleet
+    emergency) with a per-``reason`` count bucketed out of the event
+    payload. Rows with unparseable payloads count under ``unknown``; the
+    unparseable-``ts`` arm fails toward visibility (counted as new)."""
     repo = _make_duck_repo(tmp_path)
     _write_events_db(repo.state_dir, [(_iso(60), "ci_headroom_unavailable", "warning")])
     _insert_event(
@@ -248,6 +377,8 @@ def test_check_ci_headroom_unavailable_warns_and_buckets_payload_reasons(
 def test_check_ci_headroom_unavailable_ok_when_no_new_rows(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """Only rows strictly newer than ``baseline`` count -- an old row and
+    an unrelated kind both leave the check OK with the row-count facts."""
     repo = _make_duck_repo(tmp_path)
     _write_events_db(
         repo.state_dir,
@@ -268,6 +399,8 @@ def test_check_ci_headroom_unavailable_ok_when_no_new_rows(
 def test_check_ci_headroom_unavailable_anomaly_when_db_missing(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """Same posture as the other four checks: this check cannot vouch for a
+    repo whose events.db it cannot read."""
     repo = _make_duck_repo(tmp_path)
     repo.state_dir.mkdir(parents=True, exist_ok=True)
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -277,9 +410,17 @@ def test_check_ci_headroom_unavailable_anomaly_when_db_missing(
     assert "no events.db" in report.lines[-1]
 
 
+# ---------------------------------------------------------------------------
+# check_local_lane_kill_switch_stalled (issue #1968)
+# ---------------------------------------------------------------------------
+
+
 def test_local_lane_kill_switch_stalled_anomaly_on_seeded_row(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """A seeded ``local_lane_kill_switch_stalled`` row newer than baseline
+    surfaces as ANOMALY with the payload's switch and stranded issues --
+    the heartbeat forwards the event verbatim and never reparses config."""
     repo = _make_duck_repo(tmp_path)
     _write_events_db(repo.state_dir, [])
     _insert_event(
@@ -304,6 +445,8 @@ def test_local_lane_kill_switch_stalled_anomaly_on_seeded_row(
 def test_local_lane_kill_switch_stalled_ok_when_no_new_rows(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """Positive control: rows older than baseline and unrelated kinds leave
+    the check OK -- only a fresh stall event alarms."""
     repo = _make_duck_repo(tmp_path)
     _write_events_db(
         repo.state_dir,
@@ -325,6 +468,8 @@ def test_local_lane_kill_switch_stalled_ok_when_no_new_rows(
 def test_local_lane_kill_switch_stalled_anomaly_when_db_missing(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """Same posture as the sibling checks: a registered repo this check
+    cannot read is a repo it cannot vouch for."""
     repo = _make_duck_repo(tmp_path)
     repo.state_dir.mkdir(parents=True, exist_ok=True)
     baseline = datetime.now(timezone.utc) - timedelta(minutes=10)
@@ -337,6 +482,8 @@ def test_local_lane_kill_switch_stalled_anomaly_when_db_missing(
 def test_local_lane_kill_switch_stalled_counts_unparseable_ts_as_new(
     alarms: ModuleType, tmp_path: Path
 ) -> None:
+    """An unparseable ``ts`` fails toward visibility, not silence -- same
+    convention as the sibling checks."""
     repo = _make_duck_repo(tmp_path)
     _write_events_db(repo.state_dir, [])
     _insert_event(
@@ -351,6 +498,11 @@ def test_local_lane_kill_switch_stalled_counts_unparseable_ts_as_new(
     alarms.check_local_lane_kill_switch_stalled(report, repo, baseline)
     assert report.anomaly
     assert "1 event(s) since last beat" in report.lines[-1]
+
+
+# ---------------------------------------------------------------------------
+# check_mergequeue_stalled (issue #2441)
+# ---------------------------------------------------------------------------
 
 
 def test_mergequeue_stalled_warns_on_seeded_row_and_is_ok_otherwise(

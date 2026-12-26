@@ -1,3 +1,13 @@
+"""Issue #2810: the harness-auth block's lifecycle -- gate, alert, resume, kill switch.
+
+Companion to ``tests/test_harness_auth_failure.py`` (which pins the classifier, the
+accounting and the block/fallback selection). Here the block is already armed and the
+tests follow it to its end: the launch gate admits exactly one probe once Stage A is
+green, the episode alerts once, a probe that survives reopens the harness, and
+``fleet.harness_auth_block_enabled: false`` removes the block from every read. Every
+negative assertion sits next to a planted positive control.
+"""
+
 from __future__ import annotations
 
 import functools
@@ -42,6 +52,7 @@ classify_devin_death = functools.partial(record_sidecar_failure, "devin")
 
 @pytest.fixture
 def launched(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
+    """Capture ``(issue, adapter)`` of every launch; each succeeds with a live pid."""
     calls: list[tuple[int, str]] = []
     monkeypatch.setattr("charlie_work.adapters.dispatch_sessions", fake_launch(calls))
     return calls
@@ -50,6 +61,9 @@ def launched(monkeypatch: pytest.MonkeyPatch) -> list[tuple[int, str]]:
 @pytest.fixture
 def fleet(tmp_path: Path) -> Path:
     return tmp_path / "fleet"
+
+
+# --- the launch gate: Stage A pending, one probe, survival, re-arm ----------------------
 
 
 def test_the_gate_is_closed_until_stage_a_passes_then_admits_one_probe(fleet: Path) -> None:
@@ -143,7 +157,7 @@ def test_a_probe_that_dies_of_the_signature_rearms_with_backoff_and_no_second_al
     assert first == [f"{HARNESS}:alerted", f"{HARNESS}:stage_a_green"]
     sessions = dead_devin_session(tmp_path, NOT_LOGGED_IN + "\n")
 
-    classify_devin_death(sessions, 123, config=OrchestratorConfig())
+    classify_devin_death(sessions, 123, config=OrchestratorConfig())  # the probe's death
 
     rearmed = block()
     assert rearmed.consecutive_hits == 2
@@ -152,6 +166,9 @@ def test_a_probe_that_dies_of_the_signature_rearms_with_backoff_and_no_second_al
     assert _pass(fleet) == []
     assert len(query_events(state_path, kind="harness_auth_blocked")) == 1
     assert len(digests) == 1
+
+
+# --- alerting ----------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -212,6 +229,9 @@ def test_a_dry_run_pass_does_nothing(fleet: Path, digests: list) -> None:
     assert _pass(fleet, dry_run=True) == []
     assert digests == [] and query_events(state_path, kind="harness_auth_blocked") == []
     assert block().alerted_at is None
+
+
+# --- resume, stage A ------------------------------------------------------------------------
 
 
 class _Runner:
@@ -350,6 +370,9 @@ def test_a_live_window_runs_no_stage_a(fleet: Path, digests: list) -> None:
         raise AssertionError("Stage A must wait for the window to lapse")
 
     assert _pass(fleet, stage_a=boom) == [f"{HARNESS}:alerted"]
+
+
+# --- kill switch ------------------------------------------------------------------------------
 
 
 def test_with_the_switch_off_nothing_classifies_blocks_or_alerts(

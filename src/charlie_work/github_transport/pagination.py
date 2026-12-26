@@ -1,3 +1,10 @@
+"""Pagination above the transport (ADR-0006).
+
+Both helpers are plain loops over ``GitHubTransport.send``, so every page is
+its own guarded call with its own retry, and the page cap applies to every
+adapter (the gh adapter never uses ``--paginate``).
+"""
+
 from __future__ import annotations
 
 import copy
@@ -17,10 +24,12 @@ from .outcome import (
 )
 from .request import GraphQLRequest, RestRequest, canonical_json
 
+# The page cap the pooled-HTTP transport used before ADR-0006.
 MAX_PAGES = 50
 
 
 def next_link(headers: Mapping[str, str]) -> str | None:
+    """Extract the ``rel="next"`` URL from a ``Link`` header, if present."""
     link = headers.get("Link") or headers.get("link")
     if not link:
         return None
@@ -36,6 +45,8 @@ def next_link(headers: Mapping[str, str]) -> str | None:
 
 
 def path_from_url(url: str) -> str:
+    """Reduce an absolute ``https://api.github.com/...`` Link URL to a bare
+    request path -- pagination Link headers always stay on the same host."""
     marker = f"https://{GITHUB_API_HOST}"
     if url.startswith(marker):
         return url[len(marker) :] or "/"
@@ -75,6 +86,11 @@ def paginate_rest(
     max_pages: int = MAX_PAGES,
     items_key: str | None = None,
 ) -> Outcome:
+    """All pages of a list endpoint as one ``Response`` whose body is the
+    concatenated JSON list. ``items_key`` names the array inside an object
+    body (``workflow_runs``, ``items``, ...). The first non-ok page is the
+    outcome; exceeding *max_pages* with a next link still present is a
+    defect, never a silent truncation."""
     collected: list[Any] = []
     current = request
     for _ in range(max_pages):
@@ -110,6 +126,11 @@ def paginate_graphql(
     limit: int,
     max_pages: int = MAX_PAGES,
 ) -> Outcome:
+    """Walk a GraphQL connection. The document must declare ``$after`` and
+    select ``pageInfo { hasNextPage endCursor }`` and ``nodes`` at
+    *connection_path* (under ``data``). Returns the last page's body with the
+    collected nodes (capped at *limit*) substituted in, so callers parse one
+    response shape whether or not there were several pages."""
     nodes: list[Any] = []
     errors: list[GraphQLError] = []
     variables = json.loads(request.variables)

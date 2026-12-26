@@ -1,3 +1,11 @@
+"""Caller-and-wire characterization pins for Workflow-run argv call sites.
+
+These tests sit above ``GitHub.run``: every arrangement drives the production
+caller over a real ``GitHub`` client whose HTTP transport is scripted. The
+assertions name caller outcomes, REST routes, and spend-ledger capabilities
+rather than argv, so later units can replace the transport spelling underneath.
+"""
+
 from __future__ import annotations
 
 import subprocess

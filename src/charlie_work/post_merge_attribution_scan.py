@@ -1,3 +1,45 @@
+"""Post-merge outcome attribution scans (#1701, #1717).
+
+The mechanical half of the two outcome-recording lanes: the experiment
+report (#1701) folds the post-approval rework signals into
+``post_approval_defect_rate``, but two outcome candidates were previously
+only declared not-derivable -- a main-branch CI failure *after* a merge
+was attributed to nothing, and a later fix/revert PR that names the
+merged PR carried no recorded link. These functions record both, per
+merged PR, in state.json's ``prs`` entries and as two new event kinds:
+
+* ``post_merge_main_ci_failure`` -- a required check (or, when no
+  ``auto_merge.required_checks`` are configured, any check) failed on
+  the merged PR's merge-commit SHA. The probes are per-pass
+  maintenance-lane work: check-run and workflow-run lookups against the
+  SHA the merge produced, resolved from the PR's recorded ``merged_sha``
+  (local lane) or the PR row's ``mergeCommitOid`` (``merged_pr_list``,
+  REST). An entry is probed until its outcome is terminal, a
+  probe-attempt cap runs out, or every run for the SHA is past its
+  pending state -- so quiescence is cheap: terminal outcomes are stamped
+  on the entry and never probed again.
+* ``post_merge_followup_attribution`` -- an OPEN PR whose title/body
+  matches a keyword-trigger reference (``reverts #123``-shaped) to a
+  merged PR tracked in state. Recorded once per (merged PR, follow-up
+  PR) pair; the matched text travels in the payload so the attribution
+  is auditable against the PR it came from.
+
+Event policy (per the ``_maybe_reclaim_superseded_main_ci`` template): no
+durable write unless there is something worth one -- the overwhelmingly
+common no-op pass emits nothing. Remote calls never happen while a state
+lock is held: every probe takes its candidate snapshot under the lock,
+releases it, works, and re-loads state when it records. Probe failures
+are absorbed as values (``commit_check_runs`` and friends return ``None``
+on failure), never raised past the caller; the pass-level exception
+containment lives in the delegate lane that wires these in.
+
+``app`` is the ``OrchestratorApp`` instance the delegate forwards; the
+attributes reached are ``gh``, ``config``, ``paths.state_file``,
+``host.clock.now``, ``_record_event`` and ``write_gate`` -- the same
+surface the other per-pass lanes touch, so the suite can drive these
+scans against a stub app directly.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -7,27 +49,75 @@ from typing import Any
 
 import charlie_work.workflow as _wf
 
+# A merged PR is probed across passes until its outcome is terminal. The
+# cap bounds the cost of the inconclusive cases (unreadable probes, a
+# merge-commit SHA that fell out of the recent-merged REST window) at a
+# fixed number of API round-trips per PR; an entry that exhausts it is
+# left without an outcome rather than guessed at.
 PROBE_ATTEMPT_CAP = 8
 
+# Cap on the number of merged entries actually probed (remote calls made)
+# per pass, so a burst of merges cannot turn one pass into a probe storm;
+# everything still queued is picked up by the next pass.
 PER_PASS_PROBE_CAP = 5
 
+# Check-run conclusions that mean "this check did not fail" (a completed
+# run whose conclusion is None is still pending, not exonerated).
 _EXONERATED_CONCLUSIONS = frozenset({"success", "skipped", "neutral", "", None})
 
+# Workflow-run conclusions that mean the Actions run itself failed.
+# ``cancelled`` is deliberately excluded: on a merge-commit SHA a
+# cancelled run is most often a superseded run being reaped or a queue
+# re-write, and treating it as a defect would fire the event on healthy
+# merges.
 _FAILED_RUN_CONCLUSIONS = frozenset({"failure", "timed_out"})
 
+# Pending states of the two run sources: a SHA whose runs have not all
+# finished carries no usable outcome yet and is re-probed next pass.
 _PENDING_STATES = frozenset({"queued", "in_progress"})
 
+# Keyword-trigger reference scan over a follow-up PR's title/body:
+# trigger word, a short span without another '#', then ``#<number>``.
+# The closed trigger class (revert/fix/follow-up variants) plus the
+# 120-char window keep irrelevant PR references down to the cases that
+# plausibly name the prior merge.
 _TRIGGER_REF_PATTERN = re.compile(
     r"\b(revert(?:s|ed)?|fix(?:es|ed)?|follow-?up)\b[^#]{0,120}?#(\d+)\b",
     re.IGNORECASE,
 )
 
+# Terminal stamp outcomes recorded on a merged entry's
+# ``post_merge_ci_probe``. Anything else (``None`` with a reason) keeps
+# the entry in the probe rotation until the attempt cap.
 _CI_PROBE_TERMINAL_OUTCOMES = ("clean", "failure")
 
 _FOLLOWUP_TAG = "post_merge_followups"
 
 
 def probe_merged_main_ci(app: Any, *, state_file: Any, now: datetime | None = None) -> None:
+    """Probe merged PRs for main-branch CI failure (part 1 of #1717).
+
+    For every ``prs`` entry with ``status == "merged"`` and no terminal
+    probe record: resolve the merge-commit SHA (the entry's own
+    ``merged_sha`` when the merge went through the local gate, otherwise
+    the REST ``mergeCommitOid`` from ``merged_pr_list``), then read the
+    SHA's check runs and workflow runs. Outcomes:
+
+    * any run still pending -- nothing recorded, no attempt spent; the
+      entry is simply re-probed next pass (a queue that is still deep
+      must not burn the attempt cap);
+    * an unreadable probe pair, or an unresolved SHA -- inconclusive:
+      the attempt counter advances so the cap above bounds the total
+      cost per entry;
+    * a required check (or any check, with no required list) failed --
+      ``failure``: the ``post_merge_main_ci_failure`` event names what
+      failed against the merged PR and its issue;
+    * every finished run succeeded -- ``clean``.
+
+    Remote calls happen outside the state lock; the record write
+    re-loads state and merges the stamp into the entry's current
+    content.
+    """
     resolved_now = now if now is not None else app.host.clock.now()
     probed_at = resolved_now.astimezone(UTC).isoformat().replace("+00:00", "Z")
     with _wf.state_lock(state_file):
@@ -101,6 +191,9 @@ def probe_merged_main_ci(app: Any, *, state_file: Any, now: datetime | None = No
             continue
         failures = sorted(set(_failed_check_names(checks)) | set(_failed_run_names(runs)))
         required = {str(name) for name in app.config.auto_merge.required_checks}
+        # With a required list configured, only a failure in it is a
+        # defect: an unrelated check failing is not the experiment's
+        # outcome. Without one, any failure counts.
         defect_names = [name for name in failures if name in required] if required else failures
         stamp: "dict[str, Any]" = {
             "attempts": attempts + 1,
@@ -138,6 +231,18 @@ def probe_merged_main_ci(app: Any, *, state_file: Any, now: datetime | None = No
 
 
 def scan_followup_pr_attribution(app: Any, *, state_file: Any) -> None:
+    """Attribute follow-up fix/revert PRs to the merged PRs they name (part 2).
+
+    Scans the open-PR list (``pr_list`` -- its GraphQL fields carry
+    ``title`` and ``body``) for keyword-trigger ``#<number>`` references
+    and links every reference to a PR recorded ``status == "merged"``
+    in state to that merged PR. The pair cannot repeat: the merged
+    entry's ``post_merge_followups`` list acts as the dedupe ledger, so
+    the event is written exactly once per (merged, follow-up) pair, even
+    when the follow-up's title and body both name the merge and even
+    when the follow-up or the merged PR's row changes mid-scan (each
+    record write re-loads state under the lock).
+    """
     open_prs = app.gh.pr_list()
     if not isinstance(open_prs, list):
         return
@@ -157,6 +262,8 @@ def scan_followup_pr_attribution(app: Any, *, state_file: Any) -> None:
             state = _wf.load_state(state_file)
             entry = state["prs"].get(key)
             if entry is None:
+                # The merged row vanished mid-scan (state reset, prune);
+                # there is nothing to attribute onto.
                 continue
             already = entry.get(_FOLLOWUP_TAG)
             if not isinstance(already, list):
@@ -185,6 +292,12 @@ def _followup_hits(
     open_prs: "list[Any]",
     merged_by_number: "dict[int, tuple[str, dict[str, Any]]]",
 ) -> "list[tuple[int, tuple[str, int, str, str]]]":
+    """(merged PR -> (state key, follow-up PR, trigger, matched text)) picks.
+
+    The state key locates the dedupe ledger; two merged PRs named by one
+    follow-up each get their own hit, and two open PRs naming the same
+    merge each get their own hit.
+    """
     hits: "list[tuple[int, tuple[str, int, str, str]]]" = []
     for pr in open_prs:
         if not isinstance(pr, dict):
@@ -214,10 +327,18 @@ def _followup_hits(
 def _persist_probe_stamp(
     app: Any, state_file: Any, pr_key: str, stamp: "dict[str, Any]", *, probed_at: str
 ) -> None:
+    """Merge ``stamp`` into a merged entry's ``post_merge_ci_probe`` record.
+
+    Called after the probe's remote calls, so the write re-loads state
+    under the lock: anything the entry gained while the probing ran
+    stays, and this stamp only adds its own keys.
+    """
     with _wf.state_lock(state_file):
         state = _wf.load_state(state_file)
         entry = state["prs"].get(pr_key)
         if entry is None:
+            # The row vanished between the candidate snapshot and this
+            # write -- nothing to stamp, nothing to lose.
             return
         entry["post_merge_ci_probe"] = stamp | {"probed_at": probed_at}
         state["prs"][pr_key] = entry
@@ -225,6 +346,7 @@ def _persist_probe_stamp(
 
 
 def _stamped_issue(entry: "dict[str, Any]") -> "int | None":
+    """The stamped issue of a merged entry; None when absent/None-valued."""
     issue = entry.get("issue_number")
     if isinstance(issue, int) and issue > 0:
         return issue
@@ -232,6 +354,12 @@ def _stamped_issue(entry: "dict[str, Any]") -> "int | None":
 
 
 def _merge_commit_shas(gh: Any) -> "dict[int, str]":
+    """PR number -> merge-commit SHA for the recently merged REST window.
+
+    ``_normalize_rest_pr`` maps the REST row's ``merge_commit_sha`` onto
+    ``mergeCommitOid``; the GraphQL PR list only covers PRs, so this
+    merged REST list is the per-pass bulk source for other PRs' SHAs.
+    """
     rows = gh.merged_pr_list()
     if not isinstance(rows, list):
         return {}
@@ -250,12 +378,16 @@ def _merge_commit_shas(gh: Any) -> "dict[int, str]":
 
 
 def _failed_check_names(checks: Any) -> "list[str]":
+    """Human names of failed completed check runs in a raw REST payload."""
     if not isinstance(checks, list):
         return []
     names: "list[str]" = []
     for check in checks:
         if not isinstance(check, dict):
             continue
+        # Anything whose completed conclusion is not in the exonerated
+        # set is a failure (a completed run with a None conclusion reads
+        # as pending, handled separately by the pending check).
         if (
             check.get("status") != "completed"
             or check.get("conclusion") in _EXONERATED_CONCLUSIONS
@@ -268,6 +400,7 @@ def _failed_check_names(checks: Any) -> "list[str]":
 
 
 def _failed_run_names(run_rows: Any) -> "list[str]":
+    """Human names of failed completed Actions runs in a raw REST payload."""
     if not isinstance(run_rows, list):
         return []
     names: "list[str]" = []
@@ -286,6 +419,7 @@ def _failed_run_names(run_rows: Any) -> "list[str]":
 
 
 def _has_pending_runs(checks: Any, run_rows: Any) -> bool:
+    """True while any check run or Actions run for the SHA is still pending."""
     for payload in (checks, run_rows):
         if not isinstance(payload, list):
             continue
@@ -294,6 +428,9 @@ def _has_pending_runs(checks: Any, run_rows: Any) -> bool:
                 continue
             if run.get("status") in _PENDING_STATES:
                 return True
+            # A ``completed`` run whose conclusion is absent never
+            # resolves its result in the REST payloads; treat it as
+            # still open rather than exonerated.
             if run.get("status") == "completed" and run.get("conclusion") is None:
                 return True
     return False

@@ -1,3 +1,12 @@
+"""A failed remote head probe is not head progress for the orphan redispatch cap.
+
+``remote_branch_head_sha`` answers ``None`` both when the branch is absent on
+origin and when ``git ls-remote`` failed. Before this fix the sweep
+fingerprinted both as ``none:<local>``, and ``decide_redispatch_cap`` read the
+changed fingerprint as head progress, so one failed ``ls-remote`` between two
+passes reset the orphan redispatch history and kept the cap from tripping.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -23,6 +32,7 @@ def _recent(minutes: int) -> str:
 
 
 def _entry_at_cap() -> dict[str, Any]:
+    """Three counted dead dispatches with an unchanged head; the next one trips a cap of 3."""
     return {
         "dispatched_at": "2026-12-11T11:50:00Z",
         "worker_pid": 4242,
@@ -68,6 +78,7 @@ def test_redispatch_cap_remote_probe_failed_local_move_is_progress() -> None:
 
 
 def test_redispatch_cap_remote_branch_absent_still_counts_as_change() -> None:
+    """A confirmed-absent remote branch (probe answered) keeps today's reading."""
     verdict = _decide(
         _entry_at_cap(),
         {"remote_head_sha": None, "remote_head_probe_failed": False, "local_head_sha": LOCAL},

@@ -1,3 +1,15 @@
+"""Issue #2041: every worker lane launches through one permit-gated point.
+
+App-level lane tests (fresh ``dispatch`` and remote ``dispatch_rework``): an
+active provider throttle, a held fleet lock, a fleet pause (issue #2766), or a
+governor clamped to zero each mean zero launches, and an ungated control
+launches. The local rework lane's
+equivalents live in ``tests/test_local_rework_launch_gates.py`` (issue #2039),
+which now exercises the same shared gate. The unit tests at the bottom pin
+``_launch_workers``' refusals: a forged / absent / released permit, and a batch
+over the permit's (shared) budget.
+"""
+
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
@@ -61,12 +73,14 @@ def _app(
     paths.root.mkdir(parents=True, exist_ok=True)
     fake_gh = FakeGitHub()
     if lane == REWORK:
+        # FakeGitHub's open PR 456 links issue 123; seed it rework_requested.
         with state_lock(paths.state_file):
             state = load_state(paths.state_file)
             state["issues"]["123"] = {"number": 123, "status": "rework_requested"}
             state["prs"]["456"] = {"number": 456, "issue_number": 123}
             save_state(paths.state_file, state)
     else:
+        # No open PR covers the ready issue, so fresh dispatch selects it.
         fake_gh.prs[0]["state"] = "CLOSED"
     app = OrchestratorApp(
         tmp_path,
@@ -84,6 +98,7 @@ def _app(
 
 
 def _spy_dispatch_sessions(fake_host) -> list[SessionRequest]:
+    """Install a launch-port fake recording each request; returns the log."""
     calls: list[SessionRequest] = []
 
     def _fake(_repo_root, _manifest, _results, settings, requests):
@@ -123,6 +138,8 @@ LANES = pytest.mark.parametrize("lane", [FRESH, REWORK])
 
 @LANES
 def test_ungated_lane_launches(tmp_path: Path, fake_host, lane: str) -> None:
+    """Control: with no gate active the lane launches -- otherwise every
+    zero-launch assertion below proves nothing."""
     app = _app(tmp_path, lane)
     calls = _spy_dispatch_sessions(fake_host)
 
@@ -147,6 +164,8 @@ def test_provider_throttle_blocks_launch(tmp_path: Path, fake_host, lane: str) -
 
 @LANES
 def test_held_fleet_lock_blocks_launch(tmp_path: Path, fake_host, lane: str) -> None:
+    """The real fleet lock, held by another dispatcher, not a patched stub.
+    Issue #2055: a short bounded wait is retried before the deferral."""
     app = _app(tmp_path, lane, fleet_cap=4, launch_lock_wait=0.2)
     calls = _spy_dispatch_sessions(fake_host)
     held = try_acquire_fleet_lock(app.fleet_dir_override)
@@ -177,6 +196,8 @@ def test_governor_at_cap_blocks_launch(
 
 @LANES
 def test_lane_releases_fleet_lock_after_launch(tmp_path: Path, fake_host, lane: str) -> None:
+    """The lock is held across the launch and released afterwards -- a leaked
+    lock would starve every other repo's dispatcher."""
     app = _app(tmp_path, lane, fleet_cap=4)
     calls = _spy_dispatch_sessions(fake_host)
 
@@ -186,6 +207,13 @@ def test_lane_releases_fleet_lock_after_launch(tmp_path: Path, fake_host, lane: 
     lock = try_acquire_fleet_lock(app.fleet_dir_override)
     assert lock is not None
     lock.release()
+
+
+# --- fleet pause (issue #2766) -----------------------------------------------
+#
+# The supervisor reads fleet-pause.json only between fleet passes; the permit
+# reads it at every launch decision, so a pause written part-way through a fleet
+# pass stops the repos that pass has not reached yet.
 
 
 def _pause(app: OrchestratorApp, reason: str = "shed host load") -> None:
@@ -205,11 +233,11 @@ def test_pause_blocks_launch(tmp_path: Path, fake_host, lane: str) -> None:
     result = _run(app, lane)
 
     assert calls == []
-    assert result.ok
+    assert result.ok  # the operator's own act is a deferral, not a failure
     assert result.data["deferred_reason"] == "fleet_paused"
     assert result.data["pause_reason"] == "shed host load"
     assert result.data["paused_at"]
-    assert "reason" not in result.data
+    assert "reason" not in result.data  # fleet_dispatch reads data["reason"] as a skip reason
     (event,) = _deferrals(app)
     assert event["payload"]["deferred_reason"] == "fleet_paused"
     assert event["payload"]["pause_reason"] == "shed host load"
@@ -219,25 +247,27 @@ def test_pause_blocks_launch(tmp_path: Path, fake_host, lane: str) -> None:
 def test_pause_written_between_two_repos_blocks_the_second(
     tmp_path: Path, fake_host, lane: str
 ) -> None:
+    """The reported failure: a fleet pass is walking the registry when the operator pauses."""
     fleet = tmp_path / "shared-fleet"
     first = _app(tmp_path / "repo-a", lane, fleet_dir=fleet)
     second = _app(tmp_path / "repo-b", lane, fleet_dir=fleet)
     calls = _spy_dispatch_sessions(fake_host)
 
     _run(first, lane)
-    assert [r.issue_number for r in calls] == [123]
+    assert [r.issue_number for r in calls] == [123]  # control: launches while unpaused
 
-    _pause(second)
+    _pause(second)  # written after the first repo's dispatch step, before the second's
     result = _run(second, lane)
 
     assert [r.issue_number for r in calls] == [123], "a worker launched after the pause"
     assert result.data["deferred_reason"] == "fleet_paused"
     assert [e["payload"]["deferred_reason"] for e in _deferrals(second)] == ["fleet_paused"]
-    assert _deferrals(first) == []
+    assert _deferrals(first) == []  # the repo that launched before the pause is untouched
 
 
 @LANES
 def test_resume_restores_launches(tmp_path: Path, fake_host, lane: str) -> None:
+    """With no flag present, dispatch behaves as before: the same app launches after resume."""
     app = _app(tmp_path, lane)
     calls = _spy_dispatch_sessions(fake_host)
     _pause(app)
@@ -253,6 +283,7 @@ def test_resume_restores_launches(tmp_path: Path, fake_host, lane: str) -> None:
 
 @LANES
 def test_ignore_pause_launches_through_the_flag(tmp_path: Path, fake_host, lane: str) -> None:
+    """``--ignore-pause`` (#2660) is a deliberate one-shot: it must still launch."""
     app = _app(tmp_path, lane, ignore_pause=True)
     calls = _spy_dispatch_sessions(fake_host)
     _pause(app)
@@ -261,7 +292,7 @@ def test_ignore_pause_launches_through_the_flag(tmp_path: Path, fake_host, lane:
 
     assert [r.issue_number for r in calls] == [123], result.message
     assert "deferred_reason" not in result.data
-    assert fleet_pause_pending(app.fleet_dir_override)
+    assert fleet_pause_pending(app.fleet_dir_override)  # the override does not resume the fleet
 
 
 @pytest.mark.parametrize(
@@ -274,6 +305,7 @@ def test_ignore_pause_launches_through_the_flag(tmp_path: Path, fake_host, lane:
 def test_unreadable_pause_flag_still_blocks_launch(
     tmp_path: Path, fake_host, payload: bytes
 ) -> None:
+    """Fail closed, like every other reader of the flag (``read_fleet_pause``)."""
     app = _app(tmp_path, FRESH)
     calls = _spy_dispatch_sessions(fake_host)
     flag = layout.fleet_pause_path(app.fleet_dir_override)
@@ -288,6 +320,7 @@ def test_unreadable_pause_flag_still_blocks_launch(
 
 
 def test_pause_defers_before_the_fleet_lock_is_touched(tmp_path: Path) -> None:
+    """A paused fleet must not contend for the lock (the #2055 starvation shape)."""
     app = _app(tmp_path, FRESH, fleet_cap=4)
     _pause(app)
     attempts: list[Any] = []
@@ -300,8 +333,11 @@ def test_pause_defers_before_the_fleet_lock_is_touched(tmp_path: Path) -> None:
 
     assert isinstance(decision, WorkerLaunchDeferral)
     assert (decision.reason, decision.ok) == ("fleet_paused", True)
-    assert decision.governor is None
+    assert decision.governor is None  # the governor never ran
     assert attempts == []
+
+
+# --- _launch_workers refusals ------------------------------------------------
 
 
 def _request(issue_number: int) -> SessionRequest:
@@ -330,6 +366,7 @@ def _assert_refused(results: list[SessionDispatchResult], calls: list, n: int) -
 
 
 def test_issued_permit_launches_within_budget(tmp_path: Path, fake_host) -> None:
+    """Control for the refusals below: a gate-issued permit launches."""
     app = _app(tmp_path, FRESH)
     calls = _spy_dispatch_sessions(fake_host)
     with _permit(app, 2) as permit:
@@ -373,6 +410,8 @@ def test_over_budget_batch_is_refused(
 
 
 def test_successive_launches_share_one_budget(tmp_path: Path, fake_host) -> None:
+    """The remote rework lane's normal + rescue tiers launch in two calls on
+    one permit; together they may not exceed it."""
     app = _app(tmp_path, FRESH)
     calls = _spy_dispatch_sessions(fake_host)
     with _permit(app, 2) as permit:
@@ -400,6 +439,11 @@ def test_permit_is_refused_once_its_fleet_lock_is_released(tmp_path: Path, fake_
 def test_launcher_exception_is_a_recorded_failure_and_releases_the_permit(
     tmp_path: Path, fake_host
 ) -> None:
+    """Issue #2229: a raise out of the worker launch port comes back as
+    per-request failure values -- the errors-as-values boundary at the launch
+    seam converts it, one ``launch_failed`` event lands per request, the
+    permit ledger still debits the batch, and the pass completes so the
+    permit-owned fleet lock is released."""
     from charlie_work.instrumentation import query_events
 
     app = _app(tmp_path, FRESH, fleet_cap=4)
@@ -410,6 +454,7 @@ def test_launcher_exception_is_a_recorded_failure_and_releases_the_permit(
     fake_host(worker_launch=FakeWorkerLauncher([_boom]))
     with _permit(app, 2) as permit:
         results = _launch_workers(app, permit, _settings(), [_request(1), _request(2)])
+        # The ledger debited the failed batch: the permit's budget is spent.
         over = _launch_workers(app, permit, _settings(), [_request(3)])
 
     assert [r.ok for r in results] == [False, False]
@@ -427,6 +472,15 @@ def test_launcher_exception_is_a_recorded_failure_and_releases_the_permit(
 def test_throttle_deferral_releases_the_permit_owned_lock(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The AUTHORITATIVE (post-governor) throttle deferral -- not the lock-free
+    pre-check -- must release the permit-owned fleet lock. The throttle is on
+    disk before the call; the patched first ``read_state_snapshot`` (the
+    pre-check read -- issue #3141 moved it off the quarantining
+    ``load_state``) sees it unthrottled so the gate proceeds to the fleet
+    lock, the governor, and the state-locked re-read that finds it. The lock
+    object is wrapped so the release itself is observed -- probing the OS
+    lock after the fact cannot see a leaked handle (it is dropped with the
+    deferral and GC releases it)."""
     app = _app(tmp_path, FRESH, fleet_cap=4)
     _throttle(app)
 
@@ -440,6 +494,9 @@ def test_throttle_deferral_releases_the_permit_owned_lock(
             state = {**state, "throttled_until": None}
         return state
 
+    # Issue #3139: the lock-free pre-check lives in worker_launch_gates and
+    # binds read_state_snapshot there -- patch that binding, not the
+    # workflow re-export (which was the call path before the extraction).
     monkeypatch.setattr(
         "charlie_work.worker_launch_gates.read_state_snapshot",
         _read_state_snapshot_hiding_throttle_once,
@@ -469,10 +526,14 @@ def test_throttle_deferral_releases_the_permit_owned_lock(
     assert pre_check_saw_unthrottled["done"], "the lock-free pre-check never ran"
     assert isinstance(decision, WorkerLaunchDeferral)
     assert decision.reason == "provider_throttled"
+    # Proof the POST-governor path deferred: a pre-check deferral carries no
+    # governor (it ran before the governor); this one does, and its report
+    # fields reach the lane payload.
     assert decision.governor is not None
     fields = decision.report_fields()
     assert fields["throttled_until"] is not None
     assert fields["fleet_concurrency_limit"] == 4
+    # The deferral released the lock it owned.
     assert len(acquired) == 1
     assert acquired[0].released, "a deferring permit leaked the fleet lock"
     lock = try_acquire_fleet_lock(app.fleet_dir_override)

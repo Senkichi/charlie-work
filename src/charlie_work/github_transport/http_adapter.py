@@ -1,3 +1,27 @@
+"""Pooled stdlib HTTPS adapter (ADR-0006): the default GitHub transport.
+
+Stdlib only (``http.client.HTTPSConnection`` + ``ssl``); no HTTP client
+dependency. The adapter speaks the generic ``Request`` values directly and
+returns ``Outcome`` values -- it never raises for a network or HTTP
+condition. Retry, breaker, dry-run, deadline, token resolution and the 401
+re-resolve all live in ``guarded.GuardedTransport``, not here.
+
+Connection pool: a lock-guarded LIFO free list of keep-alive connections to
+``api.github.com``. A connection is checked out for exactly one request, so
+concurrent callers (the ``issue_view`` fan-out) never share a socket, and is
+returned on success or dropped on any failure. At most
+``_MAX_IDLE_CONNECTIONS`` idle connections are kept.
+
+Failure mapping distinguishes *where* in the exchange the failure happened,
+because that decides whether a mutation may be replayed:
+
+* connect()/handshake failed (DNS, refused, TLS)     -> ``CONNECT`` (not sent)
+* timeout after the request was written              -> ``TIMEOUT``
+* any other OS/SSL/HTTP error after the request      -> ``SENT_NO_RESPONSE``
+* no token / malformed request or response body      -> ``TOKEN_UNAVAILABLE`` /
+                                                        ``ADAPTER_DEFECT``
+"""
+
 from __future__ import annotations
 
 import json
@@ -22,6 +46,8 @@ from .outcome import (
 from .request import GraphQLRequest, Request, RestRequest
 from .token_hygiene import is_well_formed, redact
 
+# Matches the `issue_view` fan-out's max_workers ceiling: more idle sockets
+# than concurrent callers could ever use would only hold server resources.
 _MAX_IDLE_CONNECTIONS = 8
 
 _API_VERSION = "2022-11-28"
@@ -32,6 +58,16 @@ _DEFECT_ERRORS = (KeyError, TypeError, AttributeError, ValueError)
 
 
 def _socket_dropped(sock: Any) -> bool:
+    """Whether an idle pooled socket was closed by the peer.
+
+    An idle keep-alive socket should never be readable: readable means EOF
+    (the server idle-closed it), a TLS close_notify, or stray bytes -- in
+    every case it must not carry a new request. Without this check the
+    request "succeeds" into the kernel buffer and only ``getresponse()``
+    fails, which is indistinguishable from "sent, no response" and so
+    cannot be retried for a mutation. Test doubles without a real file
+    descriptor are treated as live.
+    """
     try:
         fileno = sock.fileno()
     except AttributeError:
@@ -61,6 +97,12 @@ class CachedEntry(Protocol):
 
 
 class EtagCache(Protocol):
+    """Conditional-GET store (``github_capabilities.http_cache`` backs it).
+
+    Injected rather than imported so this package stays below the capability
+    collaborators in the import graph.
+    """
+
     def get(self, path: str) -> CachedEntry | None: ...
 
     def record(
@@ -73,11 +115,14 @@ class _Prepared:
     method: str
     path: str
     body: bytes | None
+    # Holds ``Authorization: Bearer <token>``: never part of a repr.
     headers: dict[str, str] = field(repr=False)
     idempotent: bool = False
 
 
 class HttpAdapter:
+    """``Adapter`` implementation over pooled ``HTTPSConnection`` objects."""
+
     name = "http"
 
     def __init__(
@@ -93,11 +138,14 @@ class HttpAdapter:
         self._lock = threading.Lock()
         self._idle: list[Any] = []
 
+    # -- pool ---------------------------------------------------------------
+
     def _make(self, host: str, timeout: float) -> Any:
         factory = self._factory if self._factory is not None else _new_connection
         return factory(host, timeout)
 
     def _checkout(self, timeout: float, *, fresh: bool = False) -> tuple[Any, bool]:
+        """Return ``(connection, reused)``; dead idle sockets are discarded."""
         while not fresh:
             with self._lock:
                 conn = self._idle.pop() if self._idle else None
@@ -130,6 +178,8 @@ class HttpAdapter:
     def idle_connections(self) -> int:
         with self._lock:
             return len(self._idle)
+
+    # -- request building ---------------------------------------------------
 
     def _prepare(self, request: Request, token: str, cached: CachedEntry | None) -> _Prepared:
         headers = {
@@ -165,12 +215,16 @@ class HttpAdapter:
             )
         raise TypeError(f"HttpAdapter cannot send {type(request).__name__}")
 
+    # -- send ---------------------------------------------------------------
+
     def send(self, request: Request, *, token: str | None, timeout: float) -> Outcome:
         if not isinstance(request, (RestRequest, GraphQLRequest)):
             return self._defect(f"HttpAdapter cannot send {type(request).__name__}")
         if not token:
             return TransportFailure(FailureKind.TOKEN_UNAVAILABLE, "no bearer token", "http")
         if not is_well_formed(token):
+            # Never reaches the wire (http.client would reject the header and echo
+            # it); the detail deliberately says nothing about the value.
             detail = "bearer token is not a valid header value"
             return TransportFailure(FailureKind.TOKEN_UNAVAILABLE, detail, "http")
         try:
@@ -181,6 +235,12 @@ class HttpAdapter:
 
     @staticmethod
     def _scrubbed(outcome: Outcome, token: str) -> Outcome:
+        """The adapter boundary: no failure detail leaves carrying the credential.
+
+        Exception text (``http.client`` echoes rejected header values, an OS error
+        can name a request line) is the only free-form text the adapter builds, so
+        redacting here covers every failure kind at the one place the token is known.
+        """
         if not isinstance(outcome, TransportFailure):
             return outcome
         detail = redact(outcome.detail, token)
@@ -205,6 +265,10 @@ class HttpAdapter:
         if outcome.status == _NOT_MODIFIED and cached is not None:
             headers = outcome.headers
             if cached.link and outcome.header("link") is None:
+                # A 304 need not repeat representation metadata (RFC 9110
+                # 15.4.5): the cached Link must come back with the cached body
+                # or paginate_rest reads the walk as over and returns a
+                # truncated list.
                 headers = (*headers, ("link", cached.link))
             return Response(cached.status, headers, cached.body, "http")
         if self._cache is not None and request.method == "GET":
@@ -226,11 +290,14 @@ class HttpAdapter:
 
     def _finish_graphql(self, request: GraphQLRequest, response: Response) -> Outcome:
         if not 200 <= response.status < 300:
-            return response
+            return response  # the status carries the failure; body need not be JSON
         errors = graphql_errors_from_body(response.body)
         if errors is None:
             detail = "GraphQL response was not a JSON object"
             if request.is_mutation:
+                # The server answered 2xx, so the mutation may have been
+                # applied: ADAPTER_DEFECT would fall back and replay it via
+                # gh. SENT_NO_RESPONSE is neither retried nor fallen back.
                 return TransportFailure(FailureKind.SENT_NO_RESPONSE, detail, "http")
             return self._defect(detail)
         if not errors:
@@ -240,6 +307,8 @@ class HttpAdapter:
     def _defect(self, detail: str) -> TransportFailure:
         return TransportFailure(FailureKind.ADAPTER_DEFECT, detail, "http")
 
+    # -- wire ----------------------------------------------------------------
+
     def _exchange(self, prepared: _Prepared, timeout: float) -> Outcome:
         outcome, reused = self._exchange_once(prepared, timeout, fresh=False)
         if (
@@ -248,6 +317,9 @@ class HttpAdapter:
             and isinstance(outcome, TransportFailure)
             and outcome.kind is FailureKind.SENT_NO_RESPONSE
         ):
+            # The peer closed a pooled socket in the instant after the
+            # liveness check. Replaying a read on a fresh connection is
+            # safe; a mutation is never replayed here (it may have landed).
             outcome, _ = self._exchange_once(prepared, timeout, fresh=True)
         return outcome
 
@@ -282,7 +354,7 @@ class HttpAdapter:
             self._close(conn)
             return TransportFailure(FailureKind.SENT_NO_RESPONSE, str(exc), "http"), reused
         except _DEFECT_ERRORS:
-            self._close(conn)
+            self._close(conn)  # an adapter defect still must not leak the socket
             raise
         if will_close:
             self._close(conn)
@@ -292,11 +364,13 @@ class HttpAdapter:
         return Response(status, headers, text, "http"), reused
 
     def _follow_redirect(self, redirect: Response, timeout: float) -> Outcome:
+        """Fetch a signed-URL redirect target (job logs) without credentials."""
         location = redirect.header("location")
         if not location:
             return redirect
         target = urlsplit(location)
         if target.scheme != "https" or not target.hostname:
+            # The query of a signed URL carries a credential: never record it.
             shown = f"{target.scheme}://{target.netloc}{target.path}"
             return self._defect(f"refusing redirect to non-https location: {shown!r}")
         path = target.path or "/"

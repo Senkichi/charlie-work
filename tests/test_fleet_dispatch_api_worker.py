@@ -1,3 +1,10 @@
+"""API-worker fleet report: ``compute_api_worker_fleet_report`` / ``ApiWorkerFleetReport``.
+
+Split out of ``tests/test_fleet_dispatch.py`` (issue #1557, Track 1) --
+bodies are verbatim relocations; shared helpers and the autouse hermeticity
+fixtures live in ``tests/_fleet_dispatch_fixtures.py``.
+"""
+
 from __future__ import annotations
 
 import json as _json
@@ -18,6 +25,7 @@ from charlie_work.fleet_dispatch import (
 
 
 def test_api_worker_fleet_report_all_disabled_but_configured(tmp_path: Path) -> None:
+    """All configured but none enabled → line still renders (rollout insurance)."""
     fleet_dir = tmp_path / "fleet"
     repos_map = {}
     for i in range(2):
@@ -41,6 +49,7 @@ def test_api_worker_fleet_report_all_disabled_but_configured(tmp_path: Path) -> 
 
 
 def test_api_worker_fleet_report_all_enabled(tmp_path: Path) -> None:
+    """4/4 enabled → report shows enabled 4/4 repos."""
     fleet_dir = tmp_path / "fleet"
     repos_map = {}
     for i in range(4):
@@ -62,6 +71,7 @@ def test_api_worker_fleet_report_all_enabled(tmp_path: Path) -> None:
 
 
 def test_api_worker_fleet_report_line_format() -> None:
+    """The format_line method produces the exact required format."""
     report = ApiWorkerFleetReport(
         provider="kimi-k3",
         today_usd=1.50,
@@ -79,6 +89,9 @@ def test_api_worker_fleet_report_line_format() -> None:
 
 
 def test_api_worker_fleet_report_no_hardcoded_lists() -> None:
+    """The report line must not contain any hardcoded repo or provider names
+    beyond what is derived from the actual fleet config. This is a sanity
+    check that the format string uses only the report's own fields."""
     report = ApiWorkerFleetReport(
         provider="custom-provider",
         today_usd=0.0,
@@ -89,12 +102,15 @@ def test_api_worker_fleet_report_no_hardcoded_lists() -> None:
         enabled_m=7,
     )
     line = report.format_line()
+    # The provider name comes from the report field, not a hardcoded list.
     assert "custom-provider" in line
     assert "enabled 3/7 repos" in line
+    # No hardcoded provider names like "kimi-k3" or "moonshot" in the format.
     assert "moonshot" not in line
 
 
 def test_api_worker_fleet_report_no_repos_configured(tmp_path: Path) -> None:
+    """0 repos configured → report is None (line omitted entirely)."""
     fleet_dir = tmp_path / "fleet"
     repos_map = {}
     for i in range(4):
@@ -112,10 +128,11 @@ def test_api_worker_fleet_report_no_repos_configured(tmp_path: Path) -> None:
 
 
 def test_api_worker_fleet_report_partial_enablement(tmp_path: Path) -> None:
+    """1/4 enabled → report shows enabled 1/4 repos."""
     fleet_dir = tmp_path / "fleet"
     repos_map = {}
     for i in range(4):
-        enabled = i == 0
+        enabled = i == 0  # Only repo0 enabled
         repo = _make_repo(
             tmp_path,
             f"repo{i}",
@@ -143,6 +160,17 @@ def test_api_worker_fleet_report_partial_enablement(tmp_path: Path) -> None:
 
 
 def test_api_worker_fleet_report_spend_from_ledger(tmp_path: Path) -> None:
+    """The report reads spend from the representative (enabled) repo's ledger.
+
+    Regression for issue #828 (originally #822's class): production derives
+    its own `today = now.strftime("%Y-%m-%d")` ledger key independently of
+    this test's fixture write. If the wall clock crosses UTC midnight between
+    the write and `compute_api_worker_fleet_report`'s read, the lookup misses
+    and the report shows $0.00 instead of the expected spend -- a real (if
+    rare) production defect, not just a test flake. `now` is frozen and
+    passed to both the fixture and the report call so the ledger key always
+    matches regardless of any stall or midnight boundary in between.
+    """
     from datetime import UTC, datetime
 
     fleet_dir = tmp_path / "fleet"
@@ -150,6 +178,7 @@ def test_api_worker_fleet_report_spend_from_ledger(tmp_path: Path) -> None:
     repo1 = _make_repo(tmp_path, "repo1", api_worker=_API_WORKER_YAML.format(enabled="false"))
     state_dir0 = repo0 / ".var" / "charlie-work"
 
+    # Write a ledger with today's spend.
     frozen_now = datetime(2026, 7, 29, 12, 0, 0, tzinfo=UTC)
     today = frozen_now.strftime("%Y-%m-%d")
     ledger_data = {
@@ -184,6 +213,7 @@ def test_api_worker_fleet_report_spend_from_ledger(tmp_path: Path) -> None:
 
 
 def test_api_worker_fleet_report_to_dict() -> None:
+    """to_dict includes all fields plus the formatted line."""
     report = ApiWorkerFleetReport(
         provider="kimi-k3",
         today_usd=0.0,
@@ -208,6 +238,12 @@ def test_api_worker_fleet_report_to_dict() -> None:
 def test_compute_api_worker_fleet_report_preloaded_overrides_disk(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A preloaded config wins over what disk would load for that repo_key.
+
+    This pins the contract: preloaded_configs is an override, not a hint. If
+    the caller passes a default (unconfigured) config for a repo whose disk
+    config has api_worker enabled, the report uses the preloaded view.
+    """
     from charlie_work.config import ApiWorkerConfig, OrchestratorConfig as _OC
     from charlie_work.global_config import load_layered_config as real_load
 
@@ -222,15 +258,18 @@ def test_compute_api_worker_fleet_report_preloaded_overrides_disk(
     }
     _make_fleet_json(tmp_path, fleet_dir, repos_map)
 
+    # Sanity: disk config has api_worker configured.
     disk_config = real_load(repo0, repo0 / "orchestrator.config.yaml")
     assert disk_config.api_worker != ApiWorkerConfig()
 
+    # Preload a default (unconfigured) config to prove override semantics.
     preloaded = {"owner/repo0": _OC()}
 
     report = compute_api_worker_fleet_report(
         fleet_dir_override=str(fleet_dir), preloaded_configs=preloaded
     )
 
+    # The preloaded default (unconfigured) wins → no repo configures the section.
     assert report is None
 
 
@@ -238,15 +277,23 @@ def test_compute_api_worker_fleet_report_respects_global_devin_sessions_dir_over
     tmp_path: Path,
     monkeypatch: Any,
 ) -> None:
+    """The live-api count resolves sessions_dir from the layered config, not state_dir default.
+
+    Regression for the review of issue #707: the live-api loop in
+    compute_api_worker_fleet_report used layout.sessions_dir_default directly,
+    so a devin.sessions_dir override from the global fleet layer was ignored.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=_API_WORKER_YAML.format(enabled="true"))
 
+    # Global fleet layer sets the sessions dir; per-repo config only declares api_worker.
     (fleet_dir / "config.yaml").write_text(
         "devin:\n  sessions_dir: custom-sessions\n",
         encoding="utf-8",
     )
 
+    # The default sessions dir is empty; the live api sidecar is in the override.
     custom_sessions = repo / "custom-sessions"
     custom_sessions.mkdir(parents=True)
     (custom_sessions / "issue-1.api.json").write_text(
@@ -287,10 +334,18 @@ def test_compute_api_worker_fleet_report_respects_global_devin_sessions_dir_over
 def test_compute_api_worker_fleet_report_skips_repo_with_malformed_config(
     tmp_path: Path,
 ) -> None:
+    """A repo with an unparseable per-repo config does not crash compute_api_worker_fleet_report.
+
+    Regression for the review of issue #707: compute_api_worker_fleet_report's
+    first loop caught only (ConfigError, GitHubError, OSError), so a malformed
+    orchestrator.config.yaml (which raises yaml.YAMLError) crashed the fleet
+    pass and ``charlie fleet status`` instead of skipping the repo.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=_API_WORKER_YAML.format(enabled="true"))
 
+    # Plant a malformed YAML file that yaml.safe_load cannot parse.
     (repo / "orchestrator.config.yaml").write_text(
         "devin:\n  sessions_dir: [unclosed\n",
         encoding="utf-8",
@@ -305,6 +360,8 @@ def test_compute_api_worker_fleet_report_skips_repo_with_malformed_config(
     }
     _make_fleet_json(tmp_path, fleet_dir, repos_map)
 
+    # Must return None (no repo configured a usable api_worker section) rather
+    # than raising yaml.YAMLError.
     report = compute_api_worker_fleet_report(fleet_dir_override=str(fleet_dir))
 
     assert report is None
@@ -313,6 +370,12 @@ def test_compute_api_worker_fleet_report_skips_repo_with_malformed_config(
 def test_compute_api_worker_fleet_report_skips_repo_with_null_repo_root(
     tmp_path: Path,
 ) -> None:
+    """A registry entry with repo_root: null is a stale entry and is skipped.
+
+    Issue #3348: a null root must never be loaded against the process cwd —
+    the entry's config_path names a repo with api_worker enabled, so a cwd
+    fallback would return a report; skipping it returns None.
+    """
     fleet_dir = tmp_path / "fleet"
     fleet_dir.mkdir(parents=True, exist_ok=True)
     repo = _make_repo(tmp_path, "repo", api_worker=_API_WORKER_YAML.format(enabled="true"))
@@ -332,6 +395,11 @@ def test_compute_api_worker_fleet_report_skips_repo_with_null_repo_root(
 
 
 def test_compute_api_worker_fleet_report_uses_preloaded_configs(tmp_path: Path) -> None:
+    """A preloaded config is not reloaded even when the repo file becomes unreadable.
+
+    The malformed-file control proves that a reload would skip repo0; the
+    preloaded call still counts it.
+    """
     from charlie_work.global_config import load_layered_config as real_load
 
     fleet_dir = tmp_path / "fleet"
@@ -351,6 +419,7 @@ def test_compute_api_worker_fleet_report_uses_preloaded_configs(tmp_path: Path) 
     }
     _make_fleet_json(tmp_path, fleet_dir, repos_map)
 
+    # Preload repo0's config exactly as fleet_loop would (raw layered config).
     preloaded = {
         "owner/repo0": real_load(repo0, repo0 / "orchestrator.config.yaml"),
     }

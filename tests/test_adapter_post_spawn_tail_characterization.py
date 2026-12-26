@@ -1,3 +1,12 @@
+"""Characterize the post-spawn launch tail at its three production sites.
+
+The same tail -- process start time, Terminal-record watcher, Writer marker,
+launch INFO line where present, Sidecar write -- currently exists in
+``claude_code.launch_claude_worker``, ``devin_shell.launch_devin_session`` and
+``devin_review_resume.resume_exec_rejected_review``. These tests pin the
+copies as they are today so a later extraction has a behavioural oracle.
+"""
+
 from __future__ import annotations
 
 import dataclasses
@@ -63,6 +72,8 @@ class _FakeProcess:
 
 
 class _TailControl:
+    """Mutable switches for the fakes installed by ``_install_tail``."""
+
     def __init__(self, logger: logging.Logger, handler: logging.Handler, level: int) -> None:
         self.logger = logger
         self.handler = handler
@@ -99,6 +110,11 @@ def _event_names(events: list[Any]) -> list[str]:
 def _install_tail(
     monkeypatch: pytest.MonkeyPatch, site: str, events: list[Any], *, watcher: bool = True
 ) -> _TailControl:
+    """Install the ordered tail recorders for one launch site.
+
+    Every patch of a post-spawn-tail seam lives here so the extraction PR has
+    one test-side patch surface to move with the production seam.
+    """
     if site in _CLAUDE_KINDS:
         module = claude_code
         writer_name = "_write_json_atomic"
@@ -573,6 +589,7 @@ def _expected_resume_sidecar(outcome: SimpleNamespace) -> dict[str, Any]:
 
 
 def _json_write_bytes(expected: dict[str, Any]) -> bytes:
+    # write_json_atomic uses text mode; Windows therefore persists CRLF bytes.
     raw = (json.dumps(expected, indent=2, sort_keys=True) + "\n").encode()
     return raw.replace(b"\n", b"\r\n") if os.name == "nt" else raw
 
@@ -728,6 +745,7 @@ def test_sidecar_write_failure_kills_before_teardown(
 
 
 def test_devin_start_time_probe_raising_oserror(monkeypatch, tmp_path, fake_host) -> None:
+    """A raising probe escapes, the approved behaviour matching ``launch_claude_worker``."""
     fake_host(clock=FakeClock(start=datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)))
     monkeypatch.setattr(uuid, "uuid4", lambda: FIXED_UUID)
     events: list[Any] = []

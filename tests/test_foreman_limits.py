@@ -1,3 +1,16 @@
+"""Structural limits: escalation breaker, unattended limit, verdict (issue #3123).
+
+Design §10/§16. Covers ``foreman/limits.py`` (the three limits and their
+items/events/state transitions), the ``forced_arming`` gate in
+``apply_checks._arm_or_raise``, the WILD CARD/CRICKET display spellings,
+the five heartbeat alarm evaluators in ``heartbeat_alarms_fleet``, and the
+per-foreman doctor check. Pass-level wiring (``foreman_pass_completed``,
+notify after a failed Turn, the ``--dry-run`` gate) lives in the sibling
+``tests/test_foreman_limits_pass.py``. Shared world builders live in
+``tests/_foreman_pass_fixtures.py``; apply-side helpers mirror
+``tests/test_foreman_apply.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -34,6 +47,7 @@ from charlie_work.foreman.state import (
 from charlie_work.foreman_config import ForemanBreakerConfig
 from charlie_work.local_issues import LocalFileGitHub
 
+# A small breaker so tests need three finished issues, not ten.
 _BREAKER = ForemanBreakerConfig(sample=3, baseline_sample=5, ratio=1.5)
 
 REPO = REPO_KEY
@@ -52,6 +66,7 @@ def _item(world: _World, item_id: str) -> f_items.Item:
 
 
 def _trip_breaker(world: _World) -> ForemanState:
+    """Seed a full escalated sample plus a calm baseline, then evaluate."""
     _patch_state(world, issues=_authored(20, 21, 22))
     _finish(
         world,
@@ -65,6 +80,11 @@ def _trip_breaker(world: _World) -> ForemanState:
         (34, "human_needed"),
     )
     return _eval(world)
+
+
+# ---------------------------------------------------------------------------
+# Escalation breaker
+# ---------------------------------------------------------------------------
 
 
 def test_breaker_trips_degrades_and_raises_item(
@@ -90,6 +110,7 @@ def test_breaker_quiet_under_threshold(
 ) -> None:
     world = _world(tmp_path, wt_scratch, monkeypatch)
     _patch_state(world, issues=_authored(20, 21, 22))
+    # Foreman rate 1/3 vs baseline 2/5: 0.33 <= 1.5 * 0.4 — no trip.
     _finish(
         world,
         (20, "human_needed"),
@@ -137,6 +158,7 @@ def test_breaker_recovers_when_rate_falls(
     world = _world(tmp_path, wt_scratch, monkeypatch)
     assert "breaker" in _trip_breaker(world).degraded_reasons
 
+    # Three new done finishes push the escalated ones out of the sample.
     _patch_state(world, issues=_authored(20, 21, 22, 23, 24, 25))
     _finish(world, (23, "done"), (24, "done"), (25, "done"))
     state = _eval(world)
@@ -160,15 +182,19 @@ def test_breaker_answer_acknowledges_sample(
     )
     assert answered.ok, answered.error
 
+    # Still over the threshold, but the operator resolved the item: the
+    # breaker recovers and acknowledges *this* sample.
     state = _eval(world)
     assert "breaker" not in state.degraded_reasons
     assert state.breaker_ack_sample
     recovered = _events(world, flimits.EVENT_BREAKER_RECOVERED)
     assert recovered[-1]["via"] == "item_resolved"
 
+    # The acknowledgement holds while the same sample holds — no re-trip.
     _eval(world)
     assert len(_events(world, flimits.EVENT_BREAKER_TRIPPED)) == 1
 
+    # A new finished foreman issue changes the sample — the breaker re-trips.
     _patch_state(world, issues=_authored(20, 21, 22, 23))
     _finish(world, (23, "human_needed"))
     _eval(world)
@@ -178,6 +204,12 @@ def test_breaker_answer_acknowledges_sample(
 def test_breaker_reraises_item_when_trip_create_failed(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A failed create_item at trip time must not strand a degraded foreman.
+
+    The item is the only operator-facing path back, so the next pass
+    re-raises it while the breaker still holds — mirroring the verdict's
+    forced-arming re-raise.
+    """
     world = _world(tmp_path, wt_scratch, monkeypatch)
     real_create = f_items.create_item
     monkeypatch.setattr(f_items, "create_item", lambda *a, **k: f_items.Result(error="disk full"))
@@ -199,6 +231,13 @@ def test_breaker_reraises_item_when_trip_create_failed(
 def test_baseline_excludes_foreman_labeled_snapshot_issues(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Tracked issues are owned too — the baseline must not count them.
+
+    The seeded snapshot carries 13 under ``foreman:g1`` (tracked — the
+    operator labeled it; it is in no register) and 15 under
+    ``foreman:other``. Finished, both still stay out of the "no foreman
+    owns" baseline the escalation rate is computed against.
+    """
     world = _world(tmp_path, wt_scratch, monkeypatch)
     _patch_state(world, issues=_authored(20, 21, 22))
     _finish(
@@ -227,6 +266,7 @@ def test_baseline_excludes_foreman_labeled_snapshot_issues(
 def test_breaker_reason_is_independent_of_unattended(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Clearing the breaker must not clear a concurrent unattended cause."""
     world = _world(tmp_path, wt_scratch, monkeypatch)
     stale = f_items.create_item(
         world.foreman_root,
@@ -244,8 +284,14 @@ def test_breaker_reason_is_independent_of_unattended(
     _finish(world, (23, "done"), (24, "done"), (25, "done"))
     state = _eval(world)
 
+    # The breaker recovered; the stale decision item still holds degraded.
     assert state.degraded_reasons == ("unattended",)
     assert state.state == "degraded"
+
+
+# ---------------------------------------------------------------------------
+# Unattended limit
+# ---------------------------------------------------------------------------
 
 
 def test_unattended_limit_degrades_on_stale_decision(
@@ -302,9 +348,12 @@ def test_unattended_ignores_fresh_and_non_decision_items(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _world(tmp_path, wt_scratch, monkeypatch)
+    # The seeded world already has an open decision item from 2026-11-20
+    # (5 days, inside the 7-day bound) — nothing stale, no degrade.
     state = _eval(world)
     assert "unattended" not in state.degraded_reasons
 
+    # An old *report* item is not a decision — still no degrade.
     report = f_items.create_item(
         world.foreman_root,
         kind="report",
@@ -316,7 +365,13 @@ def test_unattended_ignores_fresh_and_non_decision_items(
     assert "unattended" not in state.degraded_reasons
 
 
+# ---------------------------------------------------------------------------
+# Verdict (design §16)
+# ---------------------------------------------------------------------------
+
+
 def _verdict_world(world: _World, outcomes: list[str]) -> None:
+    """20 authored issues finished with the given terminal states, plus a done baseline."""
     numbers = list(range(20, 20 + len(outcomes)))
     _patch_state(world, issues=_authored(*numbers))
     _finish(world, *zip(numbers, outcomes))
@@ -346,6 +401,7 @@ def test_verdict_due_by_age_before_twenty_issues(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world = _world(tmp_path, wt_scratch, monkeypatch)
+    # A first Turn older than 14 days makes the verdict due with <20 issues.
     world.current_ts = "2026-11-01T00:00:00Z"
     instrumentation.log_event(
         f_paths.state_path(world.foreman_root),
@@ -378,6 +434,7 @@ def test_verdict_miss_forces_propose_and_retune_item(
     item = _item(world, state.verdict_item_id)
     assert item.kind == "decision" and "retire" in (item.question or "").lower()
 
+    # Answering the retune item clears the forced arming (design §16's path back).
     answered = f_items.answer_item(
         world.foreman_root, state.verdict_item_id, choice=0, answered_at="2026-11-25T11:30:00Z"
     )
@@ -392,6 +449,7 @@ def test_verdict_token_leg_fails_on_foreman_heavy_spend(
 ) -> None:
     world = _world(tmp_path, wt_scratch, monkeypatch)
     _verdict_world(world, ["done"] * 20)
+    # Worker tokens: 100 against issue 20; foreman Turns: 30 — over the 25% cap.
     sessions = layout.sessions_dir_default(world.state_root)
     sessions.mkdir(parents=True, exist_ok=True)
     (sessions / "issue-20.events.jsonl").write_text(
@@ -418,8 +476,11 @@ def test_verdict_token_leg_fails_on_foreman_heavy_spend(
 def test_verdict_token_leg_counts_ledger_sessions(
     tmp_path: Path, wt_scratch: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """The api-budget session ledger feeds the token leg too (issue #480)."""
     world = _world(tmp_path, wt_scratch, monkeypatch)
     _verdict_world(world, ["done"] * 20)
+    # Ledger sessions: 100 tokens against authored issue 20; 999 against an
+    # issue the foreman never authored — only the authored session counts.
     ledger = {
         "version": 1,
         "days": {},
@@ -500,6 +561,11 @@ def test_verdict_not_raised_twice(
     assert len(_events(world, flimits.EVENT_VERDICT)) == 1
 
 
+# ---------------------------------------------------------------------------
+# forced_arming gate in apply_checks._arm_or_raise
+# ---------------------------------------------------------------------------
+
+
 def _apply_setup(tmp_path: Path, state: ForemanState) -> tuple[Path, LocalFileGitHub, Charter]:
     froot = tmp_path / "foremen" / "pepe"
     froot.mkdir(parents=True)
@@ -554,6 +620,11 @@ def test_forced_arming_files_unarmed_with_propose_reason(tmp_path: Path) -> None
     assert len(arming_items) == 1
 
 
+# ---------------------------------------------------------------------------
+# Display spellings
+# ---------------------------------------------------------------------------
+
+
 def test_display_state_spellings() -> None:
     assert display_state("active") == "active"
     assert display_state("faulted") == "faulted"
@@ -561,6 +632,11 @@ def test_display_state_spellings() -> None:
     assert display_state("degraded", ("unattended",)) == "CRICKET"
     assert display_state("degraded", ("breaker", "unattended")) == "WILD CARD"
     assert display_state("degraded") == "CRICKET"
+
+
+# ---------------------------------------------------------------------------
+# Heartbeat alarm evaluators (heartbeat_alarms_foreman)
+# ---------------------------------------------------------------------------
 
 
 def test_alarm_turn_tokens_spikes_and_quiet() -> None:
@@ -591,6 +667,7 @@ def test_alarm_breaker_and_state() -> None:
     assert haff.eval_foreman_breaker("g1", ("unattended",)).severity == "ok"
     assert haff.eval_foreman_state("g1", "faulted", ()).severity == "anomaly"
     assert haff.eval_foreman_state("g1", "degraded", ("unattended",)).severity == "warn"
+    # Breaker-tripped degraded is the breaker alarm's job, not a second finding.
     assert haff.eval_foreman_state("g1", "degraded", ("breaker",)).severity == "ok"
     assert haff.eval_foreman_state("g1", "active", ()).severity == "ok"
 
@@ -604,6 +681,11 @@ def test_alarm_pass_freshness() -> None:
     assert never.severity == "anomaly"
     bad = haff.eval_foreman_pass_freshness("not-a-ts", 5, NOW)
     assert bad.severity == "anomaly"
+
+
+# ---------------------------------------------------------------------------
+# doctor _check_foremen
+# ---------------------------------------------------------------------------
 
 
 def _doctor_fleet(tmp_path: Path, *, charter: str, state: dict, items: dict | None) -> Path:

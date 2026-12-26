@@ -1,3 +1,12 @@
+"""Tests for the infra-blocked config section (issue #1383).
+
+Extracted from ``tests/test_config.py`` as part of the attachment-contracts
+ratchet remedy (issue #1616): ``test_config.py`` exceeded its baselined
+ceiling, and the infra-blocked validation test family -- added by #1421 but
+not captured by the stale baseline -- is a coherent group that belongs in its
+own module alongside the config-validation test pattern it follows.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -15,6 +24,9 @@ _IB_HEADER = "auto_merge:\n  required_checks: [Tests passed]\n  infra_blocked:\n
 
 
 def test_load_config_infra_blocked_defaults_when_absent(tmp_path: Path) -> None:
+    """An absent infra_blocked section yields InfraBlockedConfig's documented
+    defaults -- no silent zero/None, matching the sibling
+    stale_checks default-fallback shape."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,
@@ -93,6 +105,8 @@ def test_load_config_infra_blocked_instant_fail_seconds_rejects_non_int(
 def test_load_config_infra_blocked_instant_fail_seconds_rejects_bool(
     tmp_path: Path,
 ) -> None:
+    """YAML boolean true is not a valid integer count (matches the
+    stale_checks_max_retriggers bool-rejection convention)."""
     config_file = tmp_path / "orchestrator.config.yaml"
     _write_config(
         config_file,

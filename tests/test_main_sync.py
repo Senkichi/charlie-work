@@ -1,3 +1,5 @@
+"""sync_repo against real repositories: advance, ref update, skips, events, marker."""
+
 from __future__ import annotations
 
 import json
@@ -12,7 +14,7 @@ from charlie_work.main_sync_config import MainSyncConfig
 from charlie_work.main_sync_state import state_path
 from charlie_work.write_gate import WriteGate
 
-NOW = 1_800_000_000.0
+NOW = 1_800_000_000.0  # 2027-01-15 UTC
 REPO = "owner/repo"
 
 
@@ -90,7 +92,7 @@ def test_overlapping_dirty_file_blocks_and_dedupes(tmp_path: Path) -> None:
     assert (first.outcome, first.reason, first.paths) == ("skipped", "blocked", ("README.md",))
     assert second.reason == "blocked"
     assert repos.head() == seed
-    [event] = _events(tmp_path, "main_sync_skipped")
+    [event] = _events(tmp_path, "main_sync_skipped")  # once per sha pair, not per pass
     assert event["payload"]["paths"] == ["README.md"]
 
 
@@ -151,8 +153,8 @@ def test_ref_only_update_on_feature_branch(tmp_path: Path) -> None:
 
     assert (result.outcome, result.ref_only) == ("advanced", True)
     assert git(repos.clone, "rev-parse", "refs/heads/main") == tip
-    assert repos.head() == seed
-    assert _marker(repos) is None
+    assert repos.head() == seed  # working tree untouched
+    assert _marker(repos) is None  # files on disk did not change
     [event] = _events(tmp_path, "main_sync_advanced")
     assert event["payload"]["ref_only"] is True
 
@@ -182,7 +184,7 @@ def test_dry_run_touches_nothing(tmp_path: Path) -> None:
     repos = make_sync_repos(tmp_path)
     seed = repos.head()
     tip = repos.push_commit("a.txt", "a\n")
-    repos.fetch()
+    repos.fetch()  # dry run never fetches; classify sees the tracking ref as it is
 
     result = sync_repo(_ctx(tmp_path, repos.clone, dry_run=True))
 

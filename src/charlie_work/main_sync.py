@@ -1,3 +1,15 @@
+"""Keep each registered repo's local default branch on ``origin`` (docs/specs/main-sync.md).
+
+Once per full supervisor pass, ``run_main_sync_pass`` walks ``fleet.json`` -- minus the
+supervisor's own checkout, which ``self_deploy`` owns -- fetches each repo's default
+branch and lets ``main_sync_classify.classify`` pick one action: fast-forward the
+primary checkout, move the ref when another branch is checked out, or skip and say why.
+A repo may declare ``main_sync.post_sync_command``; an advance whose range touches
+``post_sync_when_paths`` stands only if that command exits 0, and is otherwise rolled
+back with ``git reset --keep``. Events go through a per-repo ``WriteGate``, so a dry
+run writes nothing. Nothing here raises to the supervisor.
+"""
+
 from __future__ import annotations
 
 import logging
@@ -50,6 +62,14 @@ _PRINTED_OUTCOMES = frozenset({"advanced", "deferred", "failed", "previewed"})
 
 @dataclass(frozen=True)
 class RepoSyncResult:
+    """One repo's outcome this pass.
+
+    ``outcome``: ``up_to_date``, ``advanced``, ``skipped``, ``waiting`` (inside a
+    post_sync back-off window), ``deferred``, ``failed`` or ``previewed`` (dry run;
+    ``reason`` is the action it would take). ``alarm`` names an alarm raised this
+    pass; ``recovered`` marks a success that cleared an earlier alarm.
+    """
+
     repo: str
     outcome: str
     reason: str | None = None
@@ -68,7 +88,7 @@ class SyncContext:
     repo_root: Path
     config: MainSyncConfig
     fleet_dir: Path
-    now: float
+    now: float  # wall-clock epoch seconds
     write_gate: WriteGate
 
     @property
@@ -80,6 +100,7 @@ Outcome = tuple[RepoSyncResult, RepoSyncState]
 
 
 def sync_repo(ctx: SyncContext) -> RepoSyncResult:
+    """Sync one repo and persist its counters (never under dry run)."""
     loaded = load_sync_state(ctx.fleet_dir, ctx.repo)
     result, state = _sync(ctx, replace(loaded, budget_skipped=False))
     if not ctx.dry_run and state != loaded:
@@ -125,6 +146,7 @@ def _sync(ctx: SyncContext, state: RepoSyncState) -> Outcome:
 
 
 def _success(state: RepoSyncState, result: RepoSyncResult) -> Outcome:
+    """A success clears every counter; clearing an alarm makes it a recovery."""
     return replace(result, recovered=state.alarmed), RepoSyncState()
 
 
@@ -192,6 +214,7 @@ def _advance(ctx: SyncContext, state: RepoSyncState, snap: CheckoutState) -> Out
 
 
 def _final_advance(ctx: SyncContext, start: str, end: str) -> RepoSyncResult:
+    """The working tree now sits at ``end`` for good: write the marker, log the event."""
     result = RepoSyncResult(ctx.repo, "advanced", None, start, end)
     write_marker(ctx, start, end)
     emit_advanced(ctx, result, commits=git.count_commits(ctx.repo_root, start, end))
@@ -199,6 +222,7 @@ def _final_advance(ctx: SyncContext, start: str, end: str) -> RepoSyncResult:
 
 
 def _settle(ctx: SyncContext, start: str, landed: str) -> None:
+    """Record a partial fast-forward that stands while its remainder waits."""
     if landed != start:
         _final_advance(ctx, start, landed)
 
@@ -214,7 +238,7 @@ def _roll_back(
     tail = _tail(ran)
     if not git.reset_keep(ctx.repo_root, landed).ok:
         emit_rollback_refused(ctx, landed, target, tail)
-        write_marker(ctx, start, target)
+        write_marker(ctx, start, target)  # the tree stays at target; sessions must hear it
         alarm = raise_alarm(
             ctx, "rollback_refused", f"post_sync failed; reset --keep {landed} refused"
         )
@@ -265,7 +289,7 @@ def _tail(result: RunResult) -> str:
 @dataclass(frozen=True)
 class MainSyncPassResult:
     results: tuple[RepoSyncResult, ...] = ()
-    skipped_repos: tuple[str, ...] = ()
+    skipped_repos: tuple[str, ...] = ()  # registry entries the walker could not resolve
     dry_run: bool = False
 
 
@@ -278,6 +302,7 @@ def run_main_sync_pass(
     wall_clock: Callable[[], float] = time.time,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> MainSyncPassResult:
+    """One main-sync step over the whole registry. Never raises."""
     try:
         return _run_pass(
             fleet_dir_override, exclude_root, dry_run, budget_seconds, wall_clock, monotonic
@@ -299,7 +324,7 @@ def _run_pass(
     unresolved: list[str] = []
     contexts = list(_iter_registered_repo_contexts(fleet_dir_override, unresolved))
     states = {name: load_sync_state(fleet_dir, name) for name, *_ in contexts}
-    contexts.sort(key=lambda c: not states[c[0]].budget_skipped)
+    contexts.sort(key=lambda c: not states[c[0]].budget_skipped)  # stable: skipped go first
     excluded = _norm(exclude_root)
     deadline = monotonic() + budget_seconds
     results: list[RepoSyncResult] = []
@@ -340,6 +365,7 @@ def _span(result: RepoSyncResult) -> str:
 
 
 def format_pass_lines(result: MainSyncPassResult) -> tuple[str, ...]:
+    """Operator lines: advances, deferrals, failures, previews, alarms, budget skips."""
     lines = []
     for r in result.results:
         printed = r.outcome in _PRINTED_OUTCOMES or r.reason == "budget_exhausted"
@@ -358,6 +384,8 @@ def format_pass_lines(result: MainSyncPassResult) -> tuple[str, ...]:
 
 
 def health_entries(result: MainSyncPassResult) -> tuple[AttentionEntry, ...]:
+    """ERROR per alarm raised this pass; OK for a success that cleared one, so the fleet
+    health baseline does not latch ERROR (#817). Nothing under dry run."""
     if result.dry_run:
         return ()
     entries = []

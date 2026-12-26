@@ -1,9 +1,26 @@
+"""Observable contracts the ADR-0006 migration had to keep (gt-design M1).
+
+Each case drives a real ``GitHub`` over scripted adapters (``make_github``):
+the dry-run returns, the error text downstream matchers read, and the
+pending / no-checks / absent-label outcomes. Nothing touches the network,
+``gh`` or the host clock.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
 
-from _fake_transport import FakeAdapter, check_run, checks_reply, graphql_failure, make_github, ok
+from _fake_transport import (
+    FakeAdapter,
+    check_run,
+    checks_reply,
+    graphql_failure,
+    make_github,
+    ok,
+    send_via_guard,
+)
 from charlie_work import github as github_module
+from charlie_work.github_transport import RestRequest
 from charlie_work.workflow import _is_rerun_already_running_error
 
 
@@ -68,7 +85,7 @@ def test_a_graphql_error_renders_as_the_api_message(tmp_path: Path) -> None:
     reply = graphql_failure("Could not resolve to a PullRequest with the number of 9.")
     gh, _http, _ = make_github(tmp_path, http=FakeAdapter("http", [reply]))
 
-    result = gh.run(["pr", "view", "9", "--json", "number"], allow_failure=True)
+    result = gh.pr_merge_state(9)
 
     assert result.ok is False
     assert "Could not resolve to a PullRequest" in result.error
@@ -85,7 +102,9 @@ def test_make_github_default_failure_retries_do_not_wait_on_the_real_clock(
     sleeps: list[float] = []
     monkeypatch.setattr(github_module.time, "sleep", lambda seconds: sleeps.append(seconds))
 
-    result = gh.run(["api", "repos/{owner}/{repo}/issues"], json_output=True)
+    result = send_via_guard(
+        gh, RestRequest.of("GET", "repos/{owner}/{repo}/issues"), json_output=True
+    )
 
     assert result == [{"number": 1}]
     assert len(http.api_requests) == 3

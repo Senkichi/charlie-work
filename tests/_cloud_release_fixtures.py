@@ -1,3 +1,5 @@
+"""Shared pieces of the cloud release tests: session records, a stand-in for the CLI stop, argv."""
+
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -38,6 +40,8 @@ def newer_session_record() -> state.CloudSessionState:
 
 
 class SendRecorder:
+    """Stands in for ``ClaudeCloudRoutine.send``; ``on_send`` runs while the stop is in flight."""
+
     def __init__(self, delivers: bool = True) -> None:
         self.delivers = delivers
         self.on_send: Callable[[], None] | None = None

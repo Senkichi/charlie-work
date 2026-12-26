@@ -1,3 +1,5 @@
+"""Contract tests for named GitHub operations and their test scaffolding."""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -10,6 +12,7 @@ from _fakes_github_ops import NamedOpsFake, OpScript, op_failed, op_ok
 from _github_op_conventions import OP_CONVENTIONS, check_convention
 
 from charlie_work.github import GitHubError, GitHubLike
+from charlie_work.github_transport import Response
 from charlie_work.local_issues import LocalFileGitHub
 from charlie_work.local_no_remote import NO_REMOTE, no_remote_result
 from charlie_work.pass_deadline import PassDeadlineExceeded
@@ -22,6 +25,11 @@ def test_every_named_operation_keeps_its_convention(backend: str, tmp_path: Path
             client, _, _ = make_github(
                 tmp_path,
                 http=FakeAdapter("http", [ok({"message": "Not Found"}, status=404)]),
+                gh=FakeAdapter(
+                    "gh",
+                    [Response(0, (), "scripted failure", "gh", returncode=1)],
+                    token="tok-1",
+                ),
             )
         elif backend == "local":
             client = LocalFileGitHub(repo_root=tmp_path, issues_dir=tmp_path / "issues")
@@ -118,8 +126,9 @@ def test_named_ops_fake_builds_its_script_lazily() -> None:
 def test_no_remote_answers_match_local_file_github_run(tmp_path: Path) -> None:
     local = LocalFileGitHub(repo_root=tmp_path, issues_dir=tmp_path / "issues")
 
-    assert local.run([], allow_failure=True) == no_remote_result()
+    assert not hasattr(local, "run")
+    assert local.ci_fleet_client().run([], allow_failure=True) == no_remote_result()
     with pytest.raises(GitHubError) as excinfo:
-        local.run(["api", "x"])
+        local.ci_fleet_client().run(["api", "x"])
     assert str(excinfo.value) == f"{NO_REMOTE} (gh api x)"
     assert local.pr_close(1) == no_remote_result()

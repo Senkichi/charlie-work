@@ -1,3 +1,11 @@
+"""Issue #2125: the local merge gate reuses a passing suite result for the same
+(head, base) pair instead of rerunning a 25-35 minute suite.
+
+Unit tests pin ``reusable_gate_result``'s fail-closed contract; the integration
+tests drive the real gate through ``_local_merge_approved`` with a real git repo
+and real runner processes.
+"""
+
 from __future__ import annotations
 
 import json
@@ -110,6 +118,11 @@ def test_absent_result_and_empty_shas_are_a_miss(tmp_path: Path) -> None:
     assert _reusable(paths, head=HEAD, base=None) is None
 
 
+# ---------------------------------------------------------------------------
+# Integration: the real gate
+# ---------------------------------------------------------------------------
+
+
 @pytest.fixture
 def lane_repo() -> Path:
     return Path(tempfile.mkdtemp(prefix="cw-gate-reuse-"))
@@ -193,7 +206,17 @@ def test_truncated_prior_result_reruns_and_is_never_a_pass(lane_repo: Path) -> N
         _kill_claimed_gate(app, 7)
 
 
+# ---------------------------------------------------------------------------
+# Test impact selection: the gate's suite runs inside ``ci-fleet test``
+# ---------------------------------------------------------------------------
+
+
 def _use_selection(monkeypatch: pytest.MonkeyPatch, *, window_met: bool) -> None:
+    """The interpreter stands in for ``ci-fleet``; the shadow window is fixed.
+
+    The launched ``python test --repo ...`` exits at once (no file ``test``),
+    which is all these tests need: they read the launch record, not the run.
+    """
     monkeypatch.setattr(selection_wrapper, "ci_fleet_executable", lambda: Path(sys.executable))
     monkeypatch.setattr(
         selection_wrapper, "shadow_window_met", lambda exe, repo, *, cwd: window_met
@@ -274,6 +297,7 @@ def test_a_disabled_repo_runs_unwrapped_with_an_info_event(lane_repo: Path, monk
 def test_turning_selection_on_reruns_instead_of_reusing(
     lane_repo: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """A pass of the unwrapped suite is not a pass of the wrapped one: same pair, new argv."""
     _init_repo(lane_repo)
     issues_dir = lane_repo / "docs" / "issues"
     head = _make_branch(lane_repo, "agent/issue-7-x", "a.py", "a = 1\n")

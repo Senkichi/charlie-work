@@ -1,16 +1,38 @@
+"""Local git probe readings against real repositories and runner faults."""
+
 from __future__ import annotations
 
 import dataclasses
 import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
 from pathlib import Path
+from types import ModuleType
 
 import pytest
 
+import _git_templates
+import charlie_work.local_lane as local_lane
+import charlie_work.main_ci_reclaim as main_ci_reclaim
+import charlie_work.main_sync_git as main_sync_git
 import charlie_work.subprocess_runner as subprocess_runner
-from _git_probe_faults import EXIT_128, SPAWN_ERROR, TIMEOUT, matches
-from _worktree_fixtures import _git, _init_repo, _seed_diverged_branch
+import charlie_work.worktree as worktree
+from _git_probe_arrangements import (
+    _ANCESTRY_ARRANGEMENTS,
+    _ancestry_arrangement,
+    _clone_with_diverged_tip,
+)
+from _git_probe_faults import (
+    EXIT_128,
+    PROBE_ARGV_PREFIXES,
+    SPAWN_ERROR,
+    TIMEOUT,
+    fault_operation,
+    matches,
+)
+from _worktree_fixtures import _clone_repo, _git, _init_repo, _seed_diverged_branch
 from charlie_work import git_probes
-from charlie_work.git_probes import Answer, CommitCount, ProbeFailure, RefTip, Tri
+from charlie_work.git_probes import Answer, CommitCount, DirtyPaths, ProbeFailure, RefTip, Tri
 from charlie_work.subprocess_runner import RunResult, run_captured
 
 
@@ -95,6 +117,73 @@ def test_ref_tip_reading(arrangement: str, tmp_path: Path) -> None:
         if arrangement == "timeout":
             assert reading.failure.timed_out is True
             assert reading.failure.error_text == "command timed out after 60s"
+
+
+def test_is_confirmed_missing_ref_true_for_quiet_verify_miss(tmp_path: Path) -> None:
+    result = RunResult(returncode=1, stdout="", stderr="", error="command exited 1")
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.absent is True
+
+
+def test_is_confirmed_missing_ref_false_for_git_error_exit_128(tmp_path: Path) -> None:
+    result = RunResult(
+        returncode=128,
+        stdout="",
+        stderr="fatal: not a git repository (or any of the parent directories): .git",
+        error="command exited 128",
+    )
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.absent is False
+
+
+def test_is_confirmed_missing_ref_false_for_timeout(tmp_path: Path) -> None:
+    result = RunResult(
+        returncode=None,
+        stdout="",
+        stderr="",
+        timed_out=True,
+        error="command timed out after 60s",
+    )
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.absent is False
+
+
+def test_is_confirmed_missing_ref_false_for_missing_git_binary(tmp_path: Path) -> None:
+    result = RunResult(
+        returncode=None,
+        stdout="",
+        stderr="",
+        error="[WinError 2] The system cannot find the file specified",
+    )
+
+    reading = git_probes.ref_tip(
+        tmp_path,
+        "agent/x",
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: result),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.absent is False
 
 
 @pytest.mark.parametrize("ref", ["a" * 40, "bad..ref"], ids=["40_hex", "bad_ref"])
@@ -258,6 +347,124 @@ def test_count_commits_reading(tmp_path: Path) -> None:
     assert failed.failure.stage == "rev_list"
 
 
+def test_dirty_paths_tracked_edit(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    (repo / "README.md").write_text("edited\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("README.md",)
+
+
+def test_dirty_paths_rename_reports_the_current_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    _git(repo, "mv", "README.md", "renamed.md")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("renamed.md",)
+
+
+def test_dirty_paths_nested_untracked_file(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    nested = repo / "a" / "b"
+    nested.mkdir(parents=True)
+    (nested / "c.txt").write_text("nested\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("a/b/c.txt",)
+
+
+def test_dirty_paths_dot_prefixed_path(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    hidden = repo / ".hidden"
+    hidden.write_text("original\n", encoding="utf-8")
+    _git(repo, "add", ".hidden")
+    _git(repo, "commit", "-m", "track hidden")
+    hidden.write_text("edited\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo)
+
+    assert reading.inconclusive is False
+    assert reading.paths == (".hidden",)
+
+
+def test_dirty_paths_ignore_drops_matched_paths(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    scaffold = repo / "scaffold"
+    scaffold.mkdir()
+    (scaffold / "injected.txt").write_text("scaffold\n", encoding="utf-8")
+    (repo / "worker.txt").write_text("worker\n", encoding="utf-8")
+
+    reading = git_probes.dirty_paths(repo, ignore=lambda path: path.startswith("scaffold/"))
+
+    assert reading.inconclusive is False
+    assert reading.paths == ("worker.txt",)
+
+
+def test_dirty_paths_runner_failure_is_inconclusive_never_clean(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+
+    reading = git_probes.dirty_paths(
+        repo,
+        via=git_probes.GitExec(run=lambda command, *, cwd, timeout_seconds: EXIT_128),
+    )
+
+    assert reading.inconclusive is True
+    assert reading.paths == ()
+    assert reading.failure is not None
+    assert reading.failure.stage == "status"
+
+
+def test_dirty_paths_argv_and_timeout(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    _init_repo(repo)
+    calls: list[tuple[list[str], dict[str, object]]] = []
+
+    def fake(command: list[str], **kwargs: object) -> RunResult:
+        calls.append((list(command), dict(kwargs)))
+        return RunResult(returncode=0, stdout="", stderr="")
+
+    via = git_probes.GitExec(run=fake, local_seconds=17)
+    reading = git_probes.dirty_paths(repo, via=via)
+
+    assert reading.inconclusive is False
+    assert calls == [
+        (
+            [
+                "git",
+                "-c",
+                "core.quotePath=off",
+                "status",
+                "--porcelain=v2",
+                "-z",
+                "--untracked-files=all",
+            ],
+            {"cwd": repo, "timeout_seconds": 17},
+        )
+    ]
+
+
+def test_dirty_paths_result_refuses_bool() -> None:
+    with pytest.raises(TypeError):
+        bool(DirtyPaths())
+
+
+def test_dirty_paths_rejects_paths_with_a_failure() -> None:
+    with pytest.raises(ValueError):
+        DirtyPaths(paths=("worker.txt",), failure=_failure("status"))
+
+
 def test_results_refuse_bool() -> None:
     with pytest.raises(TypeError):
         bool(Answer(Tri.NO))
@@ -343,3 +550,104 @@ def test_probe_argv_matches_fault_table(tmp_path: Path) -> None:
     assert matches("merge_base", calls[3])
     assert matches("rev_list_count", calls[4])
     assert matches("rev_list_count", calls[5])
+
+
+@dataclass(frozen=True)
+class _AncestrySite:
+    module: ModuleType
+    ask: Callable[[Path, str, str], bool]
+
+
+_ANCESTRY_SITES = (
+    _AncestrySite(worktree, worktree._is_ancestor),
+    _AncestrySite(local_lane, local_lane.is_ancestor),
+    _AncestrySite(main_sync_git, main_sync_git.is_ancestor),
+    _AncestrySite(main_ci_reclaim, main_ci_reclaim._is_strict_ancestor),
+)
+
+_ANCESTRY_SITE_IDS = [
+    "worktree_is_ancestor",
+    "local_lane_is_ancestor",
+    "main_sync_git_is_ancestor",
+    "main_ci_reclaim_is_strict_ancestor",
+]
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _warm_bare_clone_git_templates(
+    tmp_path_factory: pytest.TempPathFactory,
+) -> _git_templates.EnvKey | None:
+    if not _git_templates.reuse_enabled():
+        return None
+    with pytest.MonkeyPatch.context() as mp:
+        for key, value in _git_templates.GIT_CONFIG_ENV.items():
+            mp.setenv(key, value)
+        root = tmp_path_factory.mktemp("bare-clone-template-warmup")
+        remote = root / "remote.git"
+        _init_repo(remote, bare=True)
+        _clone_repo(remote, root / "repo")
+        if _git_templates._REGISTRY.lookup("bare") is None:
+            return None
+        if _git_templates._REGISTRY.lookup("clone-of-bare") is None:
+            return None
+        return _git_templates.env_fingerprint()
+
+
+@pytest.mark.skipif(
+    not _git_templates.reuse_enabled(),
+    reason="CI_FLEET_TEST_REUSE=off forces the fresh path; there is no template to pin",
+)
+def test_bare_clone_templates_stay_warm_in_probe_arrangement(
+    _warm_bare_clone_git_templates: _git_templates.EnvKey | None, tmp_path: Path
+) -> None:
+    warmed_env = _warm_bare_clone_git_templates
+    assert warmed_env is not None, (
+        "module setup did not leave the bare/clone templates registered "
+        "(warm-up missing or its build fell back to the fresh path)"
+    )
+    assert warmed_env == _git_templates.env_fingerprint(), (
+        "module warm-up ran under a different env fingerprint than the call "
+        "phase; its templates can never be looked up"
+    )
+    registry = _git_templates._REGISTRY
+    keys_before = set(registry._templates)
+    bare_before = registry.materialized["bare"]
+    clone_before = registry.materialized["clone-of-bare"]
+
+    remote = tmp_path / "remote.git"
+    _init_repo(remote, bare=True)
+    repo = tmp_path / "repo"
+    _clone_repo(remote, repo)
+
+    assert registry.materialized["bare"] == bare_before + 1
+    assert registry.materialized["clone-of-bare"] == clone_before + 1
+    assert set(registry._templates) == keys_before
+
+
+@pytest.mark.parametrize("arrangement", _ANCESTRY_ARRANGEMENTS, ids=_ANCESTRY_ARRANGEMENTS)
+@pytest.mark.parametrize("site", _ANCESTRY_SITES, ids=_ANCESTRY_SITE_IDS)
+def test_ancestry_helper_reading(
+    site: _AncestrySite,
+    arrangement: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, base, tip = _clone_with_diverged_tip(tmp_path)
+    empty = tmp_path / "empty"
+    empty.mkdir()
+    if arrangement == "timeout":
+        fault_operation(monkeypatch, site.module, "is_ancestor", TIMEOUT)
+    cwd, ancestor, descendant = _ancestry_arrangement(arrangement, repo, base, tip, empty)
+
+    reading = site.ask(cwd, ancestor, descendant)
+
+    if arrangement == "base_then_tip":
+        assert reading is True
+    else:
+        assert reading is False
+
+
+def test_fault_table_prefixes() -> None:
+    assert matches("merge_base", ["git", "merge-base", "--is-ancestor", "a", "b"]) is False
+    assert matches("merge_base", ["git", "merge-base", "a", "b"]) is True
+    assert all(prefix[0] == "git" for prefix in PROBE_ARGV_PREFIXES.values())

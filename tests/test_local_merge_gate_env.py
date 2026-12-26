@@ -1,3 +1,16 @@
+"""Issue #2795: the local merge gate's suite launch env omits provider keys.
+
+The gate env is built by ``env_sanitize.build_local_gate_env``, which copies
+the supervisor's ambient environment (``{**os.environ, ...}``) and is handed
+to ``local_suite_runner.launch_suite_gate``, which executes the PR branch's
+worker-authored test suite. This test drives the real gate launch path for an
+approved record and asserts the env it spawns with lacks the configured
+``api_worker.providers[*].api_key_env`` variable, while a control variable the
+supervisor sets does flow through -- so removing the
+``strip_provider_api_keys`` call inside ``env_sanitize.build_local_gate_env``
+makes it fail.
+"""
+
 from __future__ import annotations
 
 import tempfile
@@ -23,6 +36,7 @@ GATE_CONTROL_ENV = "EXAMPLE_GATE_CONTROL_VAR"
 
 
 def _config_with_provider(repo_root: Path, issues_dir: Path) -> Any:
+    """Lane config carrying one enabled api provider keyed on GATE_KEY_ENV."""
     return _lane_config(
         repo_root,
         issues_dir,
@@ -44,6 +58,8 @@ def _config_with_provider(repo_root: Path, issues_dir: Path) -> Any:
 
 @pytest.fixture
 def lane_repo() -> Path:
+    """Real git repo under the system temp dir (``$GIT_DIR``-path headroom --
+    same fixture shape as ``test_local_merge_gate_async.lane_repo``)."""
     return Path(tempfile.mkdtemp(prefix="cw-gate-env-"))
 
 
@@ -72,6 +88,8 @@ def test_merge_gate_launch_env_lacks_configured_provider_api_key(
         env: dict[str, str] | None = None,
     ) -> SuiteGateLaunch:
         captured["env"] = dict(env or {})
+        # The pid is unallocatable on every OS, so no real suite child and
+        # no kill-tree teardown pressure follow from this fake launch.
         return SuiteGateLaunch(pid=UNALLOCATABLE_PID, process_start_time=None, paths=paths)
 
     monkeypatch.setattr(
@@ -83,4 +101,6 @@ def test_merge_gate_launch_env_lacks_configured_provider_api_key(
     assert GATE_KEY_ENV not in captured["env"], (
         "the gate suite env inherited the configured provider key"
     )
+    # Control: the ambient copy itself works, so the strip above is not
+    # vacuously green because the var never entered the env at all.
     assert captured["env"].get(GATE_CONTROL_ENV) == "control-value"

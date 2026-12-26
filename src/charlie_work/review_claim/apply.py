@@ -1,3 +1,13 @@
+"""The Reviewer dispatch apply shell: claim, launch, and settle.
+
+The shell owns the two-phase dispatch protocol shared by the PR and Local
+paths: pending claims are saved under one state lock, launches run outside
+that lock, and the outcome is settled under a second lock. Everything the two
+paths do differently is supplied as one frozen :class:`DispatchDifferences`
+value. The module deliberately does not import ``charlie_work.workflow``;
+its callers pass the app and the resolved role configuration.
+"""
+
 from __future__ import annotations
 
 import types
@@ -24,17 +34,23 @@ __all__ = [
 
 
 class QuotaConsequence(StrEnum):
+    """What a launch-time throttle or quota tail means on this path."""
+
     REPO_BACKOFF = "repo_backoff"
     LEDGER_ONLY = "ledger_only"
 
 
 class DispatchEventShape(StrEnum):
+    """The path's permanent ``review_dispatch`` Event payload shape."""
+
     PR = "pr"
     LOCAL = "local"
 
 
 @dataclass(frozen=True)
 class DispatchDifferences:
+    """Every way one Reviewer dispatch path differs from the other."""
+
     resolve_head: Callable[[int], tuple[str, str] | str]
     stamp_issue_number: bool
     quota: QuotaConsequence
@@ -47,12 +63,16 @@ class DispatchDifferences:
 
 @dataclass(frozen=True)
 class ReviewSubject:
+    """One PR selected for Reviewer dispatch."""
+
     pr_number: int
     issue_number: int | None
 
 
 @dataclass(frozen=True)
 class DispatchReport:
+    """What one dispatch batch did, as values."""
+
     claimed: tuple[int, ...]
     launched: tuple[Mapping[str, Any], ...]
     failed: tuple[Mapping[str, Any], ...]
@@ -65,6 +85,7 @@ def _claim_subjects(
     role_cfg: Any,
     differences: DispatchDifferences,
 ) -> tuple[dict[int, str], dict[int, int], dict[int, dict[str, Any]]]:
+    """Take pending claims and resolve each launch fact exactly once."""
     subject_numbers = [subject.pr_number for subject in subjects]
     resolved_efforts: dict[int, str] = {}
     resolved_turn_caps: dict[int, int] = {}
@@ -154,6 +175,7 @@ def _settle_subjects(
     quota_hit_error: str | None,
     resolved_round_info: Mapping[int, Mapping[str, Any]],
 ) -> None:
+    """Settle every claim under the second lock and emit the path's Event."""
     with state.state_lock(app.paths.state_file):
         data = state.load_state(app.paths.state_file)
         launched_by_pr = {int(x["pr"]): x for x in launched}
@@ -266,6 +288,12 @@ def run_reviewer_dispatch(
     role_cfg: Any,
     differences: DispatchDifferences,
 ) -> DispatchReport:
+    """Claim, launch, and settle one selected Reviewer batch.
+
+    The caller guarantees that the fleet review lock is realized and clamped
+    and that the pass is not a dry run. Per-PR problems are failure values in
+    the report, never raises, and no Reviewer process is ever waited on here.
+    """
     subjects = tuple(subjects)
     resolved_efforts, resolved_turn_caps, resolved_round_info = _claim_subjects(
         app, subjects, role_cfg, differences

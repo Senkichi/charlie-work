@@ -1,3 +1,5 @@
+"""Tests for the review_checkout_reap sweep (_reap_completed_review_checkouts / _reap_orphaned_review_checkouts in workflow.py), scatter-consolidated out of test_charlie_work.py (#1284) -- review_checkout_reap is the lane's working name, not a literal identifier since the production code has no 1:1 extracted module, following B7's name-the-lane precedent."""
+
 from __future__ import annotations
 
 import json
@@ -17,6 +19,11 @@ from charlie_work.workflow import (
 from charlie_work.write_gate import WriteGate
 
 
+# Issue #1264 (W6 PR2): every WriteGate the tests below construct must carry
+# THAT test's own state_file as state_path -- WriteGate.save_state() writes
+# to self.state_path, not to whatever path a converted function was also
+# given, so a gate built with a different path would silently write to the
+# wrong file while every assertion below keeps reading the real state_file.
 def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
     return WriteGate(dry_run=dry_run, state_path=state_file, repo="charlie-work")
 
@@ -24,6 +31,11 @@ def _wg(state_file: Path, *, dry_run: bool = False) -> WriteGate:
 def test_reap_completed_review_checkouts_removes_checkout_once_reviewer_exited(
     tmp_path: Path,
 ) -> None:
+    """Issue #397: once record_review has recorded a verdict
+    (review_dispatch_completed) and the reviewer's own sidecar process is no
+    longer alive, the isolated review checkout is reaped. Liveness must be
+    checked via the sidecar in reviews_dir (iter_workers), since record_review
+    already cleared state.json's reviewer_pid by this point."""
     from datetime import timedelta
 
     from charlie_work.workflow import _reap_completed_review_checkouts
@@ -39,6 +51,8 @@ def test_reap_completed_review_checkouts_removes_checkout_once_reviewer_exited(
     checkout = create_review_checkout(repo_root, 200, head_sha, reviews_dir=reviews_dir)
     assert checkout.path.exists()
 
+    # A sidecar recording a definitely-dead pid (record_review does not
+    # delete the sidecar itself, only clears state.json's own pid fields).
     reviews_dir.mkdir(parents=True, exist_ok=True)
     sidecar = {
         "issue_number": 200,
@@ -83,6 +97,16 @@ def test_reap_completed_review_checkouts_removes_checkout_once_reviewer_exited(
 def test_reap_completed_review_checkouts_skips_while_reviewer_still_alive(
     tmp_path: Path,
 ) -> None:
+    """A completed-verdict PR whose reviewer sidecar is still alive must NOT
+    have its checkout removed out from under the exiting process.
+
+    Uses this test process's own PID/start-time as the sidecar's recorded
+    identity, so the real (non-monkeypatched) worker_fate.is_alive
+    liveness+identity check reports it genuinely alive — matching how
+    test_count_live_sessions_corroborates_ghost_worker_via_state_json (in
+    test_charlie_work_session_lifecycle.py) proves a "ghost" liveness case
+    elsewhere in this suite.
+    """
     from charlie_work.claude_code import _get_process_start_time
     from charlie_work.workflow import _reap_completed_review_checkouts
     from charlie_work.worktree import create_review_checkout
@@ -141,6 +165,10 @@ def test_reap_completed_review_checkouts_skips_while_reviewer_still_alive(
 def test_reap_orphaned_review_checkouts_clears_merged_pr_dispatch_state(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """Issue #494: the review-dispatch pass must reap checkouts and clear
+    review-dispatch state for PRs that GitHub already reports as MERGED
+    or CLOSED, regardless of the local claim status.
+    """
     from charlie_work.state import empty_state
     from charlie_work.workflow import _reap_orphaned_review_checkouts
 
@@ -210,6 +238,13 @@ def test_reap_orphaned_review_checkouts_clears_merged_pr_dispatch_state(
 def test_reap_orphaned_review_checkouts_defers_while_reviewer_alive(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """Issue #504: a PR merged/closed externally while its reviewer is still
+    alive must not have its review checkout removed or its dispatch claim
+    cleared until the reviewer exits.
+
+    Uses a sidecar in reviews_dir and monkeypatches WorkerView.is_alive to
+    True/False so the test exercises the liveness gate without a real process.
+    """
     from charlie_work.state import empty_state, load_state, save_state
     from charlie_work.workflow import _reap_orphaned_review_checkouts
 
@@ -273,6 +308,7 @@ def test_reap_orphaned_review_checkouts_defers_while_reviewer_alive(
         "charlie_work.stalled_review_reap.remove_review_checkout", fake_remove_review_checkout
     )
 
+    # Live reviewer: defer the reap.
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: True)
     reaped = _reap_orphaned_review_checkouts(
         fake_gh, repo_root, reviews_dir, state_file, config, write_gate=_wg(state_file)
@@ -282,6 +318,7 @@ def test_reap_orphaned_review_checkouts_defers_while_reviewer_alive(
     new_state = load_state(state_file)
     assert new_state["prs"]["100"]["review_dispatch_status"] == "review_dispatch_dispatched"
 
+    # Dead reviewer: proceed with the reap.
     removed_calls.clear()
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: False)
     reaped = _reap_orphaned_review_checkouts(
@@ -298,6 +335,11 @@ def test_reap_orphaned_review_checkouts_defers_while_reviewer_alive(
 def test_reap_orphaned_review_checkouts_reaps_sidecar_stops_stalled_ping_pong(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """Issue observed 07-22: reaping a merged PR's checkout without reaping
+    its dead reviewer sidecar left the sidecar to resurrect as a phantom
+    failed claim on every subsequent stalled sweep, which re-reaped it --
+    an infinite ping-pong. The orphan sweep must delete the sidecar, and a
+    following stalled-sweep pass must then see nothing to reap."""
     from charlie_work.state import empty_state
     from charlie_work.workflow import _reap_orphaned_review_checkouts
 
@@ -362,6 +404,9 @@ def test_reap_orphaned_review_checkouts_reaps_sidecar_stops_stalled_ping_pong(
     assert reaped == [100]
     assert not sidecar_path.exists()
 
+    # A following stalled-sweep pass sees nothing left to reap: the sidecar
+    # is gone (iter_workers yields no worker for PR 100) and the state's
+    # review_dispatch_status is already None -- the ping-pong is dead.
     stalled = _detect_and_handle_stalled_reviews(
         reviews_dir, state_file, config, repo_root, write_gate=_wg(state_file)
     )
@@ -376,6 +421,11 @@ def test_reap_orphaned_review_checkouts_reaps_sidecar_stops_stalled_ping_pong(
 def test_reap_orphaned_review_checkouts_warns_once_and_retries_on_checkout_failure(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """Issue #526: when a merged PR's review checkout cannot be removed, the
+    orphan sweep must not silently discard the failure, must not append a
+    lifecycle-reaped event or claim the PR as reaped, and must emit only one
+    warning per failure episode. A later successful retry clears the marker
+    and records the reap."""
     from charlie_work.state import empty_state
     from charlie_work.workflow import _reap_orphaned_review_checkouts
 
@@ -428,6 +478,7 @@ def test_reap_orphaned_review_checkouts_warns_once_and_retries_on_checkout_failu
     )
     monkeypatch.setattr("charlie_work.worker.WorkerView.is_alive", lambda self: False)
 
+    # First pass: failure is reported once, PR is not claimed as reaped.
     reaped = _reap_orphaned_review_checkouts(
         fake_gh, repo_root, reviews_dir, state_file, config, write_gate=_wg(state_file)
     )
@@ -447,6 +498,7 @@ def test_reap_orphaned_review_checkouts_warns_once_and_retries_on_checkout_failu
     ]
     assert len(warning_events) == 1
 
+    # Second pass: retry without re-emitting the warning.
     reaped = _reap_orphaned_review_checkouts(
         fake_gh, repo_root, reviews_dir, state_file, config, write_gate=_wg(state_file)
     )
@@ -460,6 +512,7 @@ def test_reap_orphaned_review_checkouts_warns_once_and_retries_on_checkout_failu
     ]
     assert len(warning_events) == 1
 
+    # Third pass succeeds: the marker is cleared and the reap is recorded.
     monkeypatch.setattr(
         "charlie_work.stalled_review_reap.remove_review_checkout", lambda *a, **k: True
     )
@@ -467,7 +520,7 @@ def test_reap_orphaned_review_checkouts_warns_once_and_retries_on_checkout_failu
         fake_gh, repo_root, reviews_dir, state_file, config, write_gate=_wg(state_file)
     )
     assert reaped == [100]
-    assert call_count == 2
+    assert call_count == 2  # the lambda does not increment the nested counter
     state_after = load_state(state_file)
     assert state_after["prs"]["100"].get("review_checkout_removal_warned") is None
     assert any(
@@ -475,9 +528,19 @@ def test_reap_orphaned_review_checkouts_warns_once_and_retries_on_checkout_failu
     )
 
 
+# --- Issue #526: error-isolation hardening --------------------------------------
+
+
 def test_reap_orphaned_review_checkouts_overwrites_stale_reviewing_status(
     monkeypatch, tmp_path: Path
 ) -> None:
+    """A closed PR whose status was left as "reviewing" by the review pipeline
+    must have its status overwritten to "closed" by the lifecycle reaper.
+
+    Without this, the unclaimed-stalled sweep re-triggers every pass because
+    it matches ``status is None and pr_state.get("status") == "reviewing"``,
+    causing an infinite ping-pong with the lifecycle reaper.
+    """
     from charlie_work.state import empty_state
     from charlie_work.workflow import _reap_orphaned_review_checkouts
 
@@ -535,6 +598,7 @@ def test_reap_orphaned_review_checkouts_overwrites_stale_reviewing_status(
 def test_reap_orphaned_review_checkouts_aggregates_same_pass_events(
     tmp_path: Path,
 ) -> None:
+    """Issue #525: multiple lifecycle-reaped PRs in one pass become one sweep event."""
     repo_root = tmp_path / "repo"
     repo_root.mkdir()
     reviews_dir = tmp_path / "reviews"

@@ -1,3 +1,12 @@
+"""``memory/*.md``: bounded notes a foreman keeps for itself.
+
+The foreman's own scratchpad — markdown files it can list, read, write, and
+delete. The bounds are deliberately small (32 files, 8 KB each): memory is
+for distilled knowledge that earns its keep across Turns, not an archive.
+Every bound violation or path escape is a refusal value, not an exception —
+the model call gets told "too many memory files" and can act on it.
+"""
+
 from __future__ import annotations
 
 from pathlib import Path
@@ -11,6 +20,7 @@ MAX_MEMORY_BYTES = 8 * 1024
 
 
 def list_memory(foreman_root: Path) -> tuple[str, ...]:
+    """Return the stems of every ``memory/*.md``, sorted."""
     try:
         root = memory_dir(foreman_root)
     except ValueError:
@@ -21,6 +31,7 @@ def list_memory(foreman_root: Path) -> tuple[str, ...]:
 
 
 def read_memory(foreman_root: Path, name: str) -> Result[str]:
+    """Read one memory file by stem or ``*.md`` name."""
     try:
         path = memory_file(foreman_root, name)
     except ValueError as exc:
@@ -34,6 +45,11 @@ def read_memory(foreman_root: Path, name: str) -> Result[str]:
 
 
 def write_memory(foreman_root: Path, name: str, text: str) -> Result[None]:
+    """Write one memory file, enforcing the file-count and size bounds.
+
+    A new file is refused once 32 exist (rewriting an existing file always
+    fits); the body is bounded at 8 KB encoded.
+    """
     try:
         path = memory_file(foreman_root, name)
     except ValueError as exc:
@@ -60,6 +76,7 @@ def write_memory(foreman_root: Path, name: str, text: str) -> Result[None]:
 
 
 def delete_memory(foreman_root: Path, name: str) -> Result[None]:
+    """Delete one memory file; deleting an absent file is a clean no-op."""
     try:
         path = memory_file(foreman_root, name)
     except ValueError as exc:

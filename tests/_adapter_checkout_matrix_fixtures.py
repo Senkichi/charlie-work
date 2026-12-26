@@ -1,3 +1,5 @@
+"""Shared fixtures for the adapter checkout-failure and teardown matrices."""
+
 from __future__ import annotations
 
 import uuid
@@ -20,6 +22,7 @@ NOW = datetime(2026, 1, 2, 3, 4, 5, tzinfo=UTC)
 
 
 def pin_launch_identity(monkeypatch: pytest.MonkeyPatch, fake_host: Any) -> None:
+    """Pin the launch timestamp and session id every matrix case reads."""
     fake_host(clock=FakeClock(start=NOW))
     monkeypatch.setattr(uuid, "uuid4", lambda: FIXED_UUID)
 
@@ -31,6 +34,13 @@ def install_checkout(
     info: Any = None,
     raises: BaseException | None = None,
 ) -> list[tuple]:
+    """Install the four checkout seams on the shared checkout phase.
+
+    ``module`` stays in the signature so the matrix callers keep their shape;
+    one phase patch covers both adapters. The returned list records remover
+    calls as ``(name, args, kwargs)`` in call order. Creator calls either
+    return ``info`` or raise ``raises``.
+    """
     removals: list[tuple] = []
 
     def create(*args: Any, **kwargs: Any) -> Any:
@@ -54,6 +64,7 @@ def install_checkout(
 
 
 def record_launch_events(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
+    """Record emit/write ordering while keeping the real Sidecar write."""
     calls: list[tuple] = []
     real_write = launch_events.write_launch_sidecar
 
@@ -70,6 +81,8 @@ def record_launch_events(monkeypatch: pytest.MonkeyPatch) -> list[tuple]:
 
 
 def forbid_spawn(monkeypatch: pytest.MonkeyPatch, module: ModuleType) -> None:
+    """Fail the test if a pre-spawn failure path unexpectedly reaches Popen."""
+
     def popen(*args: Any, **kwargs: Any) -> Any:
         raise AssertionError("popen_worker reached")
 
@@ -90,6 +103,7 @@ class FakeLiveProcess:
 
 
 def launch(adapter: str, tmp_path: Path, *, mode: str, **overrides: Any) -> Any:
+    """Call the real launch function for one adapter in worker or reviewer mode."""
     if mode not in {"worker", "reviewer"}:
         raise ValueError(f"unknown launch mode {mode!r}")
     repo_root = tmp_path / "repo"

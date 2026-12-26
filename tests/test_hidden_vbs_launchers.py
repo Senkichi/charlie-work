@@ -1,3 +1,14 @@
+"""Structural guards on the hidden VBS launchers under ``scripts/`` (issue #2753).
+
+``wscript.exe`` is a GUI-subsystem host: Task Scheduler's ``LastTaskResult`` is
+whatever the script passes to ``WScript.Quit``. A launcher that calls
+``shell.Run(..., 0, True)`` but never quits with the returned code reports
+success on every tick, even when the wrapped ``.ps1`` failed to start.
+
+The guards scan every ``.vbs`` under ``scripts/`` (by glob, never a fixed list)
+so a new launcher cannot reintroduce the discard silently.
+"""
+
 from __future__ import annotations
 
 import re
@@ -16,6 +27,7 @@ _ASSIGNMENT = re.compile(r"(?P<name>[A-Za-z_]\w*)\s*=")
 
 
 def _strip_comment(line: str) -> str:
+    """Drop a VBS apostrophe comment, leaving quoted string content intact."""
     in_string = False
     for index, char in enumerate(line):
         if char == '"':
@@ -26,6 +38,7 @@ def _strip_comment(line: str) -> str:
 
 
 def _logical_lines(source: str) -> list[str]:
+    """Comment-stripped lines with ``_`` continuations joined."""
     lines: list[str] = []
     pending = ""
     for raw in source.splitlines():
@@ -43,6 +56,7 @@ def _logical_lines(source: str) -> list[str]:
 
 
 def _arguments(call: str) -> list[str]:
+    """Split a call's argument list on top-level commas."""
     arguments: list[str] = []
     current: list[str] = []
     depth = 0
@@ -65,6 +79,7 @@ def _arguments(call: str) -> list[str]:
 
 
 def _call_arguments(line: str, open_paren: int) -> str | None:
+    """Return the text between ``open_paren`` and its matching close paren."""
     depth = 0
     in_string = False
     for index in range(open_paren, len(line)):
@@ -82,6 +97,12 @@ def _call_arguments(line: str, open_paren: int) -> str | None:
 
 
 def _waited_run_calls(source: str) -> list[tuple[str, str]]:
+    """Every ``shell.Run`` call whose wait argument is the literal ``True``.
+
+    Returns ``(prefix, line)`` pairs, where ``prefix`` is the text before the
+    called object -- enough to tell ``WScript.Quit shell.Run(...)`` and
+    ``exitCode = shell.Run(...)`` from a bare statement that discards the code.
+    """
     waited: list[tuple[str, str]] = []
     for line in _logical_lines(source):
         for match in _RUN_CALL.finditer(line):
@@ -102,6 +123,7 @@ def _waited_run_calls(source: str) -> list[tuple[str, str]]:
 
 
 def _discarded_exit_codes(source: str) -> list[str]:
+    """Return the ``shell.Run(..., True)`` lines whose result never reaches Quit."""
     code = "\n".join(_logical_lines(source))
     quit_operands = {match.group("operand").lower() for match in _QUIT_CALL.finditer(code)}
     discarded: list[str] = []
@@ -117,17 +139,20 @@ def _discarded_exit_codes(source: str) -> list[str]:
 
 
 def _vbs_scripts() -> list[Path]:
+    """Every VBS launcher under ``scripts/``, derived by globbing."""
     if not SCRIPTS_DIR.is_dir():
         return []
     return sorted(SCRIPTS_DIR.rglob("*.vbs"))
 
 
 def test_vbs_launchers_are_discovered() -> None:
+    """Positive control for the scan: an empty glob must not make it vacuous."""
     assert _vbs_scripts(), "no scripts/**/*.vbs launchers were found; update this guard"
 
 
 @pytest.mark.parametrize("script", _vbs_scripts(), ids=lambda path: path.name)
 def test_waited_run_propagates_the_child_exit_code(script: Path) -> None:
+    """A launcher that waits for its child must pass the exit code to Quit."""
     source = script.read_text(encoding="utf-8", errors="replace")
     discarded = _discarded_exit_codes(source)
     assert not discarded, (
@@ -144,6 +169,7 @@ def test_waited_run_propagates_the_child_exit_code(script: Path) -> None:
 def test_scan_flags_a_planted_launcher_that_discards_the_exit_code(
     tmp_path: Path,
 ) -> None:
+    """Positive control: a planted discarding launcher must be flagged."""
     planted = tmp_path / "planted-hidden.vbs"
     planted.write_text(
         'Set shell = CreateObject("WScript.Shell")\n'
@@ -158,6 +184,16 @@ def test_scan_flags_a_planted_launcher_that_discards_the_exit_code(
 
 @pytest.fixture
 def _driven_fleet_pass_launcher(tmp_path: Path) -> subprocess.CompletedProcess[str]:
+    """Run the real launcher against the exit-7 stub, recording the outcome.
+
+    Issue #3131 (ledger-regress): the test's ``call`` phase was paying the
+    whole ``cscript -> powershell.exe`` cold-start chain -- real process
+    spawns whose per-run cost is set by the runner host, not by this repo's
+    code (nothing at the attributed SHA touched this path). Charging the
+    drive to setup follows the #2568/#2624/#2636/#3032 precedent; the test
+    body below asserts on the recorded outcome, and the cost stays visible
+    under ``ci-fleet ledger report --section slow-fixtures``.
+    """
     launcher = tmp_path / "fleet-pass-hidden.vbs"
     launcher.write_text(
         (SCRIPTS_DIR / "fleet-pass-hidden.vbs").read_text(encoding="utf-8"),
@@ -181,6 +217,7 @@ def _driven_fleet_pass_launcher(tmp_path: Path) -> subprocess.CompletedProcess[s
 def test_fleet_pass_launcher_returns_the_stub_exit_code(
     _driven_fleet_pass_launcher: subprocess.CompletedProcess[str],
 ) -> None:
+    """The recorded drive's exit code must be the stub's 7 (issue #2753)."""
     completed = _driven_fleet_pass_launcher
 
     assert completed.returncode == 7, (

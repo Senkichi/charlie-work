@@ -1,3 +1,10 @@
+"""Per-repo main-sync counters: skip dedupe, post_sync back-off and alarm latches.
+
+One JSON file per repo under ``<fleet_dir>/main-sync/``, written atomically. A missing,
+unreadable or mistyped file loads as a fresh state, so a bad file costs at most one
+repeated event, never a crash (docs/specs/main-sync.md, "Observability and alarms").
+"""
+
 from __future__ import annotations
 
 import json
@@ -15,6 +22,13 @@ _OPTIONAL_TIMES = frozenset({"defer_since", "next_attempt_at"})
 
 @dataclass(frozen=True)
 class RepoSyncState:
+    """``last_skip_key`` dedupes skip events per ``reason:local:origin``.
+
+    ``failure_streak``, ``defer_*`` and ``next_attempt_at`` drive the post_sync
+    back-off; each ``*_alarmed`` flag makes its alarm fire once until the next
+    success clears the whole state. ``budget_skipped`` puts the repo first next pass.
+    """
+
     last_skip_key: str = ""
     failure_streak: int = 0
     failure_alarmed: bool = False

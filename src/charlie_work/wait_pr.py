@@ -1,3 +1,25 @@
+"""``charlie wait-pr``: block until a PR's checks are terminal, over REST only (#2444).
+
+Operator and agent sessions used to poll with ``sleep`` loops around
+``gh pr view`` / ``gh pr checks``, both GraphQL-backed, which burned a large
+share of the shared 5,000-point/hour GraphQL budget. This command issues only
+REST GETs (``pulls/{n}``, ``commits/{sha}/check-runs``, ``commits/{sha}/status``
+and, for ``--required-only``, the branch-protection required-contexts route)
+through the guarded transport, whose HTTP adapter sends ``If-None-Match`` from
+the on-disk ETag cache (#1834): an unchanged resource is a ``304`` that costs
+no rate-limit quota. It never builds a ``GraphQLRequest``.
+
+Exit codes (also in the ``--help`` text):
+
+* ``0`` -- every check reached a passing terminal state
+* ``1`` -- at least one check failed (reported as soon as it is seen, without
+  waiting for the rest)
+* ``2`` -- timeout, or the PR could not be read (not found, no access)
+
+The poll loop (:func:`wait_for_pr`) takes the transport ``send`` callable and
+the clock/sleep as parameters so tests drive it without a network.
+"""
+
 from __future__ import annotations
 
 import argparse
@@ -19,6 +41,8 @@ DEFAULT_TIMEOUT_SECONDS = 1800.0
 MIN_POLL_SECONDS = 10.0
 MAX_POLL_SECONDS = 60.0
 BACKOFF_FACTOR = 1.5
+# Consecutive unreadable polls tolerated before giving up early (the overall
+# timeout still bounds everything; this avoids spinning on a dead token).
 MAX_CONSECUTIVE_READ_ERRORS = 5
 
 _PASSING_CONCLUSIONS = frozenset({"success", "neutral", "skipped"})
@@ -31,7 +55,7 @@ SendFn = Callable[[RestRequest], Outcome]
 @dataclass(frozen=True)
 class CheckState:
     name: str
-    state: str
+    state: str  # "pass" | "fail" | "pending"
     detail: str = ""
 
 
@@ -54,6 +78,11 @@ class Snapshot:
         return tuple(c for c in self.checks if c.state == "pass")
 
     def only(self, names: frozenset[str]) -> "Snapshot":
+        """Restrict to *names*; a name with no registered check is PENDING, not dropped.
+
+        Dropping an unregistered required context would let the run exit 0 before
+        the check ever appears (false green).
+        """
         kept = [c for c in self.checks if c.name in names]
         seen = {c.name for c in kept}
         kept.extend(CheckState(n, "pending", "not registered") for n in sorted(names - seen))
@@ -136,6 +165,12 @@ def _fetch_check_runs(send: SendFn, owner: str, repo: str, sha: str) -> list[dic
 def fetch_required_contexts(
     send: SendFn, owner: str, repo: str, base_ref: str
 ) -> frozenset[str] | None:
+    """Required status-check contexts for *base_ref*, or ``None`` if unreadable.
+
+    ``None`` (no protection, no admin scope, transport error) means "cannot
+    narrow": the caller considers every check rather than reading an
+    unreadable list as an empty required set.
+    """
     route = f"repos/{owner}/{repo}/branches/{base_ref}/protection/required_status_checks"
     outcome = send(RestRequest.of("GET", route))
     if not isinstance(outcome, Response) or not outcome.ok:
@@ -172,6 +207,7 @@ def _poll_hint(*responses: Response) -> float | None:
 def take_snapshot(
     send: SendFn, owner: str, repo: str, number: int
 ) -> tuple[Snapshot, float | None]:
+    """One poll: PR head -> check-runs + commit statuses. Returns (snapshot, poll hint)."""
     pr, pr_response = _get_json(send, f"repos/{owner}/{repo}/pulls/{number}")
     head = pr.get("head") if isinstance(pr, dict) else None
     base = pr.get("base") if isinstance(pr, dict) else None
@@ -201,8 +237,9 @@ def wait_for_pr(
     monotonic: Callable[[], float] = time.monotonic,
     out: TextIO | None = None,
 ) -> WaitResult:
+    """Poll until all checks are terminal; see the module docstring for exit codes."""
     stream = out if out is not None else sys.stderr
-    sleep = sleep if sleep is not None else time.sleep
+    sleep = sleep if sleep is not None else time.sleep  # resolved at call time
     start = monotonic()
     interval = MIN_POLL_SECONDS
     last_line = ""
@@ -258,6 +295,7 @@ def wait_for_pr(
             if snapshot.failed:
                 names = ", ".join(f"{c.name} ({c.detail})" for c in snapshot.failed)
                 return WaitResult(EXIT_FAILED, f"failed: {names}", snapshot, polls)
+            # No checks yet is "not registered yet", never "all passed".
             if snapshot.checks and not snapshot.pending:
                 return WaitResult(EXIT_PASSED, "all checks passed", snapshot, polls)
             interval = (
@@ -317,7 +355,8 @@ def _usage_error(message: str) -> CommandResult:
 
 
 def run_wait_pr_command(args: argparse.Namespace) -> CommandResult:
-    from . import cli
+    """CLI entry: resolve owner/repo, wait, carry the exit code in ``data``."""
+    from . import cli  # deferred: circular-import guard, as in the sibling *_command modules
     from .config import ConfigError
     from .github import GitHub
     from .paths import RepoNotFoundError
@@ -332,6 +371,7 @@ def run_wait_pr_command(args: argparse.Namespace) -> CommandResult:
     except (RepoNotFoundError, ConfigError):
         if target is None:
             raise
+        # An explicit OWNER/NAME needs no fleet checkout: a bare client is enough.
         gh = GitHub(repo_root=Path.cwd())
     if target is None:
         target = gh._repo_owner_name()

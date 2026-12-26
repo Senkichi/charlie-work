@@ -1,3 +1,14 @@
+"""Shared sessions.db fixture helpers.
+
+The real ``message_nodes`` schema was verified against a live Devin CLI
+sessions.db (2026-07-12, ~268k rows): role and content live inside the
+``chat_message`` JSON blob, per-session ordering is by ``node_id``, and
+``created_at`` is an epoch integer. These helpers create the real tables and
+populate them from intent-oriented row dicts so tests never hand-roll DDL.
+
+Keep this module in sync with ``src/charlie_work/post_mortem.py``.
+"""
+
 from __future__ import annotations
 
 import json
@@ -6,6 +17,8 @@ from pathlib import Path
 from typing import Any
 
 
+# Real production DDL, copied verbatim from a live sessions.db (2026-07-12).
+# See this module's docstring.
 SESSIONS_DDL = """
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
@@ -49,6 +62,18 @@ def make_sessions_db(
     last_activity_at: str | int | None = None,
     rows: list[dict[str, Any]] | None = None,
 ) -> None:
+    """Create ``sessions.db`` tables and insert one session with its message nodes.
+
+    ``rows`` are dicts with ``role``, ``content``, and ``created_at``. Optional
+    ``node_id``/``parent_node_id`` override the defaults (sequential ``node_id``
+    from 1, ``parent_node_id`` = ``node_id - 1`` for ``node_id > 1``). Any
+    ``extra`` dict is merged into the ``chat_message`` JSON blob, so callers can
+    add ``tool_calls`` or ``tool_call_id`` without hand-rolling the JSON.
+
+    ``created_at`` values are inserted as given: the real columns are declared
+    INTEGER, but SQLite affinity stores a non-numeric ISO string as TEXT
+    exactly the same way the production schema does.
+    """
     db_path.parent.mkdir(parents=True, exist_ok=True)
     if last_activity_at is None:
         last_activity_at = created_at

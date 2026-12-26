@@ -1,3 +1,5 @@
+"""Series-context derivation for review prompts (issue #3825)."""
+
 from __future__ import annotations
 
 from charlie_work.review_series_context import (

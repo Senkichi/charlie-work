@@ -1,3 +1,5 @@
+"""Issue #2019: dead-worker uncommitted source edits are not shim dirt."""
+
 from __future__ import annotations
 
 import subprocess
