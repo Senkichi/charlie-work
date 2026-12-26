@@ -44,6 +44,7 @@ from .github_body_scan import (  # noqa: F401  (deliberate re-export)
 from .github_capabilities import (
     ChecksLike,
     CommentsLike,
+    DiagnosticsLike,
     GitHubRunResult,
     build_circuit_breaker_state,
     ISSUE_LIST_FIELDS,  # noqa: F401  (deliberate re-export; doctor.py et al.)
@@ -370,6 +371,7 @@ class GitHubLike(
     WorkflowRunsLike,
     LookupsLike,
     ListingsLike,
+    DiagnosticsLike,
     Protocol,
 ):
     """Structural interface for the GitHub surface the orchestrator calls.

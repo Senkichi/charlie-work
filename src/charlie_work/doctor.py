@@ -1554,11 +1554,9 @@ def run_doctor(
             gh_path or "GitHub CLI `gh` not found on PATH",
         )
         if gh_path:
-            try:
-                gh.run(["auth", "status"])
-                add("gh auth", True, "authenticated")
-            except GitHubError as exc:
-                add("gh auth", False, str(exc))
+            result = gh.auth_status()
+            detail = "authenticated" if result.ok else (result.error or "gh auth status failed")
+            add("gh auth", result.ok, detail)
     else:
         add(
             "gh on PATH",

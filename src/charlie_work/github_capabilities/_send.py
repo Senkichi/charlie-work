@@ -15,12 +15,12 @@ from typing import Any
 from ..github_transport.capability import capability_name, capability_scope
 from ..github_transport.json_read import JsonRead
 from ..github_transport.outcome import Outcome, Response
-from ..github_transport.request import GraphQLRequest, RestRequest
+from ..github_transport.request import CliRequest, GraphQLRequest, RestRequest
 from ._base import GitHubRunResult
 from ._field_list_stamp import check_real_call
 from ._outcome import expect_json, expect_ok, failure_text, is_success, to_run_result
 
-AnyTypedRequest = RestRequest | GraphQLRequest
+AnyTypedRequest = RestRequest | GraphQLRequest | CliRequest
 
 
 def send(collab: Any, request: AnyTypedRequest) -> Outcome:
