@@ -570,9 +570,9 @@ def test_doctor_auth_status_row(
 @pytest.mark.parametrize(
     ("read", "expected_label"),
     [
-        ("fetch_prs", "rest.pulls"),
-        ("open_prs", "rest.pulls"),
-        ("fetch_issues", "rest.issues"),
+        ("fetch_prs", "listings"),
+        ("open_prs", "listings"),
+        ("fetch_issues", "listings"),
         ("issue_comments", "rest.issues"),
         ("review_bodies", "rest.pulls"),
         ("inline_comments", "rest.pulls"),
