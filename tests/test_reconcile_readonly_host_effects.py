@@ -62,10 +62,10 @@ def _launch_stalled_app(
         prompt_path="/tmp/prompt-55.md",
         command=("devin", "prompt.md"),
         pid=99999,
-        started_at="2026-07-09T00:00:00Z",
+        started_at=old_time.isoformat(),
         log_path=str(log_path),
         error=None,
-        process_start_time=1700000000.0,
+        process_start_time=old_time.timestamp(),
     )
     sidecar_path.write_text(json.dumps(record.to_dict()), encoding="utf-8")
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
