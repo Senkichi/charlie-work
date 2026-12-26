@@ -101,6 +101,15 @@ def test_pending_tests_waits(tmp_path: Path) -> None:
     _assert_waited(result, paths, fake_gh)
 
 
+def test_pending_state_tests_waits(tmp_path: Path) -> None:
+    checks = [dict(_GATE_FAILED), {"name": "Tests", "state": "PENDING"}]
+    app, fake_gh, paths, config = _review_app(tmp_path, checks=checks)
+
+    result = app.review(456)
+
+    _assert_waited(result, paths, fake_gh)
+
+
 def test_waited_pr_parks_once_tests_pass(tmp_path: Path) -> None:
     app, fake_gh, paths, config = _review_app(tmp_path, checks=_missing_tests_checks())
     first = app.review(456)
@@ -172,7 +181,19 @@ def test_missing_tests_with_a_body_failure_uses_the_existing_path(tmp_path: Path
     _assert_reworked(paths, fake_gh, config)
 
 
-def test_no_op_lane_waits_while_tests_are_unsettled(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "checks",
+    [
+        pytest.param(_missing_tests_checks(), id="missing-tests-active-shard"),
+        pytest.param(
+            [dict(_GATE_FAILED), {"name": "Tests", "state": "PENDING"}],
+            id="pending-state-tests",
+        ),
+    ],
+)
+def test_no_op_lane_waits_while_tests_are_unsettled(
+    tmp_path: Path, checks: list[dict[str, Any]]
+) -> None:
     config = OrchestratorConfig(auto_merge=AutoMergeConfig(required_checks=_REQUIRED))
     state_file = tmp_path / "state.json"
     state = load_state(state_file)
@@ -180,7 +201,7 @@ def test_no_op_lane_waits_while_tests_are_unsettled(tmp_path: Path) -> None:
     state["issues"]["207"] = {"status": "dispatched", "dispatched_at": dispatched_at}
     save_state(state_file, state)
     label = config.labels.collect_gate_exempt
-    gh = FakeGitHubWithChecks(checks=_missing_tests_checks())
+    gh = FakeGitHubWithChecks(checks=list(checks))
     gh.issues = [
         {
             "number": 207,

@@ -52,7 +52,7 @@ from enum import Enum
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .checks import summarize_checks
+from .checks import _CheckClassification, _classify_check_run, summarize_checks
 from .collect_only_gate import COLLECT_ONLY_GATE_CHECK_NAME
 from .escalation import _escalate_issue, _escalation_edge, _record_issue_label_error
 from .github import label_names
@@ -156,7 +156,7 @@ def decide_collect_gate_exemption_route(
     if others_passed:
         return CollectGateExemptionRouteDecision.PARK
     active_run = any(
-        str(check.get("state") or "").upper() in {"QUEUED", "IN_PROGRESS"}
+        _classify_check_run(check) in {_CheckClassification.PENDING, _CheckClassification.EMPTY}
         for check in checks or ()
     )
     if active_run and (tuple(missing_required_checks) or summary.pending):
