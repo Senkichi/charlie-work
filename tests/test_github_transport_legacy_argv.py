@@ -50,8 +50,9 @@ def test_job_log_route_translates_with_redirect_following() -> None:
         ["run", "cancel", "7"],
         ["run", "rerun", "7"],
         ["run", "rerun", "7", "--failed"],
-        ["auth", "status"],
         [],
+        ["auth", "status"],
+        ["auth", "token"],
     ],
 )
 def test_everything_else_is_a_verbatim_passthrough(argv: list[str]) -> None:
