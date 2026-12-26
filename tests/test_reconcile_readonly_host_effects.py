@@ -84,7 +84,6 @@ def _run_with_fake_kill(
 
     with (
         patch("charlie_work.worker_fate.is_alive", return_value=True),
-        patch("charlie_work.reconcile_worker_sweep.kill_process_tree", fake_kill),
         patch("charlie_work.process_utils.kill_process_tree", fake_kill),
     ):
         run()
@@ -127,7 +126,7 @@ def test_dry_run_periodic_reconcile_never_kills_launch_stalled_worker(
     assert sidecar_path.exists(), "dry-run Repo pass reaped the Sidecar"
 
 
-def test_mop_up_fix_still_kills_launch_stalled_worker(tmp_path: Path) -> None:
+def test_mop_up_fix_never_kills_launch_stalled_worker(tmp_path: Path) -> None:
     app, _gh, sidecar_path = _launch_stalled_app(tmp_path, dry_run=False)
     sidecar_before = sidecar_path.read_text(encoding="utf-8")
 
