@@ -21,6 +21,8 @@ from __future__ import annotations
 
 from typing import Any
 
+from _fakes_github_ops import op_failed
+
 from charlie_work import cli
 from charlie_work.backlog_reachability import classify_backlog_reachability
 from charlie_work.config import HeartbeatConfig, OrchestratorConfig
@@ -54,10 +56,8 @@ class FakeGh:
     def are_issues_open(self, issue_numbers: list[int]) -> set[int]:
         return {n for n in issue_numbers if n in self._open_blockers}
 
-    def run(
-        self, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> Any:
-        return None
+    def issue_blocked_by(self, issue_number: int):
+        return op_failed("dependencies unavailable")
 
 
 def _issue(number: int, names: set[str], body: str = "") -> dict[str, Any]:

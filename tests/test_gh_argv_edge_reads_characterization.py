@@ -576,7 +576,7 @@ def test_doctor_auth_status_row(
         ("issue_comments", "rest.issues"),
         ("review_bodies", "rest.pulls"),
         ("inline_comments", "rest.pulls"),
-        ("blocked_by", "rest.issues"),
+        ("blocked_by", "lookups"),
         ("head_branch", "gh.pr_list"),
         ("pr_view", "gh.pr_view"),
         ("issue_state", "gh.issue_view"),
@@ -584,6 +584,22 @@ def test_doctor_auth_status_row(
         ("doctor_pr_list", "gh.pr_list"),
         ("auth_status", "gh.auth_status"),
     ],
+    # why: collect-only leaf identity is the pre-migration id, not the row's current expectation.
+    ids=(
+        "fetch_prs-rest.pulls",
+        "open_prs-rest.pulls",
+        "fetch_issues-rest.issues",
+        "issue_comments-rest.issues",
+        "review_bodies-rest.pulls",
+        "inline_comments-rest.pulls",
+        "blocked_by-rest.issues",
+        "head_branch-gh.pr_list",
+        "pr_view-gh.pr_view",
+        "issue_state-gh.issue_view",
+        "doctor_issue_list-gh.issue_list",
+        "doctor_pr_list-gh.pr_list",
+        "auth_status-gh.auth_status",
+    ),
 )
 def test_spend_label_today(
     tmp_path: Path,

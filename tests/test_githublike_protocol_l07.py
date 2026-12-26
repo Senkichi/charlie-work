@@ -24,7 +24,7 @@ import charlie_work.github as _github_module
 from _fake_transport import FakeAdapter, graphql_ok, graphql_variables, make_github, ok, sent
 from charlie_work.github import GitHub, _ROUTES
 from charlie_work.github_transport.json_read import JsonRead
-from charlie_work.github_capabilities import IssuesLike
+from charlie_work.github_capabilities import IssuesLike, Lookups
 
 from _githublike_protocol_helpers import _compatible_signature, _lexical_github_defs
 
@@ -222,33 +222,26 @@ def test_issue_dependencies_delegate_forwards_through_graphql(
 def test_issue_dependencies_fallback_runs_relocated_helper(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """When ``_graphql_issue_dependencies`` fails, ``issue_dependencies`` falls
-    back to the module-level ``get_github_issue_dependencies`` relocated into
-    ``issues.py`` in this leaf, which must resolve on the collaborator's owner
-    and hit the REST ``blocked_by`` endpoint via ``run``.
-    """
-
     def fake_graphql_deps(self: GitHub, issue_numbers: list[int]) -> dict[int, list[int]]:
         raise _github_module.GitHubError("batched query failed")
 
-    rest_calls: list[list[str]] = []
-
-    def fake_run(
-        self: GitHub, args: list[str], *, json_output: bool = False, allow_failure: bool = False
-    ) -> list[dict[str, int]]:
-        rest_calls.append(args)
-        # blocked_by list for issue #9 -> blocked by #2
-        return [{"number": 2}]
-
     monkeypatch.setattr(GitHub, "_graphql_issue_dependencies", fake_graphql_deps)
-    monkeypatch.setattr(GitHub, "run", fake_run)
+    blocked_by_calls: list[int] = []
+    real_issue_blocked_by = Lookups.issue_blocked_by
 
-    gh = GitHub(tmp_path)
+    def spy_issue_blocked_by(self: Lookups, issue_number: int):
+        blocked_by_calls.append(issue_number)
+        return real_issue_blocked_by(self, issue_number)
+
+    monkeypatch.setattr(Lookups, "issue_blocked_by", spy_issue_blocked_by)
+
+    gh, http, _ = make_github(tmp_path, http=FakeAdapter("http", [ok([{"number": 2}])]))
     result = gh.issue_dependencies([9])
 
     assert result == {9: [2]}
-    assert rest_calls == [
-        ["api", "repos/{owner}/{repo}/issues/9/dependencies/blocked_by"],
+    assert blocked_by_calls == [9]
+    assert sent(http) == [
+        ("GET", "repos/{owner}/{repo}/issues/9/dependencies/blocked_by", None),
     ]
 
 

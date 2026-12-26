@@ -29,6 +29,7 @@ OP_CONVENTIONS: dict[str, OpConvention] = {
     "workflow_run": OpConvention("none", (7,)),
     "actions_job_log": OpConvention("none", (9,)),
     "issue_timeline_events": OpConvention("none", (7,)),
+    "issue_blocked_by": OpConvention("value", (9,)),
 }
 
 

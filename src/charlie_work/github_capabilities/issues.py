@@ -36,17 +36,6 @@ from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 # ready). Mirrors ``pull_requests.py``'s L06 precedent for the same reasoning.
 from ci_fleet.github import GitHubError
 
-# ``GitHubRunResult`` lives in ``_base.py``, not ``charlie_work.github`` (Track
-# 2, issue #1588; design doc Section 5, L04) -- see ``_base.py`` for the full
-# circular-import rationale. ``get_github_issue_dependencies`` (relocated below)
-# performs a real runtime ``isinstance`` against it, so this is a normal
-# top-level import, not a ``TYPE_CHECKING``-only one.
-#
-# ``_LIST_LIMIT`` also lives in ``_base.py`` (Track 2, issue #1590; design doc
-# Section 5, L06) -- see ``_base.py``'s own comment for the cross-cutting
-# rationale (it is shared with ``PullRequests`` members and, until this leaf,
-# with ``GitHub.issue_list``). ``issue_list`` (moved below) references it as a
-# bare global.
 from .. import layout
 from ..github_transport.json_read import JsonRead
 from ..github_transport.outcome import Response
@@ -55,9 +44,9 @@ from ..outbound_body_guard import (
     OutboundBodyGuardError,
     check_outbound_write,
 )
-from ._base import CapabilityCollaborator, GitHubRunResult, _LIST_LIMIT
+from ._base import CapabilityCollaborator, _LIST_LIMIT
 from ._outcome import failure_text, is_success, number_from_response
-from ._send import read_json, send, send_text
+from ._send import read_json, send, send_result, send_text
 from .issue_list_rest import (
     emit_fallback,
     fetch_open_issues,
@@ -128,20 +117,7 @@ def _current_repo_slug(gh: Any) -> str | None:
     return f"{owner}/{name}"
 
 
-# Moved verbatim from ``github.py`` alongside ``issue_dependencies`` (Track 2,
-# issue #1591; design doc Section 5, L07). ``issue_dependencies``'s fallback
-# body calls it as a bare global, so it must live in this module's globals; it
-# cannot be imported back from ``github.py`` (that path is circular -- github.py
-# imports ``github_capabilities`` before its own definitions are ready). Its
-# body touches only ``GitHubRunResult`` (imported from ``._base``), this
-# module's ``logger``, and ``gh.*`` (duck-typed), so relocating it carries no
-# circular-import risk. It is a *public* helper with external consumers --
-# ``from charlie_work.github import get_github_issue_dependencies`` in
-# ``backlog_reachability.py`` and ``workflow.py`` (plus ``test_backlog_reachability.py``
-# and ``test_charlie_work.py``) -- so it is re-exported through
-# ``github_capabilities/__init__.py`` and re-imported into ``github.py`` to keep
-# that import path resolving to the same object. Body is unchanged -- do not
-# edit the docstring or logic below, only this surrounding comment.
+# why: re-exported into charlie_work.github so legacy import and patch paths resolve here.
 def get_github_issue_dependencies(gh: GitHubLike, issue_number: int) -> list[int]:
     """Fetch GitHub's native issue dependencies (blocked_by relationships).
 
@@ -182,34 +158,19 @@ def get_github_issue_dependencies(gh: GitHubLike, issue_number: int) -> list[int
         if cached is not None:
             return cached
 
-    result = gh.run(
-        [
-            "api",
-            f"repos/{{owner}}/{{repo}}/issues/{issue_number}/dependencies/blocked_by",
-        ],
-        json_output=True,
-        allow_failure=True,
-    )
+    result = gh.issue_blocked_by(issue_number)
 
-    # Handle different return types from allow_failure=True
-    if isinstance(result, GitHubRunResult):
-        if not result.ok:
-            # Transient error or gh not available — fail open with warning.
-            # Not cached: see docstring.
-            logger.warning(
-                "GitHub dependencies API failed for issue #%d: %s - treating as no dependencies",
-                issue_number,
-                result.error,
-            )
-            return []
-        value = result.value
-    else:
-        value = result
+    if not result.ok:
+        logger.warning(
+            "GitHub dependencies API failed for issue #%d: %s - treating as no dependencies",
+            issue_number,
+            result.error,
+        )
+        return []
+    value = result.value
 
     if value is None:
-        # Legacy FakeGitHub may return None for an allow_failure=True call; in
-        # production gh.run returns a GitHubRunResult with ok=False and error.
-        # Not cached: indistinguishable from a transient failure here.
+        # why: an ok answer with no JSON body is indistinguishable from a transient failure here.
         logger.warning(
             "GitHub dependencies API returned None for issue #%d - treating as no dependencies",
             issue_number,
@@ -274,12 +235,6 @@ class IssuesLike(Protocol):
 
 class Issues(CapabilityCollaborator):
     """Issue read/close/dependency capability collaborator.
-
-    Moved from ``GitHub`` verbatim (Track 2, issue #1591; design doc Section
-    5, L07) -- all five Cluster F members. Bodies still say
-    ``self.run(...)``/``self._list_cache``/``self._list_json(...)``, which
-    resolve through ``CapabilityCollaborator.__getattr__`` to the owner (design
-    doc Section 3.3).
 
     ``are_issues_open`` and ``issue_view`` move together (the must-not-split
     constraint): ``are_issues_open``'s thread-pool fallback closure calls
@@ -440,15 +395,15 @@ class Issues(CapabilityCollaborator):
         if cached is not None:
             return cached
         try:
-            result = self.run(
-                ["api", f"repos/{blocker.repo}/issues/{int(blocker)}"],
+            result = send_result(
+                self,
+                RestRequest("GET", f"repos/{blocker.repo}/issues/{int(blocker)}"),
                 json_output=True,
-                allow_failure=True,
             )
         except (GitHubError, OSError, ValueError, TypeError):
             logger.warning("Cross-repo blocker %r lookup raised - treating as open", blocker)
             return True
-        value = result.value if isinstance(result, GitHubRunResult) else result
+        value = result.value if result.ok else None
         state = str(value.get("state") or "").upper() if isinstance(value, dict) else ""
         if state not in ("OPEN", "CLOSED"):
             logger.warning("Cross-repo blocker %r state unresolved - treating as open", blocker)
