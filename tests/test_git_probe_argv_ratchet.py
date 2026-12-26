@@ -23,7 +23,6 @@ _PAIR_SHAPES = frozenset(
 # why: counts may only go down; lower the entry (delete it at zero) when a site moves onto git_probes; never raise one and never add a file.
 PINNED: dict[str, int] = {
     "attempt_refs.py": 1,
-    "worktree.py": 1,
 }
 
 
