@@ -414,6 +414,18 @@ _NO_COUNTER_ALLOWLIST: dict[str, str] = {
         "not touch review_dispatch_attempt_count (parking a PR is not a "
         "review attempt), so there is nothing to re-arm."
     ),
+    "collect_gate_exemption_needed": (
+        "Fires when the Collect-only gate is the only failed required "
+        "check and the bound issue body names ``labels.collect_gate_exempt`` "
+        "while the PR does not carry it; condition-driven, no counter. The "
+        "re-entry guard is the sink-status check inside the route itself, "
+        "the failed check is a janitor blocker so this sweep cannot clear "
+        "it while the operator has not applied the label and cleared the "
+        "check, and it clears once the check goes green, bounded by "
+        "``max_auto_deescalations``. The route does not touch "
+        "review_dispatch_attempt_count (parking a PR is not a review "
+        "attempt), so there is nothing to re-arm."
+    ),
 }
 
 # Dynamic ``reason`` domains that cannot be reduced to a finite literal

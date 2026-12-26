@@ -269,6 +269,11 @@ changes are legitimate — deleting a feature's tests with the feature, fixing
 a misnamed test, renumbering parametrization ids. Issue #1686 adds an
 operator-only escape hatch: the `collect-gate-exempt` PR label (configurable
 via `labels.collect_gate_exempt`).
+When the bound issue body names `collect-gate-exempt` and the Collect-only
+gate is the PR's only failed required check, the review lane does not dispatch
+rework; it parks the issue on the operator queue under escalation reason
+`collect_gate_exemption_needed` until the operator applies the label and the
+gate turns green.
 
 **Operator flow — two steps:**
 

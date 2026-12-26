@@ -21,6 +21,7 @@ from _fakes_github import FakeGitHubWithChecks
 from _fakes_github_rerun import FakeGitHubWithRerunCapture
 from _helpers import EXAMPLES_DIR
 from _review_fixtures import _required_checks_config
+from charlie_work.collect_only_gate import COLLECT_ONLY_GATE_CHECK_NAME
 from charlie_work.config import ConfigError, DispatchConfig, OrchestratorConfig, load_config
 from charlie_work.instrumentation import query_events
 from charlie_work.janitor import JanitorVerdict
@@ -31,7 +32,7 @@ from charlie_work.operator_gated_route import (
     route_operator_gated_pr,
 )
 from charlie_work.paths import runtime_paths
-from charlie_work.state import load_state, save_state, state_lock
+from charlie_work.state import PASSIVE_OPEN_STATUS, load_state, save_state, state_lock
 from charlie_work.workflow import OrchestratorApp
 
 _DIFF = "diff --git a/file b/file\n--- a/file\n+++ b/file\n@@ -1,1 +1,1 @@\n-old\n+new"
@@ -49,18 +50,40 @@ _GATED_AND_OTHER_FAIL = [
     {"name": "Lint & Format", "bucket": "pass"},
     {"name": "Pre-commit", "state": "FAILURE"},
 ]
+_COLLECT_REQUIRED = (COLLECT_ONLY_GATE_CHECK_NAME, "Lint & Format", "Pre-commit")
+_COLLECT_ONLY_FAILS = [
+    {"name": COLLECT_ONLY_GATE_CHECK_NAME, "state": "FAILURE"},
+    {"name": "Lint & Format", "bucket": "pass"},
+    {"name": "Pre-commit", "state": "SUCCESS"},
+]
+_COLLECT_AND_OTHER_FAIL = [
+    {"name": COLLECT_ONLY_GATE_CHECK_NAME, "state": "FAILURE"},
+    {"name": "Lint & Format", "bucket": "pass"},
+    {"name": "Pre-commit", "state": "FAILURE"},
+]
+_COLLECT_GREEN = [
+    {"name": COLLECT_ONLY_GATE_CHECK_NAME, "state": "SUCCESS"},
+    {"name": "Lint & Format", "bucket": "pass"},
+    {"name": "Pre-commit", "state": "SUCCESS"},
+]
 
 
 def _config(
     *,
     gated: tuple[str, ...] = (_GATED,),
     human_merge: tuple[str, ...] = (_HUMAN_MERGE,),
+    required_checks: tuple[str, ...] = ("Tests passed", "Lint & Format", "Pre-commit"),
 ) -> OrchestratorConfig:
     base = _required_checks_config()
+    auto_merge = dataclasses.replace(base.auto_merge, required_checks=required_checks)
     dispatch = dataclasses.replace(
         base.dispatch, operator_gated_checks=gated, human_merge_labels=human_merge
     )
-    return dataclasses.replace(base, dispatch=dispatch)
+    return dataclasses.replace(base, auto_merge=auto_merge, dispatch=dispatch)
+
+
+def _collect_config() -> OrchestratorConfig:
+    return _config(gated=(), human_merge=(), required_checks=_COLLECT_REQUIRED)
 
 
 def _app(
@@ -69,11 +92,13 @@ def _app(
     *,
     checks: list[dict[str, Any]] | None = None,
     issue_labels: tuple[str, ...] = (_HUMAN_MERGE,),
+    issue_body: str = "Search is broken",
     gh_cls: type[FakeGitHubWithChecks] = FakeGitHubWithChecks,
 ) -> tuple[OrchestratorApp, FakeGitHubWithChecks, Any]:
     paths = runtime_paths(tmp_path, config.runtime.state_dir)
     fake_gh = gh_cls(checks=list(_ONLY_GATED_FAILS if checks is None else checks))
     fake_gh.issues[0]["labels"] = [{"name": name} for name in issue_labels]
+    fake_gh.issues[0]["body"] = issue_body
     fake_gh.diffs[456] = _DIFF
     return OrchestratorApp(tmp_path, paths, config, fake_gh), fake_gh, paths
 
@@ -212,6 +237,105 @@ def test_operator_gated_escalation_clears_once_the_operator_clears_the_check(
     assert "escalation_reason" not in cleared
 
 
+def test_collect_gate_failure_on_exemption_issue_parks_operator_queue(tmp_path: Path) -> None:
+    config = _collect_config()
+    label = config.labels.collect_gate_exempt
+    app, fake_gh, paths = _app(
+        tmp_path,
+        config,
+        checks=_COLLECT_ONLY_FAILS,
+        issue_labels=(),
+        issue_body=f"This PR intentionally retires tests and needs {label}.",
+    )
+
+    result = app.review(456)
+
+    assert result.ok is False
+    assert f"PR #{456}" in result.message
+    assert label in result.message
+    assert result.data["collect_gate_exemption_needed"] is True
+    assert result.data["escalated"] is True
+    state = load_state(paths.state_file)
+    assert state["prs"]["456"].get("decision") != "request_changes"
+    assert state["prs"]["456"].get("request_changes_count", 0) == 0
+    assert not (paths.prs / "pr-456" / "rework-prompt.md").exists()
+    assert not (paths.prs / "pr-456" / "review-decision.json").exists()
+    issue = state["issues"]["123"]
+    assert issue["status"] == "escalated"
+    assert issue["reason_class"] == "mechanical"
+    assert issue["escalation_reason"] == "collect_gate_exemption_needed"
+    assert state["prs"]["456"]["status"] == "escalated"
+    assert (123, config.labels.operator_queue) in fake_gh.labels_added
+    assert (123, config.labels.needs_rework) not in fake_gh.labels_added
+    assert (123, config.labels.human_needed) not in fake_gh.labels_added
+    (event,) = query_events(paths.state_file, kind="review_dispatch_escalated")
+    assert event["payload"]["reason"] == "collect_gate_exemption_needed"
+    assert event["payload"]["failed_required_checks"] == [COLLECT_ONLY_GATE_CHECK_NAME]
+
+
+def test_collect_gate_exemption_parked_issue_returns_to_review_when_gate_turns_green(
+    tmp_path: Path,
+) -> None:
+    config = _collect_config()
+    label = config.labels.collect_gate_exempt
+    app, fake_gh, paths = _app(
+        tmp_path,
+        config,
+        checks=_COLLECT_ONLY_FAILS,
+        issue_labels=(),
+        issue_body=f"This PR intentionally retires tests and needs {label}.",
+    )
+    app.review(456)
+    assert load_state(paths.state_file)["issues"]["123"]["status"] == "escalated"
+
+    fake_gh.prs[0]["labels"] = [{"name": label}]
+    fake_gh.checks = list(_COLLECT_GREEN)
+    with state_lock(paths.state_file):
+        state = load_state(paths.state_file)
+        state.pop("deescalation_pass", None)
+        save_state(paths.state_file, state)
+    app._maybe_deescalate_mechanical()
+
+    cleared = load_state(paths.state_file)["issues"]["123"]
+    assert cleared["status"] == PASSIVE_OPEN_STATUS
+    assert "escalation_reason" not in cleared
+    assert (123, config.labels.operator_queue) in fake_gh.labels_removed
+
+
+def test_collect_gate_plus_another_failed_check_reworks_as_today(tmp_path: Path) -> None:
+    config = _collect_config()
+    app, fake_gh, paths = _app(
+        tmp_path,
+        config,
+        checks=_COLLECT_AND_OTHER_FAIL,
+        issue_labels=(),
+        issue_body=f"This PR intentionally retires tests and needs {config.labels.collect_gate_exempt}.",
+    )
+
+    result = app.review(456)
+
+    _assert_reworked_as_today(app, fake_gh, paths, config, result)
+    prompt = (paths.prs / "pr-456" / "rework-prompt.md").read_text(encoding="utf-8")
+    assert COLLECT_ONLY_GATE_CHECK_NAME in prompt and "Pre-commit" in prompt
+
+
+def test_collect_gate_failure_on_issue_not_naming_exemption_reworks_as_today(
+    tmp_path: Path,
+) -> None:
+    config = _collect_config()
+    app, fake_gh, paths = _app(
+        tmp_path,
+        config,
+        checks=_COLLECT_ONLY_FAILS,
+        issue_labels=(),
+        issue_body="This PR accidentally lost a collected test.",
+    )
+
+    result = app.review(456)
+
+    _assert_reworked_as_today(app, fake_gh, paths, config, result)
+
+
 # --------------------------------------------------------------------------- #
 # Acceptance 2-4: every other shape keeps today's rework routing
 # --------------------------------------------------------------------------- #
@@ -344,15 +468,27 @@ _GATED_VERDICT = JanitorVerdict(
 )
 
 
-def _park(app, paths, fake_gh, config, *, verdict=_GATED_VERDICT, issue=None, issue_number=123):
+def _park(
+    app,
+    paths,
+    fake_gh,
+    config,
+    *,
+    verdict=_GATED_VERDICT,
+    issue=None,
+    issue_number=123,
+    pr=None,
+):
     if issue is None:
         issue = {"number": 123, "labels": [{"name": _HUMAN_MERGE}]}
+    if pr is None:
+        pr = {"number": 456, "headRefOid": "sha-abc123"}
     return park_operator_gated_review(
         config=config,
         state_file=paths.state_file,
         write_gate=app.write_gate,
         gh=fake_gh,
-        pr={"number": 456, "headRefOid": "sha-abc123"},
+        pr=pr,
         pr_number=456,
         issue=issue,
         issue_number=issue_number,
@@ -399,6 +535,51 @@ def test_park_returns_none_and_writes_nothing(tmp_path: Path, case: str) -> None
 
     assert _park(app, paths, fake_gh, config, **kwargs) is None
 
+    assert fake_gh.labels_added == []
+    assert query_events(paths.state_file, kind="review_dispatch_escalated") == []
+
+
+_COLLECT_VERDICT = JanitorVerdict(
+    ok=False,
+    failures=(),
+    warnings=(),
+    failed_required_checks=(COLLECT_ONLY_GATE_CHECK_NAME,),
+    is_check_failure_block=True,
+)
+
+
+def _collect_park_inputs(config: OrchestratorConfig) -> tuple[dict[str, Any], dict[str, Any]]:
+    label = config.labels.collect_gate_exempt
+    issue = {"number": 123, "labels": [], "body": f"Retire tests with {label}."}
+    pr = {"number": 456, "headRefOid": "sha-abc123", "labels": []}
+    return issue, pr
+
+
+@pytest.mark.parametrize("case", ["pr_already_labeled", "issue_body_missing", "pr_labels_missing"])
+def test_collect_gate_exemption_park_returns_none_and_writes_nothing(
+    tmp_path: Path, case: str
+) -> None:
+    config = _collect_config()
+    app, fake_gh, paths = _app(tmp_path, config)
+    issue, pr = _collect_park_inputs(config)
+    if case == "pr_already_labeled":
+        pr["labels"] = [{"name": config.labels.collect_gate_exempt}]
+    elif case == "issue_body_missing":
+        issue.pop("body")
+    else:
+        pr.pop("labels")
+
+    parked = _park(
+        app,
+        paths,
+        fake_gh,
+        config,
+        verdict=_COLLECT_VERDICT,
+        issue=issue,
+        pr=pr,
+    )
+
+    assert parked is None
     assert fake_gh.labels_added == []
     assert query_events(paths.state_file, kind="review_dispatch_escalated") == []
 

@@ -55,9 +55,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from .checks import _is_failing_run, summarize_checks
 from .ci_findings import _required_changes_from_checks
+from .collect_only_gate import COLLECT_ONLY_GATE_CHECK_NAME
 from .escalation import _record_issue_label_error
+from .github import GitHubError
 from .markdown_fence import fenced_block
 from . import worker_fate
+from .operator_gated_route import route_collect_gate_exemption_needed_pr
 from .rework_attempt_exemption import exempt_provider_throttle_rework_death
 from .rework_outcome import _read_rework_outcome
 
@@ -195,6 +198,17 @@ def drain_no_op_rework_routes(
         write_gate.transition(gh, config.labels, issue_number, edge)
 
 
+def _issue_and_pr_payloads(
+    gh: GitHubLike, issue_number: int, pr_number: int
+) -> tuple[Any | None, Any | None]:
+    try:
+        issue = gh.issue_view(issue_number)
+        pr = gh.pr_view(pr_number)
+    except (GitHubError, ValueError):
+        return None, None
+    return issue, pr
+
+
 def _drain_one(
     route: NoOpReworkRoute,
     *,
@@ -267,27 +281,44 @@ def _drain_one(
                 },
             )
             return
-        if summary.failed and record_review_callback is not None:
+        if summary.failed:
             failed = tuple(summary.failed)
-            required_changes = _failing_step_entries(
-                gh, checks, frozenset(failed)
-            ) + _required_changes_from_checks(checks, failed, gh.check_run_annotations)
-            result = record_review_callback(
-                pr_number,
-                "request_changes",
-                summary=(
-                    f"CI failed on {', '.join(failed)}; the previous rework worker exited "
-                    "without fixing it. Push a fix."
-                ),
-                reviewed_head=head,
-                required_changes=required_changes,
-                verdict_provenance="ci_gate_auto_reject",
-            )
-            if result.ok:
-                _mark_handled(
-                    state_file, write_gate, route, "rework_no_op_ci_rework_requested", detail
+            if set(failed) == {COLLECT_ONLY_GATE_CHECK_NAME}:
+                issue_payload, pr_payload = _issue_and_pr_payloads(gh, issue_number, pr_number)
+                parked = route_collect_gate_exemption_needed_pr(
+                    state_file=state_file,
+                    write_gate=write_gate,
+                    gh=gh,
+                    labels=config.labels,
+                    pr_number=pr_number,
+                    issue_number=issue_number,
+                    failed_checks=failed,
+                    head_sha=head,
+                    issue=issue_payload,
+                    pr=pr_payload,
                 )
-                return
+                if parked is not None:
+                    return
+            if record_review_callback is not None:
+                required_changes = _failing_step_entries(
+                    gh, checks, frozenset(failed)
+                ) + _required_changes_from_checks(checks, failed, gh.check_run_annotations)
+                result = record_review_callback(
+                    pr_number,
+                    "request_changes",
+                    summary=(
+                        f"CI failed on {', '.join(failed)}; the previous rework worker exited "
+                        "without fixing it. Push a fix."
+                    ),
+                    reviewed_head=head,
+                    required_changes=required_changes,
+                    verdict_provenance="ci_gate_auto_reject",
+                )
+                if result.ok:
+                    _mark_handled(
+                        state_file, write_gate, route, "rework_no_op_ci_rework_requested", detail
+                    )
+                    return
         elif summary.ready and comment and review_callback is not None:
             # Mark first: the rebuttal review runs once per head even if it fails.
             _mark_handled(state_file, write_gate, route, "rework_no_op_rebuttal_review", detail)
