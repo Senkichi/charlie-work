@@ -166,10 +166,6 @@ def _is_strict_ancestor(repo_root: Path, ancestor_sha: str, descendant_sha: str)
     """
     if ancestor_sha == descendant_sha:
         return False
-    if not _object_exists(repo_root, ancestor_sha) or not _object_exists(
-        repo_root, descendant_sha
-    ):
-        return False
     return git_probes.is_ancestor(repo_root, ancestor_sha, descendant_sha, via=_GIT).yes
 
 
