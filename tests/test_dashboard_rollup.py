@@ -509,29 +509,48 @@ def test_unclassified_kinds_survive_a_transient_source_error(fleet, caplog) -> N
 
 _ISSUE_2459_KINDS = (
     "cross_family_regen_not_reached",
+    # why: asserts cross_family_report_regen_exhausted is classified; kept leaf never does.
     "cross_family_report_regen_exhausted",
+    # why: asserts cross_family_report_regen_forced is classified; kept leaf never does.
     "cross_family_report_regen_forced",
+    # why: asserts cross_family_verdict_abandoned is classified; kept leaf never does.
     "cross_family_verdict_abandoned",
+    # why: asserts cross_family_verdict_head_indeterminate is classified; kept leaf never does.
     "cross_family_verdict_head_indeterminate",
+    # why: asserts cross_family_verdict_unparseable is classified; kept leaf never does.
     "cross_family_verdict_unparseable",
     "dead_dispatched_throttle_rearmed_sweep",
     "dead_dispatched_worker_reaped_sweep",
+    # why: asserts label_ensure_incomplete is classified; kept leaf never does.
     "label_ensure_incomplete",
+    # why: asserts label_ensure_ok is classified; kept leaf never does.
     "label_ensure_ok",
+    # why: asserts operator_local_park is classified; kept leaf never does.
     "operator_local_park",
+    # why: asserts operator_orphan_push_completed is classified; kept leaf never does.
     "operator_orphan_push_completed",
+    # why: asserts operator_orphan_requeue is classified; kept leaf never does.
     "operator_orphan_requeue",
+    # why: asserts operator_probe_advanced is classified; kept leaf never does.
     "operator_probe_advanced",
+    # why: asserts operator_queue_depth is classified; kept leaf never does.
     "operator_queue_depth",
+    # why: asserts operator_reviewer_quota_cleared is classified; kept leaf never does.
     "operator_reviewer_quota_cleared",
+    # why: asserts operator_rework_rearmed is classified; kept leaf never does.
     "operator_rework_rearmed",
+    # why: asserts operator_state_correction is classified; kept leaf never does.
     "operator_state_correction",
     "orphaned_worker_recovered_sweep",
+    # why: asserts review_packet_discarded_head_moved is classified; kept leaf never does.
     "review_packet_discarded_head_moved",
+    # why: asserts rework_label_skipped_issue_closed is classified; kept leaf never does.
     "rework_label_skipped_issue_closed",
     "salvage_push_failed_sweep",
     "session_failed_relabeled_sweep",
+    # why: asserts unauthorized_merge_ack_revoked is classified; kept leaf never does.
     "unauthorized_merge_ack_revoked",
+    # why: asserts worker_token_missing is classified; kept leaf never does.
     "worker_token_missing",
 )
 
