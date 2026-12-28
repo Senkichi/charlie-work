@@ -61,15 +61,21 @@ def _hard_failures(checks: list[DoctorCheck]) -> list[str]:
 @pytest.mark.parametrize(
     "run_text",
     [
+        # why: pins a literal owner/repo route; the kept row only uses a GitHub expression.
         "gh api repos/o/r/check-runs --method POST -f name=lint",
+        # why: pins the equals-sign method spelling, not the kept row's separated value.
         "gh api repos/o/r/check-runs --method=POST -f name=lint",
+        # why: pins the short method flag with a separate value, unlike the kept row.
         "gh api repos/o/r/check-runs -X POST -f name=lint",
+        # why: pins the short method flag joined to its value, unlike the kept row.
         "gh api repos/o/r/check-runs -XPOST -f name=lint",
+        # why: pins case-insensitive method matching; the kept row uses uppercase POST.
         "gh api repos/o/r/check-runs --method post -f name=lint",
         "gh api repos/o/r/check-runs -f name=lint -f head_sha=abc",
         "gh api repos/o/r/check-runs -F name=lint",
         "gh api repos/o/r/check-runs --raw-field name=lint",
         "gh api repos/o/r/check-runs --input body.json",
+        # why: pins backslash-newline folding; the kept row is a single-line command.
         "gh api repos/o/r/check-runs \\\n  --method POST \\\n  -f name=lint",
         "set -euo pipefail\necho start\ngh api repos/o/r/check-runs --method POST -f name=x\n",
         "gh api repos/${{ github.repository }}/check-runs --method POST -f name=lint",
