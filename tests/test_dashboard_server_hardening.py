@@ -315,7 +315,22 @@ def _needs(issue: dict[str, Any]):
     return now_needs_me.needs_me_items(src, (), (), NOW, 100.0, None)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("bad", ["9; calc", None, 0, -3, True, 2.5])
+@pytest.mark.parametrize(
+    "bad",
+    [
+        # why: digit-bearing strings pin non-int JSON string rejection, unlike the -3 integer row.
+        "9; calc",
+        # why: JSON null pins rejection of a missing-value type, unlike the -3 integer row.
+        None,
+        # why: zero pins the strict positive boundary; -3 cannot catch a mutation accepting zero.
+        0,
+        -3,
+        # why: True pins explicit bool rejection because bool subclasses int, unlike integer -3.
+        True,
+        # why: 2.5 pins rejection of numeric non-int types, unlike the -3 integer row.
+        2.5,
+    ],
+)
 def test_malformed_issue_number_never_renders_as_hash_zero(bad: Any) -> None:
     items = _needs({"number": bad, "title": "t", "labels": ["op"]})
     assert items, "the unreadable row must stay visible"
